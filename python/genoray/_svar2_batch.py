@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
 
+from ._utils import clamp_regions
+
 if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
@@ -154,14 +156,14 @@ class _BatchQueryMixin:
         the frozen ``BatchResult`` → numpy contract as a dict of arrays (see the M6b
         plan). Cross-contig batching is the caller's job (query each contig).
         """
-        reg = [(int(s), int(e)) for s, e in regions]
+        reg = clamp_regions(regions)
         return self._reader(contig).overlap_batch(reg)
 
     @staticmethod
     def _regions(starts: "ArrayLike", ends: "ArrayLike") -> list[tuple[int, int]]:
         s = np.atleast_1d(np.asarray(starts))
         e = np.atleast_1d(np.asarray(ends))
-        return [(int(a), int(b)) for a, b in zip(s, e)]
+        return clamp_regions(zip(s.tolist(), e.tolist()))
 
     @cached_property
     def _sample_lookup(self) -> dict[str, int]:
