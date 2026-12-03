@@ -2021,4 +2021,67 @@ mod tests {
         assert!(c.missing.words.is_empty());
         assert_eq!(row_bits(&c.genos, 0), vec![3]);
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        // `missing` across several pack windows and chunks, at a column count
+        // (3 samples x ploidy 2 = 6) that does not divide 64, so window rows
+        // start mid-word. Checked element-wise against the input codes: a
+        // missing bit is set iff the record's code is -1, on every atom of
+        // the record; a genos bit iff the code equals the atom's ALT index.
+        #[test]
+        fn missing_matches_codes_across_windows(
+            seed in any::<u64>(),
+            n_rec in 1200usize..2000,
+        ) {
+            let (ns, pl) = (3usize, 2usize);
+            let cols = ns * pl;
+            let mut state = seed | 1;
+            let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+            let mut codes: Vec<Vec<i32>> = Vec::with_capacity(n_rec);
+            let mut recs = Vec::with_capacity(n_rec);
+            let mut n_atoms = 0usize;
+            for r in 0..n_rec {
+                let n_alt = 1 + (next() % 2) as usize;
+                n_atoms += n_alt;
+                let gt: Vec<i32> = (0..cols).map(|_| (next() % (n_alt as u64 + 2)) as i32 - 1).collect();
+                let alts: &[&[u8]] = if n_alt == 1 { &[b"C"] } else { &[b"C", b"G"] };
+                recs.push(miss_rec(r as u32, alts, Calls::Dense(gt.clone())));
+                codes.push(gt);
+            }
+            let mut a = ChunkAssembler::new(
+                Box::new(VecSrc(recs.into())),
+                ns,
+                pl,
+                None,
+                "chr1",
+                false,
+                crate::normalize::CheckRef::Error,
+                &[],
+                true,
+            )
+            .unwrap();
+            // 1100 atoms per chunk > the 1024-atom pack window at 6 columns,
+            // so each full chunk takes two flushes; >= 1200 atoms -> >= 2 chunks.
+            let mut seen = 0usize;
+            let mut n_chunks = 0usize;
+            while let Some(c) = a.read_next_chunk(1100, n_chunks, Some(test_pool())).unwrap() {
+                n_chunks += 1;
+                prop_assert_eq!(c.missing.shape, c.genos.shape);
+                for v in 0..c.pos.len() {
+                    let gt = &codes[c.pos[v] as usize];
+                    let alt = &c.alt[c.alt_offsets[v] as usize..c.alt_offsets[v + 1] as usize];
+                    let ai = match alt { b"C" => 1, b"G" => 2, _ => unreachable!() };
+                    let want_m: Vec<usize> = (0..cols).filter(|&k| gt[k] == -1).collect();
+                    let want_g: Vec<usize> = (0..cols).filter(|&k| gt[k] == ai).collect();
+                    prop_assert_eq!(row_bits(&c.missing, v), want_m, "pos {}", c.pos[v]);
+                    prop_assert_eq!(row_bits(&c.genos, v), want_g, "pos {}", c.pos[v]);
+                }
+                seen += c.pos.len();
+            }
+            prop_assert_eq!(seen, n_atoms);
+            prop_assert!(n_chunks >= 2);
+        }
+    }
 }
