@@ -1,0 +1,983 @@
+//! SVAR3 chunk codec: one (genomic tile × haplotype block) unit of I/O.
+//!
+//! A chunk is a self-contained little-endian byte blob. [`encode_chunk`] writes
+//! it; [`ChunkView`] reads it zero-copy from any `&[u8]` (no alignment of the
+//! slice is required, ruling R7). Every section starts 8-byte aligned relative
+//! to the chunk start and every section length is a multiple of 8.
+//!
+//! # Site-index space
+//!
+//! SNP sites are `0..n_snp`, indel sites are `n_snp..n_snp + n_indel`
+//! (decision 5). Each class is sorted by `pos_off` (then key, by the caller).
+//! Continuation rows (spec §5.6) have `pos_off == 0` and so sort first.
+//!
+//! # Header (80 bytes)
+//!
+//! | off | type    | field                                                     |
+//! |-----|---------|-----------------------------------------------------------|
+//! | 0   | [u8; 4] | magic `b"SV3C"`                                           |
+//! | 4   | u16     | codec version = 1                                         |
+//! | 6   | u16     | reserved, 0                                               |
+//! | 8   | u32     | `n_haps` (haplotypes in the block)                        |
+//! | 12  | u32     | `n_snp`                                                   |
+//! | 16  | u32     | `n_indel`                                                 |
+//! | 20  | u32     | `max_del`: largest `del_len` over non-continuation rows   |
+//! | 24  | u32     | `cont_reach`: max tile-relative end (exclusive) of any    |
+//! |     |         | continuation row, `cont_start + 1 + del_len`, 0 if none   |
+//! | 28  | u32     | `n_subblocks`: sub-index entries (`SUBBLOCK_BP` bp each)  |
+//! | 32  | u32     | `n_dense_c`: carrier-dense sites                          |
+//! | 36  | u32     | `n_dense_m`: missing-dense sites                          |
+//! | 40  | u32×2   | `site_table` offset, length                               |
+//! | 48  | u32×2   | `hap_offsets` offset, length                              |
+//! | 56  | u32×2   | `hap_runs` offset, length                                 |
+//! | 64  | u32×2   | `site_subidx` offset, length                              |
+//! | 72  | u32×2   | `fields` offset, length (reserved for Task 10; empty now) |
+//!
+//! Offsets are from the chunk start. Sections are contiguous, in this order,
+//! starting at byte 80; the last one ends at the end of the chunk. The bit
+//! width of a site index is `b_idx = max(1, ceil(log2(n_snp + n_indel)))`.
+//!
+//! # Sections
+//!
+//! Packed columns are [`super::pack`] serialized columns (16-byte header +
+//! words). Bitsets are raw LSB-first u64 words, `ceil(n_bits / 64)` of them.
+//!
+//! - `site_table`: for SNP then indel, 8 packed columns, each in site order:
+//!   `pos_off`, `key`, `cs_row`, `del_len`, `n_carrier`, `n_missing` (both 0
+//!   on continuation rows), `cont_idx` (class-local indices of continuation
+//!   rows, ascending) and `cont_start` (i32 bit-cast to u32, parallel to
+//!   `cont_idx`). Then the `dense_c` and `dense_m` flag bitsets over all
+//!   `n_snp + n_indel` sites. Columnar rather than row-major: sites are
+//!   sorted by position, so one region's rows are a contiguous slice of every
+//!   column.
+//! - `hap_offsets`: `n_haps + 1` u32 run starts (from chunk start; the last is
+//!   the end of `hap_runs`), zero-padded to 8 bytes.
+//! - `hap_runs`: per haplotype, `n_sparse_c u32, n_sparse_m u32`, then the
+//!   four parts of spec §5.4 back to back: sparse carrier site indices (raw
+//!   FOR words, base 0, width `b_idx`), dense carrier row (`n_dense_c` bits,
+//!   bit `r` = call at the `r`-th carrier-dense site), sparse missing site
+//!   indices, dense missing row (`n_dense_m` bits).
+//! - `site_subidx`: 6 packed columns of `n_subblocks + 1` entries: for SNP
+//!   then indel, `first` (global index of the first site of the class with
+//!   `pos_off >> 14 >= sb`; the last entry is the class end), `rank_c` and
+//!   `rank_m` (number of carrier-/missing-dense sites before `first`).
+//!   Dense rank of site `i` = entry rank + popcount of the flags from
+//!   `first` to `i`.
+//! - `fields`: FORMAT values (Task 10). Always empty in codec version 1.
+
+use std::fmt;
+use std::ops::Range;
+
+use super::pack::{PackedView, n_words, pack_fixed};
+use super::route::{route_dense, site_index_width};
+use super::site_table::{
+    SiteTable, bit_at, low_mask, n_subblocks, push_words, rd_u32, word_at, write_site_table,
+    write_subidx,
+};
+
+pub const MAGIC: [u8; 4] = *b"SV3C";
+pub const VERSION: u16 = 1;
+pub const HEADER_LEN: usize = 80;
+/// Sub-index granularity in bp (decision 6): the sub-block of `pos_off` is
+/// `pos_off >> SUBBLOCK_SHIFT`.
+pub const SUBBLOCK_SHIFT: u32 = 14;
+pub const SUBBLOCK_BP: u32 = 1 << SUBBLOCK_SHIFT;
+
+const SECTION_NAMES: [&str; 5] = [
+    "site_table",
+    "hap_offsets",
+    "hap_runs",
+    "site_subidx",
+    "fields",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Snp,
+    Indel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallKind {
+    Carrier,
+    Missing,
+}
+
+/// One row of a chunk's site table, as given to [`encode_chunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteIn {
+    /// Position minus tile start; 0 for continuation rows.
+    pub pos_off: u32,
+    /// SNP: 2-bit code; indel: svar2 u32 key.
+    pub key: u32,
+    /// Row in the callset site list of this class.
+    pub cs_row: u32,
+    /// `Some(negative offset of the true start from the tile start)` iff
+    /// this is a continuation row (spec §5.6).
+    pub cont_start: Option<i32>,
+    pub del_len: u32,
+    /// Local hap ids in `[0, n_haps)`, strictly ascending.
+    pub carriers: Vec<u32>,
+    /// Local hap ids in `[0, n_haps)`, strictly ascending, disjoint from
+    /// `carriers`.
+    pub missing: Vec<u32>,
+}
+
+/// Input to [`encode_chunk`]. Each class must be sorted by `pos_off`.
+/// (Ruling R1: Task 10 adds `format: Vec<FormatIn>`.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkIn {
+    pub n_haps: u32,
+    pub snp: Vec<SiteIn>,
+    pub indel: Vec<SiteIn>,
+}
+
+/// One decoded site-table row. `n_carrier`/`n_missing` are 0 on
+/// continuation rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiteOut {
+    pub pos_off: u32,
+    pub key: u32,
+    pub cs_row: u32,
+    pub cont_start: Option<i32>,
+    pub del_len: u32,
+    pub class: Class,
+    pub n_carrier: u32,
+    pub n_missing: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkError {
+    /// Shorter than the fixed header.
+    TooShort,
+    BadMagic,
+    BadVersion(u16),
+    /// A section's offset or length is misaligned, out of order, or runs
+    /// past the end of the bytes (e.g. truncation).
+    Section(&'static str),
+    /// Section content is inconsistent with the header counts.
+    Corrupt(&'static str),
+}
+
+impl fmt::Display for ChunkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ChunkError::TooShort => write!(f, "SVAR3 chunk shorter than its header"),
+            ChunkError::BadMagic => write!(f, "not an SVAR3 chunk (bad magic)"),
+            ChunkError::BadVersion(v) => write!(f, "unsupported SVAR3 chunk version {v}"),
+            ChunkError::Section(s) => write!(f, "SVAR3 chunk section {s} is out of bounds"),
+            ChunkError::Corrupt(s) => write!(f, "SVAR3 chunk section {s} is corrupt"),
+        }
+    }
+}
+
+impl std::error::Error for ChunkError {}
+
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+// -------------------------------------------------------------------- encoder
+
+fn validate_class(sites: &[SiteIn], n_haps: u32, what: &str) {
+    for (i, s) in sites.iter().enumerate() {
+        if i > 0 {
+            assert!(
+                sites[i - 1].pos_off <= s.pos_off,
+                "{what} site {i}: site table must be sorted by pos_off"
+            );
+        }
+        if let Some(cs) = s.cont_start {
+            assert!(cs < 0, "{what} site {i}: cont_start must be negative");
+            assert_eq!(
+                s.pos_off, 0,
+                "{what} site {i}: continuation row needs pos_off 0"
+            );
+        }
+        for set in [&s.carriers, &s.missing] {
+            assert!(
+                set.windows(2).all(|w| w[0] < w[1]),
+                "{what} site {i}: calls must be strictly ascending"
+            );
+            assert!(
+                set.last().is_none_or(|&h| h < n_haps),
+                "{what} site {i}: hap id out of range"
+            );
+        }
+        let (mut a, mut b) = (0, 0);
+        while a < s.carriers.len() && b < s.missing.len() {
+            let (x, y) = (s.carriers[a], s.missing[b]);
+            assert!(
+                x != y,
+                "{what} site {i}: hap {x} is both carrier and missing"
+            );
+            if x < y {
+                a += 1;
+            } else {
+                b += 1;
+            }
+        }
+    }
+}
+
+/// Encode one chunk. Panics if the input breaks an invariant of [`SiteIn`] /
+/// [`ChunkIn`] (unsorted, out-of-range or overlapping carrier/missing calls).
+pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
+    let n_snp = u32::try_from(c.snp.len()).expect("too many SNP sites");
+    let n_indel = u32::try_from(c.indel.len()).expect("too many indel sites");
+    let n = n_snp.checked_add(n_indel).expect("too many sites") as usize;
+    let n_haps = c.n_haps as usize;
+    let b = site_index_width(n as u32) as u8;
+    validate_class(&c.snp, c.n_haps, "snp");
+    validate_class(&c.indel, c.n_haps, "indel");
+    let sites = || c.snp.iter().chain(&c.indel);
+
+    // Route every (site, kind) and build the dense flag bitsets.
+    let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
+    let mut n_dense = [0u32; 2];
+    for (i, s) in sites().enumerate() {
+        for (k, x) in [s.carriers.len(), s.missing.len()].into_iter().enumerate() {
+            if route_dense(x as u32, n as u32, c.n_haps) {
+                flags[k][i >> 6] |= 1 << (i & 63);
+                n_dense[k] += 1;
+            }
+        }
+    }
+
+    // Distribute calls into per-hap sparse lists and dense rows.
+    let row_words = n_dense.map(|d| d.div_ceil(64) as usize);
+    let mut sparse: [Vec<Vec<u32>>; 2] = [vec![Vec::new(); n_haps], vec![Vec::new(); n_haps]];
+    let mut rows = [
+        vec![0u64; n_haps * row_words[0]],
+        vec![0u64; n_haps * row_words[1]],
+    ];
+    let mut rank = [0usize; 2];
+    for (i, s) in sites().enumerate() {
+        for (k, set) in [&s.carriers, &s.missing].into_iter().enumerate() {
+            if (flags[k][i >> 6] >> (i & 63)) & 1 == 1 {
+                let r = rank[k];
+                for &h in set {
+                    rows[k][h as usize * row_words[k] + (r >> 6)] |= 1 << (r & 63);
+                }
+                rank[k] += 1;
+            } else {
+                for &h in set {
+                    sparse[k][h as usize].push(i as u32);
+                }
+            }
+        }
+    }
+
+    let mut buf = vec![0u8; HEADER_LEN];
+    let mut sec = [(0usize, 0usize); 5];
+
+    // site_table
+    let off = buf.len();
+    write_site_table(&mut buf, &c.snp, &c.indel, &flags);
+    sec[0] = (off, buf.len() - off);
+
+    // hap_offsets + hap_runs
+    let ho_off = buf.len();
+    let ho_len = (4 * (n_haps + 1)).next_multiple_of(8);
+    let hr_off = ho_off + ho_len;
+    let mut runs = Vec::new();
+    let mut offs = Vec::with_capacity(n_haps + 1);
+    for h in 0..n_haps {
+        offs.push(hr_off + runs.len());
+        push_u32(&mut runs, sparse[0][h].len() as u32);
+        push_u32(&mut runs, sparse[1][h].len() as u32);
+        for k in 0..2 {
+            push_words(&mut runs, &pack_fixed(&sparse[k][h], 0, b).words);
+            push_words(
+                &mut runs,
+                &rows[k][h * row_words[k]..(h + 1) * row_words[k]],
+            );
+        }
+    }
+    offs.push(hr_off + runs.len());
+    for o in offs {
+        push_u32(&mut buf, u32::try_from(o).expect("chunk exceeds 4 GiB"));
+    }
+    buf.resize(hr_off, 0);
+    sec[1] = (ho_off, ho_len);
+    sec[2] = (hr_off, runs.len());
+    buf.extend_from_slice(&runs);
+
+    // site_subidx
+    let off = buf.len();
+    let n_sb = n_subblocks(&c.snp, &c.indel);
+    write_subidx(&mut buf, &c.snp, &c.indel, &flags, n_sb);
+    sec[3] = (off, buf.len() - off);
+
+    // fields (Task 10): empty.
+    sec[4] = (buf.len(), 0);
+
+    let max_del = sites()
+        .filter(|s| s.cont_start.is_none())
+        .map(|s| s.del_len)
+        .max()
+        .unwrap_or(0);
+    let cont_reach = sites()
+        .filter_map(|s| s.cont_start.map(|x| x as i64 + 1 + s.del_len as i64))
+        .max()
+        .unwrap_or(0)
+        .clamp(0, u32::MAX as i64) as u32;
+
+    assert!(buf.len() <= u32::MAX as usize, "chunk exceeds 4 GiB");
+    let mut h = Vec::with_capacity(HEADER_LEN);
+    h.extend_from_slice(&MAGIC);
+    h.extend_from_slice(&VERSION.to_le_bytes());
+    h.extend_from_slice(&[0; 2]);
+    for v in [
+        c.n_haps, n_snp, n_indel, max_del, cont_reach, n_sb, n_dense[0], n_dense[1],
+    ] {
+        push_u32(&mut h, v);
+    }
+    for (o, l) in sec {
+        push_u32(&mut h, o as u32);
+        push_u32(&mut h, l as u32);
+    }
+    debug_assert_eq!(h.len(), HEADER_LEN);
+    buf[..HEADER_LEN].copy_from_slice(&h);
+    buf
+}
+
+// --------------------------------------------------------------------- reader
+
+/// Zero-copy view over one encoded chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkView<'a> {
+    bytes: &'a [u8],
+    sections: [(u32, u32); 5],
+    n_haps: u32,
+    n_snp: u32,
+    n_indel: u32,
+    max_del: u32,
+    cont_reach: u32,
+    n_dense: [u32; 2],
+    b_idx: u8,
+    st: SiteTable<'a>,
+}
+
+impl<'a> ChunkView<'a> {
+    /// Parse and structurally validate a chunk. Corrupt or truncated bytes
+    /// give `Err`, never a panic: the header, every section's bounds, every
+    /// packed column header and every haplotype run are checked against the
+    /// slice before anything is read through them.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, ChunkError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(ChunkError::TooShort);
+        }
+        if bytes[0..4] != MAGIC {
+            return Err(ChunkError::BadMagic);
+        }
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version != VERSION {
+            return Err(ChunkError::BadVersion(version));
+        }
+        let [
+            n_haps,
+            n_snp,
+            n_indel,
+            max_del,
+            cont_reach,
+            n_sb,
+            n_dc,
+            n_dm,
+        ] = std::array::from_fn(|i| rd_u32(bytes, 8 + 4 * i));
+
+        let mut sections = [(0u32, 0u32); 5];
+        let mut at = HEADER_LEN;
+        for (i, s) in sections.iter_mut().enumerate() {
+            let (off, len) = (rd_u32(bytes, 40 + 8 * i), rd_u32(bytes, 44 + 8 * i));
+            let err = ChunkError::Section(SECTION_NAMES[i]);
+            if off as usize != at || len % 8 != 0 {
+                return Err(err);
+            }
+            at = at.checked_add(len as usize).ok_or(err.clone())?;
+            if at > bytes.len() {
+                return Err(err);
+            }
+            *s = (off, len);
+        }
+        if at != bytes.len() {
+            return Err(ChunkError::Section("fields"));
+        }
+        let range = |i: usize| {
+            let (off, len) = (sections[i].0 as usize, sections[i].1 as usize);
+            off..off + len
+        };
+
+        let n = n_snp
+            .checked_add(n_indel)
+            .ok_or(ChunkError::Corrupt("header"))?;
+        let b_idx = site_index_width(n) as u8;
+        let n_dense = [n_dc, n_dm];
+        let st = SiteTable::parse(bytes, range(0), range(3), n_snp, n_indel, n_sb, n_dense)?;
+
+        // hap_offsets / hap_runs
+        let (ho, hr) = (range(1), range(2));
+        if ho.len() != (4 * (n_haps as usize + 1)).next_multiple_of(8) {
+            return Err(ChunkError::Corrupt("hap_offsets"));
+        }
+        let row_bytes = n_dense.map(|d| d.div_ceil(64) as usize * 8);
+        let mut prev = rd_u32(bytes, ho.start) as usize;
+        if prev != hr.start {
+            return Err(ChunkError::Corrupt("hap_offsets"));
+        }
+        for h in 0..n_haps as usize {
+            let next = rd_u32(bytes, ho.start + 4 * (h + 1)) as usize;
+            if next < prev + 8 || next > hr.end {
+                return Err(ChunkError::Corrupt("hap_runs"));
+            }
+            let (n_sc, n_sm) = (rd_u32(bytes, prev), rd_u32(bytes, prev + 4));
+            let size = 8
+                + n_words(n_sc, b_idx) * 8
+                + row_bytes[0]
+                + n_words(n_sm, b_idx) * 8
+                + row_bytes[1];
+            if next - prev != size || n_sc > n || n_sm > n {
+                return Err(ChunkError::Corrupt("hap_runs"));
+            }
+            prev = next;
+        }
+        if prev != hr.end {
+            return Err(ChunkError::Corrupt("hap_runs"));
+        }
+
+        Ok(ChunkView {
+            bytes,
+            sections,
+            n_haps,
+            n_snp,
+            n_indel,
+            max_del,
+            cont_reach,
+            n_dense,
+            b_idx,
+            st,
+        })
+    }
+
+    pub fn n_haps(&self) -> u32 {
+        self.n_haps
+    }
+
+    pub fn n_sites(&self, c: Class) -> u32 {
+        match c {
+            Class::Snp => self.n_snp,
+            Class::Indel => self.n_indel,
+        }
+    }
+
+    fn n_total(&self) -> u32 {
+        self.n_snp + self.n_indel
+    }
+
+    /// Largest `del_len` among non-continuation rows.
+    pub fn max_del(&self) -> u32 {
+        self.max_del
+    }
+
+    /// Global site-index range of class `c`.
+    pub fn class_range(&self, c: Class) -> Range<u32> {
+        self.st.class_range(c)
+    }
+
+    /// Site-index range (in the chunk's global site space, decision 5) whose
+    /// rows may overlap `[qs_off, qe_off)`: every site with
+    /// `[pos, pos + 1 + del_len)` overlapping the query is inside it,
+    /// including continuation rows (whose `pos` is `cont_start`). The range
+    /// may also hold non-overlapping rows; exact filtering is the caller's
+    /// job (decision 9). Uses the sub-index plus a `max_del` lookback.
+    pub fn candidate_range(&self, c: Class, qs_off: u32, qe_off: u32) -> Range<u32> {
+        let cr = self.class_range(c);
+        if qe_off <= qs_off {
+            return cr.start..cr.start;
+        }
+        let lo = if qs_off < self.cont_reach {
+            cr.start // continuation rows (pos_off 0) may reach the query
+        } else {
+            self.st.first_ge(c, qs_off.saturating_sub(self.max_del))
+        };
+        let hi = self.st.first_ge(c, qe_off).max(lo);
+        lo..hi
+    }
+
+    /// Site-table row `idx` (global site index). Panics if out of range.
+    pub fn site(&self, idx: u32) -> SiteOut {
+        assert!(idx < self.n_total(), "site {idx} out of range");
+        self.st.row(idx)
+    }
+
+    /// Sparse site-index list and dense row of `hap` for `kind`.
+    fn hap_parts(&self, hap: u32, kind: CallKind) -> (PackedView<'a>, &'a [u8]) {
+        let bytes = self.bytes;
+        let mut at = rd_u32(bytes, self.sections[1].0 as usize + 4 * hap as usize) as usize;
+        let n_s = [rd_u32(bytes, at), rd_u32(bytes, at + 4)];
+        at += 8;
+        for (k, &ns) in n_s.iter().enumerate() {
+            let sw = n_words(ns, self.b_idx) * 8;
+            let rw = self.n_dense[k].div_ceil(64) as usize * 8;
+            if k == kind as usize {
+                let sparse = PackedView::from_raw(0, self.b_idx, ns, &bytes[at..at + sw])
+                    .expect("hap run validated in parse");
+                return (sparse, &bytes[at + sw..at + sw + rw]);
+            }
+            at += sw + rw;
+        }
+        unreachable!()
+    }
+
+    /// Call `f` with every global site index in `range` at which `hap` has a
+    /// `kind` call, in ascending order: binary search of the hap's sparse
+    /// list merged with a slice of its dense row. Panics if `hap >= n_haps`.
+    pub fn hap_calls(&self, hap: u32, range: Range<u32>, kind: CallKind, mut f: impl FnMut(u32)) {
+        assert!(hap < self.n_haps, "hap {hap} out of range");
+        let n = self.n_total();
+        let (a, b) = (range.start.min(n), range.end.min(n));
+        if a >= b {
+            return;
+        }
+        let (sparse, row) = self.hap_parts(hap, kind);
+        let (mut si, se) = (sparse.lower_bound(a), sparse.lower_bound(b));
+        let k = kind as usize;
+        let rank = self.st.dense_rank(k, a);
+        let mut dense = DenseIter::new(self.st.flags[k], row, a as usize, b as usize, rank);
+        let mut d = dense.next();
+        loop {
+            let s = (si < se).then(|| sparse.get(si));
+            match (s, d) {
+                (None, None) => break,
+                (Some(x), Some(y)) if y < x => {
+                    f(y);
+                    d = dense.next();
+                }
+                (Some(x), _) => {
+                    f(x);
+                    si += 1;
+                }
+                (None, Some(y)) => {
+                    f(y);
+                    d = dense.next();
+                }
+            }
+        }
+    }
+}
+
+/// Iterates the dense-flagged sites in `[a, end)` whose bit is set in a
+/// haplotype's dense row, tracking dense rank as it goes.
+struct DenseIter<'a> {
+    flags: &'a [u8],
+    row: &'a [u8],
+    w: usize,
+    cur: u64,
+    end: usize,
+    rank: usize,
+}
+
+impl<'a> DenseIter<'a> {
+    fn new(flags: &'a [u8], row: &'a [u8], a: usize, end: usize, rank: u32) -> Self {
+        let mut it = DenseIter {
+            flags,
+            row,
+            w: a >> 6,
+            cur: 0,
+            end,
+            rank: rank as usize,
+        };
+        it.cur = it.load(it.w) & (!0u64 << (a & 63));
+        it
+    }
+
+    #[inline]
+    fn load(&self, w: usize) -> u64 {
+        if w * 64 >= self.end {
+            return 0;
+        }
+        word_at(self.flags, w) & low_mask(self.end - w * 64)
+    }
+}
+
+impl Iterator for DenseIter<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        loop {
+            while self.cur == 0 {
+                self.w += 1;
+                if self.w * 64 >= self.end {
+                    return None;
+                }
+                self.cur = self.load(self.w);
+            }
+            let t = self.cur.trailing_zeros() as usize;
+            self.cur &= self.cur - 1;
+            let r = self.rank;
+            self.rank += 1;
+            if bit_at(self.row, r) {
+                return Some((self.w * 64 + t) as u32);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // splitmix64
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn site(pos_off: u32, del_len: u32, carriers: Vec<u32>, missing: Vec<u32>) -> SiteIn {
+        SiteIn {
+            pos_off,
+            key: 1,
+            cs_row: 0,
+            cont_start: None,
+            del_len,
+            carriers,
+            missing,
+        }
+    }
+
+    /// Random chunk: disjoint carrier/missing sets at a mix of densities so
+    /// both routes occur; indel class starts with continuation rows.
+    fn gen_chunk(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize) -> ChunkIn {
+        let mut r = Rng(seed);
+        let class = |n: usize, indel: bool, r: &mut Rng| -> Vec<SiteIn> {
+            let n_cont = if indel { r.below(3) as usize } else { 0 };
+            let mut pos = 0u32;
+            (0..n)
+                .map(|i| {
+                    let cont = i < n_cont;
+                    let (cont_start, del_len) = if cont {
+                        let cs = 1 + r.below(5000) as i32;
+                        (Some(-cs), cs as u32 + r.below(100_000) as u32)
+                    } else if indel && r.below(3) == 0 {
+                        (None, r.below(60_000) as u32)
+                    } else {
+                        (None, 0)
+                    };
+                    if !cont && r.below(8) != 0 {
+                        pos += r.below(6000) as u32;
+                    }
+                    let [pc, pm] =
+                        [[0, 0], [5, 2], [50, 10], [95, 3], [0, 40]][r.below(5) as usize];
+                    let (mut carriers, mut missing) = (vec![], vec![]);
+                    for h in 0..n_haps {
+                        let x = r.below(100);
+                        if x < pc {
+                            carriers.push(h);
+                        } else if x < pc + pm {
+                            missing.push(h);
+                        }
+                    }
+                    SiteIn {
+                        pos_off: if cont { 0 } else { pos },
+                        key: if indel {
+                            r.next() as u32
+                        } else {
+                            r.below(4) as u32
+                        },
+                        cs_row: r.below(1_000_000) as u32,
+                        cont_start,
+                        del_len,
+                        carriers,
+                        missing,
+                    }
+                })
+                .collect()
+        };
+        let snp = class(n_snp, false, &mut r);
+        let indel = class(n_indel, true, &mut r);
+        ChunkIn { n_haps, snp, indel }
+    }
+
+    fn all_sites(c: &ChunkIn) -> Vec<(&SiteIn, Class)> {
+        c.snp
+            .iter()
+            .map(|s| (s, Class::Snp))
+            .chain(c.indel.iter().map(|s| (s, Class::Indel)))
+            .collect()
+    }
+
+    fn calls(v: &ChunkView, hap: u32, r: Range<u32>, kind: CallKind) -> Vec<u32> {
+        let mut out = vec![];
+        v.hap_calls(hap, r, kind, |i| out.push(i));
+        out
+    }
+
+    fn expected_calls(c: &ChunkIn, hap: u32, r: Range<u32>, kind: CallKind) -> Vec<u32> {
+        all_sites(c)
+            .iter()
+            .enumerate()
+            .filter(|(i, (s, _))| {
+                r.contains(&(*i as u32))
+                    && match kind {
+                        CallKind::Carrier => &s.carriers,
+                        CallKind::Missing => &s.missing,
+                    }
+                    .contains(&hap)
+            })
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+
+    fn check_roundtrip(c: &ChunkIn, v: &ChunkView, r: &mut Rng) {
+        let sites = all_sites(c);
+        let n = sites.len() as u32;
+        assert_eq!(v.n_sites(Class::Snp), c.snp.len() as u32);
+        assert_eq!(v.n_sites(Class::Indel), c.indel.len() as u32);
+        let max_del = sites
+            .iter()
+            .filter(|(s, _)| s.cont_start.is_none())
+            .map(|(s, _)| s.del_len)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(v.max_del(), max_del);
+        for (i, (s, class)) in sites.iter().enumerate() {
+            let cont = s.cont_start.is_some();
+            let want = SiteOut {
+                pos_off: s.pos_off,
+                key: s.key,
+                cs_row: s.cs_row,
+                cont_start: s.cont_start,
+                del_len: s.del_len,
+                class: *class,
+                n_carrier: if cont { 0 } else { s.carriers.len() as u32 },
+                n_missing: if cont { 0 } else { s.missing.len() as u32 },
+            };
+            assert_eq!(v.site(i as u32), want, "site {i}");
+        }
+        for hap in 0..c.n_haps {
+            for kind in [CallKind::Carrier, CallKind::Missing] {
+                assert_eq!(
+                    calls(v, hap, 0..n, kind),
+                    expected_calls(c, hap, 0..n, kind)
+                );
+                let (a, b) = (r.below(n as u64 + 1) as u32, r.below(n as u64 + 1) as u32);
+                let sub = a.min(b)..a.max(b);
+                assert_eq!(
+                    calls(v, hap, sub.clone(), kind),
+                    expected_calls(c, hap, sub, kind)
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn chunk_roundtrip(
+            seed in any::<u64>(),
+            n_haps in 1u32..=64,
+            n_snp in 0usize..=200,
+            n_indel in 0usize..=200,
+        ) {
+            let c = gen_chunk(seed, n_haps, n_snp, n_indel);
+            let bytes = encode_chunk(&c);
+            let v = ChunkView::parse(&bytes).unwrap();
+            check_roundtrip(&c, &v, &mut Rng(seed ^ 1));
+        }
+
+        #[test]
+        fn candidate_range_covers_overlaps(
+            seed in any::<u64>(),
+            n_snp in 0usize..=200,
+            n_indel in 0usize..=200,
+            qs in 0u32..1_300_000,
+            qlen in 0u32..200_000,
+        ) {
+            let c = gen_chunk(seed, 4, n_snp, n_indel);
+            let bytes = encode_chunk(&c);
+            let v = ChunkView::parse(&bytes).unwrap();
+            let qe = qs + qlen;
+            for (class, off, sites) in [(Class::Snp, 0, &c.snp), (Class::Indel, c.snp.len(), &c.indel)] {
+                let r = v.candidate_range(class, qs, qe);
+                let cr = v.class_range(class);
+                prop_assert!(cr.start <= r.start && r.end <= cr.end && r.start <= r.end);
+                for (j, s) in sites.iter().enumerate() {
+                    let start = s.cont_start.map_or(s.pos_off as i64, |x| x as i64);
+                    let overlaps = start < qe as i64 && start + 1 + s.del_len as i64 > qs as i64;
+                    if overlaps {
+                        prop_assert!(r.contains(&((off + j) as u32)), "site {} {:?} not in {:?}", off + j, s.pos_off, r);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn parse_never_panics_on_corruption(
+            seed in any::<u64>(),
+            flips in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
+        ) {
+            let c = gen_chunk(seed, 8, 20, 20);
+            let mut bytes = encode_chunk(&c);
+            for (i, b) in flips {
+                let i = i.index(bytes.len());
+                bytes[i] ^= b | 1;
+            }
+            let _ = ChunkView::parse(&bytes);
+        }
+    }
+
+    #[test]
+    fn chunk_mixed_routing() {
+        let c = ChunkIn {
+            n_haps: 64,
+            snp: vec![
+                site(10, 0, (0..60).collect(), vec![61]),
+                site(20, 0, vec![7], vec![]),
+                site(30, 0, vec![], vec![3]),
+            ],
+            indel: vec![],
+        };
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        // n_sites = 3 -> b_idx = 2: 60*2 > 64 dense, 1*2 sparse.
+        assert!(bit_at(v.st.flags[0], 0));
+        assert!(!bit_at(v.st.flags[0], 1));
+        check_roundtrip(&c, &v, &mut Rng(0));
+        assert_eq!(calls(&v, 7, 0..3, CallKind::Carrier), [0, 1]);
+        assert_eq!(calls(&v, 61, 0..3, CallKind::Missing), [0]);
+        assert_eq!(calls(&v, 63, 0..3, CallKind::Carrier), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn candidate_range_lookback() {
+        let c = ChunkIn {
+            n_haps: 4,
+            snp: vec![
+                site(50, 0, vec![0], vec![]),
+                site(39_000, 0, vec![1], vec![]),
+                site(40_000, 0, vec![1], vec![]),
+                site(45_000, 0, vec![2], vec![]),
+            ],
+            indel: vec![
+                site(30, 0, vec![0], vec![]),
+                site(100, 50_000, vec![1], vec![]),
+                site(30_000, 0, vec![0], vec![]),
+                site(41_000, 2, vec![3], vec![]),
+            ],
+        };
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        assert_eq!(v.max_del(), 50_000);
+        let r = v.candidate_range(Class::Indel, 40_000, 40_001);
+        assert!(r.contains(&5), "{r:?}"); // global index of the deletion
+        assert!(!r.contains(&7), "{r:?}"); // starts after the query
+        let r = v.candidate_range(Class::Snp, 40_000, 40_001);
+        assert!(r.contains(&2), "{r:?}");
+        assert!(!r.contains(&3), "{r:?}");
+    }
+
+    #[test]
+    fn continuation_rows_in_candidate_range() {
+        let mut cont = site(0, 30_000, vec![1], vec![2]);
+        cont.cont_start = Some(-100);
+        let c = ChunkIn {
+            n_haps: 4,
+            snp: vec![],
+            indel: vec![cont, site(25_000, 0, vec![0], vec![])],
+        };
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        assert_eq!(v.max_del(), 0);
+        // Continuation reaches tile offset -100 + 1 + 30000 = 29901.
+        assert!(v.candidate_range(Class::Indel, 29_000, 29_001).contains(&0));
+        assert!(!v.candidate_range(Class::Indel, 29_901, 29_902).contains(&0));
+        assert_eq!(v.site(0).n_carrier, 0);
+        assert_eq!(calls(&v, 1, 0..2, CallKind::Carrier), [0]);
+        assert_eq!(calls(&v, 2, 0..2, CallKind::Missing), [0]);
+    }
+
+    #[test]
+    fn sections_aligned() {
+        let c = gen_chunk(7, 37, 50, 61);
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        assert_eq!(v.sections[0].0 as usize, HEADER_LEN);
+        for (off, len) in v.sections {
+            assert_eq!(off % 8, 0, "{:?}", v.sections);
+            assert_eq!(len % 8, 0, "{:?}", v.sections);
+        }
+        assert_eq!(bytes.len() % 8, 0);
+        // Task 10 reserves the fields section; empty for now.
+        assert_eq!(v.sections[4], (bytes.len() as u32, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "both carrier and missing")]
+    fn writer_rejects_overlap() {
+        let c = ChunkIn {
+            n_haps: 8,
+            snp: vec![site(5, 0, vec![1, 3], vec![3, 6])],
+            indel: vec![],
+        };
+        encode_chunk(&c);
+    }
+
+    #[test]
+    fn empty_chunk_roundtrips() {
+        for n_haps in [0, 1, 64] {
+            let c = ChunkIn {
+                n_haps,
+                snp: vec![],
+                indel: vec![],
+            };
+            let bytes = encode_chunk(&c);
+            let v = ChunkView::parse(&bytes).unwrap();
+            assert_eq!(v.candidate_range(Class::Snp, 0, 100), 0..0);
+            check_roundtrip(&c, &v, &mut Rng(1));
+        }
+    }
+
+    #[test]
+    fn truncated_chunk_is_err() {
+        let c = gen_chunk(3, 9, 12, 12);
+        let bytes = encode_chunk(&c);
+        assert!(ChunkView::parse(&bytes).is_ok());
+        for n in 0..bytes.len() {
+            assert!(ChunkView::parse(&bytes[..n]).is_err(), "prefix {n}");
+        }
+    }
+
+    #[test]
+    fn bad_magic_and_version_are_err() {
+        let bytes = encode_chunk(&gen_chunk(3, 9, 12, 12));
+        let mut b = bytes.clone();
+        b[0] = b'X';
+        assert_eq!(ChunkView::parse(&b).err(), Some(ChunkError::BadMagic));
+        let mut b = bytes.clone();
+        b[4] = 2;
+        assert_eq!(ChunkView::parse(&b).err(), Some(ChunkError::BadVersion(2)));
+    }
+
+    #[test]
+    fn parse_at_unaligned_offset() {
+        let c = gen_chunk(11, 23, 80, 90);
+        let bytes = encode_chunk(&c);
+        for shift in 1..8 {
+            let mut buf = vec![0u8; shift];
+            buf.extend_from_slice(&bytes);
+            let v = ChunkView::parse(&buf[shift..]).unwrap();
+            check_roundtrip(&c, &v, &mut Rng(shift as u64));
+        }
+    }
+}

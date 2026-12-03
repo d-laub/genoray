@@ -28,14 +28,14 @@ pub struct PackedView<'a> {
     words: &'a [u8],
 }
 
+/// Number of u64 words holding `len` values of `width` bits.
 #[inline]
-fn n_words(len: u32, width: u8) -> usize {
+pub fn n_words(len: u32, width: u8) -> usize {
     (len as usize * width as usize).div_ceil(64)
 }
 
 /// Pack `values` with base = min and width = bits(max - min) (0 allowed).
 pub fn pack_for(values: &[u32]) -> Packed {
-    let len = values.len() as u32;
     let (Some(&min), Some(&max)) = (values.iter().min(), values.iter().max()) else {
         return Packed {
             base: 0,
@@ -45,10 +45,19 @@ pub fn pack_for(values: &[u32]) -> Packed {
         };
     };
     let width = (32 - (max - min).leading_zeros()) as u8;
+    pack_fixed(values, min, width)
+}
+
+/// Pack `values` at a caller-chosen `base` and `width`. Every `v - base` must
+/// fit in `width` bits (`width <= 32`).
+pub fn pack_fixed(values: &[u32], base: u32, width: u8) -> Packed {
+    assert!(width <= 32, "pack width {width} > 32");
+    let len = values.len() as u32;
     let mut words = vec![0u64; n_words(len, width)];
     if width > 0 {
         for (i, &v) in values.iter().enumerate() {
-            let d = (v - min) as u64;
+            let d = (v - base) as u64;
+            debug_assert!(width == 32 || d >> width == 0);
             let bit = i * width as usize;
             let (w, off) = (bit >> 6, bit & 63);
             words[w] |= d << off;
@@ -58,7 +67,7 @@ pub fn pack_for(values: &[u32]) -> Packed {
         }
     }
     Packed {
-        base: min,
+        base,
         width,
         len,
         words,
@@ -66,6 +75,17 @@ pub fn pack_for(values: &[u32]) -> Packed {
 }
 
 impl<'a> PackedView<'a> {
+    /// View over raw packed words (no serialized header). Returns `None` if
+    /// `width > 32` or `words` is shorter than `len` values need.
+    pub fn from_raw(base: u32, width: u8, len: u32, words: &'a [u8]) -> Option<Self> {
+        (width <= 32 && words.len() >= n_words(len, width) * 8).then_some(PackedView {
+            base,
+            width,
+            len,
+            words,
+        })
+    }
+
     #[inline(always)]
     fn word(&self, w: usize) -> u64 {
         u64::from_le_bytes(self.words[w * 8..w * 8 + 8].try_into().unwrap())
@@ -147,6 +167,22 @@ pub fn read_packed(bytes: &[u8], at: usize) -> (PackedView<'_>, usize) {
     )
 }
 
+/// Checked [`read_packed`]: returns `None` instead of panicking if the column
+/// header or its words do not fit in `bytes`, or if its width exceeds 32.
+pub fn try_read_packed(bytes: &[u8], at: usize) -> Option<(PackedView<'_>, usize)> {
+    let h = bytes.get(at..at.checked_add(HEADER)?)?;
+    let width = h[4];
+    let len = u32::from_le_bytes(h[8..12].try_into().unwrap());
+    if width > 32 {
+        return None;
+    }
+    let end = (at + HEADER).checked_add(n_words(len, width) * 8)?;
+    if end > bytes.len() {
+        return None;
+    }
+    Some(read_packed(bytes, at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +232,30 @@ mod tests {
             view.decode_into(lo as u32, hi as u32, &mut out);
             prop_assert_eq!(&out[1..], &v[lo..hi]);
         }
+    }
+
+    #[test]
+    fn try_read_packed_rejects_truncation() {
+        let mut buf = Vec::new();
+        write_packed(&mut buf, &pack_for(&[5, 9, 1000]));
+        for n in 0..buf.len() {
+            assert!(try_read_packed(&buf[..n], 0).is_none(), "prefix {n}");
+        }
+        let (v, next) = try_read_packed(&buf, 0).unwrap();
+        assert_eq!((v.get(2), next), (1000, buf.len()));
+        let mut bad = buf.clone();
+        bad[4] = 33;
+        assert!(try_read_packed(&bad, 0).is_none());
+    }
+
+    #[test]
+    fn pack_fixed_and_from_raw() {
+        let p = pack_fixed(&[0, 3, 7, 1], 0, 5);
+        let bytes: Vec<u8> = p.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let v = PackedView::from_raw(0, 5, 4, &bytes).unwrap();
+        assert_eq!((0..4).map(|i| v.get(i)).collect::<Vec<_>>(), [0, 3, 7, 1]);
+        assert!(PackedView::from_raw(0, 5, 13, &bytes).is_none());
+        assert!(PackedView::from_raw(0, 33, 0, &bytes).is_none());
     }
 
     #[test]
