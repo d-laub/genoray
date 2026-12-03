@@ -6,7 +6,10 @@
 
 use crate::error::ConversionError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serialized as `as_str()` (`"info"` / `"format"`), the SVAR2 `meta.json`
+/// spelling, so the SVAR3 `Meta3` schema can derive serde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FieldCategory {
     Info,
     Format,
@@ -19,7 +22,9 @@ pub enum HtslibType {
     Flag,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serialized as `as_str()` (`"f32"`, `"u8"`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum StorageDtype {
     Auto,
     Bool,

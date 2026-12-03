@@ -35,8 +35,10 @@ const SUB_LABELS: [&str; 4] = ["var_key_snp", "var_key_indel", "dense_snp", "den
 
 /// A field's globally-resolved on-disk representation, produced once all
 /// contigs have been staged and rewritten. `dtype` is always concrete
-/// (never `StorageDtype::Auto`).
-#[derive(Debug, Clone)]
+/// (never `StorageDtype::Auto`). Its serde form is the `meta.json` field
+/// entry `{name, category, dtype, default}` (SVAR2 `meta::write_meta` and
+/// SVAR3 `svar3::meta::Meta3` agree on it).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedField {
     pub name: String,
     pub category: FieldCategory,

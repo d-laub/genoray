@@ -154,7 +154,9 @@ pub struct TileSite {
 }
 
 /// One complete tile. `sites` is sorted by (class, pos, key), SNP before
-/// indel, so continuation rows (pos = tile start) lead the indels.
+/// indel. Continuation rows have pos = tile start; no stronger ordering is
+/// promised (an original indel at the tile start with a smaller key sorts
+/// before them).
 #[derive(Debug, Clone)]
 pub struct Tile {
     pub index: u32,

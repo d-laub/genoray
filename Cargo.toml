@@ -41,6 +41,9 @@ rayon = "1.11.0"
 # faster inflate) instead of zlib — the BGZF decompression bottleneck for
 # VCF->SVAR2 conversion. See docs/superpowers/specs/2026-07-13-svar2-vcf-read-*.
 rust-htslib = { version = "1.0", default-features = false, features = ["libdeflate"], optional = true }
+# derive: SVAR3 `meta.json` schema (`svar3::meta::Meta3`) is shared by the
+# writer and the query core, so it must build without `conversion`.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 svar2-codec = { path = "svar2-codec" }
 thiserror = "2"

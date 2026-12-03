@@ -1776,6 +1776,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_svar1_conversion_pipeline, m)?)?;
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(index_vcf, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_conversion, m)?)?;
     // Exported so `_svar2.py`'s `from_vcf_list` `max_mem` -> `chunk_size`
     // derivation reads the vcf_list pipeline's actual concurrency constants
     // instead of duplicating them as hardcoded Python literals -- see both
