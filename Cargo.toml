@@ -100,3 +100,8 @@ required-features = ["conversion"]
 [[bin]]
 name = "bench_dense2sparse"
 required-features = ["conversion"]
+
+# The SVAR3 read core is query-only, but its tests build stores with the writer.
+[[test]]
+name = "test_svar3_query"
+required-features = ["conversion"]

@@ -1,0 +1,375 @@
+// SVAR3 read core (`svar3::reader::ContigReader3`): random-store oracle,
+// cross-tile deletion dedup (decision 9), empty / short-block chunks, and the
+// mmapped long-allele LUT.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::{OwnedRecord, build_svar3_store};
+use genoray_core::svar3::layout::Paths3;
+use genoray_core::svar3::meta::Meta3;
+use genoray_core::svar3::reader::{AltRef, BatchOut3, Call, ContigReader3, HapOut};
+use proptest::prelude::*;
+use tempfile::tempdir;
+
+const BASES: [u8; 4] = [b'A', b'C', b'T', b'G'];
+const CHROM: &str = "chr1";
+
+/// What one call means: (pos, ilen, ALT bytes). ALT is empty for a pure DEL.
+type Expect = (u32, i32, Vec<u8>);
+
+fn sample_names(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("s{i}")).collect()
+}
+
+fn store_of(
+    dir: &Path,
+    n_samples: usize,
+    tile: u32,
+    block: u32,
+    recs: &[OwnedRecord],
+) -> (std::path::PathBuf, Meta3) {
+    let names = sample_names(n_samples);
+    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    build_svar3_store(dir, CHROM, &names, 2, tile, block, recs)
+}
+
+fn as_expect(c: &Call) -> Expect {
+    (c.pos, c.ilen, c.alt.bytes().to_vec())
+}
+
+fn rec_expect(r: &OwnedRecord) -> Expect {
+    let ilen = r.alt.len() as i32 - r.ref_allele.len() as i32;
+    let alt = if ilen < 0 { Vec::new() } else { r.alt.clone() };
+    (r.pos as u32, ilen, alt)
+}
+
+fn del_len(r: &OwnedRecord) -> u64 {
+    r.ref_allele.len().saturating_sub(r.alt.len()) as u64
+}
+
+/// Decision 9: a site overlaps `[qs, qe)` iff `pos < qe && pos + 1 + del_len > qs`.
+fn overlaps(r: &OwnedRecord, qs: u32, qe: u32) -> bool {
+    let p = r.pos as u64;
+    p < qe as u64 && p + 1 + del_len(r) > qs as u64
+}
+
+/// Brute force: (calls, missing) of `hap` in `[qs, qe)`. Atoms with no
+/// carrier in the callset are dropped by the writer (spec §5.2), so they
+/// contribute no missing records either.
+fn oracle(recs: &[OwnedRecord], hap: usize, qs: u32, qe: u32) -> (Vec<Expect>, Vec<Expect>) {
+    let (mut calls, mut missing) = (Vec::new(), Vec::new());
+    for r in recs {
+        if !r.gt.contains(&1) || !overlaps(r, qs, qe) {
+            continue;
+        }
+        match r.gt[hap] {
+            1 => calls.push(rec_expect(r)),
+            -1 => missing.push(rec_expect(r)),
+            _ => {}
+        }
+    }
+    (calls, missing)
+}
+
+fn check_sorted(calls: &[Call]) {
+    for w in calls.windows(2) {
+        let a = (w[0].pos, w[0].class as u8, w[0].key);
+        let b = (w[1].pos, w[1].class as u8, w[1].key);
+        assert!(
+            a <= b,
+            "output not sorted by (pos, class, key): {a:?} > {b:?}"
+        );
+    }
+}
+
+/// Batch cell `i`'s calls (or missing) as `Expect`s.
+fn batch_cell(out: &BatchOut3, i: usize, missing: bool) -> Vec<Expect> {
+    let csr = if missing { &out.missing } else { &out.calls };
+    (csr.offsets[i] as usize..csr.offsets[i + 1] as usize)
+        .map(|j| {
+            let a = csr.allele_offsets[j] as usize..csr.allele_offsets[j + 1] as usize;
+            (csr.pos[j], csr.ilen[j], csr.alleles[a].to_vec())
+        })
+        .collect()
+}
+
+/// Random atomized records at distinct positions: SNP, DEL (up to 29 bp, so
+/// it crosses tiles at T = 8) or INS (tail up to 29 bp, so some spill to the
+/// LUT), each hap 1 / 0 / -1. The tail's last base differs from the anchor
+/// so no record needs left-alignment.
+fn arb_store_records(n_haps: usize) -> impl Strategy<Value = Vec<OwnedRecord>> {
+    let gt = prop_oneof![5 => Just(0i32), 3 => Just(1i32), 2 => Just(-1i32)];
+    proptest::collection::vec(
+        (
+            0u8..3,
+            0usize..4,
+            1usize..4,
+            proptest::collection::vec(0usize..4, 1..30),
+            proptest::collection::vec(gt, n_haps..=n_haps),
+            1u32..25,
+        ),
+        1..12,
+    )
+    .prop_map(|specs| {
+        let mut pos = 0i64;
+        let mut out = Vec::new();
+        for (kind, anchor, snp_shift, mut tail, gt, gap) in specs {
+            pos += gap as i64;
+            if tail.last() == Some(&anchor) {
+                *tail.last_mut().unwrap() = (anchor + 1) % 4;
+            }
+            let b0 = BASES[anchor];
+            let tail: Vec<u8> = tail.iter().map(|&x| BASES[x]).collect();
+            let (ref_allele, alt) = match kind {
+                0 => (vec![b0], vec![BASES[(anchor + snp_shift) % 4]]),
+                1 => ([&[b0][..], &tail].concat(), vec![b0]),
+                _ => (vec![b0], [&[b0][..], &tail].concat()),
+            };
+            out.push(OwnedRecord {
+                pos,
+                ref_allele,
+                alt,
+                gt,
+            });
+        }
+        out
+    })
+}
+
+fn arb_case() -> impl Strategy<Value = (u32, u32, usize, Vec<OwnedRecord>, Vec<(u32, u32)>)> {
+    (
+        prop_oneof![Just(8u32), Just(64u32)],
+        prop_oneof![Just(2u32), Just(4u32)],
+        1usize..=16,
+    )
+        .prop_flat_map(|(t, b, n_samples)| {
+            (
+                Just(t),
+                Just(b),
+                Just(n_samples),
+                arb_store_records(n_samples * 2),
+                proptest::collection::vec((0u32..320, 0u32..160), 4),
+            )
+        })
+        .prop_map(|(t, b, n, recs, qs)| {
+            let mut regions: Vec<(u32, u32)> = qs.into_iter().map(|(s, l)| (s, s + l)).collect();
+            regions.push((0, u32::MAX));
+            (t, b, n, recs, regions)
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+    #[test]
+    fn oracle_random_store((tile, block, n_samples, recs, regions) in arb_case()) {
+        let dir = tempdir().unwrap();
+        let (store, meta) = store_of(dir.path(), n_samples, tile, block, &recs);
+        let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+        let n_haps = (n_samples * 2) as u32;
+
+        let mut out = HapOut::default();
+        let mut cells = Vec::new();
+        let mut expected = Vec::new();
+        for (r, &(qs, qe)) in regions.iter().enumerate() {
+            for hap in 0..n_haps {
+                reader.query_hap(hap, qs, qe, true, &mut out);
+                check_sorted(&out.calls);
+                check_sorted(&out.missing);
+                let mut got_c: Vec<Expect> = out.calls.iter().map(as_expect).collect();
+                let mut got_m: Vec<Expect> = out.missing.iter().map(as_expect).collect();
+                // Positions are distinct, so sorting by pos is canonical.
+                got_c.sort();
+                got_m.sort();
+                let (exp_c, exp_m) = oracle(&recs, hap as usize, qs, qe);
+                prop_assert_eq!(&got_c, &exp_c, "calls hap {} [{}, {})", hap, qs, qe);
+                prop_assert_eq!(&got_m, &exp_m, "missing hap {} [{}, {})", hap, qs, qe);
+
+                cells.push((r as u32, hap));
+                expected.push((
+                    out.calls.iter().map(as_expect).collect::<Vec<_>>(),
+                    out.missing.iter().map(as_expect).collect::<Vec<_>>(),
+                ));
+            }
+        }
+
+        // query_batch = query_hap, cell by cell, in cell order.
+        let batch = reader.query_batch(&cells, &regions, true);
+        prop_assert_eq!(batch.calls.offsets.len(), cells.len() + 1);
+        for (i, (c, m)) in expected.iter().enumerate() {
+            prop_assert_eq!(&batch_cell(&batch, i, false), c);
+            prop_assert_eq!(&batch_cell(&batch, i, true), m);
+        }
+        // want_missing = false leaves the missing CSR empty.
+        let batch = reader.query_batch(&cells, &regions, false);
+        prop_assert!(batch.missing.pos.is_empty());
+        prop_assert_eq!(batch.missing.offsets.len(), cells.len() + 1);
+        for (i, (c, _)) in expected.iter().enumerate() {
+            prop_assert_eq!(&batch_cell(&batch, i, false), c);
+        }
+    }
+}
+
+/// Review Focus 1: T = 100, a DEL at 150 deleting 260 bp spans [150, 411)
+/// and is copied into tiles 2, 3, 4. Every query reports it once, at 150.
+#[test]
+fn cross_tile_deletion_once() {
+    let dir = tempdir().unwrap();
+    let mut ref_allele = vec![b'A'];
+    ref_allele.extend(std::iter::repeat_n(b'C', 260));
+    let recs = vec![OwnedRecord {
+        pos: 150,
+        ref_allele,
+        alt: vec![b'A'],
+        gt: vec![1, 0, -1, 1],
+    }];
+    let (store, meta) = store_of(dir.path(), 2, 100, 2, &recs);
+    let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let mut out = HapOut::default();
+    for (qs, qe) in [(0, 500), (120, 180), (260, 270), (399, 420), (300, 411)] {
+        for hap in [0u32, 3] {
+            reader.query_hap(hap, qs, qe, true, &mut out);
+            let got: Vec<Expect> = out.calls.iter().map(as_expect).collect();
+            assert_eq!(got, vec![(150, -260, vec![])], "hap {hap} [{qs}, {qe})");
+            assert!(out.missing.is_empty());
+        }
+        reader.query_hap(2, qs, qe, true, &mut out);
+        assert!(out.calls.is_empty());
+        let got: Vec<Expect> = out.missing.iter().map(as_expect).collect();
+        assert_eq!(got, vec![(150, -260, vec![])], "missing [{qs}, {qe})");
+        reader.query_hap(1, qs, qe, true, &mut out);
+        assert!(out.calls.is_empty() && out.missing.is_empty());
+    }
+    // Past the deletion's end.
+    for (qs, qe) in [(411, 500), (0, 150), (100, 150)] {
+        reader.query_hap(0, qs, qe, true, &mut out);
+        assert!(out.calls.is_empty(), "[{qs}, {qe})");
+    }
+}
+
+fn read_u32s(p: &Path) -> Vec<u32> {
+    fs::read(p)
+        .unwrap()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn read_u64s(p: &Path) -> Vec<u64> {
+    fs::read(p)
+        .unwrap()
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn le<T: Copy, const N: usize>(v: &[T], f: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    v.iter().flat_map(|&x| f(x)).collect()
+}
+
+/// An empty chunk (`chunk_len == 0`), a tile past every block's row count,
+/// and a block whose `block_ntiles` is smaller than the queried tile (as an
+/// append of a callset with fewer tiles would produce) all read as empty.
+#[test]
+fn empty_chunk_and_short_block() {
+    let dir = tempdir().unwrap();
+    // 2 samples, block = 2 haps: block 0 = s0, block 1 = s1. Tiles of 10 bp.
+    let recs = vec![
+        OwnedRecord {
+            pos: 5,
+            ref_allele: b"A".to_vec(),
+            alt: b"C".to_vec(),
+            gt: vec![1, 0, 0, 0], // tile 0: block 0 only -> block 1 empty chunk
+        },
+        OwnedRecord {
+            pos: 25,
+            ref_allele: b"G".to_vec(),
+            alt: b"T".to_vec(),
+            gt: vec![0, 1, 1, 0], // tile 2: both blocks
+        },
+    ];
+    let (store, mut meta) = store_of(dir.path(), 2, 10, 2, &recs);
+    let p = Paths3::new(&store, CHROM);
+    assert_eq!(read_u32s(&p.block_ntiles_bin()), vec![3, 3]);
+    let lens = read_u32s(&p.chunk_len_bin());
+    assert_eq!(lens[3], 0, "block 1 tile 0 is an empty chunk");
+
+    let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let mut out = HapOut::default();
+    reader.query_hap(2, 0, 10, true, &mut out);
+    assert!(out.calls.is_empty() && out.missing.is_empty());
+    reader.query_hap(0, 0, 10, true, &mut out);
+    assert_eq!(out.calls.len(), 1);
+    // Tiles past block_ntiles.
+    reader.query_hap(0, 30, 1000, true, &mut out);
+    assert!(out.calls.is_empty());
+    reader.query_hap(2, 20, 30, true, &mut out);
+    assert_eq!(out.calls.len(), 1);
+    drop(reader);
+
+    // Shorten block 1 to one tile: its rows 1, 2 are dropped from the index.
+    let offs = read_u64s(&p.chunk_offset_bin());
+    let (offs, lens) = (&offs[..4], &lens[..4]);
+    fs::write(p.chunk_offset_bin(), le(offs, u64::to_le_bytes)).unwrap();
+    fs::write(p.chunk_len_bin(), le(lens, u32::to_le_bytes)).unwrap();
+    fs::write(p.block_ntiles_bin(), le(&[3u32, 1], u32::to_le_bytes)).unwrap();
+    let c = meta.committed.get_mut(CHROM).unwrap();
+    c.chunk_offset = 8 * offs.len() as u64;
+    c.chunk_len = 4 * lens.len() as u64;
+
+    let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let mut out = HapOut::default();
+    for (qs, qe) in [(20, 30), (0, 30), (25, 26), (0, u32::MAX)] {
+        reader.query_hap(2, qs, qe, true, &mut out);
+        assert!(
+            out.calls.is_empty() && out.missing.is_empty(),
+            "[{qs}, {qe})"
+        );
+    }
+    // Block 0 is untouched.
+    reader.query_hap(1, 20, 30, true, &mut out);
+    assert_eq!(
+        out.calls.iter().map(as_expect).collect::<Vec<_>>(),
+        vec![(25, 0, b"T".to_vec())]
+    );
+    let batch = reader.query_batch(&[(0, 2), (0, 1)], &[(0, 100)], false);
+    assert_eq!(batch.calls.offsets, vec![0, 0, 1]);
+}
+
+/// A 20-bp ALT is past the 13-base inline limit: it decodes from the mmapped
+/// LUT, alongside a short inline insertion.
+#[test]
+fn lut_allele() {
+    let dir = tempdir().unwrap();
+    let long_alt = b"ACGTTGCAACGTTGCAACGC".to_vec();
+    assert_eq!(long_alt.len(), 20);
+    let recs = vec![
+        OwnedRecord {
+            pos: 40,
+            ref_allele: b"A".to_vec(),
+            alt: long_alt.clone(),
+            gt: vec![1, 0],
+        },
+        OwnedRecord {
+            pos: 70,
+            ref_allele: b"G".to_vec(),
+            alt: b"GTTA".to_vec(),
+            gt: vec![1, 1],
+        },
+    ];
+    let (store, meta) = store_of(dir.path(), 1, 64, 2, &recs);
+    let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let mut out = HapOut::default();
+    reader.query_hap(0, 0, 100, false, &mut out);
+    assert_eq!(out.calls.len(), 2);
+    assert!(matches!(out.calls[0].alt, AltRef::Lut(_)));
+    assert_eq!(as_expect(&out.calls[0]), (40, 19, long_alt.clone()));
+    assert!(matches!(out.calls[1].alt, AltRef::Inline(..)));
+    assert_eq!(as_expect(&out.calls[1]), (70, 3, b"GTTA".to_vec()));
+
+    let batch = reader.query_batch(&[(0, 0)], &[(0, 100)], false);
+    assert_eq!(batch_cell(&batch, 0, false)[0], (40, 19, long_alt));
+}

@@ -278,3 +278,88 @@ pub fn arb_records(n_haps: usize) -> impl Strategy<Value = Vec<OwnedRecord>> {
         out
     })
 }
+
+/// Write `records` (one bi-allelic atom each; `gt[h]` is 1 alt, 0 ref, -1
+/// missing) to an indexed BCF and convert it to an SVAR3 store at
+/// `dir/store` with the given tile and block sizes. No FASTA: records must
+/// already be atomized and left-canonical. Returns the store path and its
+/// committed `Meta3`.
+#[allow(dead_code)]
+pub fn build_svar3_store(
+    dir: &Path,
+    chrom: &str,
+    samples: &[&str],
+    ploidy: u32,
+    tile_size: u32,
+    block_size: u32,
+    records: &[OwnedRecord],
+) -> (std::path::PathBuf, genoray_core::svar3::meta::Meta3) {
+    use genoray_core::svar3::meta::{Meta3, Missingness};
+    use genoray_core::svar3::write::{WriteParams, convert};
+
+    let bcf = dir.join("in.bcf");
+    let mut header = Header::new();
+    header.push_record(format!("##contig=<ID={chrom},length=10000000>").as_bytes());
+    header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">");
+    for s in samples {
+        header.push_sample(s.as_bytes());
+    }
+    {
+        let mut w = Writer::from_path(&bcf, &header, false, Format::Bcf).expect("open BCF");
+        for r in records {
+            let mut rec = w.empty_record();
+            rec.set_rid(Some(0));
+            rec.set_pos(r.pos);
+            rec.set_alleles(&[&r.ref_allele, &r.alt])
+                .expect("set alleles");
+            let g: Vec<GenotypeAllele> =
+                r.gt.iter()
+                    .map(|&x| {
+                        if x < 0 {
+                            GenotypeAllele::PhasedMissing
+                        } else {
+                            GenotypeAllele::Phased(x)
+                        }
+                    })
+                    .collect();
+            rec.push_genotypes(&g).expect("push genotypes");
+            w.write(&rec).expect("write record");
+        }
+    }
+    genoray_core::index_bcf_csi(bcf.to_str().unwrap()).expect("index BCF");
+
+    let store = dir.join("store");
+    let mut meta = Meta3::new(ploidy, tile_size, block_size, Missingness::Recorded);
+    let params = WriteParams {
+        samples: samples.iter().map(|s| s.to_string()).collect(),
+        sources: vec!["in.bcf".into()],
+        fasta: None,
+        chunk_size: 4,
+        skip_out_of_scope: false,
+        check_ref: genoray_core::normalize::CheckRef::Error,
+        processing_threads: 1,
+        dense_cap: 2,
+        long_allele_capacity: 1 << 16,
+        concurrent_contigs: 1,
+        encode_threads: 1,
+    };
+    let source = genoray_core::orchestrator::SourceSpec::Vcf {
+        vcf_path: bcf.to_str().unwrap().to_string(),
+        htslib_threads: 1,
+        reader_workers: 1,
+        overshard: 1,
+        contig_records: None,
+        pending_budget_bytes: 1 << 30,
+        regions: Vec::new(),
+        overlap: genoray_core::svar2_view::OverlapMode::Pos,
+    };
+    convert(
+        vec![(chrom.to_string(), source)],
+        &store,
+        &mut meta,
+        params,
+        &genoray_core::logging::EventSink::disabled(),
+    )
+    .expect("SVAR3 convert");
+    (store, meta)
+}
