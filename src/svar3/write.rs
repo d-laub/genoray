@@ -1,7 +1,9 @@
 //! SVAR3 writer: one callset into a store directory (spec §7, globals
 //! decisions 1, 3, 8, 12; ruling R4).
 //!
-//! Per contig (contigs in parallel): `spawn_reader(track_missing = true)` →
+//! Per contig (at most `concurrent_contigs` live at once, each driven by its
+//! own OS thread so no contig can be stolen into another's rayon wait):
+//! `spawn_reader(track_missing = true)` →
 //! [`Tiler`] → for each complete tile, in tile order, every block's chunk is
 //! encoded in parallel ([`encode_chunk`]) and appended to `chunks.bin` in
 //! block order. The ragged block-major chunk index, `block_ntiles.bin`, the
@@ -253,6 +255,47 @@ struct ContigCtx<'a> {
     params: &'a WriteParams,
     encode_pool: &'a rayon::ThreadPool,
     sink: &'a EventSink,
+    /// Test probe counting live contigs.
+    #[cfg(test)]
+    live: Option<&'a LiveGauge>,
+}
+
+/// Test probe: how many contigs are live now, and the most ever live.
+#[cfg(test)]
+#[derive(Default)]
+struct LiveGauge {
+    live: std::sync::atomic::AtomicUsize,
+    max: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl LiveGauge {
+    fn enter(&self) -> LiveGuard<'_> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.live.fetch_add(1, SeqCst) + 1;
+        self.max.fetch_max(now, SeqCst);
+        LiveGuard(self)
+    }
+}
+
+#[cfg(test)]
+struct LiveGuard<'a>(&'a LiveGauge);
+
+#[cfg(test)]
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .live
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test on its own thread; [`write_callset`] hands it to the
+    /// contig workers it spawns.
+    static LIVE_PROBE: std::cell::RefCell<Option<Arc<LiveGauge>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn write_contig(
@@ -260,6 +303,8 @@ fn write_contig(
     source: SourceSpec,
     cx: &ContigCtx,
 ) -> Result<ContigOut, ConversionError> {
+    #[cfg(test)]
+    let _live = cx.live.map(LiveGauge::enter);
     let started = std::time::Instant::now();
     cx.sink.contig_start(contig, None);
     let paths = Paths3::new(cx.store, contig);
@@ -379,6 +424,7 @@ fn write_contig(
         paths.callset_class_dir(cx.callset, Class::Snp),
         paths.callset_class_dir(cx.callset, Class::Indel),
         paths.callset_dir(cx.callset),
+        paths.contig_dir().join("callsets"),
         paths.indel_dir(),
         paths.contig_dir().to_path_buf(),
     ] {
@@ -449,17 +495,17 @@ pub fn write_callset(
         .collect();
     let callset = meta.callsets.len();
     create_dir(store)?;
+    if let Some(parent) = store.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(parent).map_err(io_err(format!("fsync dir {}", parent.display())))?;
+    }
 
     let encode_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(params.encode_threads.max(1))
         .thread_name(|i| format!("svar3-enc-{i}"))
         .build()
         .expect("build SVAR3 encode pool");
-    let contig_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(params.concurrent_contigs.max(1))
-        .thread_name(|i| format!("svar3-contig-{i}"))
-        .build()
-        .expect("build SVAR3 contig pool");
+    #[cfg(test)]
+    let probe = LIVE_PROBE.with(|p| p.borrow().clone());
 
     let contigs: Vec<String> = sources.iter().map(|(c, _)| c.clone()).collect();
     let cx = ContigCtx {
@@ -471,15 +517,10 @@ pub fn write_callset(
         params: &params,
         encode_pool: &encode_pool,
         sink,
+        #[cfg(test)]
+        live: probe.as_deref(),
     };
-    // `collect` keeps input order, so results zip with `contigs`.
-    let results: Vec<Result<ContigOut, ConversionError>> = contig_pool.install(|| {
-        sources
-            .into_par_iter()
-            .with_min_len(1)
-            .map(|(contig, source)| write_contig(&contig, source, &cx))
-            .collect()
-    });
+    let results = run_contigs(sources, params.concurrent_contigs, &cx);
 
     let mut dropped = 0u64;
     let mut outs = Vec::with_capacity(results.len());
@@ -508,6 +549,64 @@ pub fn write_callset(
         meta.committed.insert(contig, out.committed);
     }
     Ok(dropped)
+}
+
+/// Write every contig, at most `concurrent` at a time, and return the results
+/// in input order.
+///
+/// Contigs run on plain OS threads pulling from a shared queue, not on a
+/// rayon pool: a rayon worker blocked in `encode_pool.install` steals from
+/// its own pool, so a contig pool would start extra contigs mid-tile and
+/// break both the `concurrent_contigs` and the memory bound.
+fn run_contigs(
+    sources: Vec<(String, SourceSpec)>,
+    concurrent: usize,
+    cx: &ContigCtx,
+) -> Vec<Result<ContigOut, ConversionError>> {
+    let n = sources.len();
+    let workers = concurrent.max(1).min(n);
+    let queue = Mutex::new(sources.into_iter().enumerate());
+    let mut results: Vec<Option<Result<ContigOut, ConversionError>>> =
+        (0..n).map(|_| None).collect();
+    thread::scope(|s| {
+        let queue = &queue;
+        let handles: Vec<_> = (0..workers)
+            .map(|i| {
+                thread::Builder::new()
+                    .name(format!("svar3-contig-{i}"))
+                    .spawn_scoped(s, move || {
+                        let mut done = Vec::new();
+                        loop {
+                            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                            let Some((idx, (contig, source))) = next else {
+                                break;
+                            };
+                            done.push((idx, write_contig(&contig, source, cx)));
+                        }
+                        done
+                    })
+                    .expect("spawn SVAR3 contig worker")
+            })
+            .collect();
+        for h in handles {
+            // A panicked worker leaves its slots empty; reported below.
+            if let Ok(done) = h.join() {
+                for (idx, r) in done {
+                    results[idx] = Some(r);
+                }
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| {
+            r.unwrap_or_else(|| {
+                Err(ConversionError::WorkerPanicked {
+                    thread: "svar3-contig".into(),
+                })
+            })
+        })
+        .collect()
 }
 
 /// [`write_callset`], then commit `meta.json`. Nothing is committed unless
@@ -862,6 +961,59 @@ mod tests {
         assert!(res.is_err());
         assert!(!store.join("meta.json").exists());
         assert!(meta.callsets.is_empty());
+    }
+
+    /// Contigs never nest: with `concurrent_contigs = k`, at most `k` are
+    /// live at once even while their tiles wait on the encode pool.
+    #[test]
+    fn live_contigs_bounded_by_concurrent_contigs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let contigs: Vec<String> = (1..=6).map(|i| format!("chr{i}")).collect();
+        let mut sources = Vec::new();
+        for c in &contigs {
+            let bcf = tmp.path().join(format!("{c}.bcf"));
+            build_bcf(&bcf, c, &SAMPLES, &records());
+            sources.push((c.clone(), bcf));
+        }
+        let mut stores = Vec::new();
+        for k in [1usize, 2] {
+            let gauge = Arc::new(LiveGauge::default());
+            LIVE_PROBE.with(|p| *p.borrow_mut() = Some(gauge.clone()));
+            let store = tmp.path().join(format!("store{k}"));
+            let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
+            let mut prm = params(&SAMPLES);
+            prm.concurrent_contigs = k;
+            prm.encode_threads = 1;
+            convert(
+                sources
+                    .iter()
+                    .map(|(c, p)| (c.clone(), vcf_source(p)))
+                    .collect(),
+                &store,
+                &mut meta,
+                prm,
+                &EventSink::disabled(),
+            )
+            .unwrap();
+            LIVE_PROBE.with(|p| *p.borrow_mut() = None);
+            let max = gauge.max.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(max >= 1 && max <= k, "k={k}: max live {max}");
+            assert_eq!(gauge.live.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(meta.contigs, contigs);
+            stores.push(store);
+        }
+        // Output bytes do not depend on concurrency.
+        for c in &contigs {
+            let (p1, p2) = (Paths3::new(&stores[0], c), Paths3::new(&stores[1], c));
+            for f in [
+                Paths3::chunks_bin,
+                Paths3::chunk_offset_bin,
+                Paths3::chunk_len_bin,
+                Paths3::block_ntiles_bin,
+            ] {
+                assert_eq!(fs::read(f(&p1)).unwrap(), fs::read(f(&p2)).unwrap(), "{c}");
+            }
+        }
     }
 
     #[test]

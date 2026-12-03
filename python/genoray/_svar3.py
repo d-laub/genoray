@@ -111,16 +111,10 @@ class SparseVar3:
 
         out = Path(out)
         source = Path(source)
-        if out.exists():
-            if not overwrite:
-                raise FileExistsError(
-                    f"Output path {out} already exists. Use overwrite=True to overwrite."
-                )
-            if out.is_dir() and not out.is_symlink():
-                shutil.rmtree(out)
-            else:
-                out.unlink()
-        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.exists() and not overwrite:
+            raise FileExistsError(
+                f"Output path {out} already exists. Use overwrite=True to overwrite."
+            )
 
         _ensure_bgzipped(source)
         _ensure_index(source)
@@ -152,6 +146,15 @@ class SparseVar3:
                 max_mem_bytes = None
         else:
             max_mem_bytes = parse_memory(max_mem)
+
+        # Delete only after every input check passed, so a bad call with
+        # overwrite=True leaves the existing store intact.
+        if out.exists() or out.is_symlink():
+            if out.is_dir() and not out.is_symlink():
+                shutil.rmtree(out)
+            else:
+                out.unlink()
+        out.parent.mkdir(parents=True, exist_ok=True)
 
         from ._logging import write_reporting
 

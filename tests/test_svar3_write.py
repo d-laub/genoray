@@ -132,6 +132,17 @@ def test_overwrite_replaces(tmp_path: Path, vcf_path: Path):
             assert (out / contig / rel).stat().st_size == size
 
 
+def test_overwrite_keeps_store_when_validation_fails(tmp_path: Path, vcf_path: Path):
+    out = tmp_path / "s.svar3"
+    SparseVar3.from_vcf(out, vcf_path, tile_size=16, block_size=2)
+    before = _meta(out)
+    with pytest.raises(ValueError, match="not found"):
+        SparseVar3.from_vcf(
+            out, vcf_path, tile_size=16, block_size=2, samples=["nope"], overwrite=True
+        )
+    assert _meta(out) == before
+
+
 def test_block_size_must_be_multiple_of_ploidy(tmp_path: Path, vcf_path: Path):
     with pytest.raises(ValueError, match="block_size"):
         SparseVar3.from_vcf(tmp_path / "s.svar3", vcf_path, block_size=3)
