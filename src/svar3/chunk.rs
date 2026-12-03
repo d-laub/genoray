@@ -21,9 +21,10 @@
 //! | 8   | u32     | `n_haps` (haplotypes in the block)                        |
 //! | 12  | u32     | `n_snp`                                                   |
 //! | 16  | u32     | `n_indel`                                                 |
-//! | 20  | u32     | `max_del`: largest `del_len` over non-continuation rows   |
+//! | 20  | u32     | `max_del`: largest `del_len` over non-continuation indel  |
+//! |     |         | rows (SNP rows always have `del_len` 0)                   |
 //! | 24  | u32     | `cont_reach`: max tile-relative end (exclusive) of any    |
-//! |     |         | continuation row, `cont_start + 1 + del_len`, 0 if none   |
+//! |     |         | continuation (indel) row, `cont_start + 1 + del_len`, or 0|
 //! | 28  | u32     | `n_subblocks`: sub-index entries (`SUBBLOCK_BP` bp each)  |
 //! | 32  | u32     | `n_dense_c`: carrier-dense sites                          |
 //! | 36  | u32     | `n_dense_m`: missing-dense sites                          |
@@ -230,6 +231,12 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     let b = site_index_width(n as u32) as u8;
     validate_class(&c.snp, c.n_haps, "snp");
     validate_class(&c.indel, c.n_haps, "indel");
+    assert!(
+        c.snp
+            .iter()
+            .all(|s| s.del_len == 0 && s.cont_start.is_none()),
+        "SNP rows must have del_len 0 and no continuation"
+    );
     let sites = || c.snp.iter().chain(&c.indel);
 
     // Route every (site, kind) and build the dense flag bitsets.
@@ -312,12 +319,17 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     // fields (Task 10): empty.
     sec[4] = (buf.len(), 0);
 
-    let max_del = sites()
+    // Indel-only: SNP rows have del_len 0 and are never continuation rows.
+    let max_del = c
+        .indel
+        .iter()
         .filter(|s| s.cont_start.is_none())
         .map(|s| s.del_len)
         .max()
         .unwrap_or(0);
-    let cont_reach = sites()
+    let cont_reach = c
+        .indel
+        .iter()
         .filter_map(|s| s.cont_start.map(|x| x as i64 + 1 + s.del_len as i64))
         .max()
         .unwrap_or(0)
@@ -489,16 +501,19 @@ impl<'a> ChunkView<'a> {
     /// `[pos, pos + 1 + del_len)` overlapping the query is inside it,
     /// including continuation rows (whose `pos` is `cont_start`). The range
     /// may also hold non-overlapping rows; exact filtering is the caller's
-    /// job (decision 9). Uses the sub-index plus a `max_del` lookback.
+    /// job (decision 9). Uses the sub-index; indels add a `max_del`
+    /// lookback (SNP rows have `del_len` 0 and no continuation rows, so a
+    /// SNP range starts at the first site with `pos_off >= qs_off`).
     pub fn candidate_range(&self, c: Class, qs_off: u32, qe_off: u32) -> Range<u32> {
         let cr = self.class_range(c);
         if qe_off <= qs_off {
             return cr.start..cr.start;
         }
-        let lo = if qs_off < self.cont_reach {
-            cr.start // continuation rows (pos_off 0) may reach the query
-        } else {
-            self.st.first_ge(c, qs_off.saturating_sub(self.max_del))
+        let lo = match c {
+            Class::Snp => self.st.first_ge(c, qs_off),
+            // Continuation rows (pos_off 0) may reach the query.
+            Class::Indel if qs_off < self.cont_reach => cr.start,
+            Class::Indel => self.st.first_ge(c, qs_off.saturating_sub(self.max_del)),
         };
         let hi = self.st.first_ge(c, qe_off).max(lo);
         lo..hi
@@ -554,7 +569,11 @@ impl<'a> ChunkView<'a> {
                     d = dense.next();
                 }
                 (Some(x), _) => {
-                    f(x);
+                    // Always true for a well-formed (sorted) list; guards
+                    // against corrupt content.
+                    if (a..b).contains(&x) {
+                        f(x);
+                    }
                     si += 1;
                 }
                 (None, Some(y)) => {
@@ -833,7 +852,27 @@ mod tests {
                 let i = i.index(bytes.len());
                 bytes[i] ^= b | 1;
             }
-            let _ = ChunkView::parse(&bytes);
+            // Whatever parses must also be safe to query.
+            if let Ok(v) = ChunkView::parse(&bytes) {
+                let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+                for hap in 0..v.n_haps() {
+                    for kind in [CallKind::Carrier, CallKind::Missing] {
+                        for r in [0..n, n / 3..n / 2] {
+                            let mut out = vec![];
+                            v.hap_calls(hap, r.clone(), kind, |i| out.push(i));
+                            for i in out {
+                                prop_assert!(r.contains(&i), "{} outside {:?}", i, r);
+                                let _ = v.site(i);
+                            }
+                        }
+                    }
+                }
+                for class in [Class::Snp, Class::Indel] {
+                    let r = v.candidate_range(class, 1000, 50_000);
+                    let cr = v.class_range(class);
+                    prop_assert!(cr.start <= r.start && r.end <= cr.end);
+                }
+            }
         }
     }
 
@@ -882,9 +921,45 @@ mod tests {
         let r = v.candidate_range(Class::Indel, 40_000, 40_001);
         assert!(r.contains(&5), "{r:?}"); // global index of the deletion
         assert!(!r.contains(&7), "{r:?}"); // starts after the query
+        // The indel max_del does not widen SNP ranges: no lookback for SNPs.
         let r = v.candidate_range(Class::Snp, 40_000, 40_001);
-        assert!(r.contains(&2), "{r:?}");
-        assert!(!r.contains(&3), "{r:?}");
+        assert_ne!(r.start, 0, "{r:?}");
+        assert_eq!(r, 2..3);
+    }
+
+    #[test]
+    #[should_panic(expected = "SNP rows must have del_len 0")]
+    fn writer_rejects_snp_del_len() {
+        let c = ChunkIn {
+            n_haps: 2,
+            snp: vec![site(5, 3, vec![0], vec![])],
+            indel: vec![],
+        };
+        encode_chunk(&c);
+    }
+
+    #[test]
+    fn crafted_huge_n_subblocks_is_err() {
+        // Empty chunk: site_subidx is 6 width-0 packed columns of len 1 (16
+        // bytes each). Rewrite their lens and the header n_sb to 1e9: the
+        // bytes stay well-formed, so only the n_sb check can reject it.
+        let mut bytes = encode_chunk(&ChunkIn {
+            n_haps: 2,
+            snp: vec![],
+            indel: vec![],
+        });
+        let n_sb = 1_000_000_000u32;
+        bytes[28..32].copy_from_slice(&n_sb.to_le_bytes());
+        let sub_off = rd_u32(&bytes, 64) as usize;
+        assert_eq!(rd_u32(&bytes, 68), 6 * 16);
+        for col in 0..6 {
+            let at = sub_off + 16 * col + 8;
+            bytes[at..at + 4].copy_from_slice(&(n_sb + 1).to_le_bytes());
+        }
+        assert_eq!(
+            ChunkView::parse(&bytes).err(),
+            Some(ChunkError::Corrupt("site_subidx"))
+        );
     }
 
     #[test]

@@ -251,7 +251,17 @@ impl<'a> SiteTable<'a> {
             }
         }
 
-        if n_sb == u32::MAX || (n > 0 && n_sb == 0) {
+        // n_sb must be exactly what the writer derives from the last (largest)
+        // pos_off of each class: 0 for an empty chunk, else at most
+        // (u32::MAX >> 14) + 1. This bounds the validation loop below, since
+        // width-0 packed columns cost 16 bytes whatever their length.
+        let want_sb = [(n_snp, &cols[0]), (n_indel, &cols[1])]
+            .iter()
+            .filter(|(nk, _)| *nk > 0)
+            .map(|(nk, c)| (c.pos.get(nk - 1) >> SUBBLOCK_SHIFT) + 1)
+            .max()
+            .unwrap_or(0);
+        if n_sb != want_sb {
             return Err(ChunkError::Corrupt("site_subidx"));
         }
         let mut cur = Cursor {
