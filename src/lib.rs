@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 pub mod bits;
+pub mod svar3;
 
 /// Test-facing re-export of `bits::get_bit` for downstream (gvl-side) test
 /// oracles that reconstruct per-hap presence bitmasks from `BatchResultSplit`.
