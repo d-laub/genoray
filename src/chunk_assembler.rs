@@ -181,6 +181,10 @@ struct PresenceMasks {
     /// Slot-major: slot `s` owns `words[s*words_per_mask .. (s+1)*words_per_mask]`.
     words: Vec<u64>,
     words_per_mask: usize,
+    /// One record-level bitset (`words_per_mask` words) of columns whose call is
+    /// missing (`< 0`). Shared by every atom of the record. Empty unless the
+    /// assembler tracks missingness.
+    missing: Vec<u64>,
 }
 
 impl PresenceMasks {
@@ -216,7 +220,13 @@ impl PresenceMasks {
     /// `slot_of` MUST be `Self::slot_map(wanted)` -- taken as a parameter,
     /// not rebuilt here, so a caller that also needs the map (to route
     /// `AtomCalls::Masks::slot`) computes it exactly once.
-    fn from_dense(gt: &[i32], columns: usize, wanted: &[u16], slot_of: &[u16]) -> Self {
+    fn from_dense(
+        gt: &[i32],
+        columns: usize,
+        wanted: &[u16],
+        slot_of: &[u16],
+        track_missing: bool,
+    ) -> Self {
         debug_assert!(
             wanted.iter().all(|&a| a > 0),
             "source_alt_index is 1-based; allele 0 is REF and can never be an atom's ALT"
@@ -228,9 +238,17 @@ impl PresenceMasks {
         );
         let words_per_mask = columns.div_ceil(64);
         let mut words = vec![0u64; words_per_mask * wanted.len()];
+        let mut missing = if track_missing {
+            vec![0u64; words_per_mask]
+        } else {
+            Vec::new()
+        };
 
         for (col, &a) in gt.iter().take(columns).enumerate() {
             if a < 0 {
+                if track_missing {
+                    missing[col >> 6] |= 1u64 << (col & 63);
+                }
                 continue; // missing
             }
             let a = a as usize;
@@ -246,6 +264,7 @@ impl PresenceMasks {
         Self {
             words,
             words_per_mask,
+            missing,
         }
     }
 
@@ -437,6 +456,35 @@ fn pack_window(columns: usize) -> usize {
     (MASK_STAGE_BYTES / (columns.div_ceil(64) * 8).max(1)).clamp(MIN_PACK_WINDOW, MAX_PACK_WINDOW)
 }
 
+// Pack one atom's record-level missing bits into `words` (window-local, same
+// addressing as `pack_row`). Dense-source atoms OR the record's missing mask;
+// sparse-source atoms set a bit for every carrier whose allele is `< 0`.
+#[inline]
+fn pack_missing_row(
+    words: &mut [u64],
+    word_base: usize,
+    vi: usize,
+    a: &PendingAtom,
+    columns: usize,
+) {
+    let base = vi * columns;
+    match &a.calls {
+        AtomCalls::Masks { masks, .. } => {
+            if !masks.missing.is_empty() {
+                or_mask_into(words, word_base, base, &masks.missing, columns);
+            }
+        }
+        AtomCalls::Sparse(calls) => {
+            for (col, allele) in calls.iter_non_ref() {
+                if allele < 0 {
+                    let flat = base + col as usize;
+                    words[(flat >> 6) - word_base] |= 1u64 << (flat & 63);
+                }
+            }
+        }
+    }
+}
+
 // Pack `buf`'s presence bits into `genos` starting at variant offset `v0`, then
 // move each atom's metadata into `metas`, dropping `gt`.
 //
@@ -447,6 +495,7 @@ fn pack_window(columns: usize) -> usize {
 // packed after it).
 fn flush_window(
     genos: &mut BitGrid3,
+    missing: Option<&mut BitGrid3>,
     metas: &mut Vec<AtomMeta>,
     buf: &mut Vec<PendingAtom>,
     v0: usize,
@@ -467,6 +516,13 @@ fn flush_window(
         pack_presence_par(words, buf, columns, pool.unwrap());
     } else {
         pack_presence_seq(words, buf, columns);
+    }
+
+    if let Some(m) = missing {
+        let mwords = &mut m.words[word_base..word_base + n_words];
+        for (vi, a) in buf.iter().enumerate() {
+            pack_missing_row(mwords, 0, vi, a, columns);
+        }
     }
 
     metas.reserve(buf.len());
@@ -509,6 +565,8 @@ pub struct ChunkAssembler {
     ref_seq: Arc<Vec<u8>>,
     has_reference: bool,
     owned_range: Option<(u32, u32)>,
+    /// Emit `DenseChunk::missing` (per-record no-call bits). Off for SVAR2.
+    track_missing: bool,
     skip_out_of_scope: bool,
     check_ref: crate::normalize::CheckRef,
     /// Contig label, used only to tag `tracing` events.
@@ -534,6 +592,7 @@ fn decompose_raw_record(
     check_ref: crate::normalize::CheckRef,
     info_fields: &[FieldSpec],
     chrom: &str,
+    track_missing: bool,
 ) -> Result<DecomposedRecord, ConversionError> {
     let pos = rec.pos;
     // Shared, not resolved: every atom decomposed from this record gets a cheap
@@ -600,6 +659,7 @@ fn decompose_raw_record(
                     masks: Arc::new(PresenceMasks {
                         words: Vec::new(),
                         words_per_mask: columns.div_ceil(64),
+                        missing: Vec::new(),
                     }),
                     slot_of: Vec::new(),
                 }
@@ -609,7 +669,13 @@ fn decompose_raw_record(
                 wanted.dedup();
                 let slot_of = PresenceMasks::slot_map(&wanted);
                 RecordCalls::Masks {
-                    masks: Arc::new(PresenceMasks::from_dense(&gt, columns, &wanted, &slot_of)),
+                    masks: Arc::new(PresenceMasks::from_dense(
+                        &gt,
+                        columns,
+                        &wanted,
+                        &slot_of,
+                        track_missing,
+                    )),
                     slot_of,
                 }
             }
@@ -684,6 +750,7 @@ impl ChunkAssembler {
         skip_out_of_scope: bool,
         check_ref: crate::normalize::CheckRef,
         fields: &[FieldSpec],
+        track_missing: bool,
     ) -> Result<Self, ConversionError> {
         let (ref_seq, has_reference) = match fasta_path {
             Some(path) => (
@@ -703,6 +770,7 @@ impl ChunkAssembler {
             check_ref,
             fields,
             None,
+            track_missing,
         ))
     }
 
@@ -718,8 +786,10 @@ impl ChunkAssembler {
         check_ref: crate::normalize::CheckRef,
         fields: &[FieldSpec],
         owned_range: Option<(u32, u32)>,
+        track_missing: bool,
     ) -> Self {
         Self {
+            track_missing,
             source,
             num_samples,
             ploidy,
@@ -807,6 +877,7 @@ impl ChunkAssembler {
                             self.check_ref,
                             &self.info_fields,
                             &self.chrom,
+                            self.track_missing,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -824,6 +895,7 @@ impl ChunkAssembler {
                         self.check_ref,
                         &self.info_fields,
                         &self.chrom,
+                        self.track_missing,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -913,6 +985,11 @@ impl ChunkAssembler {
         // Allocate for the full chunk up front (packed size: chunk_size*columns bits),
         // then shrink to the true variant count after EOF.
         let mut genos = BitGrid3::zeros(chunk_size, self.num_samples, self.ploidy);
+        let mut missing = if self.track_missing {
+            BitGrid3::zeros(chunk_size, self.num_samples, self.ploidy)
+        } else {
+            BitGrid3::zeros(0, 0, 0)
+        };
         let mut metas: Vec<AtomMeta> = Vec::with_capacity(chunk_size);
         let mut buf: Vec<PendingAtom> = Vec::with_capacity(window);
         let mut v = 0usize;
@@ -922,7 +999,15 @@ impl ChunkAssembler {
                 Some(a) => {
                     buf.push(a);
                     if buf.len() == window {
-                        flush_window(&mut genos, &mut metas, &mut buf, v, columns, pool);
+                        flush_window(
+                            &mut genos,
+                            self.track_missing.then_some(&mut missing),
+                            &mut metas,
+                            &mut buf,
+                            v,
+                            columns,
+                            pool,
+                        );
                         v += window;
                     }
                 }
@@ -931,7 +1016,15 @@ impl ChunkAssembler {
         }
         if !buf.is_empty() {
             let n = buf.len();
-            flush_window(&mut genos, &mut metas, &mut buf, v, columns, pool);
+            flush_window(
+                &mut genos,
+                self.track_missing.then_some(&mut missing),
+                &mut metas,
+                &mut buf,
+                v,
+                columns,
+                pool,
+            );
             v += n;
         }
 
@@ -939,6 +1032,9 @@ impl ChunkAssembler {
             return Ok(None);
         }
         genos.truncate_v(v);
+        if self.track_missing {
+            missing.truncate_v(v);
+        }
 
         let num_samples = self.num_samples;
         let mut pos = Vec::with_capacity(v);
@@ -1038,6 +1134,7 @@ impl ChunkAssembler {
             alt,
             alt_offsets,
             genos,
+            missing,
             info_staged,
             format_staged,
             carriers,
@@ -1093,6 +1190,7 @@ mod tests {
         PresenceMasks {
             words,
             words_per_mask,
+            missing: Vec::new(),
         }
     }
 
@@ -1103,7 +1201,7 @@ mod tests {
     // through this helper instead of repeating `slot_map` at every call site.
     fn masks_from_dense(gt: &[i32], columns: usize, wanted: &[u16]) -> PresenceMasks {
         let slot_of = PresenceMasks::slot_map(wanted);
-        PresenceMasks::from_dense(gt, columns, wanted, &slot_of)
+        PresenceMasks::from_dense(gt, columns, wanted, &slot_of, false)
     }
 
     // Minimal PendingAtom carrying only the fields the packers read.
@@ -1233,6 +1331,7 @@ mod tests {
             crate::normalize::CheckRef::Error,
             &[],
             "chr1",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1285,6 +1384,7 @@ mod tests {
             crate::normalize::CheckRef::Error,
             &[],
             "chr1",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1322,6 +1422,7 @@ mod tests {
             crate::normalize::CheckRef::Error,
             &[],
             "chrT",
+            false,
         )
         .expect("decompose");
         assert_eq!(d.atoms.len(), 1);
@@ -1699,12 +1800,12 @@ mod tests {
                 buf.push(a);
                 if buf.len() == window {
                     let n = buf.len();
-                    flush_window(&mut got, &mut metas, &mut buf, v0, columns, Some(test_pool()));
+                    flush_window(&mut got, None, &mut metas, &mut buf, v0, columns, Some(test_pool()));
                     v0 += n;
                 }
             }
             if !buf.is_empty() {
-                flush_window(&mut got, &mut metas, &mut buf, v0, columns, Some(test_pool()));
+                flush_window(&mut got, None, &mut metas, &mut buf, v0, columns, Some(test_pool()));
             }
 
             prop_assert_eq!(got.words, expect.words);
@@ -1823,5 +1924,101 @@ mod tests {
         // same bytes over raw calls would give ~65 records at S=128,000.
         assert_eq!(pack_window(256_000), MAX_PACK_WINDOW); // S=128,000
         assert!(pack_window(1_000_000) < MAX_PACK_WINDOW); // S=500,000
+    }
+
+    // ---- missing-mask tests (SVAR3) ----
+
+    struct VecSrc(std::collections::VecDeque<RawRecord>);
+    impl crate::record_source::RecordSource for VecSrc {
+        fn next_record(&mut self) -> Result<Option<RawRecord>, ConversionError> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    fn miss_rec(pos: u32, alts: &[&[u8]], calls: Calls) -> RawRecord {
+        RawRecord {
+            pos,
+            reference: b"A".to_vec(),
+            alts: alts.iter().map(|a| a.to_vec()).collect(),
+            calls,
+            info_raw: Vec::new(),
+            format_vals: FormatVals::Dense(Vec::new()),
+            global_idx: -1,
+        }
+    }
+
+    fn miss_chunk(recs: Vec<RawRecord>, track: bool) -> DenseChunk {
+        let mut a = ChunkAssembler::new(
+            Box::new(VecSrc(recs.into())),
+            2,
+            2,
+            None,
+            "chr1",
+            false,
+            crate::normalize::CheckRef::Error,
+            &[],
+            track,
+        )
+        .unwrap();
+        a.read_next_chunk(16, 0, None).unwrap().unwrap()
+    }
+
+    fn row_bits(g: &BitGrid3, v: usize) -> Vec<usize> {
+        let cols = g.shape.1 * g.shape.2;
+        (0..cols).filter(|&c| g.get_bit(v * cols + c)).collect()
+    }
+
+    #[test]
+    fn missing_dot_dot_sets_both_ploids() {
+        let c = miss_chunk(
+            vec![miss_rec(0, &[b"C"], Calls::Dense(vec![-1, -1, 0, 1]))],
+            true,
+        );
+        assert_eq!(row_bits(&c.missing, 0), vec![0, 1]);
+        assert_eq!(row_bits(&c.genos, 0), vec![3]);
+    }
+
+    #[test]
+    fn missing_half_call_sets_one_ploid() {
+        let c = miss_chunk(
+            vec![miss_rec(0, &[b"C"], Calls::Dense(vec![-1, 1, 0, 0]))],
+            true,
+        );
+        assert_eq!(row_bits(&c.missing, 0), vec![0]);
+        assert_eq!(row_bits(&c.genos, 0), vec![1]);
+    }
+
+    #[test]
+    fn missing_shared_across_atoms() {
+        let c = miss_chunk(
+            vec![miss_rec(0, &[b"C", b"G"], Calls::Dense(vec![-1, -1, 1, 2]))],
+            true,
+        );
+        assert_eq!(c.pos.len(), 2);
+        for v in 0..2 {
+            assert_eq!(row_bits(&c.missing, v), vec![0, 1]);
+        }
+        assert_eq!(row_bits(&c.genos, 0), vec![2]);
+        assert_eq!(row_bits(&c.genos, 1), vec![3]);
+    }
+
+    #[test]
+    fn missing_sparse_calls() {
+        let mut k = crate::record_source::Carriers::new();
+        k.push(0, -1);
+        k.push(3, 1);
+        let c = miss_chunk(vec![miss_rec(0, &[b"C"], Calls::Sparse(k))], true);
+        assert_eq!(row_bits(&c.missing, 0), vec![0]);
+        assert_eq!(row_bits(&c.genos, 0), vec![3]);
+    }
+
+    #[test]
+    fn track_off_is_empty() {
+        let c = miss_chunk(
+            vec![miss_rec(0, &[b"C"], Calls::Dense(vec![-1, -1, 0, 1]))],
+            false,
+        );
+        assert!(c.missing.words.is_empty());
+        assert_eq!(row_bits(&c.genos, 0), vec![3]);
     }
 }

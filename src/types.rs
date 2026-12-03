@@ -162,6 +162,11 @@ pub struct DenseChunk {
     // Dense Genotype Tensor - Shape (Variants, Samples, Ploidy), bit-packed
     pub genos: BitGrid3, // (V, S, P)
 
+    // Per-record missing (no-call) bits, same (V, S, P) shape and flat index as
+    // `genos`. `BitGrid3::zeros(0, 0, 0)` unless the assembler tracks missingness
+    // (SVAR3 only). Every atom of a multi-allelic record shares the same row.
+    pub missing: BitGrid3,
+
     // Staged INFO/FORMAT field columns, one per requested `FieldSpec`, in the
     // same relative order as they appear (filtered by category) in the
     // `fields` slice passed to `VcfChunkReader::new`. Empty when no fields

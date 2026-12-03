@@ -602,6 +602,7 @@ pub fn process_chromosome(
                                         check_ref,
                                         &fields_owned,
                                         Some((unit.own_start, unit.own_end)),
+                                        false,
                                     ))
                                 },
                                 |e, unit| {
@@ -794,6 +795,7 @@ pub fn process_chromosome(
                                         check_ref,
                                         &fields_owned,
                                         Some((unit.own_start, unit.own_end)),
+                                        false,
                                     ))
                                 },
                                 |e, unit| with_pgen_shard_context(e, &chr, unit),
@@ -897,6 +899,7 @@ pub fn process_chromosome(
                     skip_out_of_scope,
                     check_ref,
                     &fields_owned,
+                    false,
                 )?;
                 let mut chunk_id = 0;
                 rss_mark(&chr, "reader_ready");

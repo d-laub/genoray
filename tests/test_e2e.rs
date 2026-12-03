@@ -601,6 +601,7 @@ fn test_reader_extracts_info_format_fields() {
         false,
         genoray_core::normalize::CheckRef::Error,
         &all,
+        false,
     )
     .unwrap();
     let chunk = reader
@@ -761,6 +762,7 @@ fn test_reader_extracts_multiallelic_number_a_fields() {
         false,
         genoray_core::normalize::CheckRef::Error,
         &all,
+        false,
     )
     .unwrap();
     let chunk = reader
@@ -876,6 +878,7 @@ fn test_reader_accepts_pure_del() {
         false,
         genoray_core::normalize::CheckRef::Error,
         &[],
+        false,
     )
     .unwrap();
     let chunk = reader
