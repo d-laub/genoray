@@ -10,7 +10,7 @@ use std::path::Path;
 use common::{OwnedRecord, build_svar3_store};
 use genoray_core::svar3::layout::Paths3;
 use genoray_core::svar3::meta::Meta3;
-use genoray_core::svar3::reader::{AltRef, BatchOut3, Call, ContigReader3, HapOut};
+use genoray_core::svar3::reader::{AltRef, BatchOut3, Call, ContigReader3, HapOut, ReadError};
 use proptest::prelude::*;
 use tempfile::tempdir;
 
@@ -575,4 +575,76 @@ fn open_rejects_block_ntiles_count_mismatch() {
     m.committed.get_mut(CHROM).unwrap().block_ntiles = 12;
     let err = ContigReader3::open(&store, CHROM, &m).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+/// Set the all-ones pattern in entry `e` of the packed column whose 16-byte
+/// header is at `at` (`base u32, width u8, pad[3], len u32, pad[4]`, then
+/// LSB-first words). Returns the column's byte length.
+fn set_entry_ones(b: &mut [u8], at: usize, e: usize) -> usize {
+    let width = b[at + 4] as usize;
+    let n = u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
+    for i in e * width..(e + 1) * width {
+        b[at + 16 + i / 8] |= 1 << (i % 8);
+    }
+    16 + (n * width).div_ceil(64) * 8
+}
+
+/// Corrupt hap runs are `Err(ReadError::Corrupt)` from `query_hap`,
+/// `query_hap_fields` and `query_batch`, not a panic (a panic fails this
+/// test; the Python layer's quiet panic hook would hide it). In every chunk
+/// of block 0 (haps 0 and 1), `hap_index` entry 1
+/// (hap 0's end, hap 1's start) is set to all ones, past the column total. Block 1 (haps 2 and 3) is untouched and still reads.
+#[test]
+fn corrupt_hap_index_is_err_not_panic() {
+    let dir = tempdir().unwrap();
+    // One tile per block. Hap 0 carries sites 5..8, hap 1 site 8 (so block
+    // 0's `sc_start` is [0, 3, 4], wider than 1 bit: entry 1 can exceed the
+    // total; with 1-bit entries all-ones could be a valid prefix sum).
+    let recs = vec![
+        rec(5, b"A", b"C", vec![1, 0, 0, 1]),
+        rec(6, b"A", b"C", vec![1, 0, 0, 0]),
+        rec(7, b"A", b"C", vec![1, 0, 0, 0]),
+        rec(8, b"A", b"C", vec![0, 1, 1, 0]),
+    ];
+    let (store, meta) = store_of(dir.path(), 2, 100, 2, &recs);
+    let p = Paths3::new(&store, CHROM);
+    let (offs, lens) = (
+        read_u64s(&p.chunk_offset_bin()),
+        read_u32s(&p.chunk_len_bin()),
+    );
+    assert_eq!(read_u32s(&p.block_ntiles_bin()), vec![1, 1]);
+    let mut all = fs::read(p.chunks_bin()).unwrap();
+    let mut n_bad = 0;
+    for (&o, &l) in offs.iter().zip(&lens).take(1) {
+        if l == 0 {
+            continue;
+        }
+        // Header: `hap_index` (offset, len) at byte 48; two packed columns.
+        let o = o as usize;
+        let mut at = o + u32::from_le_bytes(all[o + 48..o + 52].try_into().unwrap()) as usize;
+        for _ in 0..2 {
+            // A width-0 column has no bits to set (nothing corrupted).
+            n_bad += (all[at + 4] > 0) as usize;
+            at += set_entry_ones(&mut all, at, 1);
+        }
+    }
+    assert!(n_bad > 0, "store needs sparse calls to corrupt");
+    fs::write(p.chunks_bin(), &all).unwrap();
+
+    let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let mut out = HapOut::default();
+    for hap in [0u32, 1] {
+        let e = reader.query_hap(hap, 0, 100, true, &mut out);
+        let e = e.expect_err(&format!("hap {hap}"));
+        assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+        assert!(e.to_string().contains("chunk row"), "{e}");
+        let e = reader.query_hap_fields(hap, 0, 100, false, &[], &mut out);
+        let e = e.expect_err(&format!("hap {hap}"));
+        assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+        let e = reader.query_batch(&[(0, hap)], &[(0, 100)], true);
+        let e = e.err().unwrap_or_else(|| panic!("hap {hap}"));
+        assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+    }
+    reader.query_hap(2, 0, 100, true, &mut out).unwrap();
+    reader.query_batch(&[(0, 3)], &[(0, 100)], true).unwrap();
 }

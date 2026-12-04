@@ -873,12 +873,19 @@ fn install_quiet_hook() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if QUIET_GUARDS.load(Ordering::SeqCst) == 0 {
-                prev(info);
-            }
-        }));
+        std::panic::set_hook(wrap_quiet(prev));
     });
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// `prev`, silenced while a [`guard`] is running.
+fn wrap_quiet(prev: PanicHook) -> PanicHook {
+    Box::new(move |info| {
+        if QUIET_GUARDS.load(Ordering::SeqCst) == 0 {
+            prev(info);
+        }
+    })
 }
 
 /// Run a reader call, turning a panic into `OSError("store is corrupt:
@@ -894,6 +901,11 @@ fn guard<T>(f: impl FnOnce() -> T) -> PyResult<T> {
 /// `Err` carries the panic's message.
 fn catch_quiet<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     install_quiet_hook();
+    run_counted(f)
+}
+
+/// The body of [`catch_quiet`] without installing the hook.
+fn run_counted<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     QUIET_GUARDS.fetch_add(1, Ordering::SeqCst);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     QUIET_GUARDS.fetch_sub(1, Ordering::SeqCst);
@@ -1014,8 +1026,11 @@ impl PyContigReader3 {
     #[new]
     fn new(store: String, contig: String) -> PyResult<Self> {
         let store = Path::new(&store);
-        // Guarded: a corrupt meta.json or index must raise OSError, not
-        // panic across the FFI boundary.
+        // Guarded as a backstop: `Meta3::load` / `ContigReader3::open` return
+        // `io::Error` for the corruption they detect (a bad meta.json or
+        // index raises `OSError` through the `map_err`s below); the guard
+        // only catches a missed check so it cannot panic across the FFI
+        // boundary.
         let meta = guard(|| Meta3::load(store))?
             .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
         let inner = guard(|| ContigReader3::open(store, &contig, &meta))?
@@ -1186,25 +1201,40 @@ mod tests {
         static PRINTED: Cell<u32> = const { Cell::new(0) };
     }
 
+    /// Restores the process panic hook on drop (also on assertion failure),
+    /// so this test leaves no counting hook behind for other tests.
+    struct RestoreHook(Option<PanicHook>);
+    impl Drop for RestoreHook {
+        fn drop(&mut self) {
+            let _ = std::panic::take_hook();
+            if let Some(h) = self.0.take() {
+                std::panic::set_hook(h);
+            }
+        }
+    }
+
     /// A panic inside a guard is returned, not printed; outside a guard the
     /// previous hook still runs. (Counts per thread: other tests may panic
-    /// concurrently.)
+    /// concurrently.) Wraps the hook itself ([`wrap_quiet`]) instead of going
+    /// through the process-wide `Once`, so it does not depend on test order,
+    /// and restores the original hook when done.
     #[test]
     fn catch_quiet_does_not_print() {
+        let _restore = RestoreHook(Some(std::panic::take_hook()));
         // Stand-in for the default hook, wrapped by the quiet hook.
-        std::panic::set_hook(Box::new(|_| PRINTED.with(|c| c.set(c.get() + 1))));
-        install_quiet_hook();
+        let counting: PanicHook = Box::new(|_| PRINTED.with(|c| c.set(c.get() + 1)));
+        std::panic::set_hook(wrap_quiet(counting));
         assert_eq!(
-            catch_quiet(|| -> u32 { panic!("bad chunk {}", 7) }),
+            run_counted(|| -> u32 { panic!("bad chunk {}", 7) }),
             Err("bad chunk 7".to_string())
         );
         assert_eq!(
-            catch_quiet(|| -> u32 { panic!("static") }),
+            run_counted(|| -> u32 { panic!("static") }),
             Err("static".into())
         );
         assert_eq!(PRINTED.with(Cell::get), 0);
         let _ = std::panic::catch_unwind(|| panic!("loud"));
         assert_eq!(PRINTED.with(Cell::get), 1);
-        assert_eq!(catch_quiet(|| 5), Ok(5));
+        assert_eq!(run_counted(|| 5), Ok(5));
     }
 }

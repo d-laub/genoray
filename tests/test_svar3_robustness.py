@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from pathlib import Path
 
 import numpy as np
 import pytest
+from vcfixture import Number, Seq, Type, VcfBuilder
 from genoray import MissingnessUnknownError, SparseVar2, SparseVar3
 from genoray import SparseVar3AppendWarning
 
@@ -78,7 +80,7 @@ def _corrupt_chunks(store: Path) -> None:
     p.write_bytes(bytes(b))
 
 
-def test_corrupt_chunk_raises_oserror(store: Path, capfd):
+def test_corrupt_chunk_raises_oserror(store: Path):
     _corrupt_chunks(store)
     sv = SparseVar3(store)
     calls = [
@@ -93,11 +95,11 @@ def test_corrupt_chunk_raises_oserror(store: Path, capfd):
             call()
         except Exception as e:  # must be catchable as an ordinary Exception
             assert isinstance(e, OSError), type(e)
-            assert "corrupt" in str(e)
+            # The reader's own error naming the chunk row, not the `guard`
+            # backstop (which would carry a bare panic message).
+            assert "store is corrupt: SVAR3 chunk row" in str(e), str(e)
         else:
             raise AssertionError("expected OSError on a corrupt chunk")
-    # An error result, not a Rust panic: no panic message on stderr.
-    assert "panicked" not in capfd.readouterr().err
 
 
 def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
@@ -130,7 +132,7 @@ def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
     raise AssertionError("chunk has no corruptible hap_index column")
 
 
-def test_corrupt_hap_run_is_lazy(tmp_path: Path, capfd):
+def test_corrupt_hap_run_is_lazy(tmp_path: Path):
     """Hap runs are validated when read: a corrupt run raises OSError on a
     read of that hap; other haps of the same chunk still decode."""
     out = tmp_path / "s.svar3"
@@ -149,19 +151,75 @@ def test_corrupt_hap_run_is_lazy(tmp_path: Path, capfd):
         lambda: sv.region_counts("chr1", reg, samples=["b"]),
         lambda: sv._decode_pairs("chr1", [64], [128], ["b"]),
     ]:
-        with pytest.raises(OSError, match="store is corrupt"):
+        # `Err(ReadError::Corrupt)`, not the panic backstop: the message names
+        # the chunk row. (The quiet panic hook hides panics from stderr, so
+        # stderr cannot distinguish the two.)
+        with pytest.raises(OSError, match=r"store is corrupt: SVAR3 chunk row \d+"):
             call()
     assert _cells(sv.decode("chr1", reg, samples=["a"])) == want_a
     sv._decode_pairs("chr1", [64], [128], ["a"])
     # call_rate reads site tables only, never hap runs.
     sv.call_rate("chr1", reg)
-    # Corruption is an error result, not a Rust panic: nothing on stderr.
-    assert "panicked" not in capfd.readouterr().err
 
 
-def test_corrupt_meta_raises_oserror(store: Path):
+def test_corrupt_format_dv_start_is_err(tmp_path: Path):
+    """FORMAT `dv_start` inconsistent with a hap's dense row is an `Err`
+    (a clear OSError naming the chunk row, not a caught panic) when that hap's
+    values are read; other haps still decode with their values."""
+    b = (
+        VcfBuilder(samples=["a", "b"], contigs=[("chr1", None)])
+        .fmt("GT")
+        .fmt("DS", Number.ONE, Type.FLOAT)
+    )
+    b.record("chr1", 100, ref="A", alt=[Seq("C")], gt=["0|1", "0|0"], DS=[[0.5], [0.0]])
+    b.record("chr1", 110, ref="G", alt=[Seq("T")], gt=["1|1", "1|1"], DS=[[1.5], [1.75]])
+    b.record("chr1", 120, ref="C", alt=[Seq("A")], gt=["0|0", "1|0"], DS=[[0.0], [0.25]])
+    b.record("chr1", 130, ref="T", alt=[Seq("G")], gt=["0|0", "0|1"], DS=[[0.0], [0.75]])
+    vcf = b.write(tmp_path / "d.vcf.gz", bgzip=True, index=True)
+    out = tmp_path / "d.svar3"
+    # Site 110 is carrier-dense (all 4 haps), so `dv_start` = 0,1,2,3,4.
+    SparseVar3.from_vcf(out, vcf, tile_size=1000, block_size=4, format_fields=["DS"])
+    reg = [(0, 1000)]
+    want_a = _cells(SparseVar3(out).decode("chr1", reg, samples=["a"]))
+
+    d = out / "chr1"
+    assert int(np.fromfile(d / "chunk_len.bin", dtype="<u4")[0]) > 0
+    off = int(np.fromfile(d / "chunk_offset.bin", dtype="<u8")[0])
+    bts = bytearray((d / "chunks.bin").read_bytes())
+    # Header `fields` (offset, len) at byte 72; the section holds n_fields and
+    # ploidy (8 bytes), then the packed `dv_start` column (16-byte header,
+    # words). Set hap 2's end entry (entry 3) to all ones, so haps 2 and 3
+    # disagree with their dense rows.
+    at = off + int.from_bytes(bts[off + 72 : off + 76], "little") + 8
+    width = bts[at + 4]
+    assert width > 0
+    words = at + 16
+    for i in range(3 * width, 4 * width):
+        bts[words + i // 8] |= 1 << (i % 8)
+    (d / "chunks.bin").write_bytes(bytes(bts))
+
+    sv = SparseVar3(out, fields=["DS"])
+    pat = r"store is corrupt: SVAR3 chunk row \d+"
+    with pytest.raises(OSError, match=pat):
+        sv.decode("chr1", reg, samples=["b"])
+    with pytest.raises(OSError, match=pat):
+        sv.decode("chr1", reg)
+    assert _cells(sv.decode("chr1", reg, samples=["a"])) == want_a
+
+
+def test_corrupt_chunk_index_raises_oserror(store: Path):
     (store / "chr1" / "chunk_len.bin").write_bytes(b"\x00")
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="cannot open contig"):
+        SparseVar3(store)._reader("chr1")
+
+
+def test_unreadable_meta_raises_oserror(store: Path):
+    """Valid JSON that the Rust `Meta3` loader rejects: `OSError`, not a
+    panic or a bare parse error."""
+    meta = json.loads((store / "meta.json").read_text())
+    del meta["committed"]
+    (store / "meta.json").write_text(json.dumps(meta))
+    with pytest.raises(OSError, match="cannot read meta.json"):
         SparseVar3(store)._reader("chr1")
 
 
