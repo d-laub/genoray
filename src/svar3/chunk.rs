@@ -1071,7 +1071,8 @@ impl<'a> ChunkView<'a> {
             return Err(err);
         }
         let n = self.n_total();
-        // In bounds: parse checked each column holds n_haps + 1 entries.
+        // In bounds: parse checked the hap_index holds n_haps records (span of
+        // the last hap ends at the stored total).
         let mut first = [0u32; 2];
         let mut n_sparse = [0u32; 2];
         for k in [SC, SM] {
