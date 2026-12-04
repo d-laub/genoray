@@ -272,15 +272,24 @@ impl<'a> SiteTable<'a> {
         let mut sub_cols = |cr: Range<u32>| -> Result<SubCols<'a>, ChunkError> {
             let first = cur.packed(Some(n_sb + 1))?;
             let rank = [cur.packed(Some(n_sb + 1))?, cur.packed(Some(n_sb + 1))?];
+            // Each rank must be exactly the dense flags set before `first`:
+            // a dense rank derived from it then stays below `n_dense`.
+            // `first` is nondecreasing, so count incrementally (O(n / 64)).
             let mut last = cr.start;
+            let mut want = [
+                popcount_range(flags[0], 0, last as usize),
+                popcount_range(flags[1], 0, last as usize),
+            ];
             for sb in 0..=n_sb {
                 let f = first.get(sb);
-                if f < last
-                    || f > cr.end
-                    || rank[0].get(sb) > n_dense[0]
-                    || rank[1].get(sb) > n_dense[1]
-                {
+                if f < last || f > cr.end {
                     return Err(ChunkError::Corrupt("site_subidx"));
+                }
+                for (k, w) in want.iter_mut().enumerate() {
+                    *w += popcount_range(flags[k], last as usize, f as usize);
+                    if rank[k].get(sb) != *w {
+                        return Err(ChunkError::Corrupt("site_subidx"));
+                    }
                 }
                 last = f;
             }

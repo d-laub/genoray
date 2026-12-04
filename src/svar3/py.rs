@@ -245,10 +245,12 @@ impl PyContigReader3 {
                 "field index {f} out of range (store has {n_fields} fields)"
             )));
         }
-        let out = py.detach(|| {
-            self.inner
-                .query_batch_fields(&cells, &regions, missing, &fields)
-        });
+        let out = py
+            .detach(|| {
+                self.inner
+                    .query_batch_fields(&cells, &regions, missing, &fields)
+            })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let d = PyDict::new(py);
         csr_into_dict(py, &d, "", &out.calls)?;
         if missing {

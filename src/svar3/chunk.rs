@@ -577,31 +577,32 @@ impl FormatCols<'_> {
 
     /// Staged value of field `f` for the call of `hap` at `loc` (from
     /// [`ChunkView::hap_calls_at`] with [`CallKind::Carrier`]): f32 as f64,
-    /// or i32 as f64 (`i32::MIN` = missing). Panics if `f` or `hap` is out
-    /// of range or `loc` is past its column (never for a `loc` the same
-    /// chunk produced).
-    pub fn value(&self, f: u32, hap: u32, loc: CallLoc) -> f64 {
-        let c = &self.cols[f as usize];
+    /// or i32 as f64 (`i32::MIN` = missing). `None` if `f`, `hap` or `loc`
+    /// is out of range (never for a `loc` a parsed chunk produced).
+    pub fn value(&self, f: u32, hap: u32, loc: CallLoc) -> Option<f64> {
+        let c = self.cols.get(f as usize)?;
+        if hap >= self.sv_start.len.checked_sub(1)? {
+            return None;
+        }
         let code = match loc {
             CallLoc::Sparse(k) => {
-                let i = self.sv_start.get(hap).wrapping_add(k);
-                assert!(i < c.sparse.len, "sparse FORMAT value {i} out of range");
-                c.sparse.get(i)
+                let i = self.sv_start.get(hap).checked_add(k)?;
+                (i < self.sv_start.get(hap + 1)).then(|| c.sparse.get(i))?
             }
             CallLoc::Dense(r) => {
-                assert!(r < self.n_dense_c, "dense rank {r} out of range");
-                let i = (hap / self.ploidy) * self.n_dense_c + r;
-                assert!(i < c.dense.len, "dense FORMAT value {i} out of range");
-                c.dense.get(i)
+                let i = (hap / self.ploidy)
+                    .checked_mul(self.n_dense_c)?
+                    .checked_add(r)?;
+                (r < self.n_dense_c && i < c.dense.len).then(|| c.dense.get(i))?
             }
         };
-        if c.is_float {
+        Some(if c.is_float {
             f32::from_bits(code) as f64
         } else if c.has_missing && code == 0 {
             i32::MIN as f64
         } else {
             (code.wrapping_sub(c.has_missing as u32) as i32).wrapping_add(c.min) as f64
-        }
+        })
     }
 }
 
@@ -684,6 +685,21 @@ impl<'a> ChunkView<'a> {
                 + row_bytes[1];
             if next - prev != size || n_sc > n || n_sm > n {
                 return Err(ChunkError::Corrupt("hap_runs"));
+            }
+            // Dense-row padding bits (ranks >= n_dense) must be zero, so a
+            // set bit always names a real dense site.
+            let row_at = [
+                prev + 8 + n_words(n_sc, b_idx) * 8,
+                prev + 8 + n_words(n_sc, b_idx) * 8 + row_bytes[0] + n_words(n_sm, b_idx) * 8,
+            ];
+            for k in 0..2 {
+                let tail = n_dense[k] as usize % 64;
+                if tail != 0 {
+                    let row = &bytes[row_at[k]..row_at[k] + row_bytes[k]];
+                    if word_at(row, row_bytes[k] / 8 - 1) & !low_mask(tail) != 0 {
+                        return Err(ChunkError::Corrupt("hap_runs"));
+                    }
+                }
             }
             prev = next;
         }
@@ -795,11 +811,10 @@ impl<'a> ChunkView<'a> {
 
     /// Staged value of FORMAT field `f` for `hap`'s carrier call at `loc`;
     /// see [`FormatCols::value`]. Re-indexes the section on every call:
-    /// hot paths should hold one [`FormatCols`].
-    pub fn format_value(&self, f: u32, hap: u32, loc: CallLoc) -> f64 {
-        self.format_cols()
-            .expect("chunk has no FORMAT fields")
-            .value(f, hap, loc)
+    /// hot paths should hold one [`FormatCols`]. `None` if the chunk has
+    /// no FORMAT fields or the address is out of range.
+    pub fn format_value(&self, f: u32, hap: u32, loc: CallLoc) -> Option<f64> {
+        self.format_cols()?.value(f, hap, loc)
     }
 
     pub fn n_haps(&self) -> u32 {
@@ -1196,7 +1211,7 @@ mod tests {
             let mut got = vec![];
             v.hap_calls_at(hap, 0..n, CallKind::Carrier, |i, loc| {
                 let vals: Vec<u64> = (0..c.format.len() as u32)
-                    .map(|f| v.format_value(f, hap, loc).to_bits())
+                    .map(|f| v.format_value(f, hap, loc).unwrap().to_bits())
                     .collect();
                 got.push((i, vals));
             });
@@ -1459,6 +1474,79 @@ mod tests {
         assert_eq!(pv.n_format_fields(), 0);
     }
 
+    /// The chunk of `format_dense_runs_per_sample` (one carrier-dense SNP,
+    /// site 0, `n_dense_c = 1`) and the byte offsets of the two fields a
+    /// corruption targets: the first word of the SNP class's `rank_c`
+    /// sub-index column (values `[0, 1]`, width 1) and hap 0's carrier dense
+    /// row (bit 0 set).
+    fn dense_chunk_offsets() -> (Vec<u8>, usize, usize) {
+        let mut s0 = site(10, 0, vec![0, 1, 2, 3, 4, 5], vec![]);
+        s0.key = 0;
+        let c = ChunkIn {
+            n_haps: 8,
+            ploidy: 2,
+            snp: vec![
+                s0,
+                site(20, 0, vec![3], vec![6]),
+                site(30, 0, vec![7], vec![]),
+            ],
+            indel: vec![],
+            format: vec![FormatIn {
+                is_float: false,
+                fill: 99,
+                values: vec![vec![1, 1, 2, 2, 3, 3], vec![5], vec![8]],
+            }],
+        };
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        assert_eq!(v.n_dense, [1, 0]);
+        let (_, rank_c_at) = super::super::pack::try_read_packed(&bytes, v.sections[3].0 as usize)
+            .expect("SNP first column");
+        let (rank_c, _) = super::super::pack::try_read_packed(&bytes, rank_c_at).unwrap();
+        assert_eq!((rank_c.len, rank_c.get(0), rank_c.get(1)), (2, 0, 1));
+        assert_eq!(bytes[rank_c_at + 4], 1, "rank_c width");
+        let run = rd_u32(&bytes, v.sections[1].0 as usize) as usize;
+        assert_eq!(rd_u32(&bytes, run), 0, "hap 0 has no sparse carriers");
+        let row = run + 8;
+        assert_eq!(bytes[row], 1, "hap 0 carries dense site 0");
+        (bytes, rank_c_at + 16, row)
+    }
+
+    /// Review finding: an inflated sub-block rank (still <= n_dense) plus one
+    /// set dense-row padding bit used to parse Ok, then `DenseIter` yielded
+    /// `Dense(1)` with `n_dense_c = 1` and the FORMAT read panicked.
+    #[test]
+    fn inexact_rank_or_row_padding_is_err() {
+        let (good, rank_word, row) = dense_chunk_offsets();
+        let mut both = good.clone();
+        both[rank_word] |= 1; // rank_c[0]: 0 -> 1
+        both[row] |= 2; // padding bit 1 of a 1-bit dense row
+        assert!(ChunkView::parse(&both).is_err());
+
+        let mut rank_only = good.clone();
+        rank_only[rank_word] |= 1;
+        assert!(matches!(
+            ChunkView::parse(&rank_only),
+            Err(ChunkError::Corrupt("site_subidx"))
+        ));
+
+        let mut pad_only = good.clone();
+        pad_only[row] |= 2;
+        assert!(matches!(
+            ChunkView::parse(&pad_only),
+            Err(ChunkError::Corrupt("hap_runs"))
+        ));
+
+        // Defence in depth: out-of-range addresses are `None`, not a panic.
+        let v = ChunkView::parse(&good).unwrap();
+        let cols = v.format_cols().unwrap();
+        assert_eq!(cols.value(0, 0, CallLoc::Dense(1)), None);
+        assert_eq!(cols.value(0, 8, CallLoc::Dense(0)), None);
+        assert_eq!(cols.value(0, 0, CallLoc::Sparse(0)), None);
+        assert_eq!(cols.value(1, 0, CallLoc::Dense(0)), None);
+        assert_eq!(cols.value(0, 0, CallLoc::Dense(0)), Some(1.0));
+    }
+
     /// Dense carrier sites store a per-sample run; a non-carrier sample in
     /// it gets the field's fill, and both haps of a sample read the same
     /// value.
@@ -1489,7 +1577,7 @@ mod tests {
         let mut seen = vec![];
         for hap in 0..8 {
             v.hap_calls_at(hap, 0..3, CallKind::Carrier, |i, loc| {
-                seen.push((hap, i, loc, v.format_value(0, hap, loc)));
+                seen.push((hap, i, loc, v.format_value(0, hap, loc).unwrap()));
             });
         }
         assert_eq!(
@@ -1506,7 +1594,7 @@ mod tests {
             ]
         );
         // Sample 3 (haps 6, 7) carries nothing at the dense site: fill.
-        assert_eq!(v.format_value(0, 6, CallLoc::Dense(0)), 99.0);
+        assert_eq!(v.format_value(0, 6, CallLoc::Dense(0)), Some(99.0));
         check_roundtrip(&c, &v, &mut Rng(5));
     }
 

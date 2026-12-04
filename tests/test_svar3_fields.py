@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from genoray import SparseVar2, SparseVar3
+from genoray import FormatField, SparseVar2, SparseVar3
 from vcfixture import Number, Seq, Type, VcfBuilder
 
 from tests.data.fixtures import biallelic
@@ -247,3 +247,107 @@ def test_format_on_continuation_rows(tmp_path: Path):
     ]
     pairs = _rows(sv3._decode_pairs("chr1", [25], [35], ["b"]), ["DP"])
     assert pairs == [[(4, -40, b"", 9)], []]
+
+
+def test_info_on_continuation_rows(tmp_path: Path):
+    """A deletion read through its continuation row (query in a later tile)
+    reports the same INFO value as its original row."""
+    b = (
+        VcfBuilder(samples=["a", "b"], contigs=[("chr1", None)])
+        .fmt("GT")
+        .info("AC", Number.A, Type.INTEGER)
+    )
+    b.record(
+        "chr1",
+        5,
+        ref="A" + "C" * 40,
+        alt=[Seq("A")],
+        gt=["0|1", "1|0"],
+        info={"AC": 77},
+    )
+    b.record("chr1", 30, ref="G", alt=[Seq("T")], gt=["1|0", "0|0"], info={"AC": 5})
+    vcf = b.write(tmp_path / "c.vcf.gz", bgzip=True, index=True)
+    out = tmp_path / "c.svar3"
+    SparseVar3.from_vcf(out, vcf, tile_size=10, block_size=2, info_fields=["AC"])
+    sv3 = SparseVar3(out, fields=["AC"])
+    # Original row (query starting in tile 0) and continuation row (tile 2).
+    assert _rows(sv3.decode("chr1", [(0, 10)]), ["AC"]) == [
+        [],
+        [(4, -40, b"", 77)],
+        [(4, -40, b"", 77)],
+        [],
+    ]
+    assert _rows(sv3.decode("chr1", [(25, 35)]), ["AC"]) == [
+        [(29, 0, b"T", 5)],
+        [(4, -40, b"", 77)],
+        [(4, -40, b"", 77)],
+        [],
+    ]
+
+
+@pytest.mark.parametrize("default", [None, 0])
+@pytest.mark.parametrize("tile_size", [25, 1_000_000])
+def test_int_format_missing_on_carriers_matches_svar2(
+    tmp_path: Path, default: int | None, tile_size: int
+):
+    """An Integer FORMAT field with VCF-missing (`.`) values on carriers, at
+    sparse and dense sites, reads exactly as SVAR2 (sentinel or default)."""
+    b = (
+        VcfBuilder(samples=["a", "b", "c", "d"], contigs=[("chr1", None)])
+        .fmt("GT")
+        .fmt("DP", Number.ONE, Type.INTEGER)
+    )
+    recs = [
+        # sparse: one carrier, missing DP
+        (10, "A", "C", ["0|1", "0|0", "0|0", "0|0"], [None, 3, 4, 5]),
+        # dense (every hap carries): mixed missing
+        (20, "G", "T", ["1|1", "1|1", "1|1", "1|1"], [None, 12, None, 1000]),
+        (30, "TAC", "T", ["0|0", "1|0", "0|0", "0|1"], [6, None, 8, 9]),
+        (40, "C", "A", ["1|0", "0|1", "0|0", "0|0"], [70, 71, None, None]),
+    ]
+    for pos, ref, alt, gt, dp in recs:
+        b.record("chr1", pos, ref=ref, alt=[Seq(alt)], gt=gt, DP=[[d] for d in dp])
+    vcf = b.write(tmp_path / "m.vcf.gz", bgzip=True, index=True)
+    spec = ["DP"] if default is None else [FormatField("DP", default=default)]
+    SparseVar2.from_vcf(
+        tmp_path / "m.svar2", vcf, no_reference=True, format_fields=spec
+    )
+    SparseVar3.from_vcf(
+        tmp_path / "m.svar3", vcf, tile_size=tile_size, block_size=2, format_fields=spec
+    )
+    sv2 = SparseVar2(tmp_path / "m.svar2", fields=["DP"])
+    sv3 = SparseVar3(tmp_path / "m.svar3", fields=["DP"])
+    for reg in ([(0, 100)], [(15, 35)], [(19, 20)]):
+        got, want = sv3.decode("chr1", reg), sv2.decode("chr1", reg)
+        assert np.asarray(got["DP"].data).dtype == np.asarray(want["DP"].data).dtype
+        assert _rows(got, ["DP"]) == _rows(want, ["DP"])
+    rows = _rows(sv3.decode("chr1", [(0, 100)]), ["DP"])
+    miss = (
+        default
+        if default is not None
+        else np.iinfo(np.asarray(sv3.decode("chr1", [(0, 100)])["DP"].data).dtype).max
+    )
+    assert (9, 0, b"C", miss) in rows[1]  # sample a, hap 1: '.' on a carrier
+
+
+def test_format_fields_missing_from_chunk_is_value_error(tmp_path: Path):
+    """meta.json declaring more FORMAT fields than the chunks store is a
+    ValueError on read, not a panic."""
+    b = (
+        VcfBuilder(samples=["a"], contigs=[("chr1", None)])
+        .fmt("GT")
+        .fmt("DP", Number.ONE, Type.INTEGER)
+    )
+    b.record("chr1", 10, ref="A", alt=[Seq("C")], gt=["0|1"], DP=[[3]])
+    vcf = b.write(tmp_path / "f.vcf.gz", bgzip=True, index=True)
+    out = tmp_path / "f.svar3"
+    SparseVar3.from_vcf(out, vcf, format_fields=["DP"])
+    meta_path = out / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["fields"].append(
+        {"name": "GQ", "category": "format", "dtype": "u8", "default": None}
+    )
+    meta_path.write_text(json.dumps(meta))
+    sv3 = SparseVar3(out, fields=["GQ"])
+    with pytest.raises(ValueError, match="FORMAT fields"):
+        sv3.decode("chr1", [(0, 100)])
