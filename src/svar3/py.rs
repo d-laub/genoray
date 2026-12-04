@@ -8,11 +8,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use pyo3::exceptions::PyValueError;
+use numpy::PyArray1;
+use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::orchestrator::SourceSpec;
 use crate::svar3::meta::{Meta3, Missingness};
+use crate::svar3::reader::{CallsCsr, ContigReader3};
 use crate::svar3::write::{WriteParams, convert};
 
 /// Convert a bgzipped VCF/BCF into a new SVAR3 store at `output_dir` and
@@ -164,4 +167,141 @@ pub fn run_svar3_conversion(
         })
     });
     Ok(result? as usize)
+}
+
+/// One contig of an SVAR3 store opened for querying (spec §8).
+///
+/// Haplotype ids are global: `sample_index * ploidy + p` over `meta.samples`.
+/// Every entry point validates haps before calling the reader, which panics
+/// on out-of-range input.
+#[pyclass]
+pub struct PyContigReader3 {
+    inner: ContigReader3,
+    ploidy: u32,
+}
+
+fn csr_into_dict<'py>(
+    py: Python<'py>,
+    d: &Bound<'py, PyDict>,
+    prefix: &str,
+    csr: &CallsCsr,
+) -> PyResult<()> {
+    let pos: Vec<i32> = csr.pos.iter().map(|&p| p as i32).collect();
+    d.set_item(format!("{prefix}pos"), PyArray1::from_vec(py, pos))?;
+    d.set_item(format!("{prefix}ilen"), PyArray1::from_slice(py, &csr.ilen))?;
+    d.set_item(
+        format!("{prefix}allele"),
+        PyArray1::from_slice(py, &csr.alleles),
+    )?;
+    d.set_item(
+        format!("{prefix}str_off"),
+        PyArray1::from_slice(py, &csr.allele_offsets),
+    )?;
+    d.set_item(
+        format!("{prefix}off"),
+        PyArray1::from_slice(py, &csr.offsets),
+    )?;
+    Ok(())
+}
+
+impl PyContigReader3 {
+    fn run<'py>(
+        &self,
+        py: Python<'py>,
+        cells: Vec<(u32, u32)>,
+        regions: Vec<(u32, u32)>,
+        missing: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = py.detach(|| self.inner.query_batch(&cells, &regions, missing));
+        let d = PyDict::new(py);
+        csr_into_dict(py, &d, "", &out.calls)?;
+        if missing {
+            csr_into_dict(py, &d, "m_", &out.missing)?;
+        }
+        Ok(d)
+    }
+
+    fn check_hap(&self, h: u32) -> PyResult<()> {
+        if h >= self.inner.n_haps() {
+            return Err(PyValueError::new_err(format!(
+                "haplotype {h} out of range (store has {} haplotypes)",
+                self.inner.n_haps()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl PyContigReader3 {
+    #[new]
+    fn new(store: String, contig: String) -> PyResult<Self> {
+        let store = Path::new(&store);
+        let meta = Meta3::load(store)
+            .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
+        let inner = ContigReader3::open(store, &contig, &meta)
+            .map_err(|e| PyIOError::new_err(format!("cannot open contig {contig:?}: {e}")))?;
+        Ok(Self {
+            inner,
+            ploidy: meta.ploidy,
+        })
+    }
+
+    #[getter]
+    fn n_haps(&self) -> u32 {
+        self.inner.n_haps()
+    }
+
+    /// Calls (and, if `missing`, no-call atoms) of every requested hap in
+    /// every region, cells region-major: `cell = r * len(haps) + j`. `haps`
+    /// defaults to all haps of the store. Releases the GIL while querying.
+    #[pyo3(signature = (regions, haps=None, missing=false))]
+    fn decode_batch<'py>(
+        &self,
+        py: Python<'py>,
+        regions: Vec<(u32, u32)>,
+        haps: Option<Vec<u32>>,
+        missing: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let haps = haps.unwrap_or_else(|| (0..self.inner.n_haps()).collect());
+        for &h in &haps {
+            self.check_hap(h)?;
+        }
+        let mut cells = Vec::with_capacity(regions.len() * haps.len());
+        for r in 0..regions.len() as u32 {
+            cells.extend(haps.iter().map(|&h| (r, h)));
+        }
+        self.run(py, cells, regions, missing)
+    }
+
+    /// One `(region i, sample samples[i])` pair per row; cells are
+    /// `i * ploidy + p`. `samples` are sample indices into `meta.samples`.
+    fn decode_pairs<'py>(
+        &self,
+        py: Python<'py>,
+        starts: Vec<u32>,
+        ends: Vec<u32>,
+        samples: Vec<u32>,
+        missing: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if starts.len() != ends.len() || starts.len() != samples.len() {
+            return Err(PyValueError::new_err(
+                "starts, ends and samples must have the same length",
+            ));
+        }
+        let ploidy = self.ploidy;
+        let mut cells = Vec::with_capacity(samples.len() * ploidy as usize);
+        for (i, &s) in samples.iter().enumerate() {
+            for p in 0..ploidy {
+                let h = s
+                    .checked_mul(ploidy)
+                    .and_then(|x| x.checked_add(p))
+                    .ok_or_else(|| PyValueError::new_err(format!("sample index {s} overflows")))?;
+                self.check_hap(h)?;
+                cells.push((i as u32, h));
+            }
+        }
+        let regions: Vec<(u32, u32)> = starts.into_iter().zip(ends).collect();
+        self.run(py, cells, regions, missing)
+    }
 }

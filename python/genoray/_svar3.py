@@ -1,8 +1,6 @@
 """SVAR3: tiled, appendable, missingness-aware sparse variant store.
 
-Write side only for now (`SparseVar3.from_vcf`); the read API arrives in a
-later task, together with the public `genoray.SparseVar3` export and its
-SKILL.md section.
+`SparseVar3.from_vcf` writes a store; `SparseVar3(path).decode(...)` reads it.
 
 Store layout: `docs/superpowers/specs/2026-12-03-svar3-design.md` §6 and
 `src/svar3/layout.rs`. `meta.json` (format_version 3) is written last and is
@@ -11,12 +9,14 @@ the commit point.
 
 from __future__ import annotations
 
+import json
 import shutil
 import warnings
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 from natsort import natsorted
 
 from genoray import _core
@@ -30,15 +30,232 @@ from genoray._svar2 import (
 from genoray._utils import detect_memory_budget, parse_memory
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
+
+    from seqpro.rag import Ragged
 
 # Reader knobs not (yet) exposed on `from_vcf`; same values as SVAR2's defaults.
 _CHUNK_SIZE = 25_000
 _LONG_ALLELE_CAPACITY = 8 * 1024 * 1024
+_U32_MAX = 2**32 - 1
 
 
 class SparseVar3:
-    """An SVAR3 store. Only conversion (`from_vcf`) exists so far."""
+    """An SVAR3 store: tiled, appendable, missingness-aware sparse variants.
+
+    Open an existing store with `SparseVar3(path)`; create one with
+    `SparseVar3.from_vcf`. Coordinates are 0-based half-open.
+
+    Args:
+        path: Store directory (contains `meta.json`).
+        fields: INFO/FORMAT fields to read alongside calls. Not implemented
+            yet: any non-`None` value raises `NotImplementedError`.
+    """
+
+    def __init__(self, path: str | Path, *, fields: Sequence[str] | None = None):
+        if fields is not None:
+            raise NotImplementedError(
+                "fields= is not implemented for SparseVar3 yet (INFO/FORMAT "
+                "reading is a later milestone)."
+            )
+        self.path = Path(path)
+        meta_path = self.path / "meta.json"
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"{self.path} is not an SVAR3 store (no meta.json)")
+        meta = json.loads(meta_path.read_text())
+        if meta.get("format_version") != 3:
+            raise ValueError(
+                f"{self.path} has format_version {meta.get('format_version')!r}; "
+                "SparseVar3 reads format_version 3."
+            )
+        self._meta = meta
+        from genoray._contigs import ContigNormalizer
+
+        self._cnorm = ContigNormalizer(self.contigs)
+        self._sample_idx = {s: i for i, s in enumerate(meta["samples"])}
+        self._readers: dict[str, Any] = {}
+
+    @property
+    def contigs(self) -> list[str]:
+        """Contig names in the store."""
+        return list(self._meta["contigs"])
+
+    @property
+    def available_samples(self) -> list[str]:
+        """Sample names, in store (block) order."""
+        return list(self._meta["samples"])
+
+    @property
+    def n_samples(self) -> int:
+        return len(self._meta["samples"])
+
+    @property
+    def ploidy(self) -> int:
+        return int(self._meta["ploidy"])
+
+    @property
+    def tile_size(self) -> int:
+        """Genomic bin width in bp."""
+        return int(self._meta["tile_size"])
+
+    @property
+    def block_size(self) -> int:
+        """Haplotypes per block."""
+        return int(self._meta["block_size"])
+
+    @property
+    def missingness(self) -> str:
+        """`"recorded"` if no-calls were stored at write time, else `"unknown"`."""
+        return str(self._meta["missingness"])
+
+    def _resolve_contig(self, contig: str) -> str:
+        norm = self._cnorm.norm(contig)
+        if norm is None:
+            raise ValueError(
+                f"Contig {contig!r} not found in store; available contigs: {self.contigs}"
+            )
+        return norm
+
+    def _reader(self, contig: str) -> Any:
+        resolved = self._resolve_contig(contig)
+        r = self._readers.get(resolved)
+        if r is None:
+            r = self._readers[resolved] = _core.PyContigReader3(
+                str(self.path), resolved
+            )
+        return r
+
+    def _sample_indices(self, samples: Any) -> list[int]:
+        """Sample names (or indices) to indices into the store's sample order."""
+        if isinstance(samples, (str, int, np.integer)):
+            samples = [samples]
+        out: list[int] = []
+        for s in samples:
+            if isinstance(s, (int, np.integer)) and not isinstance(s, bool):
+                i = int(s)
+                if not 0 <= i < self.n_samples:
+                    raise ValueError(
+                        f"Sample index {i} out of range for {self.n_samples} samples"
+                    )
+            else:
+                i = self._sample_idx.get(s, -1)
+                if i < 0:
+                    raise ValueError(
+                        f"Samples not found in store: {[s]}; available samples: "
+                        f"{self.available_samples}"
+                    )
+            out.append(i)
+        return out
+
+    def _haps(self, samples: Any) -> list[int] | None:
+        if samples is None:
+            return None
+        P = self.ploidy
+        return [i * P + p for i in self._sample_indices(samples) for p in range(P)]
+
+    @staticmethod
+    def _to_ragged(d: dict, prefix: str, shape: tuple[int | None, ...]) -> Ragged:
+        from seqpro.rag import Ragged
+
+        off = d[f"{prefix}off"]
+        rec = {
+            "pos": Ragged.from_offsets(d[f"{prefix}pos"], shape, off),
+            "ilen": Ragged.from_offsets(d[f"{prefix}ilen"], shape, off),
+            "allele": Ragged.from_offsets(
+                d[f"{prefix}allele"].view("S1"),
+                shape,
+                off,
+                str_offsets=d[f"{prefix}str_off"],
+            ),
+        }
+        return Ragged.from_fields(rec)
+
+    def decode(
+        self,
+        contig: str,
+        regions: Iterable[tuple[int, int]],
+        *,
+        samples: str | int | Sequence[str | int] | None = None,
+        missing: bool = False,
+    ) -> Ragged | tuple[Ragged, Ragged]:
+        """Materialize the calls overlapping each region for `contig`.
+
+        Returns a record `Ragged` with fields `pos` (i32, 0-based, true start
+        for deletions), `ilen` (i32, ALT minus REF length) and `allele`
+        (opaque ALT bytes; empty for a pure deletion), shape
+        `(R, S, P, None)`. Within a cell, calls are ordered by position.
+
+        Args:
+            contig: Contig name; `chr1`/`1` spellings are interchangeable.
+            regions: 0-based half-open `(start, end)` pairs. Negative bounds
+                clamp to 0; `end < start` raises `ValueError`.
+            samples: Sample names (or indices) to select and reorder; `None`
+                is every sample, in store order.
+            missing: If `False` (default), no-calls are omitted, so a
+                haplotype that is no-call at a site reads as reference there
+                (spec anti-goal 1: nothing is imputed). If `True`, returns
+                `(calls, missing)`, two `Ragged`s of the same shape, where
+                `missing` lists the atoms each haplotype is a no-call at (a
+                `./.` on a multi-allelic record lists every atom). Requires a
+                store whose `missingness` is `"recorded"`.
+        """
+        reg = _validate_regions(regions)
+        haps = self._haps(samples)
+        reader = self._reader(contig)
+        d = reader.decode_batch(reg, haps, missing)
+        S = self.n_samples if haps is None else len(haps) // self.ploidy
+        shape = (len(reg), S, self.ploidy, None)
+        calls = self._to_ragged(d, "", shape)
+        if not missing:
+            return calls
+        return calls, self._to_ragged(d, "m_", shape)
+
+    def region_counts(
+        self,
+        contig: str,
+        regions: Iterable[tuple[int, int]],
+        *,
+        samples: str | int | Sequence[str | int] | None = None,
+    ) -> np.ndarray:
+        """Number of calls per `(region, sample, ploid)`, shape `(R, S, P)`.
+
+        Counts calls only (no-calls are not included). Same `regions` and
+        `samples` semantics as `decode`.
+        """
+        reg = _validate_regions(regions)
+        haps = self._haps(samples)
+        d = self._reader(contig).decode_batch(reg, haps, False)
+        S = self.n_samples if haps is None else len(haps) // self.ploidy
+        return np.diff(d["off"]).reshape(len(reg), S, self.ploidy)
+
+    def _decode_pairs(
+        self,
+        contig: str,
+        starts: Any,
+        ends: Any,
+        samples: Any,
+        *,
+        missing: bool = False,
+    ) -> Ragged | tuple[Ragged, Ragged]:
+        """One `(region i, sample i)` pair per row; shape `(N, P, None)`.
+
+        Row `i` equals `decode(contig, [(starts[i], ends[i])], samples=
+        [samples[i]])[0, 0]`. `samples` are names or indices.
+        """
+        s = np.atleast_1d(np.asarray(starts)).tolist()
+        e = np.atleast_1d(np.asarray(ends)).tolist()
+        reg = _validate_regions(zip(s, e))
+        idx = self._sample_indices(np.atleast_1d(np.asarray(samples)).tolist())
+        if len(idx) != len(reg):
+            raise ValueError("starts, ends and samples must have the same length")
+        d = self._reader(contig).decode_pairs(
+            [r[0] for r in reg], [r[1] for r in reg], idx, missing
+        )
+        shape = (len(reg), self.ploidy, None)
+        calls = self._to_ragged(d, "", shape)
+        if not missing:
+            return calls
+        return calls, self._to_ragged(d, "m_", shape)
 
     @classmethod
     def from_vcf(
@@ -182,6 +399,22 @@ class SparseVar3:
                 log_level=level,
                 receiver=rx,
             )
+
+
+def _validate_regions(regions: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Validate half-open regions and clamp both bounds into the u32 range.
+
+    Same rule as SVAR2's `clamp_regions` (#227): negative bounds clamp to 0
+    (no variants exist below 0), `end < start` raises `ValueError`. Bounds
+    above `2**32 - 1` clamp to it, as the Rust reader takes `u32`.
+    """
+    out: list[tuple[int, int]] = []
+    for s, e in regions:
+        s, e = int(s), int(e)
+        if e < s:
+            raise ValueError(f"Invalid region ({s}, {e}): end must be >= start.")
+        out.append((min(max(s, 0), _U32_MAX), min(max(e, 0), _U32_MAX)))
+    return out
 
 
 def _resolve_contigs(
