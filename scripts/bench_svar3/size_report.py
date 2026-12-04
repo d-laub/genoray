@@ -8,7 +8,9 @@ Reports, summed over contigs:
 - `fixed_overhead_bytes`: per-chunk fixed cost, the 80-byte header plus
   `hap_offsets` (4 B per hap + 4, padded to 8) plus each hap run's two u32
   counters (8 B per hap; ruling R9's "12 B per hap"). Spec §5.3 estimates
-  about 4 KB per chunk at B = 1024 haps.
+  about 4 KB per chunk at B = 1024 haps. `fixed_overhead_per_chunk` is the
+  mean over chunks, so a short last block pulls it below the full-block cost
+  (a full 1024-hap block is 80 + 4,104 + 8,192 = 12,376 B per chunk).
 - `site_table_bytes` / `subidx_bytes` / `hap_run_bytes` / `fields_bytes`: the
   chunk sections (hap runs without their counters).
 - `cont_row_bytes`: continuation rows (spec §5.6): their site-table bits (all
@@ -16,11 +18,16 @@ Reports, summed over contigs:
   flag bits) plus their calls (a copy of the original row's carriers and
   missing calls, priced at the chunk's routing: `n_haps` bits if dense, else
   `count * b_idx`). The original row is found by `cs_row` in an earlier tile
-  of the same block. An estimate to word padding.
+  of the same block. An estimate to word padding. NOT an extra category: these
+  bytes are already inside `site_table_bytes` and `hap_run_bytes`, so do not
+  add it to the other categories.
 - `callset_bytes`: `callsets/` (per-callset site lists and INFO) plus the
   long-allele LUT under `indel/`.
 - `index_bytes`: `chunk_offset.bin`, `chunk_len.bin`, `block_ntiles.bin`.
 - `ilen_prefix_bytes`, `meta_bytes`.
+- `unaccounted_bytes`: `total_bytes` minus the disjoint categories (fixed
+  overhead, site table, subidx, hap runs, fields, callset, index, ilen_prefix,
+  meta): section padding and anything else not attributed.
 
 Prints one JSON object; `report()` returns it.
 """
@@ -208,6 +215,20 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
         "meta_bytes": (store / "meta.json").stat().st_size,
         "per_contig": per_contig,
     }
+    out["unaccounted_bytes"] = total - sum(
+        out[k]
+        for k in (
+            "fixed_overhead_bytes",
+            "site_table_bytes",
+            "subidx_bytes",
+            "hap_run_bytes",
+            "fields_bytes",
+            "callset_bytes",
+            "index_bytes",
+            "ilen_prefix_bytes",
+            "meta_bytes",
+        )
+    )
     if svar2 is not None:
         s2 = dir_bytes(Path(svar2))
         out["svar2_bytes"] = s2

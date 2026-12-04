@@ -40,6 +40,7 @@ def test_read_bench_runs(stores: tuple[Path, Path], tmp_path: Path):
             "--batch", "8",
             "--n-batches", "1",
             "--seed", "0",
+            "--cold-method", "fadvise",
             "--out", str(out),
         ]
     )  # fmt: skip
@@ -49,7 +50,48 @@ def test_read_bench_runs(stores: tuple[Path, Path], tmp_path: Path):
             assert k in res[store], (store, k)
             assert res[store][k] >= 0
     assert res["svar3"]["calls"] > 0
-    assert res["cold_method"] in ("drop_caches", "fadvise", "none")
+    # Never drop the host page cache from a test.
+    assert res["cold_method"] == "fadvise"
+    # SVAR2's call counts come from its own gather output and agree with SVAR3.
+    eq = res["equivalence"]
+    assert eq["pairs_checked"] > 0 and eq["calls_checked"] > 0
+    assert eq["mismatches"] == 0
+    for mode in res["svar2_modes"].values():
+        assert mode["calls_source"] == "svar2"
+    assert res["svar2"]["calls"] == res["svar3"]["calls"]
+    # Goal-3 pages per tile: both normalizations.
+    for k in (
+        "chunk_pages_per_occupied_tile_mean",
+        "chunk_pages_per_overlapped_tile_mean",
+    ):
+        assert res["svar3"][k] >= 0
+
+
+def test_read_bench_detects_mismatch(stores: tuple[Path, Path], monkeypatch):
+    from scripts.bench_svar3 import read_bench
+
+    sv2, sv3 = stores
+    real = read_bench.svar2_cells
+
+    def corrupt(g, cells):
+        out = real(g, cells)
+        out[0][0] = list(out[0][0]) + [123]
+        return out
+
+    monkeypatch.setattr(read_bench, "svar2_cells", corrupt)
+    with pytest.raises(read_bench.EquivalenceError):
+        read_bench.main(
+            [
+                "--svar2", str(sv2),
+                "--svar3", str(sv3),
+                "--contig", "chr1",
+                "--region-len", "1000",
+                "--batch", "8",
+                "--n-batches", "1",
+                "--seed", "0",
+                "--cold-method", "none",
+            ]
+        )  # fmt: skip
 
 
 def test_size_report_runs(stores: tuple[Path, Path]):
@@ -59,7 +101,9 @@ def test_size_report_runs(stores: tuple[Path, Path]):
     rep = size_report.report(sv3)
     assert rep["total_bytes"] > 0
     parts = ("fixed_overhead_bytes", "cont_row_bytes", "site_table_bytes")
-    for k in (*parts, "callset_bytes", "n_chunks"):
+    for k in (*parts, "callset_bytes", "n_chunks", "unaccounted_bytes"):
         assert k in rep
     assert rep["fixed_overhead_bytes"] > 0
     assert rep["site_table_bytes"] > 0
+    # Categories are disjoint and cover the store up to section padding.
+    assert 0 <= rep["unaccounted_bytes"] < 0.05 * rep["total_bytes"]

@@ -10,12 +10,28 @@ pod (120 cores, load average 90 to 112 throughout, so timings carry roughly
 
 | Target | Result | Pass? |
 |---|---|---|
-| Read throughput ≥5× SVAR2 (random (region, sample) pairs) | 1kGP-like 143× / 271× / 238× at 1 / 10 / 100 kb (worst seed 116×); biobank-width 22× / 24× / 16× | PASS |
+| Read throughput ≥5× SVAR2 (random (region, sample) pairs) | 1kGP-like 70× / 251× / 209× at 1 / 10 / 100 kb (worst seed 55×); biobank-width 20× / 19× / 18× (worst 16×). Equal-work cross product (1024 regions × 1024 samples): only 3.2× / 1.9× / 1.2× | PASS for pairs; **not met for equal-work cross product** |
 | Size ≤1.25× SVAR2 | 1kGP-like 0.965×; biobank-width 1.443× | PASS on 1kGP-like, **FAIL on biobank-width** |
-| ≤3 distinct 4 KB pages per tile per (region, hap), cold | 1kGP-like 146 mean, 167 max; biobank-width 8.6 mean, 19 max | **FAIL** |
+| ≤3 distinct 4 KB pages per occupied tile per (region, hap), cold | 1kGP-like 146 mean, 167 max; biobank-width 16.4 mean, 19 max | **FAIL** |
 
 Defaults stay at `tile_size=1_000_000`, `block_size=1024` (see
 [Default decision](#default-decision)).
+
+**Equivalence was checked, not assumed.** Outside every timed region,
+`read_bench.py` compares SVAR2 (from its own `_gather_ranges` output: sparse
+`vk_off` spans plus set `dense_present` bits) against SVAR3 `_decode_pairs`:
+
+- per (pair, hap) call counts for every SVAR2-timed pair;
+- per (pair, hap) sorted positions on 96 pairs per run (32 cold pairs plus the first 64 of the first batch).
+
+Any mismatch raises `EquivalenceError`. Over 3 seeds × 3 region lengths there were **0 mismatches** on both corpora:
+
+| Corpus | Count-checked pairs | Position-checked pairs | Calls compared by position |
+|---|---|---|---|
+| 1kGP-like | 26,112 | 864 | 67,864 |
+| Biobank-width | 11,520 | 864 | 1,991 |
+
+SVAR2 calls/s is computed from SVAR2's own output.
 
 ## Caveats to read first
 
@@ -47,21 +63,26 @@ Defaults stay at `tile_size=1_000_000`, `block_size=1024` (see
    in the container. Pages are evicted with `madvise(MADV_DONTNEED)` on this
    process's own mappings of the store (from `/proc/self/maps`), then
    `posix_fadvise(POSIX_FADV_DONTNEED)` per file. Before each probe the store
-   mappings get `MADV_RANDOM`, which turns off fault-around (otherwise about 64
-   pages per fault). "Pages" is the mincore delta. "Bytes" is the
+   mappings get `MADV_RANDOM`, which disables mmap read-around readahead
+   (otherwise a fault reads about 32 pages either side). "Pages" is the mincore delta. "Bytes" is the
    `/proc/self/io` `read_bytes` delta. Readahead variants (`MADV_NORMAL`) are
    reported as `readahead_*`.
 
 ## Read throughput (1kGP-like, T=1M, B=1024)
 
 Settings: batch 1024 pairs, 16 batches, 16 pinned CPUs, medians of seeds 1 to 3.
-SVAR3 reads with `_decode_pairs`.
+SVAR3 reads with `_decode_pairs`. Every number comes from the committed
+`read_bench.py` with `--cold-method fadvise` (fix round 1, `results/fix1`).
+SVAR2 calls/s is counted from SVAR2's own output; "best" is the faster SVAR2 mode.
 
-| L | SVAR3 q/s | SVAR3 calls/s | SVAR2 cross q/s | SVAR2 pairs q/s | Speedup (worst seed) |
+| L | SVAR3 q/s | SVAR3 calls/s | SVAR2 cross q/s (calls/s) | SVAR2 pairs q/s (calls/s) | Speedup (worst seed) |
 |---|---|---|---|---|---|
-| 1 kb | 255,595 | 544 k | 1,841 | 462 | 143× (116×) |
-| 10 kb | 254,431 | 5.43 M | 972 | 473 | 271× (250×) |
-| 100 kb | 101,278 | 21.5 M | 172 | 427 | 238× (199×) |
+| 1 kb | 123,753 | 265 k | 1,759 (3.7 k) | 423 (0.9 k) | 70× (55×) |
+| 10 kb | 214,117 | 4.56 M | 852 (18.1 k) | 426 (9.0 k) | 251× (100×) |
+| 100 kb | 86,653 | 18.4 M | 161 (34.1 k) | 437 (92.0 k) | 209× (181×) |
+
+An earlier run of the pre-fix script measured SVAR3 at about 255 k q/s at 1 kb.
+The gap is host noise: the pod was at load 63 to 112 throughout.
 
 ### Cold I/O per query
 
@@ -69,28 +90,47 @@ These are the MADV_RANDOM numbers for SVAR3 / SVAR2.
 
 | L | Pages | Bytes |
 |---|---|---|
-| 1 kb | 149 / 135 | 609 KB / 553 KB |
-| 10 kb | 152 / 136 | 623 KB / 558 KB |
-| 100 kb | 171 / 137 | 699 KB / 561 KB |
+| 1 kb | 149 / 135 | 595 KB / 540 KB |
+| 10 kb | 152 / 136 | 609 KB / 544 KB |
+| 100 kb | 171 / 137 | 683 KB / 548 KB |
 
-- SVAR3 pages by file at 10 kb: `chunks.bin` 149, `chunk_offset.bin` 1, `chunk_len.bin` 1.
-- SVAR2 pages by file: `dense/snp/positions.bin` 69, `indel/long_alleles.bin` 27, `dense/*/alleles.bin` 18, others under 15 each.
+Pages by file at 10 kb, seed 1, from `results/fix1/kgp_L10000_s1.json` (committed script):
+
+| Store | File | Pages |
+|---|---|---|
+| SVAR3 | `chunks.bin` | 150 |
+| SVAR3 | `chunk_offset.bin` | 1 |
+| SVAR3 | `chunk_len.bin` | 1 |
+| SVAR2 | `dense/snp/positions.bin` | 69 |
+| SVAR2 | `indel/long_alleles.bin` | 27 |
+| SVAR2 | `dense/*/alleles.bin` | 18 |
+| SVAR2 | each other file | under 15 |
 
 ## Read throughput (biobank-width, T=1M, B=1024)
 
-Settings: 200k samples, batch 1024, 8 SVAR3 batches, 1 SVAR2 batch, 16 CPUs, seed 1 only. The sites are sparse, so a query returns only 0.1 / 0.7 / 7 calls.
+Settings: 200k samples, batch 1024, 8 SVAR3 batches, 1 SVAR2 batch, 16 CPUs, medians of seeds 1 to 3 (committed script). The sites are sparse, so a query returns only 0.1 / 0.7 / 7 calls.
 
-| L | SVAR3 q/s | SVAR2 cross q/s | SVAR2 pairs q/s | Speedup | Cold pages/query, SVAR3 / SVAR2 | Pages per tile per (region, hap) |
-|---|---|---|---|---|---|---|
-| 1 kb | 130,532 | 2,172 | 5,933 | 22.0× | 10.2 / 11.1 | 8.6 (max 19) |
-| 10 kb | 145,982 | 2,068 | 6,016 | 24.3× | 10.2 / 11.6 | 8.6 (max 19) |
-| 100 kb | 109,692 | 1,556 | 6,733 | 16.3× | 13.4 / 11.6 | 10.0 (max 19) |
+| L | SVAR3 q/s | SVAR2 cross q/s | SVAR2 pairs q/s | Speedup (worst) | Cold pages/query, SVAR3 / SVAR2 |
+|---|---|---|---|---|---|
+| 1 kb | 135,920 | 2,168 | 5,822 | 20.4× (15.6×) | 12.0 / 11.2 |
+| 10 kb | 105,849 | 1,619 | 5,727 | 18.9× (16.0×) | 12.0 / 11.6 |
+| 100 kb | 111,122 | 1,454 | 5,945 | 17.7× (16.2×) | 13.7 / 11.7 |
 
-Chunks here are small (about 65 KB, 16 pages), so the whole-chunk parse costs fewer pages than on the 1kGP-like store.
+Pages of `chunks.bin` per tile per (region, hap), mean (max), in two normalizations:
+
+| L | Per occupied tile (verdict) | Per overlapped tile, empty tiles included |
+|---|---|---|
+| 1 kb | 16.4 (19) | 10.3 (19) |
+| 10 kb | 16.4 (19) | 10.4 (19) |
+| 100 kb | 16.4 (19) | 10.7 (19) |
+
+- 17 of the contig's 46 tiles are empty. In each run, 10 to 16 of the 32 probed regions overlap no occupied tile, and those regions pull the overlapped-tile mean down.
+- The first report's 8.6 used the overlapped-tile normalization, so it understated the cost.
+- Per occupied tile, a cold read touches about the whole chunk. Chunks here average about 65 KB (16 pages). The figure is lower than on the 1kGP-like store only because these chunks are smaller.
 
 ## Pages per tile per (region, hap)
 
-The target is ≤3. The as-built reader touches **146 pages** (mean) of `chunks.bin` per overlapped tile, 167 at most. That is about the whole chunk.
+The target is ≤3 per occupied tile. On the 1kGP-like store every tile is occupied, so both normalizations agree. The as-built reader touches **146 pages** (mean) of `chunks.bin` per tile, 167 at most. That is about the whole chunk.
 
 Cause: `ChunkView::parse` (src/svar3/chunk.rs) validates every hap run in the block. It reads every hap's counters and dense-row tail before returning a view. A cold single-hap read therefore faults in nearly the whole chunk.
 
@@ -116,7 +156,12 @@ So **≤3 pages is not reachable without changing the format.** Lazy validation 
 ### 1kGP-like
 
 SVAR2 is 101.0 MB; SVAR3 at the defaults is 97.5 MB (0.965×). Components at the defaults:
-- Fixed overhead per chunk: 11,066 B (header 80 B + hap_offsets 4.1 KB + per-hap counters 8 KB). That is 1.75% of the store. The spec estimated about 4 KB.
+- Fixed overhead per chunk: 11,066 B on average. That is 1.75% of the store. The spec estimated about 4 KB.
+  - A full 1024-hap block costs 12,376 B per chunk: header 80 B + hap_offsets 4,104 B + per-hap counters 8,192 B.
+  - 3,202 samples is 6,404 haps, so the store has 6 full blocks plus a last block of 260 haps. The last block costs 3,208 B per chunk.
+  - Average: (6 × 12,376 + 3,208) / 7 = 11,066 B.
+  - Biobank-width: 400,000 haps is 390 full blocks plus 640 haps, giving 12,364 B.
+- `unaccounted_bytes` (total minus the disjoint categories) is 0 on both stores. `cont_row_bytes` overlaps `site_table_bytes` and `hap_run_bytes` and is not added to them.
 - Continuation rows: 0 to 2 rows, ≤24 B in total. Negligible.
 
 ### Biobank-width (200k samples)
@@ -186,7 +231,7 @@ Mean pages per tile (as built / row-major) range from 7.2 / 4.0 at (256 k, 256) 
 
 | Item | Measurement | Matters? | Recommendation |
 |---|---|---|---|
-| Per-chunk fixed overhead | 11.1 KB/chunk at B=1024 (spec guess about 4 KB); 1.75% of the 1kGP-like store, 19% of the biobank-width store | **Yes** at biobank width | Pack per-hap counters, derive hap_offsets, skip when no sparse calls |
+| Per-chunk fixed overhead | 11.1 KB/chunk average, 12.4 KB per full 1024-hap block (spec guess about 4 KB); 1.75% of the 1kGP-like store, 19% of the biobank-width store | **Yes** at biobank width | Pack per-hap counters, derive hap_offsets, skip when no sparse calls |
 | Writer peak RSS vs SVAR2 RAM law | Unpinned: 1kGP-like SVAR3 3.60 GB vs SVAR2 2.87 GB (1.25×); sweep points 3.0 to 3.6 GB; biobank 6.94 vs 6.72 GB (1.03×); FORMAT corpus 3.96 vs 4.01 GB | No: same order as SVAR2, inside the RamLaw::VCF plan | None |
 | `encode_threads` oversubscription | Pinned to 16 cores, `threads` 16 / 8 / 4: wall 8.9–10.7 / 21.7–21.9 / 54.5–54.7 s, CPU 57.0–61.5 s at every setting | No: CPU time is flat, so the extra encode threads do not burn cycles | None now; revisit if a profile shows contention |
 | View-cache linear scan + per-hap `sort_unstable` | Single thread: random pairs 16.6 µs/pair vs same-chunk pairs 1.3 µs/pair at 1 kb (45 vs 20 µs at 100 kb). Chunk re-parse on cache miss is about 92% of random-pair time at 1 kb and 55% at 100 kb. `sort_unstable` could not be isolated (`perf_event_paranoid=4`; py-spy does not see rayon threads) | **Yes**: the parse, not the scan | Lazy per-hap validation in `ChunkView::parse`; a view cache that outlives one `par_chunks` task |
