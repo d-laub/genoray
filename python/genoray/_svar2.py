@@ -382,6 +382,11 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
     ) -> None:
         self.path = Path(path)
         meta = json.loads((self.path / "meta.json").read_text())
+        if meta.get("format_version") == 3:
+            raise ValueError(
+                f"{self.path} is an SVAR3 store; open it with genoray.SparseVar3, "
+                "not SparseVar2."
+            )
         self.format_version: int = meta["format_version"]
         self.available_samples: list[str] = list(meta["samples"])
         self.contigs: list[str] = list(meta["contigs"])

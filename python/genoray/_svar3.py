@@ -10,7 +10,6 @@ the commit point.
 from __future__ import annotations
 
 import json
-import shutil
 import warnings
 from dataclasses import dataclass
 from os import PathLike
@@ -69,6 +68,10 @@ class SparseVar3:
 
     Open an existing store with `SparseVar3(path)`; create one with
     `SparseVar3.from_vcf`. Coordinates are 0-based half-open.
+
+    A store takes a single writer at a time: writers (`from_*`, `append`)
+    hold an exclusive lock on `<store>/.lock` and a second one raises
+    `OSError` instead of waiting. Readers never lock.
 
     Args:
         path: Store directory (contains `meta.json`).
@@ -386,8 +389,11 @@ class SparseVar3:
         """One `(region i, sample i)` pair per row; shape `(N, P, None)`.
 
         Row `i` equals `decode(contig, [(starts[i], ends[i])], samples=
-        [samples[i]])[0, 0]`. `samples` are names or indices.
+        [samples[i]])[0, 0]`. `samples` are names or indices. `missing=True`
+        needs a `"recorded"` store, as `decode`.
         """
+        if missing:
+            self._require_recorded("_decode_pairs(missing=True)")
         s = np.atleast_1d(np.asarray(starts)).tolist()
         e = np.atleast_1d(np.asarray(ends)).tolist()
         reg = _validate_regions(zip(s, e))
@@ -977,6 +983,10 @@ class SparseVar3:
                 not fit the store's dtype.
             TypeError: on `tile_size`, `block_size`, `ploidy`, `ilen_prefix`,
                 `overwrite` or an unknown keyword.
+            OSError: if another process is writing the store (a store takes a
+                single writer; nothing is written). If another writer
+                committed since `self` was opened, `ValueError` (reopen and
+                retry).
         """
         warnings.warn(_APPEND_WARNING, SparseVar3AppendWarning, stacklevel=2)
         builders = {"vcf": _vcf_job, "vcf_list": _vcf_list_job, "pgen": _pgen_job}
@@ -1077,7 +1087,7 @@ def _check_layout(
 
 def _check_out(out: str | Path, overwrite: bool) -> Path:
     out = Path(out)
-    if out.exists() and not overwrite:
+    if (out.exists() or out.is_symlink()) and not overwrite:
         raise FileExistsError(
             f"Output path {out} already exists. Use overwrite=True to overwrite."
         )
@@ -1085,10 +1095,14 @@ def _check_out(out: str | Path, overwrite: bool) -> Path:
 
 
 def _clear_out(out: Path) -> None:
-    """Delete an existing `out` (call only after every input check passed)."""
+    """Delete an existing `out` (call only after every input check passed).
+
+    A directory is deleted under its SVAR3 writer lock, so a store another
+    process is writing raises `OSError` instead of being deleted under it.
+    """
     if out.exists() or out.is_symlink():
         if out.is_dir() and not out.is_symlink():
-            shutil.rmtree(out)
+            _core.svar3_remove_store(str(out))
         else:
             out.unlink()
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -21,7 +21,7 @@ use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
 use crate::svar3::reader::{CallsCsr, ContigReader3};
-use crate::svar3::write::{WriteParams, append_callset, convert};
+use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
 /// the number of FORMAT fields.
@@ -841,6 +841,36 @@ pub fn run_svar3_svar1_conversion(
     )
 }
 
+/// Delete the directory `path` (`SparseVar3.from_*(overwrite=True)`) while
+/// holding its SVAR3 writer lock, so a store another process is writing is
+/// never deleted from under it: raises `OSError` if the lock is held.
+#[pyfunction]
+pub fn svar3_remove_store(py: Python, path: String) -> PyResult<()> {
+    let path = Path::new(&path);
+    py.detach(|| {
+        let _lock = StoreLock::acquire(path)?;
+        std::fs::remove_dir_all(path).map_err(|source| crate::error::ConversionError::Io {
+            context: format!("remove {}", path.display()),
+            source,
+        })
+    })?;
+    Ok(())
+}
+
+/// Run a reader call, turning a panic (the reader's answer to a corrupt
+/// store: a chunk that fails to parse, an index past the end of a file) into
+/// `OSError("store is corrupt: ...")`, which `except Exception` catches.
+fn guard<T>(f: impl FnOnce() -> T) -> PyResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("reader panicked");
+        PyIOError::new_err(format!("store is corrupt: {msg}"))
+    })
+}
+
 /// One contig of an SVAR3 store opened for querying (spec §8).
 ///
 /// Haplotype ids are global: `sample_index * ploidy + p` over `meta.samples`.
@@ -850,6 +880,7 @@ pub fn run_svar3_svar1_conversion(
 pub struct PyContigReader3 {
     inner: ContigReader3,
     ploidy: u32,
+    missingness: Missingness,
 }
 
 fn csr_into_dict<'py>(
@@ -895,6 +926,12 @@ impl PyContigReader3 {
         missing: bool,
         fields: Vec<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if missing && self.missingness != Missingness::Recorded {
+            return Err(PyValueError::new_err(
+                "missing=True needs a store whose missingness is 'recorded'; this \
+                 store's is 'unknown' (no-calls were never stored)",
+            ));
+        }
         let n_fields = self.inner.fields().len();
         if let Some(&f) = fields.iter().find(|&&f| f >= n_fields) {
             return Err(PyValueError::new_err(format!(
@@ -903,9 +940,11 @@ impl PyContigReader3 {
         }
         let out = py
             .detach(|| {
-                self.inner
-                    .query_batch_fields(&cells, &regions, missing, &fields)
-            })
+                guard(|| {
+                    self.inner
+                        .query_batch_fields(&cells, &regions, missing, &fields)
+                })
+            })?
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let d = PyDict::new(py);
         csr_into_dict(py, &d, "", &out.calls)?;
@@ -938,6 +977,7 @@ impl PyContigReader3 {
         Ok(Self {
             inner,
             ploidy: meta.ploidy,
+            missingness: meta.missingness,
         })
     }
 
@@ -990,12 +1030,15 @@ impl PyContigReader3 {
         for &h in &haps {
             self.check_hap(h)?;
         }
-        let mut out = Vec::with_capacity(tiles.len() * haps.len());
-        for &t in &tiles {
-            for &h in &haps {
-                out.push(self.inner.ilen_prefix(t, h).expect("checked above"));
+        let out = guard(|| {
+            let mut out = Vec::with_capacity(tiles.len() * haps.len());
+            for &t in &tiles {
+                for &h in &haps {
+                    out.push(self.inner.ilen_prefix(t, h).expect("checked above"));
+                }
             }
-        }
+            out
+        })?;
         Ok(PyArray1::from_vec(py, out))
     }
 
@@ -1008,11 +1051,13 @@ impl PyContigReader3 {
         regions: Vec<(u32, u32)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let per_region: Vec<Vec<crate::svar3::reader::SiteCount>> = py.detach(|| {
-            regions
-                .iter()
-                .map(|&(s, e)| self.inner.site_counts(s, e))
-                .collect()
-        });
+            guard(|| {
+                regions
+                    .iter()
+                    .map(|&(s, e)| self.inner.site_counts(s, e))
+                    .collect()
+            })
+        })?;
         let n: usize = per_region.iter().map(Vec::len).sum();
         let (mut region, mut pos, mut ilen) = (
             Vec::with_capacity(n),
@@ -1022,18 +1067,20 @@ impl PyContigReader3 {
         let (mut n_listed, mut n_missing) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut alleles: Vec<u8> = Vec::new();
         let mut str_off: Vec<i64> = vec![0];
-        for (r, sites) in per_region.iter().enumerate() {
-            for sc in sites {
-                let (il, alt) = self.inner.alt_of(sc.class, sc.key);
-                region.push(r as u32);
-                pos.push(sc.pos as i32);
-                ilen.push(il);
-                n_listed.push(sc.n_listed_haps as i64);
-                n_missing.push(sc.n_missing as i64);
-                alleles.extend_from_slice(alt.bytes());
-                str_off.push(alleles.len() as i64);
+        guard(|| {
+            for (r, sites) in per_region.iter().enumerate() {
+                for sc in sites {
+                    let (il, alt) = self.inner.alt_of(sc.class, sc.key);
+                    region.push(r as u32);
+                    pos.push(sc.pos as i32);
+                    ilen.push(il);
+                    n_listed.push(sc.n_listed_haps as i64);
+                    n_missing.push(sc.n_missing as i64);
+                    alleles.extend_from_slice(alt.bytes());
+                    str_off.push(alleles.len() as i64);
+                }
             }
-        }
+        })?;
         let d = PyDict::new(py);
         d.set_item("region", PyArray1::from_vec(py, region))?;
         d.set_item("pos", PyArray1::from_vec(py, pos))?;

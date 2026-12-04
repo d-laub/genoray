@@ -5,6 +5,7 @@
 //! ```text
 //! store/
 //! ├── meta.json                       # Meta3; written last (the commit point)
+//! ├── .lock                           # empty; writers flock it (single writer)
 //! └── {contig}/
 //!     ├── chunks.bin                  # append-only; chunks back to back
 //!     ├── chunk_offset.bin            # u64 LE, ragged block-major (decision 1)
@@ -62,6 +63,13 @@ use std::path::{Path, PathBuf};
 /// The `meta.json` path of a store.
 pub fn meta_json(store: &Path) -> PathBuf {
     store.join("meta.json")
+}
+
+/// The file every writer holds an exclusive `flock` on for the whole of a
+/// write (`write::StoreLock`): a store takes a single writer at a time.
+/// Readers never lock.
+pub fn lock_file(store: &Path) -> PathBuf {
+    store.join(".lock")
 }
 
 /// The temp file `Meta3::commit` writes before renaming over `meta.json`.

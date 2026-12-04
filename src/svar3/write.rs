@@ -133,6 +133,42 @@ fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> ConversionErr
     move |source| ConversionError::Io { context, source }
 }
 
+/// An exclusive advisory lock (`flock`) on a store's `.lock` file
+/// ([`super::layout::lock_file`]), held for the whole of one write and
+/// released on drop. A store takes a single writer: a second writer fails
+/// fast instead of waiting. Readers never lock.
+pub struct StoreLock {
+    _file: File,
+}
+
+impl StoreLock {
+    /// Lock `store` (which must exist) without blocking. If another writer
+    /// holds the lock, errors with an I/O error saying the store is being
+    /// written by another process.
+    pub fn acquire(store: &Path) -> Result<Self, ConversionError> {
+        let path = super::layout::lock_file(store);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_err(format!("open {}", path.display())))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(ConversionError::Io {
+                context: format!(
+                    "{}: store is being written by another process (an SVAR3 store \
+                     takes a single writer at a time)",
+                    store.display()
+                ),
+                source: io::Error::from(io::ErrorKind::WouldBlock),
+            }),
+            Err(fs::TryLockError::Error(e)) => Err(io_err(format!("lock {}", path.display()))(e)),
+        }
+    }
+}
+
 fn create_dir(dir: &Path) -> Result<(), ConversionError> {
     fs::create_dir_all(dir).map_err(io_err(format!("create_dir_all {}", dir.display())))
 }
@@ -1373,6 +1409,10 @@ pub fn write_callset(
 /// crashed append), [`write_callset`], then commit `meta.json`. Old bytes
 /// are never modified. On error nothing is committed and `meta` is left as
 /// it was.
+///
+/// Holds the store's [`StoreLock`] from re-reading `meta.json` through the
+/// commit; errors if another writer holds it, or if `meta.json` no longer
+/// equals `meta` (another writer committed since `meta` was read).
 pub fn append_callset(
     mut sources: Vec<(String, SourceSpec)>,
     store: &Path,
@@ -1380,6 +1420,20 @@ pub fn append_callset(
     mut params: WriteParams,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
+    let _lock = StoreLock::acquire(store)?;
+    // `meta` was read before the lock: if another writer committed since,
+    // its validation (samples, fields, lengths) is stale.
+    let current = Meta3::load(store).map_err(io_err(format!(
+        "read {}",
+        super::layout::meta_json(store).display()
+    )))?;
+    if current != *meta {
+        return Err(ConversionError::Input(format!(
+            "{} changed since it was opened (another writer committed); reopen it \
+             and retry",
+            store.display()
+        )));
+    }
     if meta.callsets.is_empty() {
         return Err(ConversionError::Input(
             "append needs a store with at least one callset".into(),
@@ -1460,8 +1514,9 @@ fn run_contigs(
         .collect()
 }
 
-/// [`write_callset`], then commit `meta.json`. Nothing is committed unless
-/// every contig succeeded.
+/// [`write_callset`], then commit `meta.json`, holding the store's
+/// [`StoreLock`] throughout (the directory is created if absent). Nothing is
+/// committed unless every contig succeeded.
 pub fn convert(
     sources: Vec<(String, SourceSpec)>,
     store: &Path,
@@ -1481,6 +1536,8 @@ fn convert_with_commit(
     sink: &EventSink,
     commit: impl FnOnce(&Meta3, &Path) -> io::Result<()>,
 ) -> Result<u64, ConversionError> {
+    create_dir(store)?;
+    let _lock = StoreLock::acquire(store)?;
     let dropped = write_callset(sources, store, meta, params, sink)?;
     commit(meta, store).map_err(io_err(format!(
         "commit {}",
@@ -1953,6 +2010,57 @@ mod tests {
         assert!(err.to_string().contains("already in the store"), "{err}");
         let after: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
         assert_eq!(snapshot, after);
+    }
+
+    /// A store takes one writer: while another holds `.lock`, an append and a
+    /// convert fail fast and write nothing; an append whose `meta` is stale
+    /// (another writer committed since) is refused.
+    #[test]
+    fn single_writer_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, meta) = write_store(tmp.path());
+        let p = Paths3::new(&store, "chr1");
+        let bcf = tmp.path().join("new.bcf");
+        build_bcf(&bcf, "chr1", &["t0"], &[(950, b"A", b"G", vec![1, 0])]);
+        let chunks = fs::read(p.chunks_bin()).unwrap();
+
+        let held = StoreLock::acquire(&store).unwrap();
+        let mut m = meta.clone();
+        let err = append_callset(
+            vec![("chr1".into(), vcf_source(&bcf))],
+            &store,
+            &mut m,
+            params(&["t0"]),
+            &EventSink::disabled(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("another process"), "{err}");
+        let mut fresh = Meta3::new(2, 100, 2, Missingness::Recorded);
+        let err = convert(
+            vec![("chr1".into(), vcf_source(&bcf))],
+            &store,
+            &mut fresh,
+            params(&["t0"]),
+            &EventSink::disabled(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("another process"), "{err}");
+        assert_eq!(fs::read(p.chunks_bin()).unwrap(), chunks);
+        assert_eq!(Meta3::load(&store).unwrap(), meta);
+        drop(held);
+
+        let mut stale = meta.clone();
+        stale.samples.push("ghost".into());
+        let err = append_callset(
+            vec![("chr1".into(), vcf_source(&bcf))],
+            &store,
+            &mut stale,
+            params(&["t0"]),
+            &EventSink::disabled(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("changed since"), "{err}");
+        assert_eq!(fs::read(p.chunks_bin()).unwrap(), chunks);
     }
 
     #[test]

@@ -312,7 +312,7 @@ def test_append_fields(tmp_path: Path):
     va = _field_vcf(tmp_path, "a", A, [(100, "G", ["0|1", "1|1"], 3, [10, 20])])
     vb = _field_vcf(tmp_path, "b", B, [(100, "G", ["1|0", "0|0"], 1, [30, 40])])
     out = tmp_path / "s.svar3"
-    kw = dict(info_fields=["AC"], format_fields=["DP"])
+    kw = {"info_fields": ["AC"], "format_fields": ["DP"]}
     SparseVar3.from_vcf(out, va, tile_size=TILE, block_size=BLOCK, **kw)
     sv = SparseVar3(out, fields=["AC", "DP"])
     with pytest.warns(SparseVar3AppendWarning):
