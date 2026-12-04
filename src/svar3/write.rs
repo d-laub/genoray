@@ -106,8 +106,8 @@ struct ContigOut {
 /// FORMAT layout every chunk of a callset shares.
 struct FormatSpec {
     ploidy: u32,
-    /// Per FORMAT field (in `fields` order): staged float?, dense fill bits.
-    fields: Vec<(bool, u32)>,
+    /// Per FORMAT field (in `fields` order): staged float?
+    fields: Vec<bool>,
 }
 
 impl FormatSpec {
@@ -115,7 +115,7 @@ impl FormatSpec {
         let fields = fields
             .iter()
             .filter(|f| f.category == FieldCategory::Format)
-            .map(|f| (f.stage_is_float(), f.staged_bits(f.missing_sentinel())))
+            .map(|f| f.stage_is_float())
             .collect();
         FormatSpec { ploidy, fields }
     }
@@ -287,9 +287,8 @@ fn encode_block(
         .fields
         .iter()
         .zip(vals)
-        .map(|(&(is_float, fill), [s, i])| FormatIn {
+        .map(|(&is_float, [s, i])| FormatIn {
             is_float,
-            fill,
             values: s.into_iter().chain(i).collect(),
         })
         .collect();

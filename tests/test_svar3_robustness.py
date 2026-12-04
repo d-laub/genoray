@@ -101,20 +101,33 @@ def test_corrupt_chunk_raises_oserror(store: Path, capfd):
 
 
 def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
-    """Set block-local `hap`'s `n_sparse_c` in chunk `row` to 0xFFFFFFFF.
+    """Set block-local `hap`'s end entry in chunk `row`'s `hap_index` to all
+    ones, past the column's total (so `hap` and `hap + 1` are corrupt).
 
-    Layout (src/svar3/chunk.rs): header u32x2 `hap_offsets` (offset, len) at
-    byte 48; entry `h` is hap h's run start (from the chunk start), whose
-    first u32 is `n_sparse_c`.
+    Layout (src/svar3/chunk.rs): header u32x2 `hap_index` (offset, len) at
+    byte 48; it holds two packed columns (`sc_start`, `sm_start`) of
+    `n_haps + 1` prefix sums, each a 16-byte header (`base u32, width u8,
+    pad[3], len u32, pad[4]`) then LSB-first u64 words. Entry `hap + 1` is
+    `hap`'s end. The first column whose all-ones entry exceeds its total is
+    used.
     """
     d = store / contig
     off = int(np.fromfile(d / "chunk_offset.bin", dtype="<u8")[row])
     assert int(np.fromfile(d / "chunk_len.bin", dtype="<u4")[row]) > 0
     b = bytearray((d / "chunks.bin").read_bytes())
-    ho = int.from_bytes(b[off + 48 : off + 52], "little")
-    run = int.from_bytes(b[off + ho + 4 * hap : off + ho + 4 * hap + 4], "little")
-    b[off + run : off + run + 4] = b"\xff\xff\xff\xff"
-    (d / "chunks.bin").write_bytes(bytes(b))
+    at = off + int.from_bytes(b[off + 48 : off + 52], "little")
+    for _ in range(2):
+        width, n = b[at + 4], int.from_bytes(b[at + 8 : at + 12], "little")
+        words = at + 16
+        bits = int.from_bytes(b[words : words + (n * width + 63) // 64 * 8], "little")
+        total = (bits >> ((n - 1) * width)) & ((1 << width) - 1)
+        if width and total < (1 << width) - 1:
+            for i in range((hap + 1) * width, (hap + 2) * width):
+                b[words + i // 8] |= 1 << (i % 8)
+            (d / "chunks.bin").write_bytes(bytes(b))
+            return
+        at = words + (n * width + 63) // 64 * 8
+    raise AssertionError("chunk has no corruptible hap_index column")
 
 
 def test_corrupt_hap_run_is_lazy(tmp_path: Path, capfd):

@@ -10,14 +10,15 @@ what it reads:
 
 - `as_built`: today's columnar site table (ruling R8). Header; the region's
   slice of every site-table column (8 per class) and of both flag bitsets;
-  the region's `site_subidx` entries (6 columns); the hap's two
-  `hap_offsets` entries; the hap's whole run.
+  the region's `site_subidx` entries (6 columns); the hap's entries
+  (and the last entry, the total) of both `hap_index` columns; the hap's
+  whole run (a bit range of the `hap_runs` bitstream).
 - `row_major`: the same, but with the region's site rows stored contiguously
   (spec §5.3's row-major 16 kb sub-blocks): one span of
   `rows * sum(column widths)` bits in place of the per-column slices.
 
 Spec goal 3 counts header + site sub-block + hap run (3 pages); the
-`hap_offsets` entry is a fourth page whenever it does not share one.
+`hap_index` entries are a fourth page whenever they do not share one.
 
     python -m scripts.bench_svar3.page_model STORE --region-len 1000 --n 256
 """
@@ -33,6 +34,7 @@ import numpy as np
 from scripts.bench_svar3.size_report import (
     HEADER_LEN,
     _class_cols,
+    _column,
     _site_index_width,
     _unpack,
 )
@@ -89,6 +91,7 @@ class Store:
             "n_haps": int(h[2]),
             "n": n,
             "max_del": max_del,
+            "n_dense": (int(h[8]), int(h[9])),
             "sec": sec,
             "cols": (scols, icols),
             "pos": (_unpack(self.buf, scols[0]), _unpack(self.buf, icols[0])),
@@ -152,10 +155,24 @@ class Store:
                 sub.append((at, at + 16))
                 sub.append(_bits(at + 16, sb_lo, min(sb_hi + 2, n_e), width))
                 at += 16 + ((n_e * width + 63) // 64) * 8
-            ho = int(c["sec"][1, 0])
-            hoff = np.frombuffer(self.buf, np.uint32, 2, ho + 4 * lh)
-            hap_off = [(ho + 4 * lh, ho + 4 * lh + 8)]
-            run = [(c["off"] + int(hoff[0]), c["off"] + int(hoff[1]))]
+            # hap_index: entries lh, lh + 1 and the total of sc/sm_start.
+            hap_off, first, count = [], [], []
+            at = int(c["sec"][1, 0])
+            n_e = c["n_haps"] + 1
+            for _ in range(2):
+                col = _column(self.buf, at)
+                vals = _unpack(self.buf, col)
+                first.append(int(vals[lh]))
+                count.append(int(vals[lh + 1] - vals[lh]))
+                hap_off.append((at, at + 16))
+                hap_off.append(_bits(col[3], lh, lh + 2, col[1]))
+                hap_off.append(_bits(col[3], n_e - 1, n_e, col[1]))
+                at = col[4]
+            nd = c["n_dense"]
+            b0 = sum(first) * c["b_idx"] + lh * (nd[0] + nd[1])
+            b1 = b0 + sum(count) * c["b_idx"] + nd[0] + nd[1]
+            hr = int(c["sec"][2, 0])
+            run = [(hr + b0 // 8, hr + (b1 + 7) // 8)]
             built = _pages(common + col_ranges + sub + hap_off + run)
             # Row-major: the region's rows as one contiguous span at the
             # start of the site table, plus the flag bits.
@@ -170,7 +187,7 @@ class Store:
                     "row_major": len(row_major),
                     "site_table_pages": len(_pages(col_ranges)),
                     "subidx_pages": len(_pages(sub)),
-                    "hap_offsets_pages": len(_pages(hap_off)),
+                    "hap_index_pages": len(_pages(hap_off)),
                     "hap_run_pages": len(_pages(run)),
                     "chunk_pages": -(-int(self.lens[int(self.row0[b]) + t]) // PAGE),
                 }
@@ -194,7 +211,7 @@ def run(
         "row_major",
         "site_table_pages",
         "subidx_pages",
-        "hap_offsets_pages",
+        "hap_index_pages",
         "hap_run_pages",
         "chunk_pages",
         "rows",

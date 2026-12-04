@@ -6,13 +6,12 @@ Reports, summed over contigs:
 
 - `total_bytes`: every file under the store.
 - `fixed_overhead_bytes`: per-chunk fixed cost, the 80-byte header plus
-  `hap_offsets` (4 B per hap + 4, padded to 8) plus each hap run's two u32
-  counters (8 B per hap; ruling R9's "12 B per hap"). Spec §5.3 estimates
-  about 4 KB per chunk at B = 1024 haps. `fixed_overhead_per_chunk` is the
-  mean over chunks, so a short last block pulls it below the full-block cost
-  (a full 1024-hap block is 80 + 4,104 + 8,192 = 12,376 B per chunk).
+  `hap_index` (two FOR-packed prefix-sum columns of `n_haps + 1` entries,
+  `sc_start` and `sm_start`; 16 B each when the chunk has no sparse calls of
+  that kind). Spec §5.3 estimates about 4 KB per chunk at B = 1024 haps.
+  `fixed_overhead_per_chunk` is the mean over chunks.
 - `site_table_bytes` / `subidx_bytes` / `hap_run_bytes` / `fields_bytes`: the
-  chunk sections (hap runs without their counters).
+  chunk sections (`hap_runs` is one bitstream of every hap's run).
 - `cont_row_bytes`: continuation rows (spec §5.6): their site-table bits (all
   indel columns at the chunk's widths, plus `cont_idx`/`cont_start` and two
   flag bits) plus their calls (a copy of the original row's carriers and
@@ -102,8 +101,7 @@ def _contig_report(cdir: Path) -> dict:
             "n_chunks",
             "n_empty_chunks",
             "header_bytes",
-            "hap_offsets_bytes",
-            "hap_counter_bytes",
+            "hap_index_bytes",
             "site_table_bytes",
             "subidx_bytes",
             "hap_run_bytes",
@@ -130,10 +128,9 @@ def _contig_report(cdir: Path) -> dict:
             n_haps, n_snp, n_indel = int(h[2]), int(h[3]), int(h[4])
             sec = h[10:20].reshape(5, 2)
             r["header_bytes"] += HEADER_LEN
-            r["hap_offsets_bytes"] += int(sec[1, 1])
-            r["hap_counter_bytes"] += 8 * n_haps
+            r["hap_index_bytes"] += int(sec[1, 1])
             r["site_table_bytes"] += int(sec[0, 1])
-            r["hap_run_bytes"] += int(sec[2, 1]) - 8 * n_haps
+            r["hap_run_bytes"] += int(sec[2, 1])
             r["subidx_bytes"] += int(sec[3, 1])
             r["fields_bytes"] += int(sec[4, 1])
             n = n_snp + n_indel
@@ -195,7 +192,7 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
         p = cdir / "ilen_prefix.bin"
         ilen += p.stat().st_size if p.exists() else 0
     total = dir_bytes(store)
-    fixed = tot["header_bytes"] + tot["hap_offsets_bytes"] + tot["hap_counter_bytes"]
+    fixed = tot["header_bytes"] + tot["hap_index_bytes"]
     out = {
         "store": str(store),
         "tile_size": meta["tile_size"],

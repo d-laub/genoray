@@ -25,6 +25,8 @@ pub struct PackedView<'a> {
     base: u32,
     pub(super) width: u8,
     pub len: u32,
+    /// Bit position of element 0 in `words` (0 for serialized columns).
+    bit0: usize,
     words: &'a [u8],
 }
 
@@ -78,12 +80,26 @@ impl<'a> PackedView<'a> {
     /// View over raw packed words (no serialized header). Returns `None` if
     /// `width > 32` or `words` is shorter than `len` values need.
     pub fn from_raw(base: u32, width: u8, len: u32, words: &'a [u8]) -> Option<Self> {
-        (width <= 32 && words.len() >= n_words(len, width) * 8).then_some(PackedView {
-            base,
-            width,
-            len,
-            words,
-        })
+        Self::from_bits(base, width, len, words, 0)
+    }
+
+    /// View over `len` values of `width` bits starting at bit `bit0` of
+    /// `words` (a slice of whole LE u64 words, e.g. a bit-packed section).
+    /// Returns `None` if `width > 32`, `words` is not whole words, or the
+    /// values do not fit in it.
+    pub fn from_bits(base: u32, width: u8, len: u32, words: &'a [u8], bit0: usize) -> Option<Self> {
+        let end = (len as usize)
+            .checked_mul(width as usize)
+            .and_then(|b| b.checked_add(bit0))?;
+        (width <= 32 && words.len().is_multiple_of(8) && end <= words.len() * 8).then_some(
+            PackedView {
+                base,
+                width,
+                len,
+                bit0,
+                words,
+            },
+        )
     }
 
     #[inline(always)]
@@ -99,7 +115,7 @@ impl<'a> PackedView<'a> {
             return self.base;
         }
         let width = self.width as usize;
-        let bit = i as usize * width;
+        let bit = self.bit0 + i as usize * width;
         let (w, off) = (bit >> 6, bit & 63);
         let mut v = self.word(w) >> off;
         if off + width > 64 {
@@ -127,6 +143,53 @@ impl<'a> PackedView<'a> {
     pub fn decode_into(&self, lo: u32, hi: u32, out: &mut Vec<u32>) {
         out.extend((lo..hi).map(|i| self.get(i)));
     }
+}
+
+/// Appends values of any width (<= 64 bits) to an LSB-first bitstream of LE
+/// u64 words, with no padding between values.
+#[derive(Debug, Default)]
+pub struct BitWriter {
+    pub words: Vec<u64>,
+    /// Bits written so far.
+    pub n_bits: usize,
+}
+
+impl BitWriter {
+    /// Append the low `width` bits of `v` (`width <= 64`; higher bits of `v`
+    /// must be zero).
+    #[inline]
+    pub fn push(&mut self, v: u64, width: usize) {
+        debug_assert!(width <= 64 && (width == 64 || v >> width == 0));
+        if width == 0 {
+            return;
+        }
+        let off = self.n_bits & 63;
+        if off == 0 {
+            self.words.push(v);
+        } else {
+            *self.words.last_mut().unwrap() |= v << off;
+            if off + width > 64 {
+                self.words.push(v >> (64 - off));
+            }
+        }
+        self.n_bits += width;
+    }
+
+    /// Append the first `n_bits` bits of the LSB-first bitset `words`.
+    pub fn push_bits(&mut self, words: &[u64], n_bits: usize) {
+        for (w, &x) in words.iter().enumerate() {
+            let take = n_bits.saturating_sub(w * 64).min(64);
+            if take == 0 {
+                break;
+            }
+            self.push(x & low_mask64(take), take);
+        }
+    }
+}
+
+#[inline]
+fn low_mask64(n: usize) -> u64 {
+    if n >= 64 { !0 } else { (1u64 << n) - 1 }
 }
 
 /// Zero-pad `buf` to a multiple of 8 bytes.
@@ -161,6 +224,7 @@ pub fn read_packed(bytes: &[u8], at: usize) -> (PackedView<'_>, usize) {
             base,
             width,
             len,
+            bit0: 0,
             words: &bytes[start..end],
         },
         end,
@@ -256,6 +320,56 @@ mod tests {
         assert_eq!((0..4).map(|i| v.get(i)).collect::<Vec<_>>(), [0, 3, 7, 1]);
         assert!(PackedView::from_raw(0, 5, 13, &bytes).is_none());
         assert!(PackedView::from_raw(0, 33, 0, &bytes).is_none());
+    }
+
+    proptest! {
+        /// Values of mixed widths written back to back read back through
+        /// bit-offset views, at any offset.
+        #[test]
+        fn bitwriter_roundtrip_from_bits(
+            runs in proptest::collection::vec(
+                (0u8..=32, proptest::collection::vec(any::<u32>(), 0..20)),
+                0..12,
+            ),
+        ) {
+            let mut w = BitWriter::default();
+            let mut at = vec![];
+            for (width, vals) in &runs {
+                at.push(w.n_bits);
+                for &v in vals {
+                    let v = if *width == 32 { v } else { v & ((1u32 << width) - 1) };
+                    w.push(v as u64, *width as usize);
+                }
+            }
+            prop_assert_eq!(w.words.len(), w.n_bits.div_ceil(64));
+            let bytes: Vec<u8> = w.words.iter().flat_map(|x| x.to_le_bytes()).collect();
+            for ((width, vals), &bit0) in runs.iter().zip(&at) {
+                let v = PackedView::from_bits(0, *width, vals.len() as u32, &bytes, bit0).unwrap();
+                for (i, &x) in vals.iter().enumerate() {
+                    let x = if *width == 32 { x } else { x & ((1u32 << width) - 1) };
+                    prop_assert_eq!(v.get(i as u32), x);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_bits_rejects_overrun() {
+        let bytes = [0u8; 16];
+        assert!(PackedView::from_bits(0, 8, 16, &bytes, 0).is_some());
+        assert!(PackedView::from_bits(0, 8, 16, &bytes, 1).is_none());
+        assert!(PackedView::from_bits(0, 8, 15, &bytes, 8).is_some());
+        assert!(PackedView::from_bits(0, 1, 1, &bytes[..7], 0).is_none());
+        assert!(PackedView::from_bits(0, 32, u32::MAX, &bytes, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn bitwriter_push_bits_truncates() {
+        let mut w = BitWriter::default();
+        w.push(1, 3);
+        w.push_bits(&[!0u64, !0u64], 70);
+        assert_eq!(w.n_bits, 73);
+        assert_eq!(w.words, vec![!0u64 << 3 | 1, 0x1FF]);
     }
 
     #[test]
