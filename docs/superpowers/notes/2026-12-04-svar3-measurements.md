@@ -269,3 +269,116 @@ python -m scripts.bench_svar3.page_model S3 --region-len 10000
 pixi run bench-svar3 --svar2 S2 --svar3 S3 --region-len 10000 --cpus 16
 sbatch --export=ALL,KGP_VCF=... scripts/bench_svar3/sweep.sbatch
 ```
+
+## Optimization pass (2026-12-04)
+
+Two waves on the same stores and corpora as above (T = 1M, B = 1024). Size
+numbers are exact byte counts. The pod's load average was 200 to 380, so
+throughput is noisy; the only timing claim below comes from an interleaved
+A/B.
+
+### Wave A: lazy per-hap validation
+
+Recorded above in [After lazy per-hap validation](#after-lazy-per-hap-validation):
+cold `chunks.bin` pages per occupied tile went from 147–151 to 16–19 on the
+1kGP-like store and from 16 to 2.7–3.6 on the biobank-width store. Sizes did
+not change (0.965× and 1.443× SVAR2).
+
+### Wave B: disk footprint (SV3C v1 changed in place)
+
+Where the bytes went, measured on the stores built before Wave B:
+
+- **Per-hap fixed overhead.** Biobank-width: 140.2 MB of 737.6 MB. The
+  per-hap counters took 92.8 MB and `hap_offsets` 46.5 MB.
+- **Hap runs.** Biobank-width: 568.8 MB against SVAR2's 511.0 MB for the
+  whole store. Almost every site routes dense, and each hap's dense row was
+  padded to whole u64 words: 566.4 MB as words against 499.6 MB of exact
+  bits (66.8 MB of padding). Sparse-list padding was about 2.1 MB.
+- **FORMAT (DP+GQ corpus, 3,202 samples).** Fields took 280.1 MB against
+  SVAR2's 102.5 MB (2.73×). The cause is not value width: the per-chunk FOR
+  columns were already 7 bits wide. Dense sites stored one value per hap,
+  carrier or not, so 115.2M of the 160.0M dense codes per field (72%) were
+  the non-carrier fill. SVAR2 stores 1 B per carrier sample only.
+
+The layout changes:
+
+- `hap_index` replaces `hap_offsets` and the counters. It is two FOR-packed
+  prefix-sum columns of `n_haps + 1` entries (`sc_start`, `sm_start`), and a
+  column costs 16 B when the chunk has no sparse calls of its kind.
+  Considered and rejected: packed counts plus checkpoints, which are about
+  10 instead of 17 bits per hap on the 1kGP-like store. That saves about
+  0.8 KB per chunk (0.1% of the store) at the cost of a second lookup.
+- `hap_runs` is one bitstream with no per-hap padding. Hap `h` starts at bit
+  `(sc_start[h] + sm_start[h]) * b_idx + h * (n_dense_c + n_dense_m)`.
+- FORMAT: `sv_start` is gone. A `dv_start` column indexes the dense values,
+  which are stored for carrier haps only.
+
+Size, before → after:
+
+| Store | SVAR2 | SVAR3 before | SVAR3 after | Ratio vs SVAR2 |
+|---|---|---|---|---|
+| 1kGP-like | 101.0 MB | 97.5 MB | 94.6 MB | 0.965× → **0.937×** |
+| Biobank-width | 511.0 MB | 737.6 MB | 530.8 MB | 1.443× → **1.039×** |
+| FORMAT DP+GQ | 320.4 MB | 327.6 MB | 132.9 MB | 1.022× → **0.415×** |
+
+Components:
+
+| Component | 1kGP-like | Biobank-width | FORMAT DP+GQ |
+|---|---|---|---|
+| Fixed overhead, B per chunk | 11,066 → 3,415 | 12,364 → 203 | 11,066 → 199 |
+| Fixed overhead, total | 1.70 → 0.53 MB | 140.2 → 2.30 MB | 3.87 → 0.07 MB |
+| Hap runs | 74.9 → 73.2 MB | 568.8 → 500.0 MB | 41.2 → 40.0 MB |
+| Fields | n/a | n/a | 280.1 → 90.4 MB (0.88× SVAR2's fields) |
+
+The biobank-width hap runs are now exactly 1 bit per hap per site, and at
+500.0 MB they are smaller than SVAR2's whole store. The rest of the
+SVAR3 store is the site table (22.6 MB), `meta.json` (3.0 MB), the
+sub-index (2.6 MB), and the header plus `hap_index` (2.3 MB).
+
+Cold reads (`read_bench.py --page-samples 32 --cold-method fadvise --cpus 16
+--batch 1024`, seeds 1–2, medians; 16 batches on the 1kGP-like store, 8 on
+the biobank-width store). The before column is Wave A's final build on the
+old stores.
+
+| Corpus | L | Pages / occupied tile, mean (max), before → after | Pages / query, before → after |
+|---|---|---|---|
+| 1kGP-like | 1 kb | 15.9 (20) → 16.3 (20) | 18.3 → 18.8 * |
+| 1kGP-like | 10 kb | 17.1 (21) → 17.4 (21) | 19.5 → 20.0 |
+| 1kGP-like | 100 kb | 19.0 (23) → 19.1 (23) | 23.8 → 24.1 |
+| Biobank-width | 1 kb | 2.7 (5) → 2.8 (4) | 3.2 → 3.3 |
+| Biobank-width | 10 kb | 3.6 (5) → 3.4 (5) | 3.6 → 3.5 |
+| Biobank-width | 100 kb | 3.6 (5) → 3.4 (4) | 4.0 → 3.9 |
+
+\* One seed-1 run measured 167 pages per query, all in `chunks.bin`, while
+its per-tile figure was a normal 16.25. A rerun with the same seed measured
+18.5, and that rerun is the one used here.
+
+The page model (`page_model.py`, 256 queries, seed 0) agrees.
+
+- **1kGP-like.** 14.0 → 14.4 pages per tile at 1 kb and 16.2 → 16.6 at
+  100 kb.
+- **Why the 1kGP-like store gains pages.** A hap's `hap_index` entries and
+  the column total sit on different pages more often than the old 8-byte
+  `hap_offsets` pair did (1.0 → 1.9 pages). The totals are read once at
+  parse.
+- **Biobank-width.** 4.05 → 3.5, since the smaller chunk (16.5 → 12.2 pages)
+  puts more of the parts on one page.
+
+Equivalence: every run's 96 position-checked pairs had 0 mismatches.
+
+Throughput, interleaved A/B: 3 rounds, alternating A (Wave A's build on the
+old stores) with B (this layout on the new stores). Same bench settings,
+seed = round. Warm `query_batch` queries/s:
+
+| Corpus | L | A, per round | B, per round | B / A (medians) |
+|---|---|---|---|---|
+| 1kGP-like | 1 kb | 62.9k, 57.5k, 55.8k | 52.2k, 47.4k, 55.1k | 0.91 |
+| 1kGP-like | 100 kb | 31.5k, 33.8k, 28.9k | 31.8k, 30.6k, 32.2k | 1.01 |
+| Biobank-width | 1 kb | 56.6k, 40.5k, 40.1k | 39.8k, 43.7k, 42.9k | 1.06 |
+| Biobank-width | 100 kb | 16.2k, 34.2k, 30.9k | 41.9k, 40.7k, 35.2k | 1.31 |
+
+At 1 kb on the 1kGP-like store, B was slower in every round, by up to 18%.
+That is consistent with unaligned bit-offset reads and the popcount that
+locates a hap's dense values. The other rows are within the noise; A's
+16.2k round on the biobank-width store is an outlier. All 24 runs had
+0 equivalence mismatches.
