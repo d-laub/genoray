@@ -1440,12 +1440,20 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   NFS).
 - A corrupt store (a chunk or index that fails to parse) makes `decode`,
   `region_counts`, `call_rate` and `ilen_prefix` raise
-  `OSError("store is corrupt: ...")`; a corrupt `meta.json` or chunk index
-  raises it when the contig is first read. Per-haplotype data is validated
+  `OSError("store is corrupt: SVAR3 chunk row N is corrupt: ...")`. A
+  `meta.json` that parses as JSON but is not a valid SVAR3 manifest raises
+  `OSError("cannot read meta.json: ...")`, and a corrupt or inconsistent chunk
+  index raises `OSError('cannot open contig "<name>": ...')`, both when the
+  contig is first read (a `meta.json` that is not JSON at all fails earlier,
+  at `SparseVar3(...)`, with a `ValueError` from the JSON parser).
+  Per-haplotype data is validated
   lazily, when that haplotype is read: a corrupt haplotype raises `OSError`
   only from calls that read it (`decode`/`region_counts` of its sample, or
   of all samples), while other samples of the same chunk still decode.
   `call_rate` reads site tables only, so it can succeed on such a store.
+  There is no checksum: corruption that keeps every haplotype's own index
+  entries valid (e.g. a coordinated edit of neighbouring entries) is not
+  detected and reads wrong calls silently.
 - `SparseVar2(<svar3 store>)` raises `ValueError` pointing to `SparseVar3`.
 - `sv.append(source, reference=None, *, source_type="vcf", **kwargs) -> int`
   adds **new samples** as a new **callset** (new haplotype blocks) to an

@@ -104,6 +104,31 @@
 //!   reader turns staged values into the field's resolved `meta.json`
 //!   dtype. Missing calls carry no values. Both haps of a homozygous
 //!   carrier sample store their (equal) value.
+//!
+//! # Validation: what is checked lazily, and what cannot be
+//!
+//! [`ChunkView::parse`] is O(sites) plus O(1) per column; it never reads a
+//! hap's `hap_index` entries, run bits, or `dv_start` entries. Each hap is
+//! validated when it is read ([`ChunkView::hap_run`],
+//! [`FormatCols::check_run`]): its `sc_start` / `sm_start` entries must be
+//! ordered, at most the column totals, and give at most `n_sites` sparse
+//! calls; its run must lie inside `hap_runs`; and its `dv_start` entries must
+//! agree with the popcount of its dense carrier row and with its `sc_start`
+//! range of the FORMAT `sparse` columns. Failure is an `Err`, never a panic.
+//!
+//! This catches a hap whose own entries are out of range or mutually
+//! inconsistent. It cannot detect *coordinated* corruption that leaves every
+//! per-hap check satisfied: there is no checksum and no global scan, so the
+//! columns' global invariants (each is a monotone prefix sum from 0 to the
+//! total, so hap runs tile `hap_runs` exactly, and `dv_start` ends at the
+//! `dense` column length) are not verified. For example, shifting a middle
+//! `sc_start` / `sm_start` entry by one, or rewriting both neighbours of a
+//! hap consistently, makes that hap's run (and its FORMAT `sparse` values)
+//! alias a neighbouring hap's bits and values, and the read returns the wrong
+//! calls silently. At parse only the `sc_start` total is cross-checked (against
+//! the FORMAT `sparse` column length, and the fields' `dense` lengths against
+//! each other). Corrupt bits inside a valid run are likewise undetectable:
+//! any site index below `n_sites` is a legal call.
 
 use std::fmt;
 use std::ops::Range;
