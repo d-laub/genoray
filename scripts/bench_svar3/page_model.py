@@ -10,9 +10,10 @@ what it reads:
 
 - `as_built`: today's columnar site table (ruling R8). Header; the region's
   slice of every site-table column (8 per class) and of both flag bitsets;
-  the region's `site_subidx` entries (6 columns); the hap's entries
-  (and the last entry, the total) of both `hap_index` columns; the hap's
-  whole run (a bit range of the `hap_runs` bitstream).
+  the region's `site_subidx` entries (6 columns); the `hap_index` head
+  (16 B: totals and widths) and the hap's two adjacent records (`h`, and
+  `h + 1` unless `h` is the last hap, whose end is the head's total); the
+  hap's whole run (a bit range of the `hap_runs` bitstream).
 - `row_major`: the same, but with the region's site rows stored contiguously
   (spec §5.3's row-major 16 kb sub-blocks): one span of
   `rows * sum(column widths)` bits in place of the per-column slices.
@@ -34,7 +35,6 @@ import numpy as np
 from scripts.bench_svar3.size_report import (
     HEADER_LEN,
     _class_cols,
-    _column,
     _site_index_width,
     _unpack,
 )
@@ -56,6 +56,23 @@ def _bits(start: int, a: int, b: int, width: int) -> tuple[int, int]:
     if b <= a or width == 0:
         return (start, start)
     return (start + (a * width) // 8, start + (b * width + 7) // 8)
+
+
+def _hap_index_head(buf, at: int) -> tuple[list[int], list[int], int]:
+    """`hap_index` head at byte `at`: totals, widths, record stride (bits)."""
+    tot = [int(x) for x in np.frombuffer(buf, np.uint32, 3, at)]
+    width = [int(x) for x in np.frombuffer(buf, np.uint8, 3, at + 12)]
+    return tot, width, sum(width)
+
+
+def _entry(buf, at: int, width: list[int], stride: int, k: int, h: int) -> int:
+    """Entry `h` (< n_haps) of `hap_index` column `k` (records follow the head)."""
+    if width[k] == 0:
+        return 0
+    lo = h * stride + sum(width[:k])
+    b0 = at + 16 + lo // 8
+    raw = int.from_bytes(bytes(buf[b0 : b0 + (lo % 8 + width[k] + 7) // 8]), "little")
+    return (raw >> (lo % 8)) & ((1 << width[k]) - 1)
 
 
 class Store:
@@ -155,23 +172,26 @@ class Store:
                 sub.append((at, at + 16))
                 sub.append(_bits(at + 16, sb_lo, min(sb_hi + 2, n_e), width))
                 at += 16 + ((n_e * width + 63) // 64) * 8
-            # hap_index: entries lh, lh + 1 and the total of sc/sm_start.
-            hap_off, first, count = [], [], []
+            # hap_index: the head, record lh and (unless lh is the last hap)
+            # record lh + 1, adjacent.
             at = int(c["sec"][1, 0])
-            n_e = c["n_haps"] + 1
-            for _ in range(2):
-                col = _column(self.buf, at)
-                vals = _unpack(self.buf, col)
-                first.append(int(vals[lh]))
-                count.append(int(vals[lh + 1] - vals[lh]))
-                hap_off.append((at, at + 16))
-                hap_off.append(_bits(col[3], lh, lh + 2, col[1]))
-                hap_off.append(_bits(col[3], n_e - 1, n_e, col[1]))
-                at = col[4]
+            tot, width, stride = _hap_index_head(self.buf, at)
+            first, end = [], []
+            for k in range(2):
+                first.append(_entry(self.buf, at, width, stride, k, lh))
+                end.append(
+                    tot[k]
+                    if lh + 1 == c["n_haps"]
+                    else _entry(self.buf, at, width, stride, k, lh + 1)
+                )
+            count = [e - f for f, e in zip(first, end, strict=True)]
+            n_rec = min(lh + 2, c["n_haps"])
+            hap_off = [(at, at + 16), _bits(at + 16, lh, n_rec, stride)]
             nd = c["n_dense"]
             b0 = sum(first) * c["b_idx"] + lh * (nd[0] + nd[1])
             b1 = b0 + sum(count) * c["b_idx"] + nd[0] + nd[1]
             hr = int(c["sec"][2, 0])
+            assert 0 <= b0 <= b1 <= int(c["sec"][2, 1]) * 8, "hap_index misread"
             run = [(hr + b0 // 8, hr + (b1 + 7) // 8)]
             built = _pages(common + col_ranges + sub + hap_off + run)
             # Row-major: the region's rows as one contiguous span at the

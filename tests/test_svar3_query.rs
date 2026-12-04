@@ -580,20 +580,24 @@ fn open_rejects_block_ntiles_count_mismatch() {
 /// Set the all-ones pattern in entry `e` of the packed column whose 16-byte
 /// header is at `at` (`base u32, width u8, pad[3], len u32, pad[4]`, then
 /// LSB-first words). Returns the column's byte length.
-fn set_entry_ones(b: &mut [u8], at: usize, e: usize) -> usize {
-    let width = b[at + 4] as usize;
-    let n = u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
-    for i in e * width..(e + 1) * width {
+fn set_entry_ones(b: &mut [u8], at: usize, k: usize, h: usize) -> bool {
+    // `hap_index`: 16-byte head (3 u32 totals, 3 u8 widths, pad), then one
+    // record per hap of the three entries (`sc`, `sm`, `dv`), LSB-first.
+    let w: Vec<usize> = b[at + 12..at + 15].iter().map(|&x| x as usize).collect();
+    let stride: usize = w.iter().sum();
+    let lo = h * stride + w[..k].iter().sum::<usize>();
+    for i in lo..lo + w[k] {
         b[at + 16 + i / 8] |= 1 << (i % 8);
     }
-    16 + (n * width).div_ceil(64) * 8
+    w[k] > 0
 }
 
 /// Corrupt hap runs are `Err(ReadError::Corrupt)` from `query_hap`,
 /// `query_hap_fields` and `query_batch`, not a panic (a panic fails this
 /// test; the Python layer's quiet panic hook would hide it). In every chunk
-/// of block 0 (haps 0 and 1), `hap_index` entry 1
-/// (hap 0's end, hap 1's start) is set to all ones, past the column total. Block 1 (haps 2 and 3) is untouched and still reads.
+/// of block 0 (haps 0 and 1), `hap_index` entry 1 of `sc_start` and
+/// `sm_start` (hap 0's end, hap 1's start) is set to all ones, past the
+/// column total. Block 1 (haps 2 and 3) is untouched and still reads.
 #[test]
 fn corrupt_hap_index_is_err_not_panic() {
     let dir = tempdir().unwrap();
@@ -619,13 +623,12 @@ fn corrupt_hap_index_is_err_not_panic() {
         if l == 0 {
             continue;
         }
-        // Header: `hap_index` (offset, len) at byte 48; two packed columns.
+        // Header: `hap_index` (offset, len) at byte 48.
         let o = o as usize;
-        let mut at = o + u32::from_le_bytes(all[o + 48..o + 52].try_into().unwrap()) as usize;
-        for _ in 0..2 {
+        let at = o + u32::from_le_bytes(all[o + 48..o + 52].try_into().unwrap()) as usize;
+        for k in 0..2 {
             // A width-0 column has no bits to set (nothing corrupted).
-            n_bad += (all[at + 4] > 0) as usize;
-            at += set_entry_ones(&mut all, at, 1);
+            n_bad += set_entry_ones(&mut all, at, k, 1) as usize;
         }
     }
     assert!(n_bad > 0, "store needs sparse calls to corrupt");

@@ -51,12 +51,28 @@
 //!   `n_snp + n_indel` sites. Columnar rather than row-major: sites are
 //!   sorted by position, so one region's rows are a contiguous slice of every
 //!   column.
-//! - `hap_index`: 2 packed columns of `n_haps + 1` entries, `sc_start` and
-//!   `sm_start`: prefix sums of the haps' sparse carrier / sparse missing
-//!   list lengths (entry 0 is 0; entry `n_haps` is the chunk's total). Hap
-//!   `h` has `n_sparse_c = sc_start[h + 1] - sc_start[h]` (likewise
-//!   `n_sparse_m`). A chunk with no sparse calls of a kind stores a width-0
-//!   column (16 bytes).
+//! - `hap_index`: three prefix-sum columns of `n_haps + 1` entries, stored
+//!   row-major (one record per hap) so that one hap's entries share a page:
+//!   `sc_start` / `sm_start`, the prefix sums of the haps' sparse carrier /
+//!   sparse missing list lengths, and `dv_start`, of the haps' dense carrier
+//!   call counts (set bits of each hap's dense carrier row; all 0 without
+//!   FORMAT fields). Entry 0 is 0 and entry `n_haps` is the column's total.
+//!   Hap `h` has `n_sparse_c = sc_start[h + 1] - sc_start[h]` (likewise
+//!   `n_sparse_m`, and its dense value count from `dv_start`).
+//!
+//!   | bytes | content                                                      |
+//!   |-------|--------------------------------------------------------------|
+//!   | 12    | `sc_tot`, `sm_tot`, `dv_tot` u32: the totals (entry `n_haps`)|
+//!   | 3     | `w_sc`, `w_sm`, `w_dv` u8 (<= 32): bits of each total        |
+//!   | 1     | zero                                                         |
+//!   | words | `n_haps` records of `w_sc + w_sm + w_dv` bits, LSB-first u64 |
+//!   |       | words, no padding between records: record `h` is             |
+//!   |       | `sc_start[h]`, `sm_start[h]`, `dv_start[h]` (in that order,  |
+//!   |       | each at its width, no frame-of-reference base); bits past    |
+//!   |       | the last record are zero                                     |
+//!
+//!   A column with total 0 is 0 bits wide, so a chunk with no sparse calls
+//!   and no FORMAT fields stores the 16-byte head only.
 //! - `hap_runs`: one LSB-first bitstream (u64 words) of every hap's run, in
 //!   hap order, with no padding between runs or parts: the four parts of
 //!   spec §5.4, sparse carrier site indices (`n_sparse_c` × `b_idx` bits),
@@ -78,9 +94,6 @@
 //!   |-------|--------------------------------------------------------------|
 //!   | 4     | `n_fields` u32 (>= 1): FORMAT fields, in `meta.json` order   |
 //!   | 4     | `ploidy` u32 (>= 1, divides `n_haps`; informational)        |
-//!   | col   | `dv_start`: packed, `n_haps + 1` entries: prefix sums of    |
-//!   |       | the haps' dense carrier call counts (set bits of each hap's |
-//!   |       | dense carrier row; entry 0 is 0)                             |
 //!   | then, per field:                                                     |
 //!   | 1     | `kind` u8: 0 int (staged i32), 1 float (staged f32 bits)     |
 //!   | 1     | `has_missing` u8 (int only; 0 or 1)                          |
@@ -91,10 +104,10 @@
 //!   |       | `sc_start[h]..sc_start[h+1]` (`hap_index`)                   |
 //!   | col   | `dense`: packed, one code per dense carrier call (no value   |
 //!   |       | for non-carriers), hap-major in dense-rank order: hap `h`'s  |
-//!   |       | are entries `dv_start[h]..dv_start[h+1]`                     |
+//!   |       | are entries `dv_start[h]..dv_start[h+1]` (`hap_index`)       |
 //!
-//!   Every field's `sparse` column has the same length, as does every
-//!   field's `dense` column. Values are staged (SVAR2's write domain: i32
+//!   Every field's `sparse` column has `sc_tot` entries and every `dense`
+//!   column `dv_tot`. Values are staged (SVAR2's write domain: i32
 //!   with `i32::MIN` = missing for Integer/Flag, f32 with NaN = missing for
 //!   Float; a configured `default` was already substituted). Float codes
 //!   are the f32 bits. Int codes are `0` for missing when `has_missing`,
@@ -108,27 +121,28 @@
 //! # Validation: what is checked lazily, and what cannot be
 //!
 //! [`ChunkView::parse`] is O(sites) plus O(1) per column; it never reads a
-//! hap's `hap_index` entries, run bits, or `dv_start` entries. Each hap is
-//! validated when it is read ([`ChunkView::hap_run`],
+//! `hap_index` record or a hap's run bits. It checks the `hap_index` head
+//! and exact size, and cross-checks the totals in the head (O(1)): `sc_tot`
+//! and `sm_tot` against the exact size of `hap_runs`, and `sc_tot` /
+//! `dv_tot` against every FORMAT `sparse` / `dense` column length. Each hap
+//! is validated when it is read ([`ChunkView::hap_run`],
 //! [`FormatCols::check_run`]): its `sc_start` / `sm_start` entries must be
-//! ordered, at most the column totals, and give at most `n_sites` sparse
-//! calls; its run must lie inside `hap_runs`; and its `dv_start` entries must
-//! agree with the popcount of its dense carrier row and with its `sc_start`
-//! range of the FORMAT `sparse` columns. Failure is an `Err`, never a panic.
+//! ordered, at most the totals, and give at most `n_sites` sparse calls; its
+//! run must lie inside `hap_runs`; and its `dv_start` entries must agree
+//! with the popcount of its dense carrier row. Failure is an `Err`, never a
+//! panic.
 //!
 //! This catches a hap whose own entries are out of range or mutually
 //! inconsistent. It cannot detect *coordinated* corruption that leaves every
-//! per-hap check satisfied: there is no checksum and no global scan, so the
-//! columns' global invariants (each is a monotone prefix sum from 0 to the
-//! total, so hap runs tile `hap_runs` exactly, and `dv_start` ends at the
-//! `dense` column length) are not verified. For example, shifting a middle
-//! `sc_start` / `sm_start` entry by one, or rewriting both neighbours of a
-//! hap consistently, makes that hap's run (and its FORMAT `sparse` values)
-//! alias a neighbouring hap's bits and values, and the read returns the wrong
-//! calls silently. At parse only the `sc_start` total is cross-checked (against
-//! the FORMAT `sparse` column length, and the fields' `dense` lengths against
-//! each other). Corrupt bits inside a valid run are likewise undetectable:
-//! any site index below `n_sites` is a legal call.
+//! per-hap check satisfied: there is no checksum and no scan over all haps,
+//! so the records' global invariant (each column is a monotone prefix sum
+//! from 0 to its total, so hap runs tile `hap_runs` exactly) is not
+//! verified. For example, shifting a middle `sc_start` / `sm_start` entry by
+//! one, or rewriting both neighbours of a hap consistently, makes that hap's
+//! run (and its FORMAT `sparse` values) alias a neighbouring hap's bits and
+//! values, and the read returns the wrong calls silently. Corrupt bits
+//! inside a valid run are likewise undetectable: any site index below
+//! `n_sites` is a legal call.
 
 use std::fmt;
 use std::ops::Range;
@@ -377,10 +391,11 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
 
     // hap_index + hap_runs
     let mut starts = [
-        Vec::with_capacity(n_haps + 1),
-        Vec::with_capacity(n_haps + 1),
+        Vec::with_capacity(n_haps),
+        Vec::with_capacity(n_haps),
+        Vec::with_capacity(n_haps),
     ];
-    let mut total = [0u32; 2];
+    let mut total = [0u32; 3];
     let mut runs = BitWriter::default();
     for h in 0..n_haps {
         for k in 0..2 {
@@ -396,12 +411,13 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
                 n_dense[k] as usize,
             );
         }
+        starts[2].push(total[2]);
+        total[2] = total[2]
+            .checked_add(fmt.n_dense_values(h))
+            .expect("too many dense calls");
     }
     let off = buf.len();
-    for k in 0..2 {
-        starts[k].push(total[k]);
-        write_packed(&mut buf, &pack_for(&starts[k]));
-    }
+    write_hap_index(&mut buf, &starts, total);
     sec[1] = (off, buf.len() - off);
     let off = buf.len();
     push_words(&mut buf, &runs.words);
@@ -453,6 +469,25 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     buf
 }
 
+/// Write `hap_index`: the totals and widths, then one record of
+/// `starts[0][h], starts[1][h], starts[2][h]` per hap (see the module doc).
+/// A column is as wide as its total, so an all-ones entry is never below it.
+fn write_hap_index(buf: &mut Vec<u8>, starts: &[Vec<u32>; 3], total: [u32; 3]) {
+    let width = total.map(|t| (32 - t.leading_zeros()) as u8);
+    for t in total {
+        push_u32(buf, t);
+    }
+    buf.extend_from_slice(&width);
+    buf.push(0);
+    let mut w = BitWriter::default();
+    for h in 0..starts[0].len() {
+        for (col, &wk) in starts.iter().zip(&width) {
+            w.push(col[h] as u64, wk as usize);
+        }
+    }
+    push_words(buf, &w.words);
+}
+
 /// FORMAT values of one chunk being encoded, split like the carriers.
 struct FormatAcc<'c> {
     fields: &'c [FormatIn],
@@ -486,6 +521,11 @@ impl<'c> FormatAcc<'c> {
         }
     }
 
+    /// Hap `h`'s dense carrier values (calls), per field; 0 without fields.
+    fn n_dense_values(&self, h: usize) -> u32 {
+        self.dense.first().map_or(0, |d| d[h].len() as u32)
+    }
+
     /// Site `i`'s carrier values; `dense` iff the site is carrier-dense.
     fn push_site(&mut self, i: usize, carriers: &[u32], dense: bool) {
         for (f, fi) in self.fields.iter().enumerate() {
@@ -512,16 +552,6 @@ impl<'c> FormatAcc<'c> {
         }
         push_u32(buf, self.fields.len() as u32);
         push_u32(buf, ploidy);
-        let mut dv_start = Vec::with_capacity(self.dense[0].len() + 1);
-        dv_start.push(0u32);
-        let mut total = 0u32;
-        for h in &self.dense[0] {
-            total = total
-                .checked_add(h.len() as u32)
-                .expect("too many dense calls");
-            dv_start.push(total);
-        }
-        write_packed(buf, &pack_for(&dv_start));
         for ((fi, sparse), dense) in self.fields.iter().zip(&self.sparse).zip(&self.dense) {
             let sparse: Vec<u32> = sparse.iter().flatten().copied().collect();
             let dense: Vec<u32> = dense.iter().flatten().copied().collect();
@@ -568,12 +598,58 @@ pub struct ChunkView<'a> {
     n_dense: [u32; 2],
     b_idx: u8,
     st: SiteTable<'a>,
-    /// `hap_index`: `sc_start`, `sm_start`.
-    hap_idx: [PackedView<'a>; 2],
-    /// Last entries of `hap_idx` (the chunk's sparse call totals).
-    sparse_tot: [u32; 2],
+    hap_idx: HapIndex<'a>,
     /// FORMAT fields stored in the `fields` section (0 if it is empty).
     n_fmt: u32,
+}
+
+/// `sc_start`, `sm_start`, `dv_start`: the three prefix-sum columns of
+/// `hap_index`, by index.
+const SC: usize = 0;
+const SM: usize = 1;
+const DV: usize = 2;
+
+/// Zero-copy view of the `hap_index` section: one record per hap holding
+/// its entry of each prefix-sum column; entry `n_haps` (the total) comes
+/// from the section head. Parse checked the record bits fit the section.
+#[derive(Debug, Clone, Copy)]
+struct HapIndex<'a> {
+    words: &'a [u8],
+    n_haps: u32,
+    tot: [u32; 3],
+    width: [u8; 3],
+    /// Bit offset of each column's entry in a record.
+    at: [u8; 3],
+    /// Record width in bits.
+    stride: usize,
+}
+
+impl HapIndex<'_> {
+    /// Entry `h` (`<= n_haps`) of column `k`. Never panics: bits past the
+    /// section (impossible after parse) read as 0.
+    #[inline]
+    fn get(&self, k: usize, h: u32) -> u32 {
+        if h >= self.n_haps {
+            return self.tot[k];
+        }
+        let width = self.width[k] as usize;
+        if width == 0 {
+            return 0;
+        }
+        let bit = h as usize * self.stride + self.at[k] as usize;
+        let (w, off) = (bit >> 6, bit & 63);
+        let mut v = word_at(self.words, w) >> off;
+        if off + width > 64 {
+            v |= word_at(self.words, w + 1) << (64 - off);
+        }
+        (v & low_mask(width)) as u32
+    }
+
+    /// Hap `h`'s entries `h` and `h + 1` of column `k`.
+    #[inline]
+    fn span(&self, k: usize, h: u32) -> (u32, u32) {
+        (self.get(k, h), self.get(k, h + 1))
+    }
 }
 
 /// One FORMAT field's columns in a chunk.
@@ -590,12 +666,9 @@ struct FieldCol<'a> {
 /// FORMAT values. Build once per chunk with [`ChunkView::format_cols`].
 #[derive(Debug, Clone)]
 pub struct FormatCols<'a> {
-    /// `hap_index`'s `sc_start`: hap `h`'s sparse values' first entry.
-    sc_start: PackedView<'a>,
-    /// Hap `h`'s dense values' first entry.
-    dv_start: PackedView<'a>,
-    /// Length of every field's `sparse` column (all equal).
-    n_sparse: u32,
+    /// `hap_index`: `sc_start` / `dv_start` locate hap `h`'s sparse / dense
+    /// values.
+    idx: HapIndex<'a>,
     /// Length of every field's `dense` column (all equal).
     n_dense: u32,
     cols: Vec<FieldCol<'a>>,
@@ -627,8 +700,8 @@ impl BitRow<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct HapRun<'a> {
     hap: u32,
-    /// `n_sparse_c`, `n_sparse_m`.
-    n_sparse: [u32; 2],
+    /// Sparse carrier / missing site indices (`len` = `n_sparse_c` /
+    /// `n_sparse_m`).
     sparse: [PackedView<'a>; 2],
     rows: [BitRow<'a>; 2],
 }
@@ -650,25 +723,21 @@ impl FormatCols<'_> {
         self.cols[f as usize].is_float
     }
 
-    /// Check `run`'s value slices (lazy, per hap: [`ChunkView::parse`]
-    /// never reads `dv_start` entries): its sparse values
-    /// `sc_start[h]..sc_start[h + 1]` must lie inside the `sparse` columns,
-    /// and `dv_start[h + 1] - dv_start[h]` must be the number of set bits of
-    /// its dense carrier row and lie inside the `dense` columns. Reads the
-    /// hap's dense row (O(`n_dense_c` / 64) words). After this, every
-    /// [`CallLoc`] the run yields addresses a stored value.
+    /// Check `run`'s dense value slice (lazy, per hap: [`ChunkView::parse`]
+    /// never reads `dv_start` entries): `dv_start[h + 1] - dv_start[h]`
+    /// must be the number of set bits of its dense carrier row, inside the
+    /// `dense` columns. Reads the hap's dense row (O(`n_dense_c` / 64)
+    /// words). Its sparse values `sc_start[h]..sc_start[h + 1]` are inside
+    /// the `sparse` columns already ([`ChunkView::hap_run`] bounds them by
+    /// the `sc_start` total, which parse matched to the column length).
+    /// After this, every [`CallLoc`] the run yields addresses a stored value.
     pub fn check_run(&self, run: &HapRun) -> Result<(), ChunkError> {
         let h = run.hap;
-        let ok =
-            h < self.dv_start.len.saturating_sub(1) && h < self.sc_start.len.saturating_sub(1) && {
-                let (s0, s1) = (self.sc_start.get(h), self.sc_start.get(h + 1));
-                let (d0, d1) = (self.dv_start.get(h), self.dv_start.get(h + 1));
-                let n_dense = run.rows[0].count_below(run.rows[0].len);
-                s0.checked_add(run.n_sparse[0]) == Some(s1)
-                    && s1 <= self.n_sparse
-                    && d0.checked_add(n_dense) == Some(d1)
-                    && d1 <= self.n_dense
-            };
+        let ok = h < self.idx.n_haps && {
+            let (d0, d1) = self.idx.span(DV, h);
+            let n_dense = run.rows[0].count_below(run.rows[0].len);
+            d0.checked_add(n_dense) == Some(d1) && d1 <= self.n_dense
+        };
         ok.then_some(()).ok_or(ChunkError::Corrupt("fields"))
     }
 
@@ -679,15 +748,16 @@ impl FormatCols<'_> {
     /// [`FormatCols::check_run`]).
     pub fn value(&self, f: u32, hap: u32, loc: CallLoc) -> Option<f64> {
         let c = self.cols.get(f as usize)?;
-        let (start, col, k) = match loc {
-            CallLoc::Sparse(k) => (&self.sc_start, &c.sparse, k),
-            CallLoc::Dense(k) => (&self.dv_start, &c.dense, k),
+        let (kc, col, k) = match loc {
+            CallLoc::Sparse(k) => (SC, &c.sparse, k),
+            CallLoc::Dense(k) => (DV, &c.dense, k),
         };
-        if hap >= start.len.checked_sub(1)? {
+        if hap >= self.idx.n_haps {
             return None;
         }
-        let i = start.get(hap).checked_add(k)?;
-        let code = (i < start.get(hap + 1) && i < col.len).then(|| col.get(i))?;
+        let (s0, s1) = self.idx.span(kc, hap);
+        let i = s0.checked_add(k)?;
+        let code = (i < s1 && i < col.len).then(|| col.get(i))?;
         Some(if c.is_float {
             f32::from_bits(code) as f64
         } else if c.has_missing && code == 0 {
@@ -703,10 +773,11 @@ impl<'a> ChunkView<'a> {
     /// give `Err`, never a panic.
     ///
     /// Validation here is O(1) or O(sites), never O(haps): the header, every
-    /// section's bounds, the site table and sub-index, the `hap_index` and
-    /// `fields` column headers and the last `hap_index` entries (the
-    /// totals). Hap runs and the other `hap_index` and `dv_start` entries
-    /// are **not** read: each hap is validated when it is read
+    /// section's bounds, the site table and sub-index, the `hap_index` head
+    /// (its totals, which must match the exact `hap_runs` size and the
+    /// FORMAT column lengths) and size, and the `fields` column headers.
+    /// Hap runs and `hap_index` records are **not** read: each hap is
+    /// validated when it is read
     /// ([`ChunkView::hap_run`], [`FormatCols::check_run`]), so reading one
     /// hap faults in O(1) pages of hap data. A corrupt run of hap `h` is
     /// therefore reported (as `Err`) only by reads of `h` (or a neighbour
@@ -786,18 +857,36 @@ impl<'a> ChunkView<'a> {
             check_ranks,
         )?;
 
-        // hap_index: column headers and totals here; entries are checked
-        // per hap.
-        let what = "hap_index";
-        let mut cur = Cursor {
-            bytes: &bytes[..range(1).end],
-            at: range(1).start,
-            what,
+        // hap_index: head (totals, widths) and exact size here; entries
+        // are checked per hap.
+        let err = ChunkError::Corrupt("hap_index");
+        let idx = &bytes[range(1)];
+        if idx.len() < 16 {
+            return Err(err);
+        }
+        let tot = [rd_u32(idx, 0), rd_u32(idx, 4), rd_u32(idx, 8)];
+        let width = [idx[12], idx[13], idx[14]];
+        if idx[15] != 0 || width.iter().any(|&w| w > 32) {
+            return Err(err);
+        }
+        let stride = width.iter().map(|&w| w as usize).sum::<usize>();
+        if (16 + (n_haps as usize * stride).div_ceil(64) * 8) != idx.len() {
+            return Err(err);
+        }
+        let hap_idx = HapIndex {
+            words: &idx[16..],
+            n_haps,
+            tot,
+            width,
+            at: [0, width[0], width[0] + width[1]],
+            stride,
         };
-        let n_idx = n_haps.checked_add(1).ok_or(ChunkError::Corrupt(what))?;
-        let hap_idx = [cur.packed(Some(n_idx))?, cur.packed(Some(n_idx))?];
-        cur.finish()?;
-        let sparse_tot = hap_idx.map(|c| c.get(n_haps));
+        // hap_runs holds exactly every hap's run: O(1) against the totals.
+        let run_bits = (tot[SC] as u128 + tot[SM] as u128) * b_idx as u128
+            + n_haps as u128 * (n_dc as u128 + n_dm as u128);
+        if run_bits.div_ceil(64) * 8 != sections[2].1 as u128 {
+            return Err(ChunkError::Corrupt("hap_runs"));
+        }
 
         let mut v = ChunkView {
             bytes,
@@ -811,18 +900,21 @@ impl<'a> ChunkView<'a> {
             b_idx,
             st,
             hap_idx,
-            sparse_tot,
             n_fmt: 0,
         };
-        if let Some(cols) = v.parse_fields()? {
-            v.n_fmt = cols.n_fields();
+        match v.parse_fields()? {
+            Some(cols) => v.n_fmt = cols.n_fields(),
+            // `dv_start` is all zeros without FORMAT fields.
+            None if tot[DV] != 0 || width[DV] != 0 => return Err(err),
+            None => {}
         }
         Ok(v)
     }
 
     /// Validate and index the `fields` section (`None` if empty): the
-    /// section head and every column header. O(n_fields); `dv_start`
-    /// entries are checked per hap by [`FormatCols::check_run`].
+    /// section head and every column header, whose lengths must match the
+    /// `sc_start` / `dv_start` totals. O(n_fields); `dv_start` entries are
+    /// checked per hap by [`FormatCols::check_run`].
     fn parse_fields(&self) -> Result<Option<FormatCols<'a>>, ChunkError> {
         let (off, len) = (self.sections[4].0 as usize, self.sections[4].1 as usize);
         if len == 0 {
@@ -840,16 +932,14 @@ impl<'a> ChunkView<'a> {
         if n_fields == 0 || ploidy == 0 || !self.n_haps.is_multiple_of(ploidy) {
             return Err(err);
         }
-        let dv_start = cur.packed(Some(self.n_haps + 1))?;
         // Each field takes at least 8 + 2 * 16 bytes: bounds n_fields before
         // allocating.
         if n_fields as usize > len / 40 {
             return Err(err);
         }
         let mut cols = Vec::with_capacity(n_fields as usize);
-        // Every field has one sparse value per sparse carrier call.
-        let n_sparse = self.sparse_tot[0];
-        let mut n_dense = None;
+        // Every field has one value per sparse / dense carrier call.
+        let (n_sparse, n_dense) = (self.hap_idx.tot[SC], self.hap_idx.tot[DV]);
         for _ in 0..n_fields {
             let h = cur.words(1)?;
             let (kind, has_missing) = (h[0], h[1]);
@@ -858,8 +948,7 @@ impl<'a> ChunkView<'a> {
             }
             let min = i32::from_le_bytes(h[4..8].try_into().unwrap());
             let sparse = cur.packed(Some(n_sparse))?;
-            let dense = cur.packed(n_dense)?;
-            n_dense = Some(dense.len);
+            let dense = cur.packed(Some(n_dense))?;
             cols.push(FieldCol {
                 is_float: kind == 1,
                 has_missing: has_missing == 1,
@@ -870,10 +959,8 @@ impl<'a> ChunkView<'a> {
         }
         cur.finish()?;
         Ok(Some(FormatCols {
-            sc_start: self.hap_idx[0],
-            dv_start,
-            n_sparse,
-            n_dense: n_dense.unwrap_or(0),
+            idx: self.hap_idx,
+            n_dense,
             cols,
         }))
     }
@@ -955,10 +1042,10 @@ impl<'a> ChunkView<'a> {
 
     /// Validate and locate `hap`'s run: its `hap_index` entries are in
     /// order and at most the totals, its sparse counts are at most
-    /// `n_sites`, and the run lies inside `hap_runs`. Reads O(1) bytes (two
-    /// entries of each `hap_index` column); a dense row is exactly
-    /// `n_dense` bits, so a set bit always names a real dense site. `Err`
-    /// for any inconsistency, and for `hap >= n_haps`.
+    /// `n_sites`, and the run lies inside `hap_runs`. Reads O(1) bytes (its
+    /// `hap_index` record and the next one, adjacent); a dense row is
+    /// exactly `n_dense` bits, so a set bit always names a real dense site.
+    /// `Err` for any inconsistency, and for `hap >= n_haps`.
     pub fn hap_run(&self, hap: u32) -> Result<HapRun<'a>, ChunkError> {
         let err = ChunkError::Corrupt("hap_runs");
         if hap >= self.n_haps {
@@ -968,9 +1055,9 @@ impl<'a> ChunkView<'a> {
         // In bounds: parse checked each column holds n_haps + 1 entries.
         let mut first = [0u32; 2];
         let mut n_sparse = [0u32; 2];
-        for k in 0..2 {
-            let (s0, s1) = (self.hap_idx[k].get(hap), self.hap_idx[k].get(hap + 1));
-            if s1 < s0 || s1 > self.sparse_tot[k] || s1 - s0 > n {
+        for k in [SC, SM] {
+            let (s0, s1) = self.hap_idx.span(k, hap);
+            if s1 < s0 || s1 > self.hap_idx.tot[k] || s1 - s0 > n {
                 return Err(err);
             }
             (first[k], n_sparse[k]) = (s0, s1 - s0);
@@ -1005,7 +1092,6 @@ impl<'a> ChunkView<'a> {
         };
         Ok(HapRun {
             hap,
-            n_sparse,
             sparse: [sc, sm],
             rows,
         })
@@ -1807,8 +1893,10 @@ mod tests {
     }
 
     /// Hap runs are one bitstream with no per-hap padding, and the per-hap
-    /// index is two FOR-packed prefix-sum columns that cost 16 B each (width
-    /// 0) when the chunk has no sparse calls.
+    /// index is a 16-byte head plus one record per hap of the three
+    /// prefix-sum entries at their minimal widths (0 bits for a column with
+    /// no calls: just the head when the chunk has no sparse calls and no
+    /// FORMAT fields).
     #[test]
     fn hap_section_is_bit_packed() {
         // 100 SNPs, every one carried by 40 of 64 haps (b_idx = 7: dense).
@@ -1832,12 +1920,13 @@ mod tests {
         let bytes = encode_chunk(&c);
         let v = ChunkView::parse(&bytes).unwrap();
         assert_eq!(v.n_dense, [100, 0]);
-        assert_eq!(v.sections[1].1, 2 * 16, "no sparse calls: width-0 index");
+        assert_eq!(v.sections[1].1, 16, "no sparse calls: head only");
         assert_eq!(v.sections[2].1 as usize, (64 * 100usize).div_ceil(64) * 8);
         check_roundtrip(&c, &v, &mut Rng(9));
 
         // With sparse calls: index entries are FOR-packed prefix sums.
-        let c = gen_chunk(17, 64, 120, 120);
+        let mut c = gen_chunk(17, 64, 120, 120);
+        c.format.clear();
         let bytes = encode_chunk(&c);
         let v = ChunkView::parse(&bytes).unwrap();
         let n = 240u32;
@@ -1854,13 +1943,21 @@ mod tests {
             }
         }
         assert!(tot[0] > 0 && tot[1] > 0);
-        let idx: u64 = tot
-            .iter()
-            .map(|&t| {
-                16 + super::super::pack::n_words(65, (64 - t.leading_zeros()) as u8) as u64 * 8
-            })
-            .sum();
-        assert_eq!(v.sections[1].1 as u64, idx);
+        // Each column is as wide as its total; no FORMAT fields here, so
+        // dv_start is 0 bits.
+        let (_, w, stride, t) = hap_index_layout(&bytes);
+        assert_eq!([t[0] as u64, t[1] as u64, t[2] as u64], [tot[0], tot[1], 0]);
+        assert_eq!(w[2], 0);
+        assert_eq!(w[0], 64 - tot[0].leading_zeros() as usize);
+        assert_eq!(
+            v.sections[1].1 as usize,
+            16 + (64 * stride).div_ceil(64) * 8
+        );
+        let lhs = 16 + (64 * stride).div_ceil(64) * 8;
+        assert!(
+            lhs < 2 * 16 + 2 * 8 * (65 * 32usize).div_ceil(64),
+            "smaller than columns"
+        );
         assert_eq!(v.sections[2].1 as u64, bits.div_ceil(64) * 8);
     }
     #[test]
@@ -1962,20 +2059,64 @@ mod tests {
         }
     }
 
-    /// Byte offset of the words of the packed column at `at`, and the column.
-    fn col_at(bytes: &[u8], at: usize) -> (usize, PackedView<'_>, usize) {
-        let (col, next) = super::super::pack::try_read_packed(bytes, at).unwrap();
-        (at + 16, col, next)
+    /// `hap_index` layout from the raw bytes (not through the view): byte
+    /// offset of the record words, the three widths, the record stride in
+    /// bits, and the totals (`sc`, `sm`, `dv`).
+    fn hap_index_layout(bytes: &[u8]) -> (usize, [usize; 3], usize, [u32; 3]) {
+        let at = rd_u32(bytes, 48) as usize;
+        let tot = [
+            rd_u32(bytes, at),
+            rd_u32(bytes, at + 4),
+            rd_u32(bytes, at + 8),
+        ];
+        let w = [bytes[at + 12], bytes[at + 13], bytes[at + 14]].map(|x| x as usize);
+        (at + 16, w, w.iter().sum(), tot)
     }
 
-    /// The words offset and column of `sc_start` (`k = 0`) or `sm_start`
-    /// (`k = 1`) in the `hap_index` section, and of `dv_start` in `fields`.
-    fn index_cols(bytes: &[u8]) -> [(usize, PackedView<'_>); 3] {
-        let v = ChunkView::parse(bytes).unwrap();
-        let (sc_w, sc, next) = col_at(bytes, v.sections[1].0 as usize);
-        let (sm_w, sm, _) = col_at(bytes, next);
-        let (dv_w, dv, _) = col_at(bytes, v.sections[4].0 as usize + 8);
-        [(sc_w, sc), (sm_w, sm), (dv_w, dv)]
+    /// Byte offset of the record words and bit range of entry `h` (`<
+    /// n_haps`) of `hap_index` column `k` (0 `sc_start`, 1 `sm_start`, 2
+    /// `dv_start`).
+    fn entry_bits(bytes: &[u8], k: usize, h: usize) -> (usize, Range<usize>) {
+        let (at, w, stride, _) = hap_index_layout(bytes);
+        let lo = h * stride + w[..k].iter().sum::<usize>();
+        (at, lo..lo + w[k])
+    }
+
+    /// Entry `h` (`< n_haps`) of `hap_index` column `k`, read from bytes.
+    fn entry(bytes: &[u8], k: usize, h: usize) -> u32 {
+        let (at, r) = entry_bits(bytes, k, h);
+        r.clone()
+            .map(|i| ((bytes[at + i / 8] >> (i % 8)) & 1) as u32)
+            .enumerate()
+            .map(|(j, b)| b << j)
+            .sum()
+    }
+
+    /// One hap's three `hap_index` entries are one record: adjacent bits,
+    /// so they share a page; the next hap's record follows directly.
+    #[test]
+    fn hap_index_is_one_record_per_hap() {
+        let c = gen_chunk_with_fields(8, 40, 60, 60);
+        let bytes = encode_chunk(&c);
+        let (_, w, stride, tot) = hap_index_layout(&bytes);
+        assert!(w.iter().all(|&x| x > 0), "{w:?}");
+        let v = ChunkView::parse(&bytes).unwrap();
+        let cols = v.format_cols().unwrap().unwrap();
+        let mut want = [0u32; 3];
+        for h in 0..40usize {
+            for (k, &want_k) in want.iter().enumerate() {
+                assert_eq!(entry(&bytes, k, h), want_k, "hap {h} col {k}");
+                let (_, r) = entry_bits(&bytes, k, h);
+                assert!(r.end <= (h + 1) * stride);
+            }
+            let run = v.hap_run(h as u32).unwrap();
+            want[0] += run.sparse[0].len;
+            want[1] += run.sparse[1].len;
+            want[2] += run.rows[0].count_below(run.rows[0].len);
+        }
+        assert_eq!(want, tot);
+        assert_eq!(cols.cols[0].sparse.len, tot[0]);
+        assert_eq!(cols.n_dense, tot[2]);
     }
 
     /// Parse validates only O(1) / O(site) structure: it never reads a hap
@@ -1992,16 +2133,14 @@ mod tests {
         assert!(!want0.is_empty());
 
         let mut bad = good.clone();
-        // Entries 2..=n_haps of every index column (0 and 1 bound hap 0);
-        // the last entry (the total) is kept, so parse sees the same totals.
-        for (w, col) in index_cols(&good) {
-            let width = col.width as usize;
-            assert!(width > 0, "test needs non-constant index columns");
-            set_bits(&mut bad, w, 2 * width, c.n_haps as usize * width);
-        }
+        // Records 2..n_haps of `hap_index` (records 0 and 1 bound hap 0);
+        // the totals (in the head) are kept, so parse sees the same totals.
+        let (at, w, stride, _) = hap_index_layout(&good);
+        assert!(w.iter().all(|&x| x > 0), "test needs non-constant columns");
+        set_bits(&mut bad, at, 2 * stride, c.n_haps as usize * stride);
         // Every hap_runs bit after hap 0's run.
         let run0 = v.hap_run(0).unwrap();
-        let end0 = (run0.n_sparse[0] + run0.n_sparse[1]) as usize * v.b_idx as usize
+        let end0 = (run0.sparse[0].len + run0.sparse[1].len) as usize * v.b_idx as usize
             + (v.n_dense[0] + v.n_dense[1]) as usize;
         let (hr, hr_len) = (v.sections[2].0 as usize, v.sections[2].1 as usize);
         set_bits(&mut bad, hr, end0, hr_len * 8);
@@ -2019,34 +2158,35 @@ mod tests {
     /// other haps of the chunk still read correctly.
     #[test]
     fn corrupt_hap_run_is_lazy_err() {
-        let c = gen_chunk_with_fields(5, 8, 40, 40);
-        let good = encode_chunk(&c);
+        // A chunk whose all-ones index entries exceed every column's total
+        // (equal when a total is 2^w - 1).
+        let all_ones_past_total = |b: &[u8]| {
+            let (_, w, _, tot) = hap_index_layout(b);
+            (0..3).all(|k| w[k] > 0 && (tot[k] as u64) < (1u64 << w[k]) - 1)
+        };
+        let good = (5..)
+            .map(|seed| encode_chunk(&gen_chunk_with_fields(seed, 8, 40, 40)))
+            .find(|b| all_ones_past_total(b))
+            .unwrap();
         let v = ChunkView::parse(&good).unwrap();
         let want: Vec<_> = (0..8).map(|h| read_hap(&v, h).unwrap()).collect();
-        let cols = index_cols(&good);
-        for (_, col) in &cols {
-            // All-ones entries must exceed the column's total.
-            let w = col.width as u32;
-            assert!(w > 0 && col.get(8) < (1u32 << w) - 1, "width {w}");
-        }
         type Mutate = Box<dyn Fn(&mut [u8])>;
-        let entry = move |k: usize, e: usize| -> Mutate {
-            let (at, w) = (cols[k].0, cols[k].1.width as usize);
-            Box::new(move |b| set_bits(b, at, e * w, (e + 1) * w))
+        let ones = |k: usize, h: usize| -> Mutate {
+            let (at, r) = entry_bits(&good, k, h);
+            Box::new(move |b| set_bits(b, at, r.start, r.end))
         };
-        let (dv_at, dv_w) = (cols[2].0, cols[2].1.width as usize);
-        let cases: [(&str, Mutate, &[u32]); 4] = [
+        let (dv_at, dv_r) = entry_bits(&good, 2, 4);
+        let cases: [(&str, Mutate, &[u32]); 3] = [
             // hap 3's sparse carrier end past the total; hap 4 starts after
             // it ends.
-            ("sc_start", entry(0, 4), &[3, 4]),
-            ("sm_start", entry(1, 4), &[3, 4]),
+            ("sc_start", ones(0, 4), &[3, 4]),
+            ("sm_start", ones(1, 4), &[3, 4]),
             // dv_start inconsistent with hap 3's and hap 4's dense rows.
             (
                 "dv_start",
-                Box::new(move |b| b[dv_at + 4 * dv_w / 8] ^= 1 << (4 * dv_w % 8)),
+                Box::new(move |b| b[dv_at + dv_r.start / 8] ^= 1 << (dv_r.start % 8)),
                 &[3, 4],
             ),
-            ("dv_end", entry(2, 8), &[7]),
         ];
         for (what, mutate, hit) in cases {
             let mut bad = good.clone();
@@ -2065,14 +2205,49 @@ mod tests {
                 }
             }
         }
-        // The `sc_start` total is cross-checked against the FORMAT `sparse`
-        // columns at parse: O(1), so not lazy.
-        let mut bad = good.clone();
-        entry(0, 8)(&mut bad);
-        assert_eq!(
-            ChunkView::parse(&bad).err(),
-            Some(ChunkError::Corrupt("fields"))
-        );
+        // The totals sit in the section head and are cross-checked at parse
+        // (O(1), so not lazy): `sc` / `dv` against the FORMAT columns'
+        // lengths, `sc` + `sm` against the exact `hap_runs` size.
+        let head = rd_u32(&good, 48) as usize;
+        // (A +1 on `sm` can stay inside the last word of `hap_runs`: then
+        // only the last hap's read sees it.)
+        // `hap_runs` is checked first; `sc` + 1 may or may not cross a word.
+        let (runs, fields) = ("hap_runs", "fields");
+        for (k, delta, what) in [
+            (0, 1u32, &[runs, fields][..]),
+            (0, 1 << 20, &[runs]),
+            (1, 1 << 20, &[runs]),
+            (2, 1, &[fields]),
+            (2, 1 << 20, &[fields]),
+        ] {
+            let mut bad = good.clone();
+            let t = rd_u32(&bad, head + 4 * k).wrapping_add(delta);
+            bad[head + 4 * k..head + 4 * k + 4].copy_from_slice(&t.to_le_bytes());
+            let e = ChunkView::parse(&bad).err();
+            assert!(
+                what.iter().any(|w| e == Some(ChunkError::Corrupt(w))),
+                "total {k} + {delta}: {e:?}"
+            );
+        }
+    }
+
+    /// `dv_start` must be all zeros (width 0, total 0) in a chunk without
+    /// FORMAT fields, and the head's pad byte zero.
+    #[test]
+    fn hap_index_head_is_checked() {
+        let good = encode_chunk(&gen_chunk(4, 6, 30, 30));
+        assert_eq!(rd_u32(&good, 76), 0, "no fields");
+        let head = rd_u32(&good, 48) as usize;
+        for (at, x) in [
+            (head + 8, 1u8),
+            (head + 14, 1),
+            (head + 15, 1),
+            (head + 12, 33),
+        ] {
+            let mut bad = good.clone();
+            bad[at] = x;
+            assert!(ChunkView::parse(&bad).is_err(), "byte {} = {x}", at - head);
+        }
     }
 
     #[test]

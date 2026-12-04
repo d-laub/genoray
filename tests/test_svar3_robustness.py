@@ -102,33 +102,52 @@ def test_corrupt_chunk_raises_oserror(store: Path):
             raise AssertionError("expected OSError on a corrupt chunk")
 
 
-def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
-    """Set block-local `hap`'s end entry in chunk `row`'s `hap_index` to all
-    ones, past the column's total (so `hap` and `hap + 1` are corrupt).
-
-    Layout (src/svar3/chunk.rs): header u32x2 `hap_index` (offset, len) at
-    byte 48; it holds two packed columns (`sc_start`, `sm_start`) of
-    `n_haps + 1` prefix sums, each a 16-byte header (`base u32, width u8,
-    pad[3], len u32, pad[4]`) then LSB-first u64 words. Entry `hap + 1` is
-    `hap`'s end. The first column whose all-ones entry exceeds its total is
-    used.
+def _hap_index(b: bytes, off: int) -> tuple[int, list[int], list[int], int]:
+    """Chunk at `off`'s `hap_index` (src/svar3/chunk.rs): header u32x2
+    (offset, len) at byte 48; the section is a 16-byte head (`sc`, `sm`,
+    `dv` totals as u32, then their widths as u8, then a zero pad byte) and
+    one record per hap of the three entries (`sc_start[h]`, `sm_start[h]`,
+    `dv_start[h]`, at those widths), LSB-first with no padding. Entries are
+    raw prefix sums (no frame-of-reference base); entry `n_haps` of each
+    column is its total, in the head. Returns (record words' byte offset,
+    totals, widths, record stride in bits).
     """
+    at = off + int.from_bytes(b[off + 48 : off + 52], "little")
+    tot = [int.from_bytes(b[at + 4 * k : at + 4 * k + 4], "little") for k in range(3)]
+    width = list(b[at + 12 : at + 15])
+    return at + 16, tot, width, sum(width)
+
+
+def _set_entry(b: bytearray, off: int, k: int, h: int, value: int) -> None:
+    """Set entry `h` (< n_haps) of `hap_index` column `k` (0 `sc_start`,
+    1 `sm_start`, 2 `dv_start`) of the chunk at `off` to `value`."""
+    words, _, width, stride = _hap_index(b, off)
+    lo = h * stride + sum(width[:k])
+    assert 0 <= value < 1 << width[k]
+    for j in range(width[k]):
+        i = lo + j
+        mask = 1 << (i % 8)
+        if value >> j & 1:
+            b[words + i // 8] |= mask
+        else:
+            b[words + i // 8] &= ~mask & 0xFF
+
+
+def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
+    """Set block-local `hap`'s end entry (entry `hap + 1`) of a `hap_index`
+    column of chunk `row` past the column's total, so `hap` and `hap + 1`
+    are corrupt. The first sparse column (`sc_start`, then `sm_start`) whose
+    width can hold a value above its total is used."""
     d = store / contig
     off = int(np.fromfile(d / "chunk_offset.bin", dtype="<u8")[row])
     assert int(np.fromfile(d / "chunk_len.bin", dtype="<u4")[row]) > 0
     b = bytearray((d / "chunks.bin").read_bytes())
-    at = off + int.from_bytes(b[off + 48 : off + 52], "little")
-    for _ in range(2):
-        width, n = b[at + 4], int.from_bytes(b[at + 8 : at + 12], "little")
-        words = at + 16
-        bits = int.from_bytes(b[words : words + (n * width + 63) // 64 * 8], "little")
-        total = (bits >> ((n - 1) * width)) & ((1 << width) - 1)
-        if width and total < (1 << width) - 1:
-            for i in range((hap + 1) * width, (hap + 2) * width):
-                b[words + i // 8] |= 1 << (i % 8)
+    _, tot, width, _ = _hap_index(b, off)
+    for k in range(2):
+        if tot[k] + 1 < 1 << width[k]:
+            _set_entry(b, off, k, hap + 1, tot[k] + 1)
             (d / "chunks.bin").write_bytes(bytes(b))
             return
-        at = words + (n * width + 63) // 64 * 8
     raise AssertionError("chunk has no corruptible hap_index column")
 
 
@@ -186,16 +205,12 @@ def test_corrupt_format_dv_start_is_err(tmp_path: Path):
     assert int(np.fromfile(d / "chunk_len.bin", dtype="<u4")[0]) > 0
     off = int(np.fromfile(d / "chunk_offset.bin", dtype="<u8")[0])
     bts = bytearray((d / "chunks.bin").read_bytes())
-    # Header `fields` (offset, len) at byte 72; the section holds n_fields and
-    # ploidy (8 bytes), then the packed `dv_start` column (16-byte header,
-    # words). Set hap 2's end entry (entry 3) to all ones, so haps 2 and 3
-    # disagree with their dense rows.
-    at = off + int.from_bytes(bts[off + 72 : off + 76], "little") + 8
-    width = bts[at + 4]
-    assert width > 0
-    words = at + 16
-    for i in range(3 * width, 4 * width):
-        bts[words + i // 8] |= 1 << (i % 8)
+    # `dv_start` (column 2 of `hap_index`) is 0, 1, 2, 3 (total 4). Set hap
+    # 2's end entry (entry 3) to 2, so haps 2 and 3 disagree with their
+    # dense rows (a monotone but wrong prefix sum).
+    _, tot, width, _ = _hap_index(bts, off)
+    assert tot[2] == 4 and width[2] > 0
+    _set_entry(bts, off, 2, 3, 2)
     (d / "chunks.bin").write_bytes(bytes(bts))
 
     sv = SparseVar3(out, fields=["DS"])

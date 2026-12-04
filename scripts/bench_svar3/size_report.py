@@ -6,9 +6,9 @@ Reports, summed over contigs:
 
 - `total_bytes`: every file under the store.
 - `fixed_overhead_bytes`: per-chunk fixed cost, the 80-byte header plus
-  `hap_index` (two FOR-packed prefix-sum columns of `n_haps + 1` entries,
-  `sc_start` and `sm_start`; 16 B each when the chunk has no sparse calls of
-  that kind). Spec §5.3 estimates about 4 KB per chunk at B = 1024 haps.
+  `hap_index` (a 16-byte head, then one record per hap of the `sc_start`,
+  `sm_start` and `dv_start` prefix sums, each as wide as its total; just
+  the head when the chunk has no sparse calls and no FORMAT fields). Spec §5.3 estimates about 4 KB per chunk at B = 1024 haps.
   `fixed_overhead_per_chunk` is the mean over chunks.
 - `site_table_bytes` / `subidx_bytes` / `hap_run_bytes` / `fields_bytes`: the
   chunk sections (`hap_runs` is one bitstream of every hap's run).
