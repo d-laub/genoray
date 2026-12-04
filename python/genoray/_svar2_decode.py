@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
+from genoray._utils import clamp_regions
+
 if TYPE_CHECKING:
     import numpy as np
     from seqpro.rag import Ragged
@@ -47,7 +49,7 @@ class _DecodeMixin:
 
         from genoray._svar2_fields import _META_DTYPE
 
-        reg = [(int(s), int(e)) for s, e in regions]
+        reg = clamp_regions(regions)
         resolved = self._resolve_contig(contig)
         reader = self._readers[resolved]
         if not self._fields:
@@ -94,7 +96,7 @@ class _DecodeMixin:
 
         The simplified ``SparseVar.var_ranges`` replacement.
         """
-        reg = [(int(s), int(e)) for s, e in regions]
+        reg = clamp_regions(regions)
         flat = self._reader(contig).region_counts(reg)
         # n_samples/ploidy are @property on the SparseVar2 host (see note above).
         return flat.reshape(len(reg), self.n_samples, self.ploidy)  # type: ignore[missing-attribute]

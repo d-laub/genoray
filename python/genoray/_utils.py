@@ -5,6 +5,7 @@ import os
 import re
 from contextlib import contextmanager
 from pathlib import Path
+from collections.abc import Iterable
 from typing import Literal
 
 import numpy as np
@@ -12,6 +13,29 @@ import polars as pl
 from numpy.typing import DTypeLike
 
 from ._types import DTYPE as DTYPE
+
+
+def clamp_regions(
+    regions: "Iterable[tuple[int, int]]",
+) -> list[tuple[int, int]]:
+    """Validate half-open ``(start, end)`` regions and clamp both bounds to ``>= 0``.
+
+    No variants exist below coordinate 0, so a window hanging off the chromosome
+    start is equivalent to its clamped self (and one entirely below 0 is empty).
+    The Rust readers take unsigned coordinates, so a negative value would
+    otherwise surface as an ``OverflowError``.
+
+    Raises:
+        ValueError: if any region has ``end < start`` (checked before clamping).
+    """
+    out: list[tuple[int, int]] = []
+    for s, e in regions:
+        s, e = int(s), int(e)
+        if e < s:
+            raise ValueError(f"Invalid region ({s}, {e}): end must be >= start.")
+        out.append((max(s, 0), max(e, 0)))
+    return out
+
 
 _MEM_PARSER = re.compile(r"(?i)(\d+)(.*)")
 _MEM_COEF = dict(zip(["", "k", "m", "g", "t", "p", "e"], 2 ** (np.arange(8) * 10)))
