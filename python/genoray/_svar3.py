@@ -48,7 +48,7 @@ from genoray._svar2_fields import (
     _resolve_fields,
     _resolve_read_fields,
 )
-from genoray._utils import detect_memory_budget, parse_memory
+from genoray._utils import clamp_regions, detect_memory_budget, parse_memory
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -1147,19 +1147,14 @@ def _max_mem_bytes(max_mem: int | str | None) -> int | None:
 
 
 def _validate_regions(regions: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Validate half-open regions and clamp both bounds into the u32 range.
+    """`clamp_regions`, then clamp both bounds to `2**32 - 1`.
 
-    Same rule as SVAR2's `clamp_regions` (#227): negative bounds clamp to 0
-    (no variants exist below 0), `end < start` raises `ValueError`. Bounds
-    above `2**32 - 1` clamp to it, as the Rust reader takes `u32`.
+    `clamp_regions` (#227) validates (`end < start` raises `ValueError`) and
+    clamps negative bounds to 0 but leaves large bounds alone. The SVAR3
+    reader takes `u32`, so bounds above `2**32 - 1` also clamp to it rather
+    than raising `OverflowError` at the Rust boundary.
     """
-    out: list[tuple[int, int]] = []
-    for s, e in regions:
-        s, e = int(s), int(e)
-        if e < s:
-            raise ValueError(f"Invalid region ({s}, {e}): end must be >= start.")
-        out.append((min(max(s, 0), _U32_MAX), min(max(e, 0), _U32_MAX)))
-    return out
+    return [(min(s, _U32_MAX), min(e, _U32_MAX)) for s, e in clamp_regions(regions)]
 
 
 def _resolve_contigs(
