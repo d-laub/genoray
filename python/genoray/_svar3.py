@@ -417,6 +417,7 @@ class SparseVar3:
         reference: str | Path | None = None,
         *,
         regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        merge_overlapping: bool = False,
         samples: str | Sequence[str] | PathLike | None = None,
         ploidy: int = 2,
         tile_size: int = 1_000_000,
@@ -444,7 +445,10 @@ class SparseVar3:
                 `None` trusts the input to be normalized already.
             regions: Restrict conversion, as in `SparseVar2.from_vcf`:
                 `"chrom:start-end"` is 1-based inclusive; tuple/BED/frame
-                inputs are 0-based half-open. Overlapping regions raise.
+                inputs are 0-based half-open. Overlapping regions raise unless
+                `merge_overlapping=True`.
+            merge_overlapping: Coalesce overlapping (and abutting) regions
+                instead of raising on an overlap.
             samples: Select and reorder samples by name (first occurrence wins).
             ploidy: Haplotypes per sample.
             tile_size: Genomic bin width in bp (spec §5.1).
@@ -478,6 +482,7 @@ class SparseVar3:
             source,
             reference,
             regions=regions,
+            merge_overlapping=merge_overlapping,
             samples=samples,
             threads=threads,
             check_ref=check_ref,
@@ -506,6 +511,7 @@ class SparseVar3:
         reference: str | Path | None = None,
         *,
         regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        merge_overlapping: bool = False,
         ploidy: int = 2,
         tile_size: int = 1_000_000,
         block_size: int = 1024,
@@ -544,6 +550,8 @@ class SparseVar3:
                 `None` trusts every input to be normalized identically (two
                 files spelling the same indel differently will not join).
             regions: Restrict conversion, as in `from_vcf`.
+            merge_overlapping: Coalesce overlapping (and abutting) regions
+                instead of raising on an overlap.
             ploidy: Haplotypes per sample.
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive multiple of `ploidy`.
@@ -573,6 +581,7 @@ class SparseVar3:
             sources,
             reference,
             regions=regions,
+            merge_overlapping=merge_overlapping,
             threads=threads,
             check_ref=check_ref,
             max_mem=max_mem,
@@ -598,6 +607,7 @@ class SparseVar3:
         reference: str | Path | None = None,
         *,
         regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        merge_overlapping: bool = False,
         samples: str | Sequence[str] | PathLike | None = None,
         dosages: Sequence[DosageField] | None = None,
         tile_size: int = 1_000_000,
@@ -624,7 +634,10 @@ class SparseVar3:
                 `None` trusts the input to be normalized already.
             regions: Restrict conversion, as in `SparseVar2.from_pgen`:
                 `"chrom:start-end"` is 1-based inclusive; tuple/BED/frame
-                inputs are 0-based half-open. Overlapping regions raise.
+                inputs are 0-based half-open. Overlapping regions raise unless
+                `merge_overlapping=True`.
+            merge_overlapping: Coalesce overlapping (and abutting) regions
+                instead of raising on an overlap.
             samples: Select and reorder `.psam` samples by name (first
                 occurrence wins).
             dosages: Dosage tracks to store as FORMAT fields (see
@@ -653,6 +666,7 @@ class SparseVar3:
             source,
             reference,
             regions=regions,
+            merge_overlapping=merge_overlapping,
             samples=samples,
             dosages=dosages,
             threads=threads,
@@ -677,6 +691,7 @@ class SparseVar3:
         source: str | Path,
         *,
         regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        merge_overlapping: bool = False,
         samples: str | Sequence[str] | PathLike | None = None,
         fields: Sequence[str] | None = None,
         tile_size: int = 1_000_000,
@@ -702,7 +717,10 @@ class SparseVar3:
             regions: Restrict conversion, as in `SparseVar2.from_vcf`:
                 `"chrom:start-end"` is 1-based inclusive; tuple/BED/frame
                 inputs are 0-based half-open. A call is kept iff its position
-                is in a region. Overlapping regions raise.
+                is in a region. Overlapping regions raise unless
+                `merge_overlapping=True`.
+            merge_overlapping: Coalesce overlapping (and abutting) regions
+                instead of raising on an overlap.
             samples: Select and reorder samples by name.
             fields: SVAR2 INFO/FORMAT fields to carry over, by `SparseVar2`
                 field key. `None` (default) carries all of them, `[]` none.
@@ -753,7 +771,7 @@ class SparseVar3:
         field_tuples = [_svar2_field_tuple(meta, f) for f in chosen]
 
         region_ranges = _normalize_svar2_regions(
-            regions, contigs, merge_overlapping=False
+            regions, contigs, merge_overlapping=merge_overlapping
         )
         if region_ranges:
             wanted = {c for c, _, _ in region_ranges}
@@ -798,6 +816,7 @@ class SparseVar3:
         reference: str | Path | None = None,
         *,
         regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        merge_overlapping: bool = False,
         samples: str | Sequence[str] | PathLike | None = None,
         fields: Sequence[str] | None = None,
         tile_size: int = 1_000_000,
@@ -822,6 +841,8 @@ class SparseVar3:
                 to. `None` trusts the store to be normalized already.
             regions: Restrict conversion, as in `from_svar2` (a variant is
                 kept iff its position is in a region).
+            merge_overlapping: Coalesce overlapping (and abutting) regions
+                instead of raising on an overlap.
             samples: Select and reorder samples by name.
             fields: SVAR1 FORMAT fields to carry over. `None` (default)
                 carries all (except `mutcat`), `[]` none.
@@ -883,7 +904,7 @@ class SparseVar3:
         # filtering selects from its per-contig outputs afterwards.
         per_contig = list(zip(*_svar1_index_arrays(source, contigs)))
         region_ranges = _normalize_svar2_regions(
-            regions, contigs, merge_overlapping=False
+            regions, contigs, merge_overlapping=merge_overlapping
         )
         keep = [
             i
@@ -1140,7 +1161,7 @@ def _validate_regions(regions: Iterable[tuple[int, int]]) -> list[tuple[int, int
 
 
 def _resolve_contigs(
-    v: Any, regions: object
+    v: Any, regions: object, merge_overlapping: bool = False
 ) -> tuple[list[str], list[tuple[str, int, int]]]:
     """Resolve the contigs to convert and the 0-based half-open ranges to read.
 
@@ -1151,7 +1172,7 @@ def _resolve_contigs(
     """
     all_contigs = list(v.seqnames)
     region_ranges = _normalize_svar2_regions(
-        regions, all_contigs, merge_overlapping=False
+        regions, all_contigs, merge_overlapping=merge_overlapping
     )
     if region_ranges:
         by_contig: dict[str, list[tuple[int, int]]] = {}
@@ -1220,6 +1241,7 @@ def _vcf_job(
     reference: str | Path | None = None,
     *,
     regions: str | tuple[str, int, int] | PathLike | object | None = None,
+    merge_overlapping: bool = False,
     samples: str | Sequence[str] | PathLike | None = None,
     threads: int | None = None,
     check_ref: Literal["e", "x"] = "e",
@@ -1247,7 +1269,7 @@ def _vcf_job(
     if not selected_samples:
         raise ValueError("from_vcf requires at least one sample")
 
-    contigs, region_ranges = _resolve_contigs(v, regions)
+    contigs, region_ranges = _resolve_contigs(v, regions, merge_overlapping)
     if not contigs:
         raise ValueError(f"No variants found in {source}.")
     flds = _resolve_fields(str(source), info_fields, format_fields)
@@ -1304,6 +1326,7 @@ def _vcf_list_job(
     reference: str | Path | None = None,
     *,
     regions: str | tuple[str, int, int] | PathLike | object | None = None,
+    merge_overlapping: bool = False,
     threads: int | None = None,
     check_ref: Literal["e", "x"] = "e",
     max_mem: int | str | None = None,
@@ -1320,7 +1343,7 @@ def _vcf_list_job(
     if not contigs:
         raise ValueError("No variants found in any input.")
     region_ranges = _normalize_svar2_regions(
-        regions, sorted(contig_set), merge_overlapping=False
+        regions, sorted(contig_set), merge_overlapping=merge_overlapping
     )
     if regions is not None:
         by_contig: dict[str, list[tuple[int, int]]] = {}
@@ -1402,6 +1425,7 @@ def _pgen_job(
     reference: str | Path | None = None,
     *,
     regions: str | tuple[str, int, int] | PathLike | object | None = None,
+    merge_overlapping: bool = False,
     samples: str | Sequence[str] | PathLike | None = None,
     dosages: Sequence[DosageField] | None = None,
     threads: int | None = None,
@@ -1432,7 +1456,9 @@ def _pgen_job(
     contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
     if not contigs:
         raise ValueError(f"No variants found in {pvar}.")
-    region_ranges = _normalize_svar2_regions(regions, contigs, merge_overlapping=False)
+    region_ranges = _normalize_svar2_regions(
+        regions, contigs, merge_overlapping=merge_overlapping
+    )
     if region_ranges:
         covering = _pvar_covering_ranges(pvar, contigs, ranges, region_ranges, "pos")
         contigs = [c for c in contigs if c in covering]

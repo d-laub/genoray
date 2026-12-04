@@ -118,6 +118,49 @@ def test_decode_pairs_missing_refused_on_unknown(tmp_path: Path):
     sv._decode_pairs("chr1", [0], [10_000], [0])  # missing=False still works
 
 
+# --- merge_overlapping ---------------------------------------------------------
+
+_OVERLAP = [("chr1", 0, 200), ("chr1", 120, 400)]
+
+
+def test_overlap_error_names_a_real_argument(tmp_path: Path):
+    va = _write(tmp_path, "a", A)
+    with pytest.raises(ValueError, match="merge_overlapping=True"):
+        SparseVar3.from_vcf(tmp_path / "x", va, regions=_OVERLAP)
+
+
+@pytest.mark.parametrize("writer", ["vcf", "vcf_list", "svar2"])
+def test_merge_overlapping(tmp_path: Path, writer: str):
+    va = _write(tmp_path, "a", A[:1])  # single-sample: valid for from_vcf_list
+    out = tmp_path / "m.svar3"
+    kw = {"tile_size": TILE, "block_size": BLOCK, "regions": _OVERLAP}
+    if writer == "vcf":
+        SparseVar3.from_vcf(out, va, merge_overlapping=True, **kw)
+    elif writer == "vcf_list":
+        SparseVar3.from_vcf_list(out, [va], merge_overlapping=True, **kw)
+    else:
+        s2 = tmp_path / "s.svar2"
+        SparseVar2.from_vcf(s2, va, no_reference=True)
+        SparseVar3.from_svar2(out, s2, merge_overlapping=True, **kw)
+    ref = tmp_path / "ref.svar3"
+    SparseVar3.from_vcf(
+        ref, va, tile_size=TILE, block_size=BLOCK, regions=[("chr1", 0, 400)]
+    )
+    got = SparseVar3(out).region_counts("chr1", [(0, 10_000)])
+    want = SparseVar3(ref).region_counts("chr1", [(0, 10_000)])
+    np.testing.assert_array_equal(got, want)
+
+
+def test_append_merge_overlapping(tmp_path: Path, store: Path):
+    vb = _write(tmp_path, "b", B)
+    sv = SparseVar3(store)
+    with pytest.warns(SparseVar3AppendWarning), pytest.raises(ValueError):
+        sv.append(vb, regions=_OVERLAP)
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(vb, regions=_OVERLAP, merge_overlapping=True)
+    assert sv.available_samples == A + B
+
+
 # --- misc ----------------------------------------------------------------------
 
 
