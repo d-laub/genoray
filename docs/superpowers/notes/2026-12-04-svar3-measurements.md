@@ -447,3 +447,246 @@ two orders disagree in sign, and both are within the noise. The sparse-list
 check costs nothing measurable. Taken alone, the popcount skip measured
 1.06× (23/40) in one order and 1/0.85 in the swapped order. Both favour the
 skip, but the size of the gain is not resolved.
+
+## Use-case benchmarks (2026-12-04)
+
+These runs measure SVAR3 on the reads its consumers actually do, not on the
+synthetic pairs workload above. Every scenario compares SVAR3 against the
+best SVAR2 equivalent, on the 1kGP-like (kgp, 3,202 samples) and
+biobank-width (bb, 200k samples) corpora, plus the FORMAT DP+GQ corpus (fmt)
+where fields matter. The script is `scripts/bench_svar3/usecase_bench.py`
+(pixi task `bench-svar3-usecase`), and its smoke test is
+`tests/bench/test_bench_usecase.py`.
+
+**Settings.**
+
+- Stores were rebuilt at 41057d9 with `ilen_prefix=True`, T = 1M and B = 1024, with missingness recorded.
+- Runs are pinned to 16 CPUs. The pod's load average was about 34.
+- Warm times are medians over 5 rounds (3 for LAI and cross). The order of the forms alternates each round.
+- Cold runs evict with `fadvise` plus `madvise(DONTNEED)` on the store's own mappings, then count pages by mincore delta. Each cold run is done twice: with default advice, and with `MADV_RANDOM` ("no RA").
+- Each scenario checks that both stores return the same output, on its first batch or window, before timing it.
+
+"SVAR2 best" is the faster of the SVAR2 forms. For GVL batches, that is
+nearly always one `_find_ranges` + `_gather_ranges` over the batch's regions
+× samples, keeping the diagonal. Calling SVAR2 once per pair is 3–40×
+slower.
+
+### Conventions the bench had to match
+
+- **Deletions are anchored.** SVAR3 and SVAR2 both report a deletion at its
+  anchor position, with an empty ALT and ilen < 0. The deletion removes ref
+  `[pos + 1, pos + 1 − ilen)`. This is GVL's `v_end = pos − min(ilen, 0) + 1`
+  convention, and both the length and reconstruct code here use it.
+- **`call_rate` uses overlap semantics.** It lists every site *overlapping* a
+  region. A deletion anchored just before a window is therefore listed in that
+  window too: 12 extra rows over 500 windows of 1,000 sites (kgp).
+  `decode(missing=True)` reports calls by position. Restricted to sites whose
+  position falls inside the window, `call_rate` no-calls match the decoded
+  no-calls exactly (439,720 on kgp). A per-window LAI consumer that sums
+  `call_rate` will count those deletions twice.
+
+### 1. GVL haplotypes (`gvl-haps`)
+
+Mirrors GVL `Svar2Haps.get_haps_and_shifts`
+(`python/genvarloader/_dataset/_svar2_haps.py`, GVL 889700e). The flow is a
+memoized gather (`_gathered_groups`), then `hap_diffs_svar2`
+(`src/svar2/mod.rs`) for clipped lengths, then
+`reconstruct_haplotypes_from_svar2_readbound` (`reconstruct_haplotype_core`,
+`src/reconstruct/mod.rs`).
+
+GVL normally reads ranges from a write-time cache built with
+`_find_ranges_chunked_sparse`. Here SVAR2 searches at read time, so its
+gather stage is an upper bound on GVL's.
+
+Lengths and reconstruction are shared numpy code that applies GVL's rules:
+
+- skip calls with v_end ≤ start;
+- skip calls that start inside an already-applied span;
+- clip ilen at the region bounds.
+
+For each batch, the bench checks that lengths agree with the reconstructed
+byte counts and that the haplotype bytes are identical between stores.
+
+The workload is 64 random (region, sample) rows per batch and 8 batches
+(1 batch = one GVL `__getitem__`). Times are per round. "Decode" is the
+store-side stage only.
+
+| Corpus | L | SVAR3 | SVAR2 gather | Speedup, end to end | Speedup, decode stage | Reconstruct share of SVAR3 | Cold pages, SVAR3 / SVAR2 (no RA) |
+|---|---|---|---|---|---|---|---|
+| kgp | 1 kb | 29 ms | 65 ms | **2.2×** | 5.5× | 69% | 8,276 / 10,339 (895 / 975) |
+| kgp | 16 kb | 82 ms | 140 ms | **1.7×** | 8.1× | 79% | 8,146 / 10,409 (910 / 955) |
+| kgp | 128 kb | 714 ms | 881 ms | **1.2×** | 21× | 86% | 8,279 / 10,212 (1,061 / 972) |
+| bb | 1 kb | 83 ms | 89 ms | **1.07×** | 1.4× | 89% | 2,528 / 4,107 (151 / 100) |
+| bb | 16 kb | 140 ms | 144 ms | **1.03×** | 1.3× | 94% | 2,716 / 3,979 (178 / 113) |
+| bb | 128 kb | 829 ms | 832 ms | **1.00×** | 1.4× | 99% | 2,550 / 3,979 (174 / 114) |
+
+The haplotype bytes matched on every row checked: 128 per L, with zero
+length/reconstruct mismatches. On a GVL batch, SVAR3's store-side cost is at
+most 1.5 ms (kgp) and at most 1.8 ms (bb). After that, haplotype assembly
+dominates.
+
+### 2. GVL variants only (`gvl-vars`)
+
+Mirrors GVL `Svar2Haps._decode_variants` /
+`decode_variants_from_svar2_readbound`. The bench decodes per-row variant
+lists (pos, ilen, ALT) and, on fmt, the DP and GQ FORMAT fields.
+
+SVAR2's `_gather_ranges` returns no FORMAT fields. Its only field path is
+`decode`, which reads the full cohort with no sample selection. The fmt table
+therefore shows both comparisons:
+
+- against the gather with no fields, which is a lower bound;
+- against the full decode with fields.
+
+| Corpus | L | SVAR3 | SVAR2 gather | Speedup | Cold pages, SVAR3 / SVAR2 (no RA) |
+|---|---|---|---|---|---|
+| kgp | 1 kb | 9.1 ms | 46 ms | **5.1×** | 8,213 / 10,339 (895 / 975) |
+| kgp | 16 kb | 5.2 ms | 73 ms | **14×** | 8,208 / 10,409 (910 / 955) |
+| kgp | 128 kb | 14 ms | 270 ms | **19×** | 8,418 / 10,212 (1,061 / 972) |
+| bb | 1 kb | 5.0 ms | 9.2 ms | **1.8×** | 2,528 / 4,107 (151 / 100) |
+| bb | 16 kb | 6.2 ms | 10.5 ms | **1.7×** | 2,716 / 3,979 (178 / 113) |
+| bb | 128 kb | 9.3 ms | 25 ms | **2.6×** | 2,550 / 3,979 (174 / 114) |
+
+| fmt, DP+GQ | L | SVAR3 with fields | SVAR2 gather, no fields | SVAR2 decode with fields | vs gather | vs decode | Cold pages: SVAR3 / gather / decode |
+|---|---|---|---|---|---|---|---|
+| | 1 kb | 4.6 ms | 41 ms | 910 ms | 8.8× | **198×** | 7,711 / 8,152 / 78,182 |
+| | 16 kb | 10 ms | 49 ms | 2.16 s | 4.7× | **208×** | 7,262 / 8,655 / 78,182 |
+| | 128 kb | 4.6 ms | 62 ms | 9.68 s | 14× | **2,100×** | 7,399 / 8,333 / 78,182 |
+
+The kgp 1 kb SVAR3 median (9.1 ms) is above the 16 kb median (5.2 ms), and
+the fmt 16 kb median is above its 128 kb median. Both are host noise at these
+millisecond scales, so read those rows as order-of-magnitude.
+
+### 3. LAI window scan (`lai`)
+
+**cuevo has no LAI code.** Its only genoray consumer is
+`benchmarks/human_evolution/vcf_readers/{readers,campaign}.py`. It does
+whole-contig chunked reads reduced to per-variant ALT and missing counts,
+with chunk = `max(64, 2^30 // (2 · samples))` variants. This scenario uses
+that window: 167,667 variants on kgp and 2,684 on bb. It also runs 1,000-variant
+windows on kgp.
+
+- SVAR3 uses `decode(missing=True)` over each window for a hap subset, plus
+  one `call_rate` over all windows.
+- SVAR2 has no missingness. Its form is gather + per-site ALT counts, so
+  SVAR3 does strictly more work (it also counts no-calls).
+- SVAR2 `decode` (full cohort) was timed on kgp at the cuevo window size and
+  took 16.0–16.4 s per round.
+
+| Corpus, window | Haps | SVAR3 | SVAR2 gather | Speedup | Cold pages, SVAR3 / SVAR2 |
+|---|---|---|---|---|---|
+| kgp, 167,667 (3 windows) | 1% (64) | 129 ms | 164 ms | **1.3×** | 21,292 / 6,604 |
+| kgp, 167,667 | 10% (640) | 600 ms | 1.10 s | **1.8×** | 22,111 / 21,128 |
+| kgp, 167,667 | all (6,404) | 4.28 s | 10.1 s | **2.4×** | 22,124 / 24,628 |
+| kgp, 1,000 (500 windows) | 1% | 241 ms | 1.51 s | **6.3×** (4.9–6.3 over 3 runs) | 21,417 / 6,604 |
+| kgp, 1,000 | all | 2.71 s | 24.6 s | **9.1×** (7.7–9.1) | 22,124 / 24,628 |
+| bb, 2,684 (first 2 windows) | 1% (4,000) | 135 ms | 274 ms | **2.0×** | 69,861 / 75,498 |
+| bb, 2,684 | 10% | 913 ms | 2.57 s | **2.8×** | 69,922 / 122,080 |
+| bb, 2,684 | all (400k) | 8.39 s | 25.5 s | **3.0×** | 69,986 / 122,082 |
+
+`call_rate` over the whole kgp contig takes 0.25–0.28 s. That is about 15×
+cheaper than decoding all haps when only per-site call rates are needed.
+The bb corpus has no missing calls, so its `call_rate` check is trivial.
+
+The SVAR2 per-call overhead grows with the number of windows: 24.6 s for 500
+small windows against 10.1 s for 3 large ones. SVAR3's time falls instead.
+At 1% of haps, SVAR3 reads 3.2× SVAR2's cold pages (21k vs 6.6k): a hap
+subset still touches nearly every `chunks.bin` page.
+
+### 4. Hap-major stream (`hap-stream`)
+
+The bench streams one hap, or 1, 8 or 64 samples, across every tile of the
+contig: 22 tiles on kgp and 46 on bb. It times two shapes per store:
+
+- per tile, one call each;
+- one call over all tile regions.
+
+One hap goes through the reader's internal `decode_batch(regions, haps)`,
+because the public API has no hap selection. The `ilen_prefix` totals
+matched the decoded ilen sums in every case.
+
+| Corpus | Selection | SVAR3 (per tile / one call) | SVAR2 gather (per tile / one call) | Best vs best | Per tile | Cold pages, SVAR3 / SVAR2 (no RA) |
+|---|---|---|---|---|---|---|
+| kgp | 1 hap | 1.9 / 1.5 ms | 58 / 5.3 ms | **3.6×** | 31× | 4,237 / 511 (734 / 140) |
+| kgp | 1 sample | 3.6 / 1.7 ms | 61 / 8.5 ms | **5.0×** | 17× | 4,156 / 511 (741 / 140) |
+| kgp | 8 samples | 15 / 8.5 ms | 99 / 69 ms | **8.2×** | 6.5× | 16,216 / 2,607 (2,908 / 235) |
+| kgp | 64 samples | 57 / 60 ms | 479 / 666 ms | **8.4×** | 8.4× | 21,863 / 10,147 (6,044 / 972) |
+| bb | 1 hap | 0.3 / 0.7 ms | 11 / 0.5 ms | **1.6×** | 33× | 1,910 / 75 (103 / 13) |
+| bb | 1 sample | 4.0 / 0.9 ms | 11 / 0.7 ms | **0.8×** | 2.7× | 1,910 / 75 (106 / 13) |
+| bb | 8 samples | 9.6 / 0.9 ms | 15 / 4.6 ms | **4.9×** | 1.5× | 14,793 / 523 (828 / 24) |
+| bb | 64 samples | 20 / 3.2 ms | 42 / 45 ms | **13×** | 2.2× | 72,910 / 3,957 (5,927 / 116) |
+
+The bb timings are under 1 ms and noisy. The bb 1-hap and 1-sample rows are
+a tie within noise, not a win.
+
+**Cold, SVAR3 is worse here.** Without readahead it reads 5–8× SVAR2's pages
+on kgp and 8–51× on bb. With readahead, `chunks.bin` pulls about 4k pages for
+one kgp hap. SVAR2's per-sample columns are contiguous across the contig,
+while SVAR3 spreads one hap over every tile's chunk.
+
+### 5. Equal-work cross product (`cross`)
+
+The previous verdict row: "Equal-work cross product (1024 regions × 1024
+samples): only 3.2× / 1.9× / 1.2×". This rerun uses 1,024 regions × 1,024
+samples (sorted), SVAR3 `decode` vs SVAR2 find + gather, and per-cell call
+counts checked equal.
+
+| Corpus | L | SVAR3 | SVAR2 | Speedup (before) | Cold pages, SVAR3 / SVAR2 |
+|---|---|---|---|---|---|
+| kgp | 1 kb | 114 ms | 493 ms | **4.3×** (3.2×) | 22,122 / 24,582 |
+| kgp | 10 kb | 400 ms | 948 ms | **2.4×** (1.9×) | 22,119 / 24,574 |
+| kgp | 100 kb | 3.43 s | 5.36 s | **1.6×** (1.2×) | 22,120 / 24,559 |
+| bb | 1 kb | 60 ms | 298 ms | **5.0×** | 128,767 / 48,745 |
+| bb | 10 kb | 52 ms | 318 ms | **6.1×** | 128,758 / 47,833 |
+| bb | 100 kb | 151 ms | 445 ms | **2.9×** | 128,756 / 49,873 |
+
+The kgp cross product improved by about 1.3× at every L since the verdict was
+measured, after Waves A and B and the review fixes. It still sits below 5×
+at 10 and 100 kb. On bb, 1,024 random samples out of 200k make SVAR3 read
+2.6× SVAR2's cold pages.
+
+### Findings for the GVL read path
+
+1. **Reconstruction, not decode, bounds a GVL haplotype batch.** SVAR3's
+   store stage is at most 1.8 ms per 64-row batch on both corpora, which is
+   5–21× faster than SVAR2 on kgp. Haplotype assembly is 69–99% of SVAR3's
+   time, so the end-to-end gain is only 1.0–2.2×. A SVAR3 GVL path should
+   feed the decoded arrays straight into `reconstruct_haplotype_core` (no
+   key decode, no flat re-split). Variants-only and FORMAT reads, which skip
+   assembly, keep most of the decode win: 1.7–19×, and 200–2,100× with
+   fields.
+2. **Missing reader capabilities, reported rather than added:**
+   - no public hap-level selection (`decode` takes samples; the 1-hap stream
+     needed the internal `PyContigReader3.decode_batch`);
+   - no lengths-only query for arbitrary regions: `ilen_prefix` gives
+     tile-aligned prefixes only, so GVL's `hap_diffs` still needs a full
+     decode;
+   - `call_rate` lists overlapping deletions in each window, so the semantics
+     differ from decode.
+
+   Per-call overhead matters too. One call over all tiles was up to 10×
+   faster than per-tile calls, so GVL should batch every region of a
+   `__getitem__` into one call.
+3. **Cold I/O favours SVAR2 for hap-major and wide-sample access.**
+   - One hap streamed across the contig reads 5× (kgp) to 8× (bb) more pages
+     than SVAR2 without readahead, and 8–25× with readahead.
+   - A 1,024-sample cross product on bb reads 2.6× SVAR2's pages.
+   - A 1% LAI subset reads 3.2× SVAR2's pages.
+
+   For random GVL batches, `MADV_RANDOM` cuts SVAR3's cold pages 9× (8.3k →
+   0.9k on kgp) at no cost to cold time. GVL should advise random access on
+   `chunks.bin` and order batches by tile.
+
+### Reproduce
+
+```bash
+pixi run maturin develop --release
+pixi run bench-svar3-usecase gvl-haps --svar2 S2 --svar3 S3 --cpus 16 --rounds 5 --n-batches 8
+pixi run bench-svar3-usecase gvl-vars --svar2 S2 --svar3 S3 --cpus 16 [--fields DP GQ]
+pixi run bench-svar3-usecase lai --svar2 S2 --svar3 S3 --cpus 16 --rounds 3 [--window-variants 1000] [--svar2-decode]
+pixi run bench-svar3-usecase hap-stream --svar2 S2 --svar3 S3 --cpus 16 --rounds 5
+pixi run bench-svar3-usecase cross --svar2 S2 --svar3 S3 --cpus 16 --region-lens 1000 10000 100000 --rounds 3
+```
+
+The SVAR3 store needs `ilen_prefix=True` for the `hap-stream` check, and
+missingness recorded for the LAI no-call counts.
