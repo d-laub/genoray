@@ -241,18 +241,42 @@ def test_append_crash_recovery(tmp_path: Path):
     SparseVar3.from_vcf(out, va, tile_size=TILE, block_size=BLOCK)
     want_old = {c: _decode_all(SparseVar3(out), c) for c in ("chr1", "chr2")}
 
-    # A crashed append: bytes past the committed lengths and an orphan callset.
-    for f in ("chunks.bin", "chunk_offset.bin"):
-        with open(out / "chr1" / f, "ab") as fh:
+    # A crashed append: bytes past the committed lengths (also on chr2, which
+    # the new callset lacks, so its write never touches those files) and
+    # orphan callsets the new write will not overwrite.
+    garbage = [
+        ("chr1", "chunks.bin"),
+        ("chr1", "chunk_offset.bin"),
+        ("chr2", "chunks.bin"),
+        ("chr2", "chunk_offset.bin"),
+        ("chr2", "indel/long_alleles.bin"),
+    ]
+    old_committed = json.loads((out / "meta.json").read_text())["committed"]
+    for contig, f in garbage:
+        with open(out / contig / f, "ab") as fh:
             fh.write(b"\xde\xad\xbe\xef" * 7)
-    orphan = out / "chr1" / "callsets" / "1"
-    (orphan / "snp").mkdir(parents=True)
-    (orphan / "snp" / "pos.bin").write_bytes(b"junk")
+    orphans = [
+        out / "chr1" / "callsets" / "1" / "info" / "X.bin",
+        out / "chr1" / "callsets" / "2" / "snp" / "pos.bin",
+        out / "chr2" / "callsets" / "2" / "indel" / "key.bin",
+    ]
+    for o in orphans:
+        o.parent.mkdir(parents=True, exist_ok=True)
+        o.write_bytes(b"junk")
     assert {c: _decode_all(SparseVar3(out), c) for c in ("chr1", "chr2")} == want_old
 
     sv = SparseVar3(out)
     with pytest.warns(SparseVar3AppendWarning):
         sv.append(vb)
+    committed = json.loads((out / "meta.json").read_text())["committed"]
+    for contig, f in garbage:
+        assert (out / contig / f).stat().st_size == committed[contig][f], (contig, f)
+    # chr2 has no new tiles: its data files did not grow past the old commit.
+    for f in ("chunks.bin", "indel/long_alleles.bin"):
+        assert committed["chr2"][f] == old_committed["chr2"][f]
+    for o in orphans:
+        assert not o.exists(), o
+    assert not (out / "chr1" / "callsets" / "2").exists()
     joint_vcf = _write(tmp_path, "joint", A + B, joint=True)
     jout = tmp_path / "joint.svar3"
     SparseVar3.from_vcf(jout, joint_vcf, tile_size=TILE, block_size=BLOCK)
@@ -315,7 +339,64 @@ def test_append_fields(tmp_path: Path):
     # nothing is committed.
     vd = _field_vcf(tmp_path, "d", ["f"], [(100, "G", ["0|1"], 1, [70_000])])
     meta_before = (out / "meta.json").read_bytes()
-    with pytest.warns(SparseVar3AppendWarning), pytest.raises(ValueError, match="DP"):
+    with (
+        pytest.warns(SparseVar3AppendWarning),
+        pytest.raises(ValueError, match=r"DP(.|\n)*explicit wider `dtype`"),
+    ):
         sv.append(vd, **kw)
     assert (out / "meta.json").read_bytes() == meta_before
     assert SparseVar3(out).available_samples == A + B
+
+
+# ------------------------------------------------------------------ pgen dosages
+
+
+def test_append_pgen_dosage_order(tmp_path: Path):
+    """Dosage fields listed in a different order than the store's keep their
+    own values (PGEN reads dosage fields positionally)."""
+    import subprocess
+
+    from genoray import DosageField, SparseVar2
+
+    from tests.data.fixtures import biallelic
+    from tests.test_svar3_sources import _cells as _fcells
+
+    vcf = biallelic().write(tmp_path / "bial.vcf.gz", bgzip=True, index=True)
+
+    def plink(out: str, *extra: str) -> Path:
+        subprocess.run(
+            ["plink2", "--make-pgen", "--output-chr", "chrM", "--vcf", str(vcf)]
+            + list(extra)
+            + ["--out", str(tmp_path / out), "--vcf-half-call", "r"],
+            check=True,
+            capture_output=True,
+        )
+        return tmp_path / f"{out}.pgen"
+
+    ds = plink("ds", "dosage=DS")  # DS dosages (0.9 at chr*:81265 sample1)
+    hc = plink("hc")  # hardcall-derived dosages (1.0 there)
+    d_ds = DosageField(name="ds")
+    d_hc = DosageField(name="hc", source=hc)
+
+    out = tmp_path / "s.svar3"
+    SparseVar3.from_pgen(
+        out, ds, samples=["sample2"], dosages=[d_ds, d_hc], tile_size=16, block_size=2
+    )
+    sv = SparseVar3(out, fields=["ds", "hc"])
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(ds, source_type="pgen", samples=["sample1"], dosages=[d_hc, d_ds])
+
+    s2 = tmp_path / "s.svar2"
+    SparseVar2.from_pgen(s2, ds, no_reference=True, dosages=[d_ds, d_hc])
+    sv2 = SparseVar2(s2, fields=["ds", "hc"])
+    reg = [(81_000, 82_000)]
+    differ = False
+    for contig in ("chr1", "chr2"):
+        got = _fcells(
+            sv.decode(contig, reg, samples=["sample1", "sample2"]), ("ds", "hc")
+        )
+        want = _fcells(sv2.decode(contig, reg), ("ds", "hc"))
+        assert got == want, contig
+        # Appended sample1 (cells 0, 1): DS 0.9 vs hardcall 1.0 at 81265.
+        differ |= any(c[3] != c[4] for cell in got[:2] for c in cell)
+    assert differ  # the two fields are distinguishable: a swap would show

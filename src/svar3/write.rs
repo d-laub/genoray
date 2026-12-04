@@ -801,7 +801,15 @@ fn write_absent_contig(
 /// mix semantics), no `ilen_prefix.bin` (Task 14), and the store's field set
 /// (same names and categories; an explicit dtype or default must equal the
 /// store's, and INFO/FORMAT must stage in the store's numeric kind).
-pub fn check_append(meta: &Meta3, params: &mut WriteParams) -> Result<(), ConversionError> {
+///
+/// Sources that read fields positionally (PGEN `dosage_readers`, one per
+/// dosage field in `params.fields` order) are permuted with the fields, so a
+/// caller may list the store's fields in any order.
+pub fn check_append(
+    meta: &Meta3,
+    params: &mut WriteParams,
+    sources: &mut [(String, SourceSpec)],
+) -> Result<(), ConversionError> {
     let bad = |m: String| Err(ConversionError::Input(m));
     let mut seen: std::collections::HashSet<&str> =
         meta.samples.iter().map(String::as_str).collect();
@@ -843,12 +851,15 @@ pub fn check_append(meta: &Meta3, params: &mut WriteParams) -> Result<(), Conver
         ));
     }
     let mut aligned = Vec::with_capacity(meta.fields.len());
+    let mut perm = Vec::with_capacity(meta.fields.len());
     for rf in &meta.fields {
-        let spec = params
+        let i = params
             .fields
             .iter()
-            .find(|f| f.name == rf.name && f.category == rf.category)
+            .position(|f| f.name == rf.name && f.category == rf.category)
             .expect("same field set");
+        perm.push(i);
+        let spec = &params.fields[i];
         if spec.dtype != StorageDtype::Auto && spec.dtype != rf.dtype {
             return bad(format!(
                 "field {}: requested dtype {} but the store's is {}",
@@ -872,6 +883,21 @@ pub fn check_append(meta: &Meta3, params: &mut WriteParams) -> Result<(), Conver
             ));
         }
         aligned.push(spec.clone());
+    }
+    for (contig, src) in sources.iter_mut() {
+        if let SourceSpec::Pgen { dosage_readers, .. } = src
+            && !dosage_readers.is_empty()
+        {
+            if dosage_readers.len() != perm.len() {
+                return bad(format!(
+                    "contig {contig}: {} dosage readers for {} fields",
+                    dosage_readers.len(),
+                    perm.len()
+                ));
+            }
+            let mut old: Vec<Option<_>> = dosage_readers.drain(..).map(Some).collect();
+            dosage_readers.extend(perm.iter().map(|&i| old[i].take().expect("permutation")));
+        }
     }
     params.fields = aligned;
     Ok(())
@@ -970,7 +996,9 @@ fn finalize_fields3(
             for (rf, st) in store_fields.iter().zip(stats) {
                 check_fits(rf, st).map_err(|e| {
                     ConversionError::Input(format!(
-                        "appended values do not fit the store's {} dtype {}: {e}",
+                        "appended values do not fit the store's {} dtype {}: {e}. Store dtypes \
+                         never change on append; pass an explicit wider `dtype` for this \
+                         field at the initial conversion (from_*), then append",
                         rf.name,
                         rf.dtype.as_str()
                     ))
@@ -1013,13 +1041,13 @@ fn finalize_fields3(
 /// [`check_append`] runs first, and the store's append-only files must
 /// already be at their committed lengths ([`append_callset`] ensures it).
 pub fn write_callset(
-    sources: Vec<(String, SourceSpec)>,
+    mut sources: Vec<(String, SourceSpec)>,
     store: &Path,
     meta: &mut Meta3,
     mut params: WriteParams,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
-    check_append(meta, &mut params)?;
+    check_append(meta, &mut params, &mut sources)?;
     let appending = !meta.callsets.is_empty();
     if params.samples.is_empty() {
         return Err(ConversionError::Input(
@@ -1143,7 +1171,7 @@ pub fn write_callset(
 /// are never modified. On error nothing is committed and `meta` is left as
 /// it was.
 pub fn append_callset(
-    sources: Vec<(String, SourceSpec)>,
+    mut sources: Vec<(String, SourceSpec)>,
     store: &Path,
     meta: &mut Meta3,
     mut params: WriteParams,
@@ -1154,7 +1182,7 @@ pub fn append_callset(
             "append needs a store with at least one callset".into(),
         ));
     }
-    check_append(meta, &mut params)?;
+    check_append(meta, &mut params, &mut sources)?;
     let new_contigs: Vec<String> = sources
         .iter()
         .map(|(c, _)| c.clone())
@@ -1732,7 +1760,7 @@ mod tests {
             n_blocks: 0,
             sources: Vec::new(),
         });
-        let err = check_append(&meta, &mut params(&["x"])).unwrap_err();
+        let err = check_append(&meta, &mut params(&["x"]), &mut []).unwrap_err();
         assert!(err.to_string().contains("unknown"), "{err}");
     }
 }

@@ -1366,7 +1366,11 @@ sv.call_rate("chr1", regions)                                  # polars DataFram
   INFO/FORMAT field set differs from the store's. **Field dtypes never
   change**: the new values are written in the store's existing dtypes, and if
   they do not fit (e.g. `DP=70000` into a `u8` field) `ValueError` is raised
-  and nothing is committed. Existing bytes are never rewritten: new chunks,
+  and nothing is committed. Auto dtypes narrow to the first callset's values,
+  so if later callsets may hold larger values, **pass an explicit wider
+  `dtype`** (`InfoField`/`FormatField`/`DosageField(dtype=...)`) at the
+  initial `from_*` conversion. Fields may be listed in any order (matched by
+  name and category). Existing bytes are never rewritten: new chunks,
   index rows and long alleles go after the committed lengths, the store may
   grow new contigs and more tiles, and `meta.json` is replaced atomically;
   leftovers of an interrupted append are discarded on the next append. `sv` is
