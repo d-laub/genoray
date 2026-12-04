@@ -1,9 +1,11 @@
-//! Python entry point for the SVAR3 writer (`SparseVar3.from_vcf`).
+//! Python entry points for the SVAR3 writer (`SparseVar3.from_vcf`,
+//! `from_vcf_list`, `from_pgen`) and the per-contig reader.
 //!
-//! Planning mirrors `run_conversion_pipeline` (SVAR2 VCF): the same sharded
-//! planner sizes contig concurrency and reader workers against `max_mem`.
-//! The SVAR3 dense chunk carries a missing grid next to the genotype grid, so
-//! it is charged twice the genotype bits per variant.
+//! Planning mirrors the SVAR2 pipeline of the same source: VCF and PGEN use
+//! the sharded planner against `max_mem` (with the source's RAM law); a VCF
+//! list runs one contig at a time (every input file is open per contig), as
+//! `run_vcf_list`. The SVAR3 dense chunk carries a missing grid next to the
+//! genotype grid, so it is charged twice the genotype bits per variant.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,10 +15,76 @@ use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::field::{FieldCategory, FieldSpec};
+use crate::logging::EventSink;
 use crate::orchestrator::SourceSpec;
+use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
 use crate::svar3::reader::{CallsCsr, ContigReader3};
 use crate::svar3::write::{WriteParams, convert};
+
+/// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
+/// the number of FORMAT fields.
+fn parse_fields(spec: Vec<crate::pipeline_args::FieldTuple>) -> PyResult<(Vec<FieldSpec>, usize)> {
+    let fields =
+        crate::field::parse_manifest(spec).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let n_format = fields
+        .iter()
+        .filter(|f| f.category == FieldCategory::Format)
+        .count();
+    Ok((fields, n_format))
+}
+
+fn check_shape(ploidy: usize, tile_size: u32, block_size: u32) -> PyResult<()> {
+    if ploidy == 0
+        || tile_size == 0
+        || block_size == 0
+        || !(block_size as usize).is_multiple_of(ploidy)
+    {
+        return Err(PyValueError::new_err(format!(
+            "block_size ({block_size}) must be a positive multiple of ploidy ({ploidy}) and \
+             tile_size ({tile_size}) positive"
+        )));
+    }
+    Ok(())
+}
+
+fn group_ranges(region_ranges: Vec<(String, u32, u32)>) -> HashMap<String, Vec<(u32, u32)>> {
+    let mut by_chrom: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    for (chrom, start, end) in region_ranges {
+        by_chrom.entry(chrom).or_default().push((start, end));
+    }
+    by_chrom
+}
+
+fn event_sink(
+    py: Python,
+    receiver: &Option<Py<crate::PyEventReceiver>>,
+    chunk_size: usize,
+) -> EventSink {
+    match receiver {
+        Some(r) => r.borrow(py).sink(chunk_size as u64),
+        None => EventSink::disabled(),
+    }
+}
+
+/// `(available, usable)` cores: `max_threads` (or every core), and one fewer
+/// (at least 1) for the pipeline's own threads.
+fn cores(max_threads: Option<usize>) -> (usize, usize) {
+    let available = match max_threads {
+        Some(t) if t > 0 => t,
+        _ => std::thread::available_parallelism().map_or(1, |n| n.get()),
+    };
+    (available, available.saturating_sub(1).max(1))
+}
+
+/// Bytes one resident dense chunk variant costs: genotype grid + missing grid
+/// + staged FORMAT values.
+fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
+    ((2 * n_samples * ploidy / 8
+        + n_format * n_samples * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT) as u64)
+        .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT)
+}
 
 /// Convert a bgzipped VCF/BCF into a new SVAR3 store at `output_dir` and
 /// commit its `meta.json`. Returns the number of out-of-scope ALTs dropped.
@@ -28,8 +96,8 @@ pub fn run_svar3_conversion(
     vcf_path: String,
     reference_path: Option<String>,
     output_dir: String,
-    regions: crate::pipeline_args::RegionSpec,
-    plan: crate::pipeline_args::PlanSettings,
+    regions: RegionSpec,
+    plan: PlanSettings,
     fields: Option<crate::pipeline_args::FieldSpec>,
     ploidy: usize,
     tile_size: u32,
@@ -40,65 +108,35 @@ pub fn run_svar3_conversion(
     log_filter: Option<String>,
     receiver: Option<Py<crate::PyEventReceiver>>,
 ) -> PyResult<usize> {
-    let crate::pipeline_args::RegionSpec {
+    let RegionSpec {
         chroms,
         samples,
         region_ranges,
         regions_overlap,
     } = regions;
-    let crate::pipeline_args::PlanSettings {
+    let PlanSettings {
         chunk_size,
         max_threads,
         long_allele_capacity,
         max_mem_bytes,
     } = plan;
     let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
-    // INFO then FORMAT: the `meta.json` field order (as SVAR2).
     let crate::pipeline_args::FieldSpec {
         info: mut raw_fields,
         format: format_fields,
     } = fields.unwrap_or_default();
     raw_fields.extend(format_fields);
-    let fields = crate::field::parse_manifest(raw_fields)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let n_format = fields
-        .iter()
-        .filter(|f| f.category == crate::field::FieldCategory::Format)
-        .count();
+    let (fields, n_format) = parse_fields(raw_fields)?;
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
-    if ploidy == 0
-        || tile_size == 0
-        || block_size == 0
-        || !(block_size as usize).is_multiple_of(ploidy)
-    {
-        return Err(PyValueError::new_err(format!(
-            "block_size ({block_size}) must be a positive multiple of ploidy ({ploidy}) and \
-             tile_size ({tile_size}) positive"
-        )));
-    }
-    let mut ranges_by_chrom: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
-    for (chrom, start, end) in region_ranges {
-        ranges_by_chrom.entry(chrom).or_default().push((start, end));
-    }
-
-    let sink = match &receiver {
-        Some(r) => r.borrow(py).sink(chunk_size as u64),
-        None => crate::logging::EventSink::disabled(),
-    };
+    check_shape(ploidy, tile_size, block_size)?;
+    let ranges_by_chrom = group_ranges(region_ranges);
+    let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
 
     let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &level, log_filter.as_deref(), || {
-            let available_cores = match max_threads {
-                Some(t) if t > 0 => t,
-                _ => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            };
-            let usable_cores = available_cores.saturating_sub(1).max(1);
-            // Genotype grid + missing grid + staged FORMAT values.
-            let per_variant_bytes = ((2 * samples.len() * ploidy / 8
-                + n_format * samples.len() * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT)
-                as u64)
-                .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT);
+            let (_, usable_cores) = cores(max_threads);
+            let per_variant_bytes = per_variant_bytes(samples.len(), ploidy, n_format);
             let costs = crate::contig_cost::estimate_contig_costs(&vcf_path, &chroms);
             let max_contig_records = if costs.exact_counts {
                 costs.values.values().copied().max()
@@ -175,6 +213,287 @@ pub fn run_svar3_conversion(
                     dense_cap: resolved.dense_cap,
                     long_allele_capacity,
                     concurrent_contigs: sharded.concurrent_chroms,
+                    encode_threads: usable_cores,
+                    fields: fields.clone(),
+                },
+                &sink,
+            )
+        })
+    });
+    Ok(result? as usize)
+}
+
+/// Convert N single-sample VCF/BCFs (`SparseVar3.from_vcf_list`) into a new
+/// SVAR3 store: ONE callset, k-way merged per contig (spec §5.2). A site
+/// absent from a file is hom-ref for that file's sample; an in-file no-call
+/// is missing. `samples[i]` is `vcf_paths[i]`'s sample;
+/// `contig_membership[c][i]` is whether `vcf_paths[i]` has records on
+/// `regions.chroms[c]` (non-members are never opened, as `run_vcf_list`).
+/// Contigs run one at a time. Returns the number of out-of-scope ALTs dropped.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None))]
+pub fn run_svar3_vcf_list_conversion(
+    py: Python,
+    vcf_paths: Vec<String>,
+    reference_path: Option<String>,
+    output_dir: String,
+    regions: RegionSpec,
+    plan: PlanSettings,
+    contig_membership: Vec<Vec<bool>>,
+    fields: Option<crate::pipeline_args::FieldSpec>,
+    ploidy: usize,
+    tile_size: u32,
+    block_size: u32,
+    skip_out_of_scope: bool,
+    check_ref: String,
+    log_level: String,
+    log_filter: Option<String>,
+    receiver: Option<Py<crate::PyEventReceiver>>,
+) -> PyResult<usize> {
+    let RegionSpec {
+        chroms,
+        samples,
+        region_ranges,
+        regions_overlap,
+    } = regions;
+    let PlanSettings {
+        chunk_size,
+        max_threads,
+        long_allele_capacity,
+        max_mem_bytes: _,
+    } = plan;
+    if contig_membership.len() != chroms.len()
+        || contig_membership.iter().any(|m| m.len() != vcf_paths.len())
+    {
+        return Err(PyValueError::new_err(
+            "contig_membership must have one row per contig and one column per input file",
+        ));
+    }
+    if samples.len() != vcf_paths.len() {
+        return Err(PyValueError::new_err(
+            "samples must be parallel to vcf_paths (one sample per file)",
+        ));
+    }
+    let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
+    let crate::pipeline_args::FieldSpec {
+        info: mut raw_fields,
+        format: format_fields,
+    } = fields.unwrap_or_default();
+    raw_fields.extend(format_fields);
+    let (fields, _) = parse_fields(raw_fields)?;
+    let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
+    check_shape(ploidy, tile_size, block_size)?;
+    let ranges_by_chrom = group_ranges(region_ranges);
+    let sink = event_sink(py, &receiver, chunk_size);
+    let level = log_level.clone();
+
+    let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
+        crate::logging::with_channel_subscriber(sink.clone(), &level, log_filter.as_deref(), || {
+            let (available_cores, usable_cores) = cores(max_threads);
+            let concurrent = crate::orchestrator::VCF_LIST_CONCURRENT_CHROMS;
+            let processing_threads =
+                crate::budget::plan_thread_budget(available_cores, concurrent).processing_threads;
+            let resolved = crate::tuning::TuningIn::default()
+                .resolve(concurrent, 1)
+                .with_merge_threads(processing_threads);
+            tracing::info!(
+                n_files = vcf_paths.len(),
+                processing_threads,
+                tile_size,
+                block_size,
+                "svar3 pipeline config (VCF list)"
+            );
+            let sources: Vec<(String, SourceSpec)> = chroms
+                .iter()
+                .zip(contig_membership)
+                .map(|(chrom, members)| {
+                    let src = SourceSpec::VcfList {
+                        vcf_paths: vcf_paths.clone(),
+                        // Inline decode, as `run_vcf_list`: N files are open
+                        // per contig, so per-file htslib threads only add
+                        // arenas.
+                        htslib_threads: 0,
+                        regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
+                        overlap,
+                        members,
+                    };
+                    (chrom.clone(), src)
+                })
+                .collect();
+            let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Recorded);
+            convert(
+                sources,
+                Path::new(&output_dir),
+                &mut meta,
+                WriteParams {
+                    samples: samples.clone(),
+                    sources: vcf_paths.clone(),
+                    fasta: reference_path.clone(),
+                    chunk_size,
+                    skip_out_of_scope,
+                    check_ref,
+                    processing_threads,
+                    dense_cap: resolved.dense_cap,
+                    long_allele_capacity,
+                    concurrent_contigs: concurrent,
+                    encode_threads: usable_cores,
+                    fields: fields.clone(),
+                },
+                &sink,
+            )
+        })
+    });
+    Ok(result? as usize)
+}
+
+/// Convert a PLINK2 PGEN (`SparseVar3.from_pgen`) into a new SVAR3 store.
+/// pgenlib's missing code is recorded as missing (spec §5.5). Diploid.
+///
+/// Per contig `c`: `.pvar` variant index range `contig_ranges[c]`, one
+/// hardcall reader `readers[c]` and one dosage reader per dosage field
+/// `dosage_readers[c]` (as `SparseVar2.from_pgen`, P = 1: no sub-contig
+/// sharding). `sample_perm` maps output columns into the reader's sample
+/// subset. Returns the number of out-of-scope ALTs dropped.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None))]
+pub fn run_svar3_pgen_conversion(
+    py: Python,
+    pgen_path: String,
+    pvar_path: String,
+    reference_path: Option<String>,
+    output_dir: String,
+    regions: RegionSpec,
+    plan: PlanSettings,
+    contig_ranges: Vec<(usize, usize)>,
+    dosage_fields: Vec<crate::pipeline_args::FieldTuple>,
+    readers: Vec<Py<PyAny>>,
+    dosage_readers: Vec<Vec<Py<PyAny>>>,
+    sample_perm: Vec<usize>,
+    tile_size: u32,
+    block_size: u32,
+    skip_out_of_scope: bool,
+    check_ref: String,
+    log_level: String,
+    log_filter: Option<String>,
+    receiver: Option<Py<crate::PyEventReceiver>>,
+) -> PyResult<usize> {
+    let RegionSpec {
+        chroms,
+        samples,
+        region_ranges,
+        regions_overlap,
+    } = regions;
+    let PlanSettings {
+        chunk_size,
+        max_threads,
+        long_allele_capacity,
+        max_mem_bytes,
+    } = plan;
+    // PGEN is diploid-only.
+    let ploidy = 2usize;
+    let (fields, n_format) = parse_fields(dosage_fields)?;
+    if chroms.len() != contig_ranges.len()
+        || chroms.len() != readers.len()
+        || chroms.len() != dosage_readers.len()
+    {
+        return Err(PyValueError::new_err(
+            "chroms, contig_ranges, readers and dosage_readers must be the same length",
+        ));
+    }
+    if dosage_readers.iter().any(|d| d.len() != fields.len()) {
+        return Err(PyValueError::new_err(
+            "dosage_readers must supply one reader per dosage field for every contig",
+        ));
+    }
+    if sample_perm.len() != samples.len() {
+        return Err(PyValueError::new_err(
+            "sample_perm must have one entry per sample",
+        ));
+    }
+    let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
+    let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
+    check_shape(ploidy, tile_size, block_size)?;
+    let ranges_by_chrom = group_ranges(region_ranges);
+    // Built before detaching so the `Py` handles move with the specs.
+    let sources: Vec<(String, SourceSpec)> = chroms
+        .iter()
+        .zip(&contig_ranges)
+        .zip(readers.into_iter().zip(dosage_readers))
+        .map(|((chrom, &(lo, hi)), (reader, dosage_readers))| {
+            let src = SourceSpec::Pgen {
+                pgen_path: pgen_path.clone(),
+                pvar_path: pvar_path.clone(),
+                var_start: lo,
+                var_end: hi,
+                readers: vec![reader],
+                dosage_readers,
+                regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
+                overlap,
+                sample_perm: sample_perm.clone(),
+            };
+            (chrom.clone(), src)
+        })
+        .collect();
+    let sink = event_sink(py, &receiver, chunk_size);
+    let level = log_level.clone();
+
+    let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
+        crate::logging::with_channel_subscriber(sink.clone(), &level, log_filter.as_deref(), || {
+            let (_, usable_cores) = cores(max_threads);
+            // A contig's `.pvar` index range is its exact record count.
+            let max_records = contig_ranges.iter().map(|&(lo, hi)| hi - lo).max();
+            let resident_chunk_size = max_records.map_or(chunk_size, |m| chunk_size.min(m));
+            let chunk_bytes =
+                per_variant_bytes(samples.len(), ploidy, n_format) * resident_chunk_size as u64;
+            // As SVAR2's PGEN pipeline: one pgenlib reader per contig, no
+            // reorder backlog (one producer per contig).
+            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
+                usable_cores,
+                n_contigs: chroms.len(),
+                n_samples: samples.len(),
+                chunk_bytes,
+                max_mem_bytes,
+                concurrent_chroms: None,
+                reader_workers: Some(1),
+                ram: crate::budget::RamLaw::PGEN,
+                backlog: crate::budget::BacklogGate::Disabled,
+            })?;
+            let concurrent = sharded
+                .concurrent_chroms
+                .clamp(1, crate::budget::PGEN_MAX_CONCURRENT);
+            let processing_threads = crate::budget::processing_threads_for(
+                usable_cores,
+                concurrent,
+                sharded.reader_workers,
+            );
+            let resolved = crate::tuning::TuningIn::default()
+                .resolve(concurrent, sharded.reader_workers)
+                .with_merge_threads(processing_threads);
+            tracing::info!(
+                concurrent_chroms = concurrent,
+                processing_threads,
+                tile_size,
+                block_size,
+                "svar3 pipeline config (PGEN)"
+            );
+            let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Recorded);
+            convert(
+                sources,
+                Path::new(&output_dir),
+                &mut meta,
+                WriteParams {
+                    samples: samples.clone(),
+                    sources: vec![pgen_path.clone()],
+                    fasta: reference_path.clone(),
+                    chunk_size,
+                    skip_out_of_scope,
+                    check_ref,
+                    processing_threads,
+                    dense_cap: resolved.dense_cap,
+                    long_allele_capacity,
+                    concurrent_contigs: concurrent,
                     encode_threads: usable_cores,
                     fields: fields.clone(),
                 },

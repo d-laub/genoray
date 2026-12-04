@@ -117,6 +117,16 @@ impl FieldSpec {
         self.htype == HtslibType::Float
     }
 
+    /// `v` as this field's staged 4-byte element (i32 or f32 bits), the
+    /// value a `StagedColumn` of this field would hold after `push_f64(v)`.
+    pub fn staged_bits(&self, v: f64) -> u32 {
+        if self.stage_is_float() {
+            (v as f32).to_bits()
+        } else {
+            v as i32 as u32
+        }
+    }
+
     /// The sentinel a resolved field value falls back to when htslib reports
     /// it missing and the spec has no explicit `default`: htslib's own
     /// missing-int encoding for Int/Flag columns, NaN for Float columns

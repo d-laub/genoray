@@ -90,18 +90,9 @@ impl FormatSpec {
         let fields = fields
             .iter()
             .filter(|f| f.category == FieldCategory::Format)
-            .map(|f| (f.stage_is_float(), staged_bits(f, f.missing_sentinel())))
+            .map(|f| (f.stage_is_float(), f.staged_bits(f.missing_sentinel())))
             .collect();
         FormatSpec { ploidy, fields }
-    }
-}
-
-/// `v` as the staged 4-byte element of `f` (i32 or f32 bits).
-fn staged_bits(f: &FieldSpec, v: f64) -> u32 {
-    if f.stage_is_float() {
-        (v as f32).to_bits()
-    } else {
-        v as i32 as u32
     }
 }
 
@@ -432,8 +423,9 @@ fn write_contig(
     let mut stats = vec![ScanStats::empty(); fields.len()];
     let consumed = (|| -> Result<(CallsetSites, Vec<u64>, u64), ConversionError> {
         let bank = LongAlleleTableWriter::new(tx_long, cx.params.long_allele_capacity);
-        let mut tiler =
-            Tiler::new(cx.tile_size, n_haps, bank).with_fields(info_idx.len(), fmt_idx.len());
+        let mut tiler = Tiler::new(cx.tile_size, n_haps, bank)
+            .with_fields(info_idx.len(), fmt_idx.len())
+            .with_format_specs(fmt_idx.iter().map(|&i| fields[i].clone()).collect());
         let mut cw = ChunkWriter::create(&paths.chunks_bin(), cx.blocks.len())?;
         let mut atoms = 0u64;
         let mut write = |tile: &Tile, cw: &mut ChunkWriter| {

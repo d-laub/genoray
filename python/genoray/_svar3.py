@@ -24,9 +24,22 @@ from genoray import _core
 from genoray._errors import MissingnessUnknownError
 from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
 from genoray._svar2 import (
+    _DENSE_CHUNK_TARGET_BYTES,
+    _VCF_LIST_CONCURRENT_JOBS,
+    _VCF_LIST_IN_FLIGHT_CHUNKS_PER_JOB,
+    _auto_chunk_size,
+    _check_fd_budget,
     _ensure_bgzipped,
     _ensure_index,
+    _find_pvar,
     _normalize_svar2_regions,
+    _open_pgen_readers,
+    _pgen_dosage_specs,
+    _pgen_sample_selection,
+    _probe_vcf_list,
+    _pvar_contig_ranges,
+    _pvar_covering_ranges,
+    _resolve_vcf_sources,
     _validate_check_ref,
 )
 from genoray._svar2_fields import (
@@ -42,7 +55,7 @@ if TYPE_CHECKING:
 
     from seqpro.rag import Ragged
 
-    from genoray._svar2_fields import FormatField, InfoField
+    from genoray._svar2_fields import DosageField, FormatField, InfoField
 
 # Reader knobs not (yet) exposed on `from_vcf`; same values as SVAR2's defaults.
 _CHUNK_SIZE = 25_000
@@ -409,25 +422,9 @@ class SparseVar3:
 
         from genoray._sample_select import _normalize_samples
 
-        if ilen_prefix:
-            raise NotImplementedError("ilen_prefix=True is not implemented yet.")
-        if ploidy < 1:
-            raise ValueError(f"ploidy must be >= 1, got {ploidy}")
-        if tile_size < 1:
-            raise ValueError(f"tile_size must be >= 1, got {tile_size}")
-        if block_size < 1 or block_size % ploidy != 0:
-            raise ValueError(
-                f"block_size must be a positive multiple of ploidy ({ploidy}), "
-                f"got {block_size}"
-            )
-        _validate_check_ref(check_ref)
-
-        out = Path(out)
+        _check_layout(ploidy, tile_size, block_size, ilen_prefix, check_ref)
+        out = _check_out(out, overwrite)
         source = Path(source)
-        if out.exists() and not overwrite:
-            raise FileExistsError(
-                f"Output path {out} already exists. Use overwrite=True to overwrite."
-            )
 
         _ensure_bgzipped(source)
         _ensure_index(source)
@@ -448,29 +445,11 @@ class SparseVar3:
         flds = _resolve_fields(str(source), info_fields, format_fields)
         info = [t for t in flds if t[1] == "info"]
         format_ = [t for t in flds if t[1] == "format"]
-
-        if max_mem is None:
-            try:
-                max_mem_bytes = detect_memory_budget()
-            except RuntimeError as e:
-                warnings.warn(
-                    f"could not detect a memory budget ({e}); planning "
-                    "concurrency by core count only. Pass max_mem explicitly "
-                    "to plan against a byte budget.",
-                    stacklevel=2,
-                )
-                max_mem_bytes = None
-        else:
-            max_mem_bytes = parse_memory(max_mem)
+        max_mem_bytes = _max_mem_bytes(max_mem)
 
         # Delete only after every input check passed, so a bad call with
         # overwrite=True leaves the existing store intact.
-        if out.exists() or out.is_symlink():
-            if out.is_dir() and not out.is_symlink():
-                shutil.rmtree(out)
-            else:
-                out.unlink()
-        out.parent.mkdir(parents=True, exist_ok=True)
+        _clear_out(out)
 
         from ._logging import write_reporting
 
@@ -499,6 +478,338 @@ class SparseVar3:
                 log_level=level,
                 receiver=rx,
             )
+
+    @classmethod
+    def from_vcf_list(
+        cls,
+        out: str | Path,
+        sources: str | Path | Sequence[str | Path],
+        reference: str | Path | None = None,
+        *,
+        regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        ploidy: int = 2,
+        tile_size: int = 1_000_000,
+        block_size: int = 1024,
+        ilen_prefix: bool = False,
+        threads: int | None = None,
+        overwrite: bool = False,
+        check_ref: Literal["e", "x"] = "e",
+        progress: bool = False,
+        log_level: str | int = "info",
+        max_mem: int | str | None = None,
+        info_fields: Sequence[str | InfoField] | None = None,
+        format_fields: Sequence[str | FormatField] | None = None,
+    ) -> int:
+        """Merge many single-sample VCF/BCFs into one SVAR3 store (one callset).
+
+        Each input has exactly one sample, which becomes one store sample
+        (named from its header; duplicates raise), in `sources` order. Files
+        are k-way merged per contig on the normalized `(pos, ilen, alt)` atom,
+        as in `SparseVar2.from_vcf_list`. The whole list is ONE callset
+        (spec §5.2): a site present in some files but absent from another is
+        **hom-ref** for the samples lacking it (on the callset site list, not
+        missing, not unknown), while an in-file `.` call is recorded as
+        missing. `missingness` is `"recorded"`. Contigs are converted one at
+        a time; every input file is open at once per contig. Returns the
+        number of out-of-scope (symbolic/breakend) ALTs dropped (0: they are
+        not skipped yet).
+
+        Args:
+            out: Store directory to create.
+            sources: A sequence of bgzipped VCF/BCF paths; a directory (every
+                `*.vcf.gz`/`*.vcf.bgz`, then `*.bcf`, name-sorted); one VCF/BCF;
+                or a manifest file (one path per line, `#` comments, relative
+                entries resolved against the manifest's directory). Indexes
+                are built if absent; records must be position-sorted.
+            reference: FASTA to validate REF against and left-align indels to.
+                `None` trusts every input to be normalized identically (two
+                files spelling the same indel differently will not join).
+            regions: Restrict conversion, as in `from_vcf`.
+            ploidy: Haplotypes per sample.
+            tile_size: Genomic bin width in bp (spec §5.1).
+            block_size: Haplotypes per block; a positive multiple of `ploidy`.
+            ilen_prefix: Not implemented yet: `True` raises `NotImplementedError`.
+            threads: Thread cap; `None` uses every available core.
+            overwrite: Replace an existing `out` (deleted only after every
+                input check passed).
+            check_ref: `"e"` raises on a REF/FASTA mismatch, `"x"` drops the
+                record. Ignored without a reference.
+            progress: Render live progress.
+            log_level: Minimum severity for write-time log lines.
+            max_mem: Whole-process byte budget (int or e.g. `"64GiB"`); sizes
+                the reader's dense chunks, as in `SparseVar2.from_vcf_list`.
+                `None` detects one (80% of the cgroup limit or total memory).
+            info_fields: INFO fields to store (resolved against the first
+                file's header); first-carrier-wins across files. Stored once
+                per callset site.
+            format_fields: FORMAT fields to store; each sample keeps its own
+                file's value, per carrier call.
+        """
+        _check_layout(ploidy, tile_size, block_size, ilen_prefix, check_ref)
+        out = _check_out(out, overwrite)
+        paths = _resolve_vcf_sources(sources)
+        _check_fd_budget(len(paths))
+        samples, per_file_contigs = _probe_vcf_list(paths)
+        contig_set = {c for _p, cs in per_file_contigs for c in cs}
+        contigs = natsorted(contig_set)
+        if not contigs:
+            raise ValueError("No variants found in any input.")
+        region_ranges = _normalize_svar2_regions(
+            regions, sorted(contig_set), merge_overlapping=False
+        )
+        if regions is not None:
+            by_contig: dict[str, list[tuple[int, int]]] = {}
+            for chrom, start, end in region_ranges:
+                by_contig.setdefault(chrom, []).append((start, end))
+            contigs = [c for c in contigs if c in by_contig]
+            if not contigs:
+                raise ValueError("No requested regions match any input contig.")
+            region_ranges = [(c, s, e) for c in contigs for s, e in by_contig[c]]
+        flds = _resolve_fields(str(paths[0]), info_fields, format_fields)
+        info = [t for t in flds if t[1] == "info"]
+        format_ = [t for t in flds if t[1] == "format"]
+
+        # As SVAR2: the budget sizes the dense chunk (contigs run one at a
+        # time). The SVAR3 chunk also holds a missing grid as large as the
+        # genotype grid, charged here as a doubled ploidy.
+        max_mem_bytes = _max_mem_bytes(max_mem)
+        target = (
+            None
+            if max_mem_bytes is None
+            else min(
+                _DENSE_CHUNK_TARGET_BYTES,
+                max_mem_bytes
+                // (_VCF_LIST_CONCURRENT_JOBS * _VCF_LIST_IN_FLIGHT_CHUNKS_PER_JOB),
+            )
+        )
+        chunk_size = _auto_chunk_size(
+            len(samples), 2 * ploidy, n_format_fields=len(format_), max_mem=target
+        )
+        membership = [
+            [c in file_contigs for _p, file_contigs in per_file_contigs]
+            for c in contigs
+        ]
+
+        _clear_out(out)
+
+        from ._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            return _core.run_svar3_vcf_list_conversion(
+                vcf_paths=[str(p) for p in paths],
+                reference_path=None if reference is None else str(reference),
+                output_dir=str(out),
+                regions=RegionSpec(
+                    chroms=contigs,
+                    samples=samples,
+                    region_ranges=region_ranges,
+                    regions_overlap="pos",
+                ),
+                plan=PlanSettings(
+                    chunk_size=chunk_size,
+                    max_threads=threads,
+                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
+                ),
+                contig_membership=membership,
+                fields=FieldSpec(info=info, format=format_),
+                ploidy=ploidy,
+                tile_size=tile_size,
+                block_size=block_size,
+                check_ref=check_ref,
+                log_level=level,
+                receiver=rx,
+            )
+
+    @classmethod
+    def from_pgen(
+        cls,
+        out: str | Path,
+        source: str | Path,
+        reference: str | Path | None = None,
+        *,
+        regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        samples: str | Sequence[str] | PathLike | None = None,
+        dosages: Sequence[DosageField] | None = None,
+        tile_size: int = 1_000_000,
+        block_size: int = 1024,
+        ilen_prefix: bool = False,
+        threads: int | None = None,
+        overwrite: bool = False,
+        check_ref: Literal["e", "x"] = "e",
+        progress: bool = False,
+        log_level: str | int = "info",
+        max_mem: int | str | None = None,
+    ) -> int:
+        """Convert a PLINK2 PGEN (with its `.pvar`/`.pvar.zst` and `.psam`) to SVAR3.
+
+        Genotypes are read through `pgenlib`, as `SparseVar2.from_pgen`.
+        pgenlib's missing genotype (`-1` from `PGEN.read`) is recorded as
+        missing, so `missingness` is `"recorded"`. PGEN is diploid (no
+        `ploidy`). Returns the number of out-of-scope ALTs dropped (0).
+
+        Args:
+            out: Store directory to create.
+            source: The `.pgen` file.
+            reference: FASTA to validate REF against and left-align indels to.
+                `None` trusts the input to be normalized already.
+            regions: Restrict conversion, as in `SparseVar2.from_pgen`:
+                `"chrom:start-end"` is 1-based inclusive; tuple/BED/frame
+                inputs are 0-based half-open. Overlapping regions raise.
+            samples: Select and reorder `.psam` samples by name (first
+                occurrence wins).
+            dosages: Dosage tracks to store as FORMAT fields (see
+                `DosageField`; `source="self"` or a separate `.pgen` with the
+                same samples and variant count). Stored per carrier call.
+            tile_size: Genomic bin width in bp (spec §5.1).
+            block_size: Haplotypes per block; a positive even number.
+            ilen_prefix: Not implemented yet: `True` raises `NotImplementedError`.
+            threads: Thread cap; `None` uses every available core.
+            overwrite: Replace an existing `out` (deleted only after every
+                input check passed).
+            check_ref: `"e"` raises on a REF/FASTA mismatch, `"x"` drops the
+                record. Ignored without a reference.
+            progress: Render live progress.
+            log_level: Minimum severity for write-time log lines.
+            max_mem: Whole-process byte budget for the concurrency planner
+                (PGEN's RAM law, as `SparseVar2.from_pgen`). `None` detects
+                one, or plans by core count only if detection fails.
+        """
+        from genoray._pgen import _read_psam
+
+        _check_layout(2, tile_size, block_size, ilen_prefix, check_ref)
+        out = _check_out(out, overwrite)
+        source = Path(source)
+        if source.suffix != ".pgen":
+            raise ValueError(f"Expected a .pgen file, got {source}")
+        if not source.exists():
+            raise FileNotFoundError(source)
+        pvar = _find_pvar(source)
+        psam = source.with_suffix(".psam")
+        if not psam.exists():
+            raise FileNotFoundError(psam)
+        all_psam_samples = [str(x) for x in _read_psam(psam).tolist()]
+        if not all_psam_samples:
+            raise ValueError(f"No samples found in {psam}.")
+        selected, sample_perm, subset_idx = _pgen_sample_selection(
+            samples, all_psam_samples
+        )
+        dosage_specs, dosage_tuples = _pgen_dosage_specs(dosages)
+
+        contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
+        if not contigs:
+            raise ValueError(f"No variants found in {pvar}.")
+        region_ranges = _normalize_svar2_regions(
+            regions, contigs, merge_overlapping=False
+        )
+        if region_ranges:
+            covering = _pvar_covering_ranges(
+                pvar, contigs, ranges, region_ranges, "pos"
+            )
+            contigs = [c for c in contigs if c in covering]
+            ranges = [covering[c] for c in contigs]
+            if not contigs:
+                raise ValueError(
+                    f"No variants found in requested regions for {source}."
+                )
+        chunk_size = _auto_chunk_size(
+            len(selected), 2 * 2, n_format_fields=len(dosage_specs)
+        )
+        readers, dosage_readers = _open_pgen_readers(
+            source,
+            contigs,
+            all_psam_samples,
+            allele_idx_offsets,
+            subset_idx,
+            dosage_specs,
+        )
+        max_mem_bytes = _max_mem_bytes(max_mem)
+
+        _clear_out(out)
+
+        from ._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            return _core.run_svar3_pgen_conversion(
+                pgen_path=str(source),
+                pvar_path=str(pvar),
+                reference_path=None if reference is None else str(reference),
+                output_dir=str(out),
+                regions=RegionSpec(
+                    chroms=contigs,
+                    samples=selected,
+                    region_ranges=region_ranges,
+                    regions_overlap="pos",
+                ),
+                plan=PlanSettings(
+                    chunk_size=chunk_size,
+                    max_threads=threads,
+                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
+                    max_mem_bytes=max_mem_bytes,
+                ),
+                contig_ranges=ranges,
+                dosage_fields=dosage_tuples,
+                # P = 1: one reader per contig (pool of one), as SVAR2.
+                readers=[pool[0] for pool in readers],
+                dosage_readers=[pool[0] for pool in dosage_readers],
+                sample_perm=sample_perm,
+                tile_size=tile_size,
+                block_size=block_size,
+                check_ref=check_ref,
+                log_level=level,
+                receiver=rx,
+            )
+
+
+def _check_layout(
+    ploidy: int, tile_size: int, block_size: int, ilen_prefix: bool, check_ref: str
+) -> None:
+    """Validate the store-shape kwargs every SVAR3 writer takes."""
+    if ilen_prefix:
+        raise NotImplementedError("ilen_prefix=True is not implemented yet.")
+    if ploidy < 1:
+        raise ValueError(f"ploidy must be >= 1, got {ploidy}")
+    if tile_size < 1:
+        raise ValueError(f"tile_size must be >= 1, got {tile_size}")
+    if block_size < 1 or block_size % ploidy != 0:
+        raise ValueError(
+            f"block_size must be a positive multiple of ploidy ({ploidy}), "
+            f"got {block_size}"
+        )
+    _validate_check_ref(check_ref)
+
+
+def _check_out(out: str | Path, overwrite: bool) -> Path:
+    out = Path(out)
+    if out.exists() and not overwrite:
+        raise FileExistsError(
+            f"Output path {out} already exists. Use overwrite=True to overwrite."
+        )
+    return out
+
+
+def _clear_out(out: Path) -> None:
+    """Delete an existing `out` (call only after every input check passed)."""
+    if out.exists() or out.is_symlink():
+        if out.is_dir() and not out.is_symlink():
+            shutil.rmtree(out)
+        else:
+            out.unlink()
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _max_mem_bytes(max_mem: int | str | None) -> int | None:
+    """`max_mem` in bytes; `None` detects a budget (or `None` if that fails)."""
+    if max_mem is not None:
+        return parse_memory(max_mem)
+    try:
+        return detect_memory_budget()
+    except RuntimeError as e:
+        warnings.warn(
+            f"could not detect a memory budget ({e}); planning by core count "
+            "only. Pass max_mem explicitly to plan against a byte budget.",
+            stacklevel=3,
+        )
+        return None
 
 
 def _validate_regions(regions: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:

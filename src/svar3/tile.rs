@@ -24,14 +24,18 @@
 //!   (raw 4-byte bits, one per INFO field) and its carrier samples' staged
 //!   FORMAT values (shared `Arc<SiteFormat>`, so continuation rows reuse
 //!   the original's values). INFO rows land in [`CallsetSites`] parallel to
-//!   the class site lists.
+//!   the class site lists. FORMAT comes from `format_staged` (dense sources)
+//!   or, for a carrier-bearing chunk (`from_vcf_list`'s merge), from
+//!   `format_by_carrier`; the latter needs [`Tiler::with_format_specs`].
 //!
 //! Memory: no per-tile dense `n_sites x n_haps` grid is built. Each site's
 //! `HapSet`s are cut straight from its `DenseChunk` row (decision 7).
 
 use std::sync::Arc;
 
+use crate::field::FieldSpec;
 use crate::nrvk::LongAlleleTableWriter;
+use crate::record_source::{FormatVals, resolve_format};
 use crate::rvk::{VarKey, classify_variant};
 use crate::svar3::chunk::Class;
 use crate::types::{BitGrid3, DenseChunk, StagedColumn};
@@ -243,6 +247,9 @@ pub struct Tiler {
     /// Staged INFO / FORMAT columns every `DenseChunk` must carry.
     n_info: usize,
     n_format: usize,
+    /// FORMAT `FieldSpec`s, in staged-column order; needed only to stage
+    /// carrier-sparse FORMAT (`DenseChunk::format_by_carrier`).
+    format_specs: Vec<FieldSpec>,
 }
 
 #[inline]
@@ -267,6 +274,7 @@ impl Tiler {
             sites: CallsetSites::default(),
             n_info: 0,
             n_format: 0,
+            format_specs: Vec::new(),
         }
     }
 
@@ -277,6 +285,15 @@ impl Tiler {
         self.n_format = n_format;
         self.sites.snp_info = vec![Vec::new(); n_info];
         self.sites.indel_info = vec![Vec::new(); n_info];
+        self
+    }
+
+    /// The FORMAT `FieldSpec`s (one per FORMAT column, in order), so FORMAT
+    /// of carrier-bearing chunks (`format_by_carrier`) can be staged. Sets
+    /// `n_format` to `specs.len()`.
+    pub fn with_format_specs(mut self, specs: Vec<FieldSpec>) -> Self {
+        self.n_format = specs.len();
+        self.format_specs = specs;
         self
     }
 
@@ -301,11 +318,27 @@ impl Tiler {
             self.n_info,
             "INFO columns != Tiler n_info"
         );
-        assert_eq!(
-            chunk.format_staged.len(),
-            self.n_format,
-            "FORMAT columns != Tiler n_format (carrier-sparse FORMAT is unsupported)"
-        );
+        // A carrier-bearing chunk (the k-way merge) stages no FORMAT columns;
+        // its values ride `format_by_carrier`, one entry per variant.
+        let by_carrier = match chunk.format_by_carrier.as_deref() {
+            Some(fbc) if self.n_format > 0 => {
+                assert_eq!(
+                    self.format_specs.len(),
+                    self.n_format,
+                    "carrier-sparse FORMAT needs Tiler::with_format_specs"
+                );
+                assert_eq!(fbc.len(), nv, "format_by_carrier rows != variants");
+                Some(fbc)
+            }
+            _ => {
+                assert_eq!(
+                    chunk.format_staged.len(),
+                    self.n_format,
+                    "FORMAT columns != Tiler n_format"
+                );
+                None
+            }
+        };
         let mut out = Vec::new();
         for v in 0..nv {
             let pos = chunk.pos[v];
@@ -347,16 +380,46 @@ impl Tiler {
                     *h /= p;
                 }
                 samples.dedup();
-                let vals = chunk
-                    .format_staged
-                    .iter()
-                    .map(|c| {
-                        samples
+                let vals = match by_carrier {
+                    Some(fbc) => {
+                        let fv = &*fbc[v];
+                        // A carrier-bearing atom's values are resolved per
+                        // carrier already; `Dense` would need the atom's
+                        // source ALT index, which the chunk does not keep.
+                        assert!(
+                            matches!(fv, FormatVals::ByCarrier(_)),
+                            "format_by_carrier must hold ByCarrier values"
+                        );
+                        self.format_specs
                             .iter()
-                            .map(|&smp| staged_bits(c, v * s + smp as usize))
+                            .enumerate()
+                            .map(|(j, spec)| {
+                                samples
+                                    .iter()
+                                    .map(|&smp| {
+                                        spec.staged_bits(resolve_format(
+                                            fv,
+                                            spec,
+                                            0,
+                                            smp as usize,
+                                            j,
+                                        ))
+                                    })
+                                    .collect()
+                            })
                             .collect()
-                    })
-                    .collect();
+                    }
+                    None => chunk
+                        .format_staged
+                        .iter()
+                        .map(|c| {
+                            samples
+                                .iter()
+                                .map(|&smp| staged_bits(c, v * s + smp as usize))
+                                .collect()
+                        })
+                        .collect(),
+                };
                 SiteFormat { samples, vals }
             };
             self.open.push(TileSite {
