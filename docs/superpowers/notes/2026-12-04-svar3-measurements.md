@@ -151,6 +151,21 @@ With a lazy parse, the column layout still spreads one (region, hap) read across
 
 So **≤3 pages is not reachable without changing the format.** Lazy validation alone gives about a 10× cut. It must land with a `Result`-returning error channel from the reader's `chunk()` and per-hap accessors, so corruption found lazily is still reported as an error rather than a panic or an out-of-bounds read.
 
+### After lazy per-hap validation
+
+Lazy validation landed with that error channel: `ChunkView::parse` no longer reads hap runs, `hap_offsets` entries or `sv_start` entries, and `ChunkView::hap_run` / `FormatCols::check_run` validate one hap on read. Same `read_bench.py` runs (`--page-samples 32 --cold-method fadvise --cpus 16 --batch 1024`, seeds 1–2, medians; load average about 210 to 250, so q/s is noisy):
+
+| Corpus | L | Pages / occupied tile, mean (max), before → after | Pages / query, before → after |
+|---|---|---|---|
+| 1kGP-like | 1 kb | 147.4 (164) → 16.1 (20) | 149.8 → 18.5 |
+| 1kGP-like | 10 kb | 148.6 (164) → 17.2 (21) | 153.2 → 19.7 |
+| 1kGP-like | 100 kb | 150.5 (167) → 19.1 (23) | 172.6 → 24.0 |
+| Biobank-width | 1 kb | 16.1 (19) → 2.7 (5) | 11.1 → 3.2 |
+| Biobank-width | 10 kb | 16.1 (19) → 3.6 (5) | 10.9 → 3.6 |
+| Biobank-width | 100 kb | 16.2 (19) → 3.6 (5) | 12.3 → 4.0 |
+
+The 1kGP-like store still misses ≤3, as the page model predicted: the remaining pages are the column-major site table, flags and subidx.
+
 ## Size
 
 ### 1kGP-like

@@ -68,9 +68,16 @@
 //! `open` returns `io::Error` for a missing contig, unreadable files, a
 //! `block_ntiles.bin` without exactly one entry per block, an index whose
 //! size disagrees with `meta.json`, or a chunk row reaching past the
-//! committed `chunks.bin` (checked once, O(rows)). Queries do not return errors: a hap
-//! out of range, or chunk / LUT bytes that fail validation (corruption after
-//! `open`), panic with a message naming the bad row.
+//! committed `chunks.bin` (checked once, O(rows)). Queries return
+//! [`ReadError::Corrupt`] for chunk / LUT bytes that fail validation
+//! (corruption after `open`, naming the bad row) and never panic on them; a
+//! hap or field index out of range is a caller bug and panics.
+//!
+//! Chunk validation is lazy ([`ChunkView::parse`]): opening a chunk checks
+//! only its O(1) / O(sites) structure, and each hap's run is checked when
+//! that hap is read. Corruption confined to one hap's run is reported by
+//! reads of that hap (and possibly its neighbour in the chunk); reads of
+//! other haps of the same chunk still succeed.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -81,7 +88,7 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use svar2_codec::{MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode_snp_2bit};
 
-use super::chunk::{CallKind, CallLoc, ChunkView, Class, FormatCols, SiteOut};
+use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::layout::Paths3;
 use super::meta::Meta3;
 use crate::field::FieldCategory;
@@ -200,8 +207,8 @@ struct FieldAt {
     loc: CallLoc,
 }
 
-/// Small cache of parsed chunks: [`ChunkView::parse`] validates every hap
-/// run of the block, so re-parsing per hap would cost `O(block haps)` each.
+/// Small per-task cache of parsed chunks, so the haps of one block read in
+/// one task share a parse (and its FORMAT column index).
 #[derive(Debug, Default)]
 struct ViewCache<'a> {
     /// Address of the reader the cached views belong to.
@@ -360,6 +367,39 @@ impl std::fmt::Display for FieldReadError {
 }
 
 impl std::error::Error for FieldReadError {}
+
+/// A query that could not be answered from the store's bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadError {
+    /// Chunk or LUT bytes fail validation: corruption after `open`, or a
+    /// foreign writer. The message names the bad chunk row or LUT row.
+    Corrupt(String),
+    /// A field read met files that disagree with `meta.json`.
+    Field(FieldReadError),
+}
+
+impl ReadError {
+    fn chunk(row: u64, e: ChunkError) -> Self {
+        ReadError::Corrupt(format!("SVAR3 chunk row {row} is corrupt: {e}"))
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrupt(m) => f.write_str(m),
+            Self::Field(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<FieldReadError> for ReadError {
+    fn from(e: FieldReadError) -> Self {
+        ReadError::Field(e)
+    }
+}
 
 /// One callset's site list on this contig (spec §5.2): `[Snp, Indel]`
 /// position and key columns, sorted by `(pos, key)`, plus its hap count.
@@ -673,48 +713,50 @@ impl ContigReader3 {
     }
 
     /// Parsed chunk at chunk-index `row`, or `None` for an empty chunk.
-    fn chunk(&self, row: u64) -> Option<ChunkView<'_>> {
+    fn chunk(&self, row: u64) -> Result<Option<ChunkView<'_>>, ReadError> {
         let r = row as usize;
         let len = rd_u32(self.chunk_len.get(), r) as usize;
         if len == 0 {
-            return None;
+            return Ok(None);
         }
         let off = rd_u64(self.chunk_offset.get(), r) as usize;
         let bytes = off
             .checked_add(len)
             .and_then(|end| self.chunks.get().get(off..end))
-            .unwrap_or_else(|| panic!("SVAR3 chunk row {row} runs past chunks.bin"));
-        Some(
-            ChunkView::parse(bytes)
-                .unwrap_or_else(|e| panic!("SVAR3 chunk row {row} is corrupt: {e}")),
-        )
+            .ok_or_else(|| {
+                ReadError::Corrupt(format!("SVAR3 chunk row {row} runs past chunks.bin"))
+            })?;
+        ChunkView::parse(bytes)
+            .map(Some)
+            .map_err(|e| ReadError::chunk(row, e))
     }
 
     /// Long allele `row` of the LUT.
-    fn lut_allele(&self, row: u32) -> &[u8] {
+    fn lut_allele(&self, row: u32) -> Result<&[u8], ReadError> {
         let r = row as usize;
-        assert!(
-            r + 1 < self.n_lut_offsets,
-            "SVAR3 long-allele row {row} out of range"
-        );
+        if r + 1 >= self.n_lut_offsets {
+            return Err(ReadError::Corrupt(format!(
+                "SVAR3 long-allele row {row} out of range"
+            )));
+        }
         let offs = self.lut_offsets.get();
         let (a, b) = (rd_u64(offs, r) as usize, rd_u64(offs, r + 1) as usize);
-        self.lut
-            .get()
-            .get(a..b)
-            .unwrap_or_else(|| panic!("SVAR3 long-allele row {row} runs past the LUT"))
+        self.lut.get().get(a..b).ok_or_else(|| {
+            ReadError::Corrupt(format!("SVAR3 long-allele row {row} runs past the LUT"))
+        })
     }
 
-    /// (ilen, ALT) of a site's key, as in [`Call`].
-    pub fn alt_of(&self, class: Class, key: u32) -> (i32, AltRef<'_>) {
+    /// (ilen, ALT) of a site's key, as in [`Call`]. `Err` if a LUT key
+    /// names a row the LUT does not hold.
+    pub fn alt_of(&self, class: Class, key: u32) -> Result<(i32, AltRef<'_>), ReadError> {
         self.decode(class, key)
     }
 
     /// (ilen, ALT) of a site's key.
     #[inline]
-    fn decode(&self, class: Class, key: u32) -> (i32, AltRef<'_>) {
+    fn decode(&self, class: Class, key: u32) -> Result<(i32, AltRef<'_>), ReadError> {
         let mut buf = [0u8; MAX_INLINE_ALT_LEN];
-        match class {
+        Ok(match class {
             Class::Snp => {
                 buf[0] = decode_snp_2bit(key as u8);
                 (0, AltRef::Inline(buf, 1))
@@ -723,7 +765,7 @@ impl ContigReader3 {
             // allocation: bit 0 = LUT row, then bit 31 = pure DEL, else
             // inline ALT.
             Class::Indel if key & 1 == 1 => {
-                let alt = self.lut_allele(key >> 1);
+                let alt = self.lut_allele(key >> 1)?;
                 (alt.len() as i32 - 1, AltRef::Lut(alt))
             }
             Class::Indel if (key as i32) < 0 => ((key as i32) >> 1, AltRef::Inline(buf, 0)),
@@ -731,13 +773,13 @@ impl ContigReader3 {
                 let n = decode_alt_inline_into(key, &mut buf);
                 (n as i32 - 1, AltRef::Inline(buf, n as u8))
             }
-        }
+        })
     }
 
     /// Calls (and, if `want_missing`, missing records) of global hap `hap`
     /// overlapping `[qs, qe)`, into `out` (cleared first). See the module
     /// doc for the overlap and dedup rules and the output order. Panics if
-    /// `hap >= n_haps()`.
+    /// `hap >= n_haps()`; corrupt store bytes give [`ReadError::Corrupt`].
     pub fn query_hap<'a>(
         &'a self,
         hap: u32,
@@ -745,15 +787,14 @@ impl ContigReader3 {
         qe: u32,
         want_missing: bool,
         out: &mut HapOut<'a>,
-    ) {
+    ) -> Result<(), ReadError> {
         self.query_hap_fields(hap, qs, qe, want_missing, &[], out)
-            .expect("no field selected, so no field error");
     }
 
     /// [`Self::query_hap`], also reading `fields` (indices into
     /// [`Self::fields`]) for every call into `out.field_vals`. Panics on a
     /// field index out of range; store bytes inconsistent with `meta.json`
-    /// give [`FieldReadError`].
+    /// give [`ReadError::Field`].
     pub fn query_hap_fields<'a>(
         &'a self,
         hap: u32,
@@ -762,7 +803,7 @@ impl ContigReader3 {
         want_missing: bool,
         fields: &[usize],
         out: &mut HapOut<'a>,
-    ) -> Result<(), FieldReadError> {
+    ) -> Result<(), ReadError> {
         let sel = self.selection(fields);
         self.query_hap_sel(hap, qs, qe, want_missing, &sel, out)
     }
@@ -775,7 +816,7 @@ impl ContigReader3 {
         want_missing: bool,
         sel: &[Sel<'a>],
         out: &mut HapOut<'a>,
-    ) -> Result<(), FieldReadError> {
+    ) -> Result<(), ReadError> {
         out.calls.clear();
         out.missing.clear();
         out.field_vals.resize_with(sel.len(), Vec::new);
@@ -809,7 +850,7 @@ impl ContigReader3 {
             let at = match out.views.views.iter().position(|(r, _, _)| *r == row) {
                 Some(i) => i,
                 None => {
-                    let Some(v) = self.chunk(row) else { continue };
+                    let Some(v) = self.chunk(row)? else { continue };
                     if out.views.views.len() == VIEW_CACHE_CAP {
                         out.views.views.clear();
                     }
@@ -820,7 +861,7 @@ impl ContigReader3 {
             let entry = &mut out.views.views[at];
             let view = entry.1;
             if want_fmt && entry.2.is_none() {
-                entry.2 = view.format_cols();
+                entry.2 = view.format_cols().map_err(|e| ReadError::chunk(row, e))?;
             }
             let cols = if want_fmt { entry.2.as_ref() } else { None };
             let have = cols.map_or(0, |c| c.n_fields());
@@ -829,14 +870,19 @@ impl ContigReader3 {
                     chunk_row: row,
                     have,
                     want: n_fmt_want,
-                });
+                }
+                .into());
             }
-            assert!(
-                local < view.n_haps(),
-                "SVAR3 chunk row {row} has {} haps, block {b} needs {}",
-                view.n_haps(),
-                local + 1
-            );
+            if local >= view.n_haps() {
+                return Err(ReadError::Corrupt(format!(
+                    "SVAR3 chunk row {row} has {} haps, block {b} needs {}",
+                    view.n_haps(),
+                    local + 1
+                )));
+            }
+            // The hap's run, validated (and its FORMAT slice checked) on
+            // first need: a tile with no candidate sites never touches it.
+            let mut run: Option<HapRun<'a>> = None;
             let ts = t as u64 * t_size as u64;
             // Decision 9: continuation rows only when tile t - 1 isn't scanned.
             let emit_cont = qs as u64 >= ts;
@@ -855,6 +901,16 @@ impl ContigReader3 {
                 if range.is_empty() {
                     continue;
                 }
+                let run = match run {
+                    Some(r) => r,
+                    None => {
+                        let r = view.hap_run(local).map_err(|e| ReadError::chunk(row, e))?;
+                        if let Some(c) = cols {
+                            c.check_run(&r).map_err(|e| ReadError::chunk(row, e))?;
+                        }
+                        *run.insert(r)
+                    }
+                };
                 let kinds: &[CallKind] = if want_missing {
                     &[CallKind::Carrier, CallKind::Missing]
                 } else {
@@ -866,14 +922,20 @@ impl ContigReader3 {
                         CallKind::Carrier => (&mut out.calls, &mut out.field_vals),
                         CallKind::Missing => (&mut out.missing, &mut out.field_vals),
                     };
-                    let mut err = None;
-                    view.hap_calls_at(local, range.clone(), kind, |idx, loc| {
+                    let mut err: Option<ReadError> = None;
+                    view.run_calls_at(&run, range.clone(), kind, |idx, loc| {
                         if err.is_some() {
                             return;
                         }
                         let s = view.site(idx);
                         if let Some(pos) = keep(&s) {
-                            let (ilen, alt) = self.decode(s.class, s.key);
+                            let (ilen, alt) = match self.decode(s.class, s.key) {
+                                Ok(x) => x,
+                                Err(e) => {
+                                    err = Some(e);
+                                    return;
+                                }
+                            };
                             let fidx = if is_call && !sel.is_empty() {
                                 let fidx = dst.len() as u32;
                                 let at = FieldAt {
@@ -886,7 +948,7 @@ impl ContigReader3 {
                                 };
                                 for (sl, v) in sel.iter().zip(vals.iter_mut()) {
                                     if let Err(e) = self.push_value(sl, callset, cols, &at, v) {
-                                        err = Some(e);
+                                        err = Some(e.into());
                                         return;
                                     }
                                 }
@@ -980,10 +1042,10 @@ impl ContigReader3 {
     /// a deletion that starts before the query's tile is resolved from its
     /// original row. A hap in a callset that does not list the site is
     /// unknown and in neither count (spec §5.2).
-    pub fn site_counts(&self, qs: u32, qe: u32) -> Vec<SiteCount> {
+    pub fn site_counts(&self, qs: u32, qe: u32) -> Result<Vec<SiteCount>, ReadError> {
         let mut acc: BTreeMap<(u32, u8, u32), (Class, u64)> = BTreeMap::new();
         if qs > qe {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let qe_scan = (qe as u64).max(qs as u64 + 1);
         let t_size = self.tile_size as u64;
@@ -1000,7 +1062,7 @@ impl ContigReader3 {
             // covered by scanning back through `t_lo`).
             let mut conts: Vec<(u32, u32)> = Vec::new();
             for t in t_lo..=t_hi {
-                let Some(view) = self.chunk(self.block_row_start[b] + t) else {
+                let Some(view) = self.chunk(self.block_row_start[b] + t)? else {
                     continue;
                 };
                 let ts = t * t_size;
@@ -1039,7 +1101,7 @@ impl ContigReader3 {
                 if t >= nt as u64 {
                     continue;
                 }
-                let Some(view) = self.chunk(self.block_row_start[b] + t) else {
+                let Some(view) = self.chunk(self.block_row_start[b] + t)? else {
                     continue;
                 };
                 let off = (pos as u64 - t * t_size) as u32;
@@ -1054,7 +1116,8 @@ impl ContigReader3 {
                 }
             }
         }
-        acc.into_iter()
+        Ok(acc
+            .into_iter()
             .map(|((pos, _, key), (class, n_missing))| SiteCount {
                 pos,
                 class,
@@ -1067,21 +1130,20 @@ impl ContigReader3 {
                     .sum(),
                 n_missing,
             })
-            .collect()
+            .collect())
     }
 
     /// [`Self::query_hap`] for every `(region, hap)` cell, `region` indexing
     /// `regions` (`[start, end)` pairs), in parallel. Results are in cell
     /// order; layout in the module doc. Panics on a region index or hap out
-    /// of range.
+    /// of range; corrupt store bytes give [`ReadError::Corrupt`].
     pub fn query_batch(
         &self,
         cells: &[(u32, u32)],
         regions: &[(u32, u32)],
         want_missing: bool,
-    ) -> BatchOut3 {
+    ) -> Result<BatchOut3, ReadError> {
         self.query_batch_fields(cells, regions, want_missing, &[])
-            .expect("no field selected, so no field error")
     }
 
     /// [`Self::query_batch`], also returning `fields` (indices into
@@ -1092,7 +1154,7 @@ impl ContigReader3 {
         regions: &[(u32, u32)],
         want_missing: bool,
         fields: &[usize],
-    ) -> Result<BatchOut3, FieldReadError> {
+    ) -> Result<BatchOut3, ReadError> {
         let sel = self.selection(fields);
         let sizes: Vec<usize> = sel.iter().map(|s| s.itemsize).collect();
         let per_task = cells
@@ -1101,7 +1163,7 @@ impl ContigReader3 {
             .max(1);
         let parts: Vec<BatchOut3> = cells
             .par_chunks(per_task)
-            .map(|chunk| -> Result<BatchOut3, FieldReadError> {
+            .map(|chunk| -> Result<BatchOut3, ReadError> {
                 let mut scratch = HapOut::default();
                 let mut part = BatchOut3 {
                     calls: CallsCsr::with_cells(chunk.len(), &sizes),

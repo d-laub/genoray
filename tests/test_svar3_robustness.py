@@ -11,7 +11,7 @@ import pytest
 from genoray import MissingnessUnknownError, SparseVar2, SparseVar3
 from genoray import SparseVar3AppendWarning
 
-from tests.test_svar3_append import A, B, BLOCK, TILE, _tree_hashes, _write
+from tests.test_svar3_append import A, B, BLOCK, TILE, _cells, _tree_hashes, _write
 
 
 @pytest.fixture
@@ -78,7 +78,7 @@ def _corrupt_chunks(store: Path) -> None:
     p.write_bytes(bytes(b))
 
 
-def test_corrupt_chunk_raises_oserror(store: Path):
+def test_corrupt_chunk_raises_oserror(store: Path, capfd):
     _corrupt_chunks(store)
     sv = SparseVar3(store)
     calls = [
@@ -96,6 +96,60 @@ def test_corrupt_chunk_raises_oserror(store: Path):
             assert "corrupt" in str(e)
         else:
             raise AssertionError("expected OSError on a corrupt chunk")
+    # An error result, not a Rust panic: no panic message on stderr.
+    assert "panicked" not in capfd.readouterr().err
+
+
+def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
+    """Set block-local `hap`'s `n_sparse_c` in chunk `row` to 0xFFFFFFFF.
+
+    Layout (src/svar3/chunk.rs): header u32x2 `hap_offsets` (offset, len) at
+    byte 48; entry `h` is hap h's run start (from the chunk start), whose
+    first u32 is `n_sparse_c`.
+    """
+    d = store / contig
+    off = int(np.fromfile(d / "chunk_offset.bin", dtype="<u8")[row])
+    assert int(np.fromfile(d / "chunk_len.bin", dtype="<u4")[row]) > 0
+    b = bytearray((d / "chunks.bin").read_bytes())
+    ho = int.from_bytes(b[off + 48 : off + 52], "little")
+    run = int.from_bytes(b[off + ho + 4 * hap : off + ho + 4 * hap + 4], "little")
+    b[off + run : off + run + 4] = b"\xff\xff\xff\xff"
+    (d / "chunks.bin").write_bytes(bytes(b))
+
+
+def test_corrupt_hap_run_is_lazy(tmp_path: Path, capfd):
+    """Hap runs are validated when read: a corrupt run raises OSError on a
+    read of that hap; other haps of the same chunk still decode."""
+    out = tmp_path / "s.svar3"
+    # One block holding both samples' 4 haps; chr1 pos 100 is in tile 1.
+    SparseVar3.from_vcf(out, _write(tmp_path, "a", A), tile_size=TILE, block_size=4)
+    reg = [(64, 128)]
+    sv = SparseVar3(out)
+    want_a = _cells(sv.decode("chr1", reg, samples=["a"]))
+    assert any(want_a), "sample a needs a call in the region"
+    _corrupt_hap_run(out, "chr1", row=1, hap=2)  # sample b, ploid 0
+
+    sv = SparseVar3(out)
+    for call in [
+        lambda: sv.decode("chr1", reg, samples=["b"]),
+        lambda: sv.decode("chr1", reg),
+        lambda: sv.region_counts("chr1", reg, samples=["b"]),
+        lambda: sv._decode_pairs("chr1", [64], [128], ["b"]),
+    ]:
+        with pytest.raises(OSError, match="store is corrupt"):
+            call()
+    assert _cells(sv.decode("chr1", reg, samples=["a"])) == want_a
+    sv._decode_pairs("chr1", [64], [128], ["a"])
+    # call_rate reads site tables only, never hap runs.
+    sv.call_rate("chr1", reg)
+    # Corruption is an error result, not a Rust panic: nothing on stderr.
+    assert "panicked" not in capfd.readouterr().err
+
+
+def test_corrupt_meta_raises_oserror(store: Path):
+    (store / "chr1" / "chunk_len.bin").write_bytes(b"\x00")
+    with pytest.raises(OSError):
+        SparseVar3(store)._reader("chr1")
 
 
 # --- _decode_pairs(missing=True) on an "unknown" store -----------------------

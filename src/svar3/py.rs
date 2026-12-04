@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use numpy::PyArray1;
 use pyo3::exceptions::{PyIOError, PyValueError};
@@ -20,7 +22,7 @@ use crate::logging::EventSink;
 use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
-use crate::svar3::reader::{CallsCsr, ContigReader3};
+use crate::svar3::reader::{CallsCsr, ContigReader3, ReadError};
 use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
@@ -857,18 +859,60 @@ pub fn svar3_remove_store(py: Python, path: String) -> PyResult<()> {
     Ok(())
 }
 
-/// Run a reader call, turning a panic (the reader's answer to a corrupt
-/// store: a chunk that fails to parse, an index past the end of a file) into
-/// `OSError("store is corrupt: ...")`, which `except Exception` catches.
+/// Guards running now ([`guard`]); while > 0 the panic hook is silent.
+static QUIET_GUARDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Install (once) a panic hook that defers to the previous hook unless a
+/// [`guard`] is running. A process-wide counter, not a thread-local: reader
+/// panics are raised on rayon worker threads, not on the guard's thread.
+/// Swapping hooks per call instead would race between concurrent guards
+/// (one could restore another's no-op hook for good). The cost: a panic in
+/// other genoray Rust code that overlaps a running guard is not printed
+/// either (it is still raised as usual).
+fn install_quiet_hook() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if QUIET_GUARDS.load(Ordering::SeqCst) == 0 {
+                prev(info);
+            }
+        }));
+    });
+}
+
+/// Run a reader call, turning a panic into `OSError("store is corrupt:
+/// ...")`, which `except Exception` catches, without printing the Rust
+/// panic message to stderr. A backstop: the reader returns
+/// [`ReadError::Corrupt`] for the corruption it detects, so a panic here
+/// means a check was missed.
 fn guard<T>(f: impl FnOnce() -> T) -> PyResult<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
-        let msg = payload
+    catch_quiet(f).map_err(|msg| PyIOError::new_err(format!("store is corrupt: {msg}")))
+}
+
+/// `catch_unwind` with the panic message silenced ([`install_quiet_hook`]);
+/// `Err` carries the panic's message.
+fn catch_quiet<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    install_quiet_hook();
+    QUIET_GUARDS.fetch_add(1, Ordering::SeqCst);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    QUIET_GUARDS.fetch_sub(1, Ordering::SeqCst);
+    r.map_err(|payload| {
+        payload
             .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("reader panicked");
-        PyIOError::new_err(format!("store is corrupt: {msg}"))
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "reader panicked".to_string())
     })
+}
+
+/// A reader error as a Python exception: corruption is
+/// `OSError("store is corrupt: ...")`, a field/meta mismatch `ValueError`.
+fn read_err(e: ReadError) -> PyErr {
+    match e {
+        ReadError::Corrupt(m) => PyIOError::new_err(format!("store is corrupt: {m}")),
+        ReadError::Field(f) => PyValueError::new_err(f.to_string()),
+    }
 }
 
 /// One contig of an SVAR3 store opened for querying (spec §8).
@@ -945,7 +989,7 @@ impl PyContigReader3 {
                         .query_batch_fields(&cells, &regions, missing, &fields)
                 })
             })?
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(read_err)?;
         let d = PyDict::new(py);
         csr_into_dict(py, &d, "", &out.calls)?;
         if missing {
@@ -970,9 +1014,11 @@ impl PyContigReader3 {
     #[new]
     fn new(store: String, contig: String) -> PyResult<Self> {
         let store = Path::new(&store);
-        let meta = Meta3::load(store)
+        // Guarded: a corrupt meta.json or index must raise OSError, not
+        // panic across the FFI boundary.
+        let meta = guard(|| Meta3::load(store))?
             .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
-        let inner = ContigReader3::open(store, &contig, &meta)
+        let inner = guard(|| ContigReader3::open(store, &contig, &meta))?
             .map_err(|e| PyIOError::new_err(format!("cannot open contig {contig:?}: {e}")))?;
         Ok(Self {
             inner,
@@ -1050,14 +1096,16 @@ impl PyContigReader3 {
         py: Python<'py>,
         regions: Vec<(u32, u32)>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let per_region: Vec<Vec<crate::svar3::reader::SiteCount>> = py.detach(|| {
-            guard(|| {
-                regions
-                    .iter()
-                    .map(|&(s, e)| self.inner.site_counts(s, e))
-                    .collect()
-            })
-        })?;
+        let per_region: Vec<Vec<crate::svar3::reader::SiteCount>> = py
+            .detach(|| {
+                guard(|| {
+                    regions
+                        .iter()
+                        .map(|&(s, e)| self.inner.site_counts(s, e))
+                        .collect::<Result<_, _>>()
+                })
+            })?
+            .map_err(read_err)?;
         let n: usize = per_region.iter().map(Vec::len).sum();
         let (mut region, mut pos, mut ilen) = (
             Vec::with_capacity(n),
@@ -1067,10 +1115,10 @@ impl PyContigReader3 {
         let (mut n_listed, mut n_missing) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut alleles: Vec<u8> = Vec::new();
         let mut str_off: Vec<i64> = vec![0];
-        guard(|| {
+        guard(|| -> Result<(), ReadError> {
             for (r, sites) in per_region.iter().enumerate() {
                 for sc in sites {
-                    let (il, alt) = self.inner.alt_of(sc.class, sc.key);
+                    let (il, alt) = self.inner.alt_of(sc.class, sc.key)?;
                     region.push(r as u32);
                     pos.push(sc.pos as i32);
                     ilen.push(il);
@@ -1080,7 +1128,9 @@ impl PyContigReader3 {
                     str_off.push(alleles.len() as i64);
                 }
             }
-        })?;
+            Ok(())
+        })?
+        .map_err(read_err)?;
         let d = PyDict::new(py);
         d.set_item("region", PyArray1::from_vec(py, region))?;
         d.set_item("pos", PyArray1::from_vec(py, pos))?;
@@ -1124,5 +1174,37 @@ impl PyContigReader3 {
         }
         let regions: Vec<(u32, u32)> = starts.into_iter().zip(ends).collect();
         self.run(py, cells, regions, missing, fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static PRINTED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// A panic inside a guard is returned, not printed; outside a guard the
+    /// previous hook still runs. (Counts per thread: other tests may panic
+    /// concurrently.)
+    #[test]
+    fn catch_quiet_does_not_print() {
+        // Stand-in for the default hook, wrapped by the quiet hook.
+        std::panic::set_hook(Box::new(|_| PRINTED.with(|c| c.set(c.get() + 1))));
+        install_quiet_hook();
+        assert_eq!(
+            catch_quiet(|| -> u32 { panic!("bad chunk {}", 7) }),
+            Err("bad chunk 7".to_string())
+        );
+        assert_eq!(
+            catch_quiet(|| -> u32 { panic!("static") }),
+            Err("static".into())
+        );
+        assert_eq!(PRINTED.with(Cell::get), 0);
+        let _ = std::panic::catch_unwind(|| panic!("loud"));
+        assert_eq!(PRINTED.with(Cell::get), 1);
+        assert_eq!(catch_quiet(|| 5), Ok(5));
     }
 }

@@ -562,7 +562,27 @@ pub struct FormatCols<'a> {
     ploidy: u32,
     n_dense_c: u32,
     sv_start: PackedView<'a>,
+    /// Length of every field's `sparse` column (all equal).
+    n_sparse: u32,
     cols: Vec<FieldCol<'a>>,
+}
+
+/// One haplotype's run in a chunk, validated by [`ChunkView::hap_run`]:
+/// its sparse site-index lists and dense rows, per [`CallKind`].
+#[derive(Debug, Clone, Copy)]
+pub struct HapRun<'a> {
+    hap: u32,
+    /// `n_sparse_c`, `n_sparse_m`.
+    n_sparse: [u32; 2],
+    sparse: [PackedView<'a>; 2],
+    rows: [&'a [u8]; 2],
+}
+
+impl HapRun<'_> {
+    /// Block-local hap this run belongs to.
+    pub fn hap(&self) -> u32 {
+        self.hap
+    }
 }
 
 impl FormatCols<'_> {
@@ -575,10 +595,24 @@ impl FormatCols<'_> {
         self.cols[f as usize].is_float
     }
 
+    /// Check `run`'s slice of `sv_start` (lazy, per hap: [`ChunkView::parse`]
+    /// never reads `sv_start` entries): `sv_start[h + 1] - sv_start[h]` must
+    /// be the hap's `n_sparse_c` and lie inside the `sparse` columns. After
+    /// this, every [`CallLoc`] the run yields addresses a stored value.
+    pub fn check_run(&self, run: &HapRun) -> Result<(), ChunkError> {
+        let h = run.hap;
+        let ok = h < self.sv_start.len.saturating_sub(1) && {
+            let (s0, s1) = (self.sv_start.get(h), self.sv_start.get(h + 1));
+            s0.checked_add(run.n_sparse[0]) == Some(s1) && s1 <= self.n_sparse
+        };
+        ok.then_some(()).ok_or(ChunkError::Corrupt("fields"))
+    }
+
     /// Staged value of field `f` for the call of `hap` at `loc` (from
-    /// [`ChunkView::hap_calls_at`] with [`CallKind::Carrier`]): f32 as f64,
+    /// [`ChunkView::run_calls_at`] with [`CallKind::Carrier`]): f32 as f64,
     /// or i32 as f64 (`i32::MIN` = missing). `None` if `f`, `hap` or `loc`
-    /// is out of range (never for a `loc` a parsed chunk produced).
+    /// is out of range (never for a `loc` of a run that passed
+    /// [`FormatCols::check_run`]).
     pub fn value(&self, f: u32, hap: u32, loc: CallLoc) -> Option<f64> {
         let c = self.cols.get(f as usize)?;
         if hap >= self.sv_start.len.checked_sub(1)? {
@@ -587,7 +621,7 @@ impl FormatCols<'_> {
         let code = match loc {
             CallLoc::Sparse(k) => {
                 let i = self.sv_start.get(hap).checked_add(k)?;
-                (i < self.sv_start.get(hap + 1)).then(|| c.sparse.get(i))?
+                (i < self.sv_start.get(hap + 1) && i < c.sparse.len).then(|| c.sparse.get(i))?
             }
             CallLoc::Dense(r) => {
                 let i = (hap / self.ploidy)
@@ -608,9 +642,17 @@ impl FormatCols<'_> {
 
 impl<'a> ChunkView<'a> {
     /// Parse and structurally validate a chunk. Corrupt or truncated bytes
-    /// give `Err`, never a panic: the header, every section's bounds, every
-    /// packed column header and every haplotype run are checked against the
-    /// slice before anything is read through them.
+    /// give `Err`, never a panic.
+    ///
+    /// Validation here is O(1) or O(sites), never O(haps): the header, every
+    /// section's bounds, the site table and sub-index, the size of
+    /// `hap_offsets` and the headers of the `fields` columns. Hap runs,
+    /// hap offsets and `sv_start` entries are **not** read: each hap is
+    /// validated when it is read ([`ChunkView::hap_run`],
+    /// [`FormatCols::check_run`]), so reading one hap faults in O(1) pages
+    /// of hap data. A corrupt run of hap `h` is therefore reported (as
+    /// `Err`) only by reads of `h` (or a neighbour sharing a bad offset);
+    /// reads of other haps of the chunk still succeed.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ChunkError> {
         if bytes.len() < HEADER_LEN {
             return Err(ChunkError::TooShort);
@@ -662,49 +704,9 @@ impl<'a> ChunkView<'a> {
         let n_dense = [n_dc, n_dm];
         let st = SiteTable::parse(bytes, range(0), range(3), n_snp, n_indel, n_sb, n_dense)?;
 
-        // hap_offsets / hap_runs
-        let (ho, hr) = (range(1), range(2));
-        if ho.len() != (4 * (n_haps as usize + 1)).next_multiple_of(8) {
+        // hap_offsets: only its size here; entries are checked per hap.
+        if range(1).len() != (4 * (n_haps as usize + 1)).next_multiple_of(8) {
             return Err(ChunkError::Corrupt("hap_offsets"));
-        }
-        let row_bytes = n_dense.map(|d| d.div_ceil(64) as usize * 8);
-        let mut prev = rd_u32(bytes, ho.start) as usize;
-        if prev != hr.start {
-            return Err(ChunkError::Corrupt("hap_offsets"));
-        }
-        for h in 0..n_haps as usize {
-            let next = rd_u32(bytes, ho.start + 4 * (h + 1)) as usize;
-            if next < prev + 8 || next > hr.end {
-                return Err(ChunkError::Corrupt("hap_runs"));
-            }
-            let (n_sc, n_sm) = (rd_u32(bytes, prev), rd_u32(bytes, prev + 4));
-            let size = 8
-                + n_words(n_sc, b_idx) * 8
-                + row_bytes[0]
-                + n_words(n_sm, b_idx) * 8
-                + row_bytes[1];
-            if next - prev != size || n_sc > n || n_sm > n {
-                return Err(ChunkError::Corrupt("hap_runs"));
-            }
-            // Dense-row padding bits (ranks >= n_dense) must be zero, so a
-            // set bit always names a real dense site.
-            let row_at = [
-                prev + 8 + n_words(n_sc, b_idx) * 8,
-                prev + 8 + n_words(n_sc, b_idx) * 8 + row_bytes[0] + n_words(n_sm, b_idx) * 8,
-            ];
-            for k in 0..2 {
-                let tail = n_dense[k] as usize % 64;
-                if tail != 0 {
-                    let row = &bytes[row_at[k]..row_at[k] + row_bytes[k]];
-                    if word_at(row, row_bytes[k] / 8 - 1) & !low_mask(tail) != 0 {
-                        return Err(ChunkError::Corrupt("hap_runs"));
-                    }
-                }
-            }
-            prev = next;
-        }
-        if prev != hr.end {
-            return Err(ChunkError::Corrupt("hap_runs"));
         }
 
         let mut v = ChunkView {
@@ -726,9 +728,9 @@ impl<'a> ChunkView<'a> {
         Ok(v)
     }
 
-    /// Validate and index the `fields` section (`None` if empty). Checks
-    /// every count against the header and hap runs, so values read through
-    /// the result stay in bounds.
+    /// Validate and index the `fields` section (`None` if empty): the
+    /// section head and every column header. O(n_fields); `sv_start`
+    /// entries are checked per hap by [`FormatCols::check_run`].
     fn parse_fields(&self) -> Result<Option<FormatCols<'a>>, ChunkError> {
         let (off, len) = (self.sections[4].0 as usize, self.sections[4].1 as usize);
         if len == 0 {
@@ -747,21 +749,6 @@ impl<'a> ChunkView<'a> {
             return Err(err);
         }
         let sv_start = cur.packed(Some(self.n_haps + 1))?;
-        // sv_start must be the prefix sums of the hap runs' n_sparse_c.
-        let ho = self.sections[1].0 as usize;
-        let mut total = 0u32;
-        for h in 0..self.n_haps {
-            if sv_start.get(h) != total {
-                return Err(err);
-            }
-            let run = rd_u32(self.bytes, ho + 4 * h as usize) as usize;
-            total = total
-                .checked_add(rd_u32(self.bytes, run))
-                .ok_or(err.clone())?;
-        }
-        if sv_start.get(self.n_haps) != total {
-            return Err(err);
-        }
         let n_dense_c = self.n_dense[0];
         let n_dense_vals = (self.n_haps / ploidy)
             .checked_mul(n_dense_c)
@@ -772,6 +759,7 @@ impl<'a> ChunkView<'a> {
             return Err(err);
         }
         let mut cols = Vec::with_capacity(n_fields as usize);
+        let mut n_sparse = None;
         for _ in 0..n_fields {
             let h = cur.words(1)?;
             let (kind, has_missing) = (h[0], h[1]);
@@ -779,7 +767,9 @@ impl<'a> ChunkView<'a> {
                 return Err(err);
             }
             let min = i32::from_le_bytes(h[4..8].try_into().unwrap());
-            let sparse = cur.packed(Some(total))?;
+            // Every field has one sparse value per sparse carrier call.
+            let sparse = cur.packed(n_sparse)?;
+            n_sparse = Some(sparse.len);
             let dense = cur.packed(Some(n_dense_vals))?;
             cols.push(FieldCol {
                 is_float: kind == 1,
@@ -794,6 +784,7 @@ impl<'a> ChunkView<'a> {
             ploidy,
             n_dense_c,
             sv_start,
+            n_sparse: n_sparse.unwrap_or(0),
             cols,
         }))
     }
@@ -803,18 +794,20 @@ impl<'a> ChunkView<'a> {
         self.n_fmt
     }
 
-    /// The chunk's FORMAT columns (`None` if it stores none). Validated in
-    /// [`ChunkView::parse`], so this does not fail.
-    pub fn format_cols(&self) -> Option<FormatCols<'a>> {
-        self.parse_fields().expect("fields validated in parse")
+    /// The chunk's FORMAT columns (`None` if it stores none). Re-reads the
+    /// column headers: hot paths should hold one [`FormatCols`]. Before
+    /// reading a hap's values, check its run with [`FormatCols::check_run`].
+    pub fn format_cols(&self) -> Result<Option<FormatCols<'a>>, ChunkError> {
+        self.parse_fields()
     }
 
     /// Staged value of FORMAT field `f` for `hap`'s carrier call at `loc`;
     /// see [`FormatCols::value`]. Re-indexes the section on every call:
     /// hot paths should hold one [`FormatCols`]. `None` if the chunk has
-    /// no FORMAT fields or the address is out of range.
+    /// no FORMAT fields or the address is out of range (does not check
+    /// `sv_start`; see [`FormatCols::check_run`]).
     pub fn format_value(&self, f: u32, hap: u32, loc: CallLoc) -> Option<f64> {
-        self.format_cols()?.value(f, hap, loc)
+        self.format_cols().ok()??.value(f, hap, loc)
     }
 
     pub fn n_haps(&self) -> u32 {
@@ -871,30 +864,71 @@ impl<'a> ChunkView<'a> {
         self.st.row(idx)
     }
 
-    /// Sparse site-index list and dense row of `hap` for `kind`.
-    fn hap_parts(&self, hap: u32, kind: CallKind) -> (PackedView<'a>, &'a [u8]) {
-        let bytes = self.bytes;
-        let mut at = rd_u32(bytes, self.sections[1].0 as usize + 4 * hap as usize) as usize;
-        let n_s = [rd_u32(bytes, at), rd_u32(bytes, at + 4)];
-        at += 8;
-        for (k, &ns) in n_s.iter().enumerate() {
-            let sw = n_words(ns, self.b_idx) * 8;
-            let rw = self.n_dense[k].div_ceil(64) as usize * 8;
-            if k == kind as usize {
-                let sparse = PackedView::from_raw(0, self.b_idx, ns, &bytes[at..at + sw])
-                    .expect("hap run validated in parse");
-                return (sparse, &bytes[at + sw..at + sw + rw]);
-            }
-            at += sw + rw;
+    /// Validate and locate `hap`'s run: its two offsets lie in `hap_runs` in
+    /// order, its counts are at most `n_sites`, its size matches them, and
+    /// its dense rows' padding bits are zero (so a set bit always names a
+    /// real dense site). Reads O(1) bytes: the two offsets, the counts and
+    /// the last word of each dense row. `Err` for any inconsistency, and
+    /// for `hap >= n_haps`.
+    pub fn hap_run(&self, hap: u32) -> Result<HapRun<'a>, ChunkError> {
+        let err = ChunkError::Corrupt("hap_runs");
+        if hap >= self.n_haps {
+            return Err(err);
         }
-        unreachable!()
+        let bytes = self.bytes;
+        let ho = self.sections[1].0 as usize + 4 * hap as usize;
+        // In bounds: parse checked hap_offsets holds n_haps + 1 entries.
+        let (start, end) = (rd_u32(bytes, ho) as usize, rd_u32(bytes, ho + 4) as usize);
+        let (hr_start, hr_len) = (self.sections[2].0 as usize, self.sections[2].1 as usize);
+        if start < hr_start || end > hr_start + hr_len || end < start.saturating_add(8) {
+            return Err(err);
+        }
+        let n = self.n_total();
+        let n_sparse = [rd_u32(bytes, start), rd_u32(bytes, start + 4)];
+        if n_sparse.iter().any(|&x| x > n) {
+            return Err(err);
+        }
+        let sw = n_sparse.map(|x| n_words(x, self.b_idx) * 8);
+        let rw = self.n_dense.map(|d| d.div_ceil(64) as usize * 8);
+        if end - start != 8 + sw[0] + rw[0] + sw[1] + rw[1] {
+            return Err(err);
+        }
+        let mut at = start + 8;
+        let mut sparse = [None, None];
+        let mut rows: [&[u8]; 2] = [&[], &[]];
+        for k in 0..2 {
+            sparse[k] = PackedView::from_raw(0, self.b_idx, n_sparse[k], &bytes[at..at + sw[k]]);
+            at += sw[k];
+            let row = &bytes[at..at + rw[k]];
+            at += rw[k];
+            let tail = self.n_dense[k] as usize % 64;
+            if tail != 0 && word_at(row, rw[k] / 8 - 1) & !low_mask(tail) != 0 {
+                return Err(err);
+            }
+            rows[k] = row;
+        }
+        let [Some(sc), Some(sm)] = sparse else {
+            return Err(err);
+        };
+        Ok(HapRun {
+            hap,
+            n_sparse,
+            sparse: [sc, sm],
+            rows,
+        })
     }
 
     /// Call `f` with every global site index in `range` at which `hap` has a
-    /// `kind` call, in ascending order: binary search of the hap's sparse
-    /// list merged with a slice of its dense row. Panics if `hap >= n_haps`.
-    pub fn hap_calls(&self, hap: u32, range: Range<u32>, kind: CallKind, mut f: impl FnMut(u32)) {
-        self.hap_calls_at(hap, range, kind, |i, _| f(i));
+    /// `kind` call, in ascending order. Validates the hap's run first
+    /// ([`ChunkView::hap_run`]).
+    pub fn hap_calls(
+        &self,
+        hap: u32,
+        range: Range<u32>,
+        kind: CallKind,
+        mut f: impl FnMut(u32),
+    ) -> Result<(), ChunkError> {
+        self.hap_calls_at(hap, range, kind, |i, _| f(i))
     }
 
     /// [`ChunkView::hap_calls`], also giving each call's [`CallLoc`] (the
@@ -904,17 +938,32 @@ impl<'a> ChunkView<'a> {
         hap: u32,
         range: Range<u32>,
         kind: CallKind,
+        f: impl FnMut(u32, CallLoc),
+    ) -> Result<(), ChunkError> {
+        let run = self.hap_run(hap)?;
+        self.run_calls_at(&run, range, kind, f);
+        Ok(())
+    }
+
+    /// Call `f` with every global site index in `range` at which `run`'s hap
+    /// has a `kind` call, in ascending order, with its [`CallLoc`]: binary
+    /// search of the hap's sparse list merged with a slice of its dense row.
+    /// `run` must come from this chunk's [`ChunkView::hap_run`].
+    pub fn run_calls_at(
+        &self,
+        run: &HapRun<'a>,
+        range: Range<u32>,
+        kind: CallKind,
         mut f: impl FnMut(u32, CallLoc),
     ) {
-        assert!(hap < self.n_haps, "hap {hap} out of range");
         let n = self.n_total();
         let (a, b) = (range.start.min(n), range.end.min(n));
         if a >= b {
             return;
         }
-        let (sparse, row) = self.hap_parts(hap, kind);
-        let (mut si, se) = (sparse.lower_bound(a), sparse.lower_bound(b));
         let k = kind as usize;
+        let (sparse, row) = (run.sparse[k], run.rows[k]);
+        let (mut si, se) = (sparse.lower_bound(a), sparse.lower_bound(b));
         let rank = self.st.dense_rank(k, a);
         let mut dense = DenseIter::new(self.st.flags[k], row, a as usize, b as usize, rank);
         let mut d = dense.next();
@@ -1159,7 +1208,7 @@ mod tests {
 
     fn calls(v: &ChunkView, hap: u32, r: Range<u32>, kind: CallKind) -> Vec<u32> {
         let mut out = vec![];
-        v.hap_calls(hap, r, kind, |i| out.push(i));
+        v.hap_calls(hap, r, kind, |i| out.push(i)).unwrap();
         out
     }
 
@@ -1214,7 +1263,8 @@ mod tests {
                     .map(|f| v.format_value(f, hap, loc).unwrap().to_bits())
                     .collect();
                 got.push((i, vals));
-            });
+            })
+            .unwrap();
             let want: Vec<(u32, Vec<u64>)> = sites
                 .iter()
                 .enumerate()
@@ -1305,20 +1355,30 @@ mod tests {
                 let i = i.index(bytes.len());
                 bytes[i] ^= b | 1;
             }
-            // Whatever parses must also be safe to query.
+            // Whatever parses must also be safe to query, and a hap whose run
+            // (and FORMAT slice) validates resolves every call's values.
             if let Ok(v) = ChunkView::parse(&bytes) {
                 let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+                let cols = v.format_cols();
                 for hap in 0..v.n_haps() {
+                    let Ok(run) = v.hap_run(hap) else { continue };
+                    let checked = match &cols {
+                        Ok(Some(c)) => c.check_run(&run).is_ok(),
+                        _ => false,
+                    };
                     for kind in [CallKind::Carrier, CallKind::Missing] {
                         for r in [0..n, n / 3..n / 2] {
                             let mut out = vec![];
-                            v.hap_calls_at(hap, r.clone(), kind, |i, loc| {
+                            let mut unresolved = 0;
+                            v.run_calls_at(&run, r.clone(), kind, |i, loc| {
                                 out.push(i);
-                                let n_f = if kind == CallKind::Carrier { v.n_format_fields() } else { 0 };
-                                for f in 0..n_f {
-                                    let _ = v.format_value(f, hap, loc);
+                                if let (Ok(Some(c)), CallKind::Carrier) = (&cols, kind) {
+                                    for f in 0..c.n_fields() {
+                                        unresolved += c.value(f, hap, loc).is_none() as u32;
+                                    }
                                 }
                             });
+                            prop_assert!(!checked || unresolved == 0, "hap {} unresolved {}", hap, unresolved);
                             for i in out {
                                 prop_assert!(r.contains(&i), "{} outside {:?}", i, r);
                                 let _ = v.site(i);
@@ -1530,16 +1590,20 @@ mod tests {
             Err(ChunkError::Corrupt("site_subidx"))
         ));
 
+        // Padding is per-hap data: caught when hap 0 is read, not by parse.
         let mut pad_only = good.clone();
         pad_only[row] |= 2;
+        let pv = ChunkView::parse(&pad_only).unwrap();
         assert!(matches!(
-            ChunkView::parse(&pad_only),
+            pv.hap_run(0),
             Err(ChunkError::Corrupt("hap_runs"))
         ));
+        assert!(pv.hap_calls(0, 0..3, CallKind::Carrier, |_| ()).is_err());
+        assert!(pv.hap_run(1).is_ok());
 
         // Defence in depth: out-of-range addresses are `None`, not a panic.
         let v = ChunkView::parse(&good).unwrap();
-        let cols = v.format_cols().unwrap();
+        let cols = v.format_cols().unwrap().unwrap();
         assert_eq!(cols.value(0, 0, CallLoc::Dense(1)), None);
         assert_eq!(cols.value(0, 8, CallLoc::Dense(0)), None);
         assert_eq!(cols.value(0, 0, CallLoc::Sparse(0)), None);
@@ -1578,7 +1642,8 @@ mod tests {
         for hap in 0..8 {
             v.hap_calls_at(hap, 0..3, CallKind::Carrier, |i, loc| {
                 seen.push((hap, i, loc, v.format_value(0, hap, loc).unwrap()));
-            });
+            })
+            .unwrap();
         }
         assert_eq!(
             seen,
@@ -1665,6 +1730,144 @@ mod tests {
         let mut b = bytes.clone();
         b[4] = 2;
         assert_eq!(ChunkView::parse(&b).err(), Some(ChunkError::BadVersion(2)));
+    }
+
+    /// Everything `hap` reads through a validated run: its calls of both
+    /// kinds over all sites, and every carrier call's FORMAT values.
+    fn read_hap(v: &ChunkView, hap: u32) -> Result<Vec<(u32, u8, Vec<u64>)>, ChunkError> {
+        let run = v.hap_run(hap)?;
+        let cols = v.format_cols()?;
+        if let Some(c) = &cols {
+            c.check_run(&run)?;
+        }
+        let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+        let mut out = vec![];
+        for kind in [CallKind::Carrier, CallKind::Missing] {
+            v.run_calls_at(&run, 0..n, kind, |i, loc| {
+                let vals = match (&cols, kind) {
+                    (Some(c), CallKind::Carrier) => (0..c.n_fields())
+                        .map(|f| c.value(f, hap, loc).unwrap().to_bits())
+                        .collect(),
+                    _ => vec![],
+                };
+                out.push((i, kind as u8, vals));
+            });
+        }
+        Ok(out)
+    }
+
+    /// Parse validates only O(1) / O(site) structure: it never reads a hap
+    /// run, a hap offset or an `sv_start` entry, so garbage in every one of
+    /// them except hap 0's still parses, hap 0 reads exactly as before, and
+    /// each garbage hap is an `Err` (never a panic) when it is read.
+    #[test]
+    fn parse_does_not_read_other_hap_runs() {
+        let c = gen_chunk_with_fields(21, 16, 60, 60);
+        let good = encode_chunk(&c);
+        let v = ChunkView::parse(&good).unwrap();
+        let want0 = read_hap(&v, 0).unwrap();
+        assert!(!want0.is_empty());
+
+        let (ho, ho_len) = (v.sections[1].0 as usize, v.sections[1].1 as usize);
+        let (hr, hr_len) = (v.sections[2].0 as usize, v.sections[2].1 as usize);
+        let run1 = rd_u32(&good, ho + 4) as usize;
+        let mut bad = good.clone();
+        // hap_offsets entries 2.. (entries 0 and 1 bound hap 0's run).
+        bad[ho + 8..ho + ho_len].fill(0xFF);
+        // Every hap_runs byte after hap 0's run.
+        bad[run1..hr + hr_len].fill(0xA5);
+        // sv_start words after the first (entries 0 and 1 are in word 0).
+        let sv = v.sections[4].0 as usize + 8;
+        let (col, _) = super::super::pack::try_read_packed(&good, sv).unwrap();
+        let words = n_words(col.len, col.width);
+        assert!(words > 1, "test needs a multi-word sv_start");
+        bad[sv + 16 + 8..sv + 16 + 8 * words].fill(0x5A);
+
+        let bv = ChunkView::parse(&bad).expect("parse must not read hap runs");
+        assert_eq!(read_hap(&bv, 0).unwrap(), want0);
+        for hap in 1..c.n_haps {
+            assert!(read_hap(&bv, hap).is_err(), "hap {hap}");
+        }
+        assert!(bv.hap_run(c.n_haps).is_err(), "hap past n_haps");
+    }
+
+    /// Each corruption class of a hap run (counts, offsets, dense-row
+    /// padding, `sv_start`) is an `Err` when an affected hap is read; the
+    /// other haps of the chunk still read correctly.
+    #[test]
+    fn corrupt_hap_run_is_lazy_err() {
+        let c = gen_chunk_with_fields(5, 8, 40, 40);
+        let good = encode_chunk(&c);
+        let v = ChunkView::parse(&good).unwrap();
+        let ho = v.sections[1].0 as usize;
+        let want: Vec<_> = (0..8).map(|h| read_hap(&v, h).unwrap()).collect();
+        let run3 = rd_u32(&good, ho + 12) as usize;
+        // Bit of sv_start entry 4 (hap 3's end, hap 4's start).
+        let sv = v.sections[4].0 as usize + 8;
+        let (col, _) = super::super::pack::try_read_packed(&good, sv).unwrap();
+        assert!(col.width > 0);
+        let sv_bit = 4 * col.width as usize;
+        // hap 3's carrier dense row and its padding.
+        let n_sc = rd_u32(&good, run3);
+        let row3 = run3 + 8 + n_words(n_sc, v.b_idx) * 8;
+        assert!(
+            !v.n_dense[0].is_multiple_of(64),
+            "test needs carrier row padding"
+        );
+        let pad_bit = v.n_dense[0] as usize;
+        type Mutate = Box<dyn Fn(&mut [u8])>;
+        let cases: [(&str, Mutate, &[u32]); 5] = [
+            // n_sparse_c past n_sites (and the run size no longer matches).
+            (
+                "n_sc",
+                Box::new(move |b| b[run3..run3 + 4].fill(0xFF)),
+                &[3],
+            ),
+            // hap 3's end offset before its start.
+            (
+                "offset_order",
+                Box::new(move |b| {
+                    let x = rd_u32(b, ho + 12) - 8;
+                    b[ho + 16..ho + 20].copy_from_slice(&x.to_le_bytes());
+                }),
+                &[3, 4],
+            ),
+            // hap 3's end offset past the end of hap_runs.
+            (
+                "offset_end",
+                Box::new(move |b| b[ho + 16..ho + 20].fill(0xFF)),
+                &[3, 4],
+            ),
+            // A set padding bit in hap 3's carrier dense row.
+            (
+                "padding",
+                Box::new(move |b| b[row3 + pad_bit / 8] |= 1 << (pad_bit % 8)),
+                &[3],
+            ),
+            // sv_start inconsistent with hap 3's and hap 4's n_sparse_c.
+            (
+                "sv_start",
+                Box::new(move |b| b[sv + 16 + sv_bit / 8] ^= 1 << (sv_bit % 8)),
+                &[3, 4],
+            ),
+        ];
+        for (what, mutate, hit) in cases {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert_ne!(bad, good, "{what}");
+            let bv = ChunkView::parse(&bad).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for h in 0..8u32 {
+                if hit.contains(&h) {
+                    assert!(read_hap(&bv, h).is_err(), "{what}: hap {h}");
+                } else {
+                    assert_eq!(
+                        read_hap(&bv, h).unwrap(),
+                        want[h as usize],
+                        "{what}: hap {h}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

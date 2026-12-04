@@ -23,7 +23,7 @@ pub struct Packed {
 #[derive(Debug, Clone, Copy)]
 pub struct PackedView<'a> {
     base: u32,
-    width: u8,
+    pub(super) width: u8,
     pub len: u32,
     words: &'a [u8],
 }

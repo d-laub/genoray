@@ -1724,7 +1724,8 @@ mod tests {
                             } else {
                                 set.insert((t * 100 + s.pos_off, b * 2 + h));
                             }
-                        });
+                        })
+                        .unwrap();
                     }
                 }
             }

@@ -221,7 +221,7 @@ proptest! {
         let mut expected = Vec::new();
         for (r, &(qs, qe)) in regions.iter().enumerate() {
             for hap in 0..n_haps {
-                reader.query_hap(hap, qs, qe, true, &mut out);
+                reader.query_hap(hap, qs, qe, true, &mut out).unwrap();
                 check_sorted(&out.calls);
                 check_sorted(&out.missing);
                 // Exact order: the oracle sorts by (pos, class, key) too.
@@ -240,14 +240,14 @@ proptest! {
         }
 
         // query_batch = query_hap, cell by cell, in cell order.
-        let batch = reader.query_batch(&cells, &regions, true);
+        let batch = reader.query_batch(&cells, &regions, true).unwrap();
         prop_assert_eq!(batch.calls.offsets.len(), cells.len() + 1);
         for (i, (c, m)) in expected.iter().enumerate() {
             prop_assert_eq!(&batch_cell(&batch, i, false), c);
             prop_assert_eq!(&batch_cell(&batch, i, true), m);
         }
         // want_missing = false leaves the missing CSR empty.
-        let batch = reader.query_batch(&cells, &regions, false);
+        let batch = reader.query_batch(&cells, &regions, false).unwrap();
         prop_assert!(batch.missing.pos.is_empty());
         prop_assert_eq!(batch.missing.offsets.len(), cells.len() + 1);
         for (i, (c, _)) in expected.iter().enumerate() {
@@ -274,32 +274,32 @@ fn cross_tile_deletion_once() {
     let mut out = HapOut::default();
     for (qs, qe) in [(0, 500), (120, 180), (260, 270), (399, 420), (300, 411)] {
         for hap in [0u32, 3] {
-            reader.query_hap(hap, qs, qe, true, &mut out);
+            reader.query_hap(hap, qs, qe, true, &mut out).unwrap();
             let got: Vec<Expect> = out.calls.iter().map(as_expect).collect();
             assert_eq!(got, vec![(150, -260, vec![])], "hap {hap} [{qs}, {qe})");
             assert!(out.missing.is_empty());
         }
-        reader.query_hap(2, qs, qe, true, &mut out);
+        reader.query_hap(2, qs, qe, true, &mut out).unwrap();
         assert!(out.calls.is_empty());
         let got: Vec<Expect> = out.missing.iter().map(as_expect).collect();
         assert_eq!(got, vec![(150, -260, vec![])], "missing [{qs}, {qe})");
-        reader.query_hap(1, qs, qe, true, &mut out);
+        reader.query_hap(1, qs, qe, true, &mut out).unwrap();
         assert!(out.calls.is_empty() && out.missing.is_empty());
     }
     // Empty regions strictly inside the deletion still match (decision 9,
     // as SVAR2), including on a tile boundary; at its start or end they don't.
     for q in [151, 200, 300, 410] {
-        reader.query_hap(0, q, q, true, &mut out);
+        reader.query_hap(0, q, q, true, &mut out).unwrap();
         let got: Vec<Expect> = out.calls.iter().map(as_expect).collect();
         assert_eq!(got, vec![(150, -260, vec![])], "[{q}, {q})");
     }
     for q in [150, 411] {
-        reader.query_hap(0, q, q, true, &mut out);
+        reader.query_hap(0, q, q, true, &mut out).unwrap();
         assert!(out.calls.is_empty(), "[{q}, {q})");
     }
     // Past the deletion's end.
     for (qs, qe) in [(411, 500), (0, 150), (100, 150)] {
-        reader.query_hap(0, qs, qe, true, &mut out);
+        reader.query_hap(0, qs, qe, true, &mut out).unwrap();
         assert!(out.calls.is_empty(), "[{qs}, {qe})");
     }
 }
@@ -353,14 +353,14 @@ fn empty_chunk_and_short_block() {
 
     let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let mut out = HapOut::default();
-    reader.query_hap(2, 0, 10, true, &mut out);
+    reader.query_hap(2, 0, 10, true, &mut out).unwrap();
     assert!(out.calls.is_empty() && out.missing.is_empty());
-    reader.query_hap(0, 0, 10, true, &mut out);
+    reader.query_hap(0, 0, 10, true, &mut out).unwrap();
     assert_eq!(out.calls.len(), 1);
     // Tiles past block_ntiles.
-    reader.query_hap(0, 30, 1000, true, &mut out);
+    reader.query_hap(0, 30, 1000, true, &mut out).unwrap();
     assert!(out.calls.is_empty());
-    reader.query_hap(2, 20, 30, true, &mut out);
+    reader.query_hap(2, 20, 30, true, &mut out).unwrap();
     assert_eq!(out.calls.len(), 1);
     drop(reader);
 
@@ -377,19 +377,21 @@ fn empty_chunk_and_short_block() {
     let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let mut out = HapOut::default();
     for (qs, qe) in [(20, 30), (0, 30), (25, 26), (0, u32::MAX)] {
-        reader.query_hap(2, qs, qe, true, &mut out);
+        reader.query_hap(2, qs, qe, true, &mut out).unwrap();
         assert!(
             out.calls.is_empty() && out.missing.is_empty(),
             "[{qs}, {qe})"
         );
     }
     // Block 0 is untouched.
-    reader.query_hap(1, 20, 30, true, &mut out);
+    reader.query_hap(1, 20, 30, true, &mut out).unwrap();
     assert_eq!(
         out.calls.iter().map(as_expect).collect::<Vec<_>>(),
         vec![(25, 0, b"T".to_vec())]
     );
-    let batch = reader.query_batch(&[(0, 2), (0, 1)], &[(0, 100)], false);
+    let batch = reader
+        .query_batch(&[(0, 2), (0, 1)], &[(0, 100)], false)
+        .unwrap();
     assert_eq!(batch.calls.offsets, vec![0, 0, 1]);
 }
 
@@ -417,14 +419,14 @@ fn lut_allele() {
     let (store, meta) = store_of(dir.path(), 1, 64, 2, &recs);
     let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let mut out = HapOut::default();
-    reader.query_hap(0, 0, 100, false, &mut out);
+    reader.query_hap(0, 0, 100, false, &mut out).unwrap();
     assert_eq!(out.calls.len(), 2);
     assert!(matches!(out.calls[0].alt, AltRef::Lut(_)));
     assert_eq!(as_expect(&out.calls[0]), (40, 19, long_alt.clone()));
     assert!(matches!(out.calls[1].alt, AltRef::Inline(..)));
     assert_eq!(as_expect(&out.calls[1]), (70, 3, b"GTTA".to_vec()));
 
-    let batch = reader.query_batch(&[(0, 0)], &[(0, 100)], false);
+    let batch = reader.query_batch(&[(0, 0)], &[(0, 100)], false).unwrap();
     assert_eq!(batch_cell(&batch, 0, false)[0], (40, 19, long_alt));
 }
 
@@ -456,7 +458,7 @@ fn same_position_tie_order() {
     let mut out = HapOut::default();
     for hap in 0..2u32 {
         for (qs, qe) in [(0, 100), (10, 11), (11, 13)] {
-            reader.query_hap(hap, qs, qe, true, &mut out);
+            reader.query_hap(hap, qs, qe, true, &mut out).unwrap();
             check_sorted(&out.calls);
             let (exp_c, exp_m) = oracle(&recs, &keys, hap as usize, qs, qe);
             let got_c: Vec<Expect> = out.calls.iter().map(as_expect).collect();
@@ -465,7 +467,7 @@ fn same_position_tie_order() {
             assert_eq!(got_m, exp_m, "hap {hap} [{qs}, {qe})");
         }
     }
-    reader.query_hap(0, 10, 11, false, &mut out);
+    reader.query_hap(0, 10, 11, false, &mut out).unwrap();
     let classes: Vec<u8> = out.calls.iter().map(|c| c.class as u8).collect();
     assert_eq!(classes, vec![0, 0, 1, 1]);
 }
