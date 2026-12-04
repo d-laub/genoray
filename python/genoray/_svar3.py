@@ -608,6 +608,265 @@ class SparseVar3:
             log_level=log_level,
         )
 
+    @classmethod
+    def from_svar2(
+        cls,
+        out: str | Path,
+        source: str | Path,
+        *,
+        regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        samples: str | Sequence[str] | PathLike | None = None,
+        fields: Sequence[str] | None = None,
+        tile_size: int = 1_000_000,
+        block_size: int = 1024,
+        threads: int | None = None,
+        overwrite: bool = False,
+        progress: bool = False,
+        log_level: str | int = "info",
+    ) -> int:
+        """Convert a finished SVAR2 store to SVAR3.
+
+        SVAR2 stores carriers only, with no record of no-calls, so the new
+        store's `missingness` is `"unknown"`: `decode(missing=True)` and
+        `call_rate` raise `MissingnessUnknownError`, and `append` is refused.
+        `decode(missing=False)` returns the same calls, in the same order, as
+        `SparseVar2.decode`. Atoms are copied as stored (already normalized),
+        so no reference is taken. Returns 0 (no ALT is dropped).
+
+        Args:
+            out: Store directory to create.
+            source: The SVAR2 store directory.
+            regions: Restrict conversion, as in `SparseVar2.from_vcf`:
+                `"chrom:start-end"` is 1-based inclusive; tuple/BED/frame
+                inputs are 0-based half-open. A call is kept iff its position
+                is in a region. Overlapping regions raise.
+            samples: Select and reorder samples by name.
+            fields: SVAR2 INFO/FORMAT fields to carry over, by `SparseVar2`
+                field key. `None` (default) carries all of them, `[]` none.
+                Each keeps its SVAR2 dtype and default.
+            tile_size: Genomic bin width in bp (spec §5.1).
+            block_size: Haplotypes per block; a positive multiple of ploidy.
+            threads: Thread cap; `None` uses every available core.
+            overwrite: Replace an existing `out` (deleted only after every
+                input check passed).
+            progress: Render live progress.
+            log_level: Minimum severity for write-time log lines.
+        """
+        from genoray._sample_select import _normalize_samples
+
+        source = Path(source)
+        meta_path = source / "meta.json"
+        if not meta_path.exists():
+            raise FileNotFoundError(meta_path)
+        meta = json.loads(meta_path.read_text())
+        all_samples = [str(s) for s in meta["samples"]]
+        ploidy = int(meta["ploidy"])
+        contigs = [str(c) for c in meta["contigs"]]
+        _check_layout(ploidy, tile_size, block_size, False, "e")
+        out = _check_out(out, overwrite)
+        if not all_samples:
+            raise ValueError(f"No samples found in {source}.")
+        if samples is None:
+            selected = all_samples
+        else:
+            selected = _normalize_samples(samples, all_samples)
+            if not selected:
+                raise ValueError("from_svar2 requires at least one sample")
+        pos = {s: i for i, s in enumerate(all_samples)}
+        sample_idx = [pos[s] for s in selected]
+
+        stored = _load_field_manifest(meta)
+        if fields is None:
+            chosen = list(stored.values())
+        else:
+            unknown = [f for f in fields if f not in stored]
+            if unknown:
+                raise ValueError(
+                    f"unknown SVAR2 field(s) {unknown}; available: {sorted(stored)}"
+                )
+            chosen = [stored[f] for f in fields]
+        field_tuples = [_svar2_field_tuple(meta, f) for f in chosen]
+
+        region_ranges = _normalize_svar2_regions(
+            regions, contigs, merge_overlapping=False
+        )
+        if region_ranges:
+            wanted = {c for c, _, _ in region_ranges}
+            contigs = [c for c in contigs if c in wanted]
+        n_format = sum(t[1] == "format" for t in field_tuples)
+        chunk_size = _auto_chunk_size(len(selected), ploidy, n_format_fields=n_format)
+        _clear_out(out)
+        from ._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            return _core.run_svar3_svar2_conversion(
+                svar2_dir=str(source),
+                output_dir=str(out),
+                regions=RegionSpec(
+                    chroms=contigs,
+                    samples=selected,
+                    region_ranges=region_ranges,
+                    regions_overlap="pos",
+                ),
+                plan=PlanSettings(
+                    chunk_size=chunk_size,
+                    max_threads=threads,
+                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
+                    max_mem_bytes=None,
+                ),
+                sample_idx=sample_idx,
+                n_src_samples=len(all_samples),
+                ploidy=ploidy,
+                fields=field_tuples,
+                tile_size=tile_size,
+                block_size=block_size,
+                log_level=level,
+                receiver=rx,
+            )
+
+    @classmethod
+    def from_svar1(
+        cls,
+        out: str | Path,
+        source: str | Path,
+        reference: str | Path | None = None,
+        *,
+        regions: str | tuple[str, int, int] | PathLike | object | None = None,
+        samples: str | Sequence[str] | PathLike | None = None,
+        fields: Sequence[str] | None = None,
+        tile_size: int = 1_000_000,
+        block_size: int = 1024,
+        threads: int | None = None,
+        overwrite: bool = False,
+        check_ref: Literal["e", "x"] = "e",
+        progress: bool = False,
+        log_level: str | int = "info",
+    ) -> int:
+        """Convert a biallelic SVAR1 store to SVAR3.
+
+        Reads the SVAR1 store directly, as `SparseVar2.from_svar1` (no
+        intermediate SVAR2). SVAR1 records no no-calls, so the new store's
+        `missingness` is `"unknown"` (see `from_svar2`). Returns 0.
+
+        Args:
+            out: Store directory to create.
+            source: The SVAR1 store directory (biallelic; multiallelic raises).
+            reference: FASTA to validate REF against and left-align indels
+                to. `None` trusts the store to be normalized already.
+            regions: Restrict conversion, as in `from_svar2` (a variant is
+                kept iff its position is in a region).
+            samples: Select and reorder samples by name.
+            fields: SVAR1 FORMAT fields to carry over. `None` (default)
+                carries all (except `mutcat`), `[]` none.
+            tile_size: Genomic bin width in bp (spec §5.1).
+            block_size: Haplotypes per block; a positive multiple of ploidy.
+            threads: Thread cap; `None` uses every available core.
+            overwrite: Replace an existing `out` (deleted only after every
+                input check passed).
+            check_ref: `"e"` raises on a REF/FASTA mismatch, `"x"` drops the
+                record. Ignored without a reference.
+            progress: Render live progress.
+            log_level: Minimum severity for write-time log lines.
+        """
+        from genoray._sample_select import _normalize_samples
+        from genoray._svar import SparseVar
+        from genoray._svar2 import (
+            _read_svar1_metadata,
+            _svar1_fields_manifest,
+            _svar1_index_arrays,
+        )
+
+        source = Path(source)
+        if not source.exists():
+            raise FileNotFoundError(source)
+        all_samples, ploidy, contigs, fields_meta = _read_svar1_metadata(source)
+        _check_layout(ploidy, tile_size, block_size, False, check_ref)
+        out = _check_out(out, overwrite)
+        if not all_samples:
+            raise ValueError(f"No samples found in {source}.")
+        if not SparseVar(source)._is_biallelic:
+            raise ValueError(
+                "from_svar1 supports only biallelic SVAR1 stores; this store has "
+                "multiallelic variants. Re-create it biallelically first."
+            )
+        if samples is None:
+            selected = all_samples
+        else:
+            selected = _normalize_samples(samples, all_samples)
+            if not selected:
+                raise ValueError("from_svar1 requires at least one sample")
+        pos = {s: i for i, s in enumerate(all_samples)}
+        sample_idx = [pos[s] for s in selected]
+
+        if fields is None:
+            chosen = fields_meta
+        else:
+            available = [n for n in fields_meta if n != "mutcat"]
+            unknown = [n for n in fields if n not in available]
+            if unknown:
+                raise ValueError(
+                    f"unknown SVAR1 field(s) {unknown}; available: {sorted(available)}"
+                )
+            chosen = {n: fields_meta[n] for n in fields}
+        format_tuples, src_dtypes = _svar1_fields_manifest(chosen)
+
+        # The FULL contig list gives the global variant-id starts; region
+        # filtering selects from its per-contig outputs afterwards.
+        per_contig = list(zip(*_svar1_index_arrays(source, contigs)))
+        region_ranges = _normalize_svar2_regions(
+            regions, contigs, merge_overlapping=False
+        )
+        keep = [
+            i
+            for i, c in enumerate(contigs)
+            if not region_ranges or any(r[0] == c for r in region_ranges)
+        ]
+        if region_ranges and not keep:
+            raise ValueError(f"No variants found in requested regions for {source}.")
+        contigs = [contigs[i] for i in keep]
+        cols = list(zip(*[per_contig[i] for i in keep])) or [[]] * 7
+        starts, lens, pos_pc, rb_pc, ro_pc, ab_pc, ao_pc = (list(c) for c in cols)
+        chunk_size = _auto_chunk_size(
+            len(selected), ploidy, n_format_fields=len(format_tuples)
+        )
+        _clear_out(out)
+        from ._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            return _core.run_svar3_svar1_conversion(
+                svar1_dir=str(source),
+                reference_path=None if reference is None else str(reference),
+                output_dir=str(out),
+                regions=RegionSpec(
+                    chroms=contigs,
+                    samples=selected,
+                    region_ranges=region_ranges,
+                    regions_overlap="pos",
+                ),
+                plan=PlanSettings(
+                    chunk_size=chunk_size,
+                    max_threads=threads,
+                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
+                    max_mem_bytes=None,
+                ),
+                contig_starts=starts,
+                contig_lens=lens,
+                pos_per_contig=pos_pc,
+                ref_bytes_per_contig=rb_pc,
+                ref_offsets_per_contig=ro_pc,
+                alt_bytes_per_contig=ab_pc,
+                alt_offsets_per_contig=ao_pc,
+                format_fields=format_tuples,
+                format_src_dtypes=src_dtypes,
+                sample_idx=sample_idx,
+                ploidy=ploidy,
+                tile_size=tile_size,
+                block_size=block_size,
+                check_ref=check_ref,
+                log_level=level,
+                receiver=rx,
+            )
+
     def append(
         self,
         source: Any,
@@ -716,6 +975,21 @@ class SparseVar3:
                     f"source contig {c!r} is spelled {norm!r} in the store; rename "
                     "it to match before appending."
                 )
+
+
+_SVAR2_HTYPE = {"f16": "float", "f32": "float", "bool": "flag"}
+
+
+def _svar2_field_tuple(meta: dict, f: StoredField) -> tuple:
+    """`(name, category, htype, dtype, default)` of a stored SVAR2 field.
+
+    The stored dtype is kept, so values (and missing sentinels) round-trip.
+    """
+    (entry,) = (
+        e for e in meta["fields"] if e["name"] == f.name and e["category"] == f.category
+    )
+    dtype = entry["dtype"]
+    return (f.name, f.category, _SVAR2_HTYPE.get(dtype, "int"), dtype, f.default)
 
 
 def _check_layout(

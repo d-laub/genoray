@@ -109,6 +109,8 @@ pub mod svar1_query;
 // the query-core build; it stays ungated as shared infra.
 pub mod streams;
 #[cfg(feature = "conversion")]
+pub mod svar2_record_source;
+#[cfg(feature = "conversion")]
 pub mod svar2_slice;
 #[cfg(feature = "conversion")]
 pub mod svar2_view;
@@ -1785,6 +1787,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(svar3::py::run_svar3_pgen_conversion, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_svar2_conversion, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_svar1_conversion, m)?)?;
     // Exported so `_svar2.py`'s `from_vcf_list` `max_mem` -> `chunk_size`
     // derivation reads the vcf_list pipeline's actual concurrency constants
     // instead of duplicating them as hardcoded Python literals -- see both

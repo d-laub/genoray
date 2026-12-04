@@ -3,7 +3,7 @@
 //!
 //! Per contig (at most `concurrent_contigs` live at once, each driven by its
 //! own OS thread so no contig can be stolen into another's rayon wait):
-//! `spawn_reader(track_missing = true)` →
+//! `spawn_reader(track_missing = <meta.missingness is recorded>)` →
 //! [`Tiler`] → for each complete tile, in tile order, every block's chunk is
 //! encoded in parallel ([`encode_chunk`]) and appended to `chunks.bin` in
 //! block order. The ragged block-major chunk index, `block_ntiles.bin`, the
@@ -399,6 +399,10 @@ struct ContigCtx<'a> {
     /// Committed lengths before this callset (absent: a new contig).
     committed: &'a BTreeMap<String, CommittedLens>,
     params: &'a WriteParams,
+    /// The store's `missingness` is `recorded`: the reader tracks no-calls
+    /// and the Tiler requires them. `unknown` (SVAR1/SVAR2 sources) runs
+    /// without missing tracking.
+    missing_recorded: bool,
     encode_pool: &'a rayon::ThreadPool,
     sink: &'a EventSink,
     /// Test probe counting live contigs.
@@ -500,8 +504,9 @@ fn write_contig(
             fields: cx.params.fields.clone(),
             shard_worker_tids: Arc::new(Mutex::new(Vec::new())),
             pending_gauge: Arc::new(crate::monitor::PendingGauge::default()),
-            // The Tiler needs the per-record missing mask.
-            track_missing: true,
+            // The Tiler needs the per-record missing mask, unless the store's
+            // missingness is unknown (the source has none to give).
+            track_missing: cx.missing_recorded,
         },
         tx_dense,
     );
@@ -527,6 +532,9 @@ fn write_contig(
             .with_fields(info_idx.len(), fmt_idx.len())
             .with_format_specs(fmt_idx.iter().map(|&i| fields[i].clone()).collect())
             .with_lut_known(lut_known);
+        if !cx.missing_recorded {
+            tiler = tiler.with_missing_unknown();
+        }
         let mut cw = ChunkWriter::create(&paths.chunks_bin(), cx.blocks.len(), base.chunks)?;
         let mut atoms = 0u64;
         let mut write = |tile: &Tile, cw: &mut ChunkWriter| {
@@ -1097,6 +1105,7 @@ pub fn write_callset(
         old_blocks: meta.blocks.len(),
         committed: &meta.committed,
         params: &params,
+        missing_recorded: meta.missingness == Missingness::Recorded,
         encode_pool: &encode_pool,
         sink,
         #[cfg(test)]

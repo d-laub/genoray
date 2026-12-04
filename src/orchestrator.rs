@@ -142,6 +142,19 @@ pub enum SourceSpec {
         /// per-contig. See `Svar1RecordSource::new`'s bucket remap.
         sample_idx: Vec<usize>,
     },
+    /// A finished SVAR2 store's contig, re-emitted atom by atom
+    /// (`Svar2RecordSource`) for `SparseVar3.from_svar2`. SVAR2 has no
+    /// missingness: run with `track_missing = false`.
+    Svar2 {
+        store: String,
+        /// The store's sample count (its `meta.json` `samples`).
+        n_samples: usize,
+        /// Original sample index per output sample, in output order.
+        sample_idx: Vec<usize>,
+        /// Sorted, non-overlapping `[start, end)`; a record is kept iff its
+        /// position lies in one. Empty = the whole contig.
+        regions: Vec<(u32, u32)>,
+    },
 }
 
 /// Wraps `VcfListRecordSource`, mirroring its running `dropped_out_of_scope()`
@@ -798,6 +811,20 @@ pub(crate) fn spawn_reader(
                         regions,
                         overlap,
                         sample_idx,
+                    )?),
+                    SourceSpec::Svar2 {
+                        store,
+                        n_samples,
+                        sample_idx,
+                        regions,
+                    } => Box::new(crate::svar2_record_source::Svar2RecordSource::new(
+                        &store,
+                        &chr,
+                        n_samples,
+                        ploidy,
+                        &sample_idx,
+                        &fields_owned,
+                        regions,
                     )?),
                 };
 

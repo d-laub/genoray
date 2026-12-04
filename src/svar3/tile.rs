@@ -259,6 +259,10 @@ pub struct Tiler {
     /// key instead of spilling a new one, so a site listed by two callsets
     /// has one key.
     lut_known: LutKnown,
+    /// The source records no missingness (SVAR1/SVAR2, `missingness =
+    /// "unknown"`): chunks carry no missing grid and every site's missing
+    /// set is empty.
+    missing_unknown: bool,
 }
 
 #[inline]
@@ -285,7 +289,17 @@ impl Tiler {
             n_format: 0,
             format_specs: Vec::new(),
             lut_known: HashMap::new(),
+            missing_unknown: false,
         }
+    }
+
+    /// The source records no missingness (`missingness = "unknown"`, SVAR1
+    /// and SVAR2 conversion): chunks need not carry `DenseChunk::missing`
+    /// (the assembler runs with `track_missing = false`) and no site gets a
+    /// missing haplotype.
+    pub fn with_missing_unknown(mut self) -> Self {
+        self.missing_unknown = true;
+        self
     }
 
     /// Reuse these long-insertion LUT rows (position -> `(ALT, row)`) for
@@ -316,15 +330,18 @@ impl Tiler {
 
     /// Push one chunk; returns every tile that is now complete.
     ///
-    /// The chunk must come from an assembler run with `track_missing = true`:
+    /// Unless built [`with_missing_unknown`](Self::with_missing_unknown), the
+    /// chunk must come from an assembler run with `track_missing = true`:
     /// `chunk.missing` must have the same shape as `chunk.genos` (asserted).
     /// Positions must be non-decreasing across the whole stream (asserted).
     pub fn push(&mut self, chunk: &DenseChunk) -> Vec<Tile> {
         let (nv, s, p) = chunk.genos.shape;
-        assert_eq!(
-            chunk.missing.shape, chunk.genos.shape,
-            "Tiler needs DenseChunk::missing: run the assembler with track_missing=true"
-        );
+        if !self.missing_unknown {
+            assert_eq!(
+                chunk.missing.shape, chunk.genos.shape,
+                "Tiler needs DenseChunk::missing: run the assembler with track_missing=true"
+            );
+        }
         assert_eq!(
             (s * p) as u64,
             self.n_haps as u64,
@@ -376,7 +393,11 @@ impl Tiler {
             if carriers.is_empty() {
                 continue;
             }
-            let missing = HapSet::from_bits(&chunk.missing, v);
+            let missing = if self.missing_unknown {
+                HapSet::List(Vec::new())
+            } else {
+                HapSet::from_bits(&chunk.missing, v)
+            };
             let alt = &chunk.alt[chunk.alt_offsets[v] as usize..chunk.alt_offsets[v + 1] as usize];
             let known = (chunk.ilens[v] > 0 && alt.len() > svar2_codec::MAX_INLINE_ALT_LEN)
                 .then(|| self.lut_known.get(&pos))
@@ -791,6 +812,21 @@ mod tests {
         let mut c = chunk(&[(10, 0, b"C", vec![0], vec![])], 2, 2);
         c.missing = BitGrid3::zeros(0, 0, 0);
         t.push(&c);
+    }
+
+    #[test]
+    fn missing_unknown_needs_no_missing_grid() {
+        let (b, _rx) = bank();
+        let mut t = Tiler::new(100, 4, b).with_missing_unknown();
+        let mut c = chunk(&[(10, 0, b"C", vec![0, 3], vec![])], 2, 2);
+        c.missing = BitGrid3::zeros(0, 0, 0);
+        let mut tiles = t.push(&c);
+        let (rest, sites, _) = t.finish();
+        tiles.extend(rest);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(*tiles[0].sites[0].carriers, HapSet::List(vec![0, 3]));
+        assert!(tiles[0].sites[0].missing.is_empty());
+        assert_eq!(sites.snp_pos, vec![10]);
     }
 
     #[test]

@@ -552,6 +552,261 @@ pub fn run_svar3_pgen_conversion(
     Ok(result? as usize)
 }
 
+/// Write a new `missingness = "unknown"` store from per-contig sources that
+/// carry no no-calls (SVAR1/SVAR2). Planned by core count only, like
+/// SVAR2's `from_svar1`.
+#[allow(clippy::too_many_arguments)]
+fn convert_unknown(
+    py: Python,
+    sources: Vec<(String, SourceSpec)>,
+    output_dir: &str,
+    samples: Vec<String>,
+    source_paths: Vec<String>,
+    fasta: Option<String>,
+    fields: Vec<FieldSpec>,
+    ploidy: usize,
+    tile_size: u32,
+    block_size: u32,
+    plan: PlanSettings,
+    check_ref: crate::normalize::CheckRef,
+    log_level: String,
+    receiver: Option<Py<crate::PyEventReceiver>>,
+    label: &'static str,
+) -> PyResult<usize> {
+    check_shape(ploidy, tile_size, block_size)?;
+    let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Unknown);
+    let sink = event_sink(py, &receiver, plan.chunk_size);
+    let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
+        crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
+            let (available_cores, usable_cores) = cores(plan.max_threads);
+            let tp = crate::budget::plan_thread_budget(available_cores, sources.len());
+            let resolved = crate::tuning::TuningIn::default()
+                .resolve(tp.concurrent_chroms, 1)
+                .with_merge_threads(tp.processing_threads);
+            tracing::info!(
+                concurrent_chroms = tp.concurrent_chroms,
+                processing_threads = tp.processing_threads,
+                tile_size,
+                block_size,
+                "svar3 pipeline config ({label})"
+            );
+            convert(
+                sources,
+                Path::new(output_dir),
+                &mut meta,
+                WriteParams {
+                    samples,
+                    sources: source_paths,
+                    fasta,
+                    chunk_size: plan.chunk_size,
+                    skip_out_of_scope: false,
+                    check_ref,
+                    processing_threads: tp.processing_threads,
+                    dense_cap: resolved.dense_cap,
+                    long_allele_capacity: plan.long_allele_capacity,
+                    concurrent_contigs: tp.concurrent_chroms,
+                    encode_threads: usable_cores,
+                    fields,
+                },
+                &sink,
+            )
+        })
+    });
+    Ok(result? as usize)
+}
+
+/// Convert a finished SVAR2 store (`SparseVar3.from_svar2`) into a new SVAR3
+/// store with `missingness = "unknown"` (SVAR2 records no no-calls). Each
+/// contig's atoms are re-emitted from the SVAR2 var_key columns and dense
+/// tables (`Svar2RecordSource`). `sample_idx[s]` is the SVAR2 sample index
+/// of output sample `regions.samples[s]`; `n_src_samples` is the SVAR2
+/// store's sample count. `fields` are SVAR2 fields with the store's resolved
+/// dtypes. A record is kept iff its position lies in one of its contig's
+/// `regions.region_ranges` (none: the whole contig). Returns 0.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None))]
+pub fn run_svar3_svar2_conversion(
+    py: Python,
+    svar2_dir: String,
+    output_dir: String,
+    regions: RegionSpec,
+    plan: PlanSettings,
+    sample_idx: Vec<usize>,
+    n_src_samples: usize,
+    ploidy: usize,
+    fields: Vec<crate::pipeline_args::FieldTuple>,
+    tile_size: u32,
+    block_size: u32,
+    log_level: String,
+    receiver: Option<Py<crate::PyEventReceiver>>,
+) -> PyResult<usize> {
+    let RegionSpec {
+        chroms,
+        samples,
+        region_ranges,
+        regions_overlap,
+    } = regions;
+    if regions_overlap != "pos" {
+        return Err(PyValueError::new_err(
+            "SVAR2 conversion filters regions by position only (regions_overlap='pos')",
+        ));
+    }
+    if sample_idx.len() != samples.len() {
+        return Err(PyValueError::new_err(
+            "sample_idx must have one entry per sample",
+        ));
+    }
+    if let Some(&s) = sample_idx.iter().find(|&&s| s >= n_src_samples) {
+        return Err(PyValueError::new_err(format!(
+            "sample index {s} out of range for a {n_src_samples}-sample SVAR2 store"
+        )));
+    }
+    let (fields, _) = parse_fields(fields)?;
+    let ranges_by_chrom = group_ranges(region_ranges);
+    let sources: Vec<(String, SourceSpec)> = chroms
+        .iter()
+        .map(|chrom| {
+            let src = SourceSpec::Svar2 {
+                store: svar2_dir.clone(),
+                n_samples: n_src_samples,
+                sample_idx: sample_idx.clone(),
+                regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
+            };
+            (chrom.clone(), src)
+        })
+        .collect();
+    convert_unknown(
+        py,
+        sources,
+        &output_dir,
+        samples,
+        vec![svar2_dir.clone()],
+        // Atoms are already normalized; the synthetic REF bases of
+        // `Svar2RecordSource` must never meet a FASTA.
+        None,
+        fields,
+        ploidy,
+        tile_size,
+        block_size,
+        plan,
+        crate::normalize::CheckRef::Error,
+        log_level,
+        receiver,
+        "SVAR2",
+    )
+}
+
+/// Convert a biallelic SVAR1 store (`SparseVar3.from_svar1`) into a new SVAR3
+/// store with `missingness = "unknown"` (SVAR1 records no no-calls). Same
+/// per-contig inputs as SVAR2's `run_svar1_conversion_pipeline`
+/// (`Svar1RecordSource`). Returns 0.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (*, svar1_dir, reference_path, output_dir, regions, plan, contig_starts, contig_lens, pos_per_contig, ref_bytes_per_contig, ref_offsets_per_contig, alt_bytes_per_contig, alt_offsets_per_contig, format_fields, format_src_dtypes, sample_idx, ploidy=2, tile_size=1_000_000, block_size=1024, check_ref="e".to_string(), log_level="info".to_string(), receiver=None))]
+pub fn run_svar3_svar1_conversion(
+    py: Python,
+    svar1_dir: String,
+    reference_path: Option<String>,
+    output_dir: String,
+    regions: RegionSpec,
+    plan: PlanSettings,
+    contig_starts: Vec<usize>,
+    contig_lens: Vec<usize>,
+    pos_per_contig: Vec<Vec<u32>>,
+    ref_bytes_per_contig: Vec<Vec<u8>>,
+    ref_offsets_per_contig: Vec<Vec<i64>>,
+    alt_bytes_per_contig: Vec<Vec<u8>>,
+    alt_offsets_per_contig: Vec<Vec<i64>>,
+    format_fields: Vec<crate::pipeline_args::FieldTuple>,
+    format_src_dtypes: Vec<String>,
+    sample_idx: Vec<usize>,
+    ploidy: usize,
+    tile_size: u32,
+    block_size: u32,
+    check_ref: String,
+    log_level: String,
+    receiver: Option<Py<crate::PyEventReceiver>>,
+) -> PyResult<usize> {
+    let RegionSpec {
+        chroms,
+        samples,
+        region_ranges,
+        regions_overlap,
+    } = regions;
+    let n = chroms.len();
+    if [
+        contig_starts.len(),
+        contig_lens.len(),
+        pos_per_contig.len(),
+        ref_bytes_per_contig.len(),
+        ref_offsets_per_contig.len(),
+        alt_bytes_per_contig.len(),
+        alt_offsets_per_contig.len(),
+    ]
+    .iter()
+    .any(|&l| l != n)
+    {
+        return Err(PyValueError::new_err(
+            "all per-contig inputs must have the same length as `chroms`",
+        ));
+    }
+    if sample_idx.len() != samples.len() {
+        return Err(PyValueError::new_err(
+            "sample_idx must have one entry per sample",
+        ));
+    }
+    let (fields, _) = parse_fields(format_fields)?;
+    let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
+    let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
+    let ranges_by_chrom = group_ranges(region_ranges);
+    let per_contig = pos_per_contig
+        .into_iter()
+        .zip(ref_bytes_per_contig)
+        .zip(ref_offsets_per_contig)
+        .zip(alt_bytes_per_contig)
+        .zip(alt_offsets_per_contig);
+    let sources: Vec<(String, SourceSpec)> = per_contig
+        .enumerate()
+        .map(|(i, ((((pos, rb), ro), ab), ao))| {
+            let chrom = &chroms[i];
+            let src = SourceSpec::Svar1 {
+                svar1_dir: svar1_dir.clone(),
+                contig_start: contig_starts[i],
+                n_local: contig_lens[i],
+                pos,
+                ref_bytes: rb,
+                ref_offsets: ro,
+                alt_bytes: ab,
+                alt_offsets: ao,
+                format_fields: fields.clone(),
+                format_src_dtypes: format_src_dtypes.clone(),
+                regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
+                overlap,
+                sample_idx: sample_idx.clone(),
+            };
+            (chrom.clone(), src)
+        })
+        .collect();
+    convert_unknown(
+        py,
+        sources,
+        &output_dir,
+        samples,
+        vec![svar1_dir.clone()],
+        reference_path,
+        fields,
+        ploidy,
+        tile_size,
+        block_size,
+        plan,
+        check_ref,
+        log_level,
+        receiver,
+        "SVAR1",
+    )
+}
+
 /// One contig of an SVAR3 store opened for querying (spec §8).
 ///
 /// Haplotype ids are global: `sample_index * ploidy + p` over `meta.samples`.
