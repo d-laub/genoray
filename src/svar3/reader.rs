@@ -64,6 +64,7 @@
 //! out of range, or chunk / LUT bytes that fail validation (corruption after
 //! `open`), panic with a message naming the bad row.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -257,6 +258,50 @@ pub struct BatchOut3 {
     pub missing: CallsCsr,
 }
 
+/// One site (unioned over callsets by `(pos, class, key)`) of
+/// [`ContigReader3::site_counts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiteCount {
+    /// 0-based start (true start for deletions).
+    pub pos: u32,
+    pub class: Class,
+    /// SNP: 2-bit code; indel: svar2 u32 key.
+    pub key: u32,
+    /// Haplotypes of every callset whose site list has the site.
+    pub n_listed_haps: u64,
+    /// No-calls at the site, summed over every matching chunk row.
+    pub n_missing: u64,
+}
+
+/// One callset's site list on this contig (spec §5.2): `[Snp, Indel]`
+/// position and key columns, sorted by `(pos, key)`, plus its hap count.
+#[derive(Debug)]
+struct CallsetSites {
+    n_haps: u64,
+    pos: [Bytes; 2],
+    key: [Bytes; 2],
+}
+
+impl CallsetSites {
+    fn lists(&self, class: Class, pos: u32, key: u32) -> bool {
+        let (p, k) = (
+            self.pos[class as usize].get(),
+            self.key[class as usize].get(),
+        );
+        let n = p.len() / 4;
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if (rd_u32(p, mid), rd_u32(k, mid)) < (pos, key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key
+    }
+}
+
 /// mmap-backed reader of one contig of an SVAR3 store.
 #[derive(Debug)]
 pub struct ContigReader3 {
@@ -272,6 +317,7 @@ pub struct ContigReader3 {
     /// Exclusive end global hap of each block (cumulative `n_haps`).
     block_hap_end: Vec<u32>,
     tile_size: u32,
+    callsets: Vec<CallsetSites>,
     /// Rows of `lut_offsets` (`n_long + 1`, or 0 when absent).
     n_lut_offsets: usize,
 }
@@ -349,7 +395,38 @@ impl ContigReader3 {
                 )));
             }
         }
+        let mut callsets = Vec::with_capacity(meta.callsets.len());
+        for (i, cs) in meta.callsets.iter().enumerate() {
+            let blocks = meta
+                .blocks
+                .get(cs.first_block as usize..(cs.first_block + cs.n_blocks) as usize)
+                .ok_or_else(|| invalid(format!("callset {i} blocks are out of range")))?;
+            let open_col = |path: std::path::PathBuf| -> io::Result<Bytes> {
+                let len = std::fs::metadata(&path)?.len();
+                Bytes::open(&path, len)
+            };
+            let cols = |f: &dyn Fn(Class) -> std::path::PathBuf| -> io::Result<[Bytes; 2]> {
+                Ok([open_col(f(Class::Snp))?, open_col(f(Class::Indel))?])
+            };
+            let (pos, key) = (
+                cols(&|c| p.callset_pos_bin(i, c))?,
+                cols(&|c| p.callset_key_bin(i, c))?,
+            );
+            for c in 0..2 {
+                if pos[c].len != key[c].len || pos[c].len % 4 != 0 {
+                    return Err(invalid(format!(
+                        "callset {i} site list of {contig} has mismatched pos/key files"
+                    )));
+                }
+            }
+            callsets.push(CallsetSites {
+                n_haps: blocks.iter().map(|b| b.n_haps as u64).sum(),
+                pos,
+                key,
+            });
+        }
         Ok(ContigReader3 {
+            callsets,
             chunks,
             chunk_offset,
             chunk_len,
@@ -415,6 +492,11 @@ impl ContigReader3 {
             .get()
             .get(a..b)
             .unwrap_or_else(|| panic!("SVAR3 long-allele row {row} runs past the LUT"))
+    }
+
+    /// (ilen, ALT) of a site's key, as in [`Call`].
+    pub fn alt_of(&self, class: Class, key: u32) -> (i32, AltRef<'_>) {
+        self.decode(class, key)
     }
 
     /// (ilen, ALT) of a site's key.
@@ -545,6 +627,109 @@ impl ContigReader3 {
         let order = |c: &Call| (c.pos, c.class as u8, c.key);
         out.calls.sort_unstable_by_key(order);
         out.missing.sort_unstable_by_key(order);
+    }
+
+    /// Per-site counts for the sites overlapping `[qs, qe)` (same overlap
+    /// rule as [`Self::query_hap`], decision 9, including the empty-region
+    /// case), sorted by `(pos, class, key)`.
+    ///
+    /// Reads only chunk site tables (never a hap run) and the callset site
+    /// lists. Sites are unioned across callsets by `(pos, class, key)`:
+    /// `n_missing` sums the stored per-row counts of every matching row of
+    /// every block (two rows with the same site, e.g. from two records that
+    /// atomize alike, both count); `n_listed_haps` adds each listing
+    /// callset's haplotype count once. Continuation rows carry no counts, so
+    /// a deletion that starts before the query's tile is resolved from its
+    /// original row. A hap in a callset that does not list the site is
+    /// unknown and in neither count (spec §5.2).
+    pub fn site_counts(&self, qs: u32, qe: u32) -> Vec<SiteCount> {
+        let mut acc: BTreeMap<(u32, u8, u32), (Class, u64)> = BTreeMap::new();
+        if qs > qe {
+            return Vec::new();
+        }
+        let qe_scan = (qe as u64).max(qs as u64 + 1);
+        let t_size = self.tile_size as u64;
+        let overlaps =
+            |pos: u64, del_len: u32| pos < qe as u64 && pos + 1 + del_len as u64 > qs as u64;
+        for (b, &nt) in self.block_ntiles.iter().enumerate() {
+            let t_lo = qs as u64 / t_size;
+            if t_lo >= nt as u64 {
+                continue;
+            }
+            let t_hi = ((qe_scan - 1) / t_size).min(nt as u64 - 1);
+            // Deletions that began in an earlier tile: seen only as
+            // continuation rows of tile `t_lo` (later tiles' copies are
+            // covered by scanning back through `t_lo`).
+            let mut conts: Vec<(u32, u32)> = Vec::new();
+            for t in t_lo..=t_hi {
+                let Some(view) = self.chunk(self.block_row_start[b] + t) else {
+                    continue;
+                };
+                let ts = t * t_size;
+                let qs_off = (qs as u64).saturating_sub(ts) as u32;
+                let qe_off = (qe_scan - ts).min(u32::MAX as u64) as u32;
+                for class in [Class::Snp, Class::Indel] {
+                    for idx in view.candidate_range(class, qs_off, qe_off) {
+                        let s = view.site(idx);
+                        match s.cont_start {
+                            None => {
+                                let pos = ts + s.pos_off as u64;
+                                if overlaps(pos, s.del_len) {
+                                    let e = acc
+                                        .entry((pos as u32, class as u8, s.key))
+                                        .or_insert((class, 0));
+                                    e.1 += s.n_missing as u64;
+                                }
+                            }
+                            Some(_) if t != t_lo => {}
+                            Some(c) => {
+                                let Some(pos) = u64::try_from(ts as i64 + c as i64).ok() else {
+                                    continue;
+                                };
+                                if overlaps(pos, s.del_len) {
+                                    conts.push((pos as u32, s.key));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            conts.sort_unstable();
+            conts.dedup();
+            for (pos, key) in conts {
+                let t = pos as u64 / t_size;
+                if t >= nt as u64 {
+                    continue;
+                }
+                let Some(view) = self.chunk(self.block_row_start[b] + t) else {
+                    continue;
+                };
+                let off = (pos as u64 - t * t_size) as u32;
+                for idx in view.candidate_range(Class::Indel, off, off + 1) {
+                    let s = view.site(idx);
+                    if s.cont_start.is_none() && s.pos_off == off && s.key == key {
+                        let e = acc
+                            .entry((pos, Class::Indel as u8, key))
+                            .or_insert((Class::Indel, 0));
+                        e.1 += s.n_missing as u64;
+                    }
+                }
+            }
+        }
+        acc.into_iter()
+            .map(|((pos, _, key), (class, n_missing))| SiteCount {
+                pos,
+                class,
+                key,
+                n_listed_haps: self
+                    .callsets
+                    .iter()
+                    .filter(|c| c.lists(class, pos, key))
+                    .map(|c| c.n_haps)
+                    .sum(),
+                n_missing,
+            })
+            .collect()
     }
 
     /// [`Self::query_hap`] for every `(region, hap)` cell, `region` indexing

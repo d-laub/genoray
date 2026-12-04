@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+import polars as pl
 from natsort import natsorted
 
 from genoray import _core
+from genoray._errors import MissingnessUnknownError
 from genoray._pipeline_args import PlanSettings, RegionSpec
 from genoray._svar2 import (
     _ensure_bgzipped,
@@ -199,6 +201,8 @@ class SparseVar3:
                 `./.` on a multi-allelic record lists every atom). Requires a
                 store whose `missingness` is `"recorded"`.
         """
+        if missing:
+            self._require_recorded("decode(missing=True)")
         reg = _validate_regions(regions)
         haps = self._haps(samples)
         reader = self._reader(contig)
@@ -209,6 +213,53 @@ class SparseVar3:
         if not missing:
             return calls
         return calls, self._to_ragged(d, "m_", shape)
+
+    def _require_recorded(self, what: str) -> None:
+        if self.missingness != "recorded":
+            raise MissingnessUnknownError(
+                f"{what} needs a store whose missingness is 'recorded'; "
+                f"{self.path} has {self.missingness!r} (no-calls were never stored)."
+            )
+
+    def call_rate(
+        self, contig: str, regions: Iterable[tuple[int, int]]
+    ) -> pl.DataFrame:
+        """Per-site call rate for each region, from stored per-chunk counts.
+
+        No haplotype is scanned: counts come from the chunk site tables and the
+        callset site lists. One row per site overlapping each region (same
+        overlap rule as `decode`), ordered by region then position. Columns:
+        `region` (u32, index into `regions`), `pos` (i32, 0-based, true start
+        for deletions), `ilen` (i32), `allele` (binary; empty for a pure
+        deletion), `n_listed` (i64, haplotypes whose callset lists the site),
+        `n_missing` (i64, of those, no-calls) and `call_rate` (f64,
+        `(n_listed - n_missing) / n_listed`). Haplotypes of a callset that
+        never listed the site are unknown and count in neither. Atoms with no
+        carrier in a callset are dropped at write time and do not appear.
+
+        Raises:
+            MissingnessUnknownError: if the store's `missingness` is `"unknown"`.
+            ValueError: if a region has `end < start` or the contig is unknown.
+        """
+        self._require_recorded("call_rate")
+        reg = _validate_regions(regions)
+        d = self._reader(contig).call_rate_batch(reg)
+        buf, off = d["allele"].tobytes(), d["str_off"]
+        allele = [buf[a:b] for a, b in zip(off[:-1].tolist(), off[1:].tolist())]
+        n_listed, n_missing = d["n_listed"], d["n_missing"]
+        return pl.DataFrame(
+            {
+                "region": pl.Series(d["region"], dtype=pl.UInt32),
+                "pos": pl.Series(d["pos"], dtype=pl.Int32),
+                "ilen": pl.Series(d["ilen"], dtype=pl.Int32),
+                "allele": pl.Series(allele, dtype=pl.Binary),
+                "n_listed": pl.Series(n_listed, dtype=pl.Int64),
+                "n_missing": pl.Series(n_missing, dtype=pl.Int64),
+                "call_rate": pl.Series(
+                    (n_listed - n_missing) / n_listed, dtype=pl.Float64
+                ),
+            }
+        )
 
     def region_counts(
         self,

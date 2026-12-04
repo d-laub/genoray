@@ -199,3 +199,57 @@ def test_contig_alias(sv3: SparseVar3):
     assert _cells(sv3.decode("1", [(81_000, 82_000)])) == _cells(
         sv3.decode("chr1", [(81_000, 82_000)])
     )
+
+
+def _raw_cell(rag, cell: int) -> list[tuple[int, int, bytes]]:
+    """One cell's calls in stored order (not sorted)."""
+    pos = np.asarray(rag["pos"].data)
+    ilen = np.asarray(rag["ilen"].data)
+    off = np.asarray(rag["pos"].offsets)
+    off = off if off.ndim == 1 else off[0]
+    alleles = [a for c in rag["allele"].to_ak().to_list() for a in c]
+    return [
+        (int(pos[j]), int(ilen[j]), bytes(alleles[j]))
+        for j in range(int(off[cell]), int(off[cell + 1]))
+    ]
+
+
+def test_decode_missing_requires_recorded(tmp_path: Path, sv3: SparseVar3):
+    import json
+    import shutil
+
+    out = tmp_path / "unk.svar3"
+    shutil.copytree(sv3.path, out)
+    meta = json.loads((out / "meta.json").read_text())
+    meta["missingness"] = "unknown"
+    (out / "meta.json").write_text(json.dumps(meta))
+    unk = SparseVar3(out)
+    with pytest.raises(MissingnessUnknownError):
+        unk.decode("chr1", [(0, 100_000)], missing=True)
+    # Plain decode of an unknown store still works.
+    assert unk.decode("chr1", [(81_000, 82_000)]).shape == (1, 2, 2, None)
+
+
+def test_call_order_identical_across_tile_sizes(tmp_path: Path, vcf_path: Path):
+    """Within a cell, call order (not just the set) is tile-size independent."""
+    got = {}
+    for tile in (4, 16, 1_000_000):
+        out = tmp_path / f"o{tile}.svar3"
+        SparseVar3.from_vcf(out, vcf_path, tile_size=tile, block_size=2)
+        calls = SparseVar3(out).decode("chr1", [(0, 100_000)])
+        got[tile] = [_raw_cell(calls, c) for c in range(4)]
+    assert got[4] == got[16] == got[1_000_000]
+    assert any(len(c) > 1 for c in got[4])  # not vacuous
+
+
+def test_empty_region_inside_deletion(sv3: SparseVar3, sv2: SparseVar2):
+    """Ruling R13: `[p, p)` strictly inside a deletion returns it; `[pos, pos)`
+    at the deletion's start returns nothing. Matches SVAR2."""
+    for contig in ("chr1", "chr2"):
+        for p in (81_261, 81_262, 81_263, 81_264):
+            got = sv3.decode(contig, [(p, p)])
+            assert _cells(got) == _cells(sv2.decode(contig, [(p, p)])), (contig, p)
+    start = _cells(sv3.decode("chr1", [(81_261, 81_261)]))
+    assert all(c == [] for c in start)
+    inside = _cells(sv3.decode("chr1", [(81_262, 81_262)]))
+    assert any((81_261, -2, b"") in c for c in inside)

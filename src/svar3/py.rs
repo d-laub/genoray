@@ -274,6 +274,52 @@ impl PyContigReader3 {
         self.run(py, cells, regions, missing)
     }
 
+    /// Per-site call counts for each region, from stored counts only (no hap
+    /// scan). Rows are region-major, sorted by `(pos, class, key)` within a
+    /// region; `allele`/`str_off` are the ALT bytes (empty for a pure DEL).
+    fn call_rate_batch<'py>(
+        &self,
+        py: Python<'py>,
+        regions: Vec<(u32, u32)>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let per_region: Vec<Vec<crate::svar3::reader::SiteCount>> = py.detach(|| {
+            regions
+                .iter()
+                .map(|&(s, e)| self.inner.site_counts(s, e))
+                .collect()
+        });
+        let n: usize = per_region.iter().map(Vec::len).sum();
+        let (mut region, mut pos, mut ilen) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        let (mut n_listed, mut n_missing) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut alleles: Vec<u8> = Vec::new();
+        let mut str_off: Vec<i64> = vec![0];
+        for (r, sites) in per_region.iter().enumerate() {
+            for sc in sites {
+                let (il, alt) = self.inner.alt_of(sc.class, sc.key);
+                region.push(r as u32);
+                pos.push(sc.pos as i32);
+                ilen.push(il);
+                n_listed.push(sc.n_listed_haps as i64);
+                n_missing.push(sc.n_missing as i64);
+                alleles.extend_from_slice(alt.bytes());
+                str_off.push(alleles.len() as i64);
+            }
+        }
+        let d = PyDict::new(py);
+        d.set_item("region", PyArray1::from_vec(py, region))?;
+        d.set_item("pos", PyArray1::from_vec(py, pos))?;
+        d.set_item("ilen", PyArray1::from_vec(py, ilen))?;
+        d.set_item("n_listed", PyArray1::from_vec(py, n_listed))?;
+        d.set_item("n_missing", PyArray1::from_vec(py, n_missing))?;
+        d.set_item("allele", PyArray1::from_vec(py, alleles))?;
+        d.set_item("str_off", PyArray1::from_vec(py, str_off))?;
+        Ok(d)
+    }
+
     /// One `(region i, sample samples[i])` pair per row; cells are
     /// `i * ploidy + p`. `samples` are sample indices into `meta.samples`.
     fn decode_pairs<'py>(
