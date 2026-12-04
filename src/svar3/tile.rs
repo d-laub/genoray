@@ -20,6 +20,12 @@
 //!   originals by (class, pos, key); tiles are built in order, so each class's
 //!   callset list is globally sorted by (pos, key).
 //!
+//! - Fields (spec §5.4, §5.7): each site carries its staged INFO values
+//!   (raw 4-byte bits, one per INFO field) and its carrier samples' staged
+//!   FORMAT values (shared `Arc<SiteFormat>`, so continuation rows reuse
+//!   the original's values). INFO rows land in [`CallsetSites`] parallel to
+//!   the class site lists.
+//!
 //! Memory: no per-tile dense `n_sites x n_haps` grid is built. Each site's
 //! `HapSet`s are cut straight from its `DenseChunk` row (decision 7).
 
@@ -28,7 +34,7 @@ use std::sync::Arc;
 use crate::nrvk::LongAlleleTableWriter;
 use crate::rvk::{VarKey, classify_variant};
 use crate::svar3::chunk::Class;
-use crate::types::{BitGrid3, DenseChunk};
+use crate::types::{BitGrid3, DenseChunk, StagedColumn};
 
 /// A set of haplotype ids over the callset's haplotypes
 /// (`hap = sample * ploidy + p`, the `DenseChunk` column order), held as
@@ -149,8 +155,41 @@ pub struct TileSite {
     pub cont_start: Option<i32>,
     pub carriers: Arc<HapSet>,
     pub missing: Arc<HapSet>,
-    /// Per INFO field values. Always empty until Task 10.
-    pub info: Vec<f64>,
+    /// Staged INFO values (raw bits of the staged i32/f32), one per INFO
+    /// field. Empty on continuation rows (INFO lives in the callset list).
+    pub info: Vec<u32>,
+    /// FORMAT values of the carrier samples; shared with continuation rows.
+    pub format: Arc<SiteFormat>,
+}
+
+/// One site's staged FORMAT values for its carrier samples.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteFormat {
+    /// Sorted sample indices with at least one carrier haplotype.
+    pub samples: Vec<u32>,
+    /// Per FORMAT field: staged bits, parallel to `samples`.
+    pub vals: Vec<Vec<u32>>,
+}
+
+impl SiteFormat {
+    /// Staged value of field `f` for `sample`. Panics if `sample` carries
+    /// nothing here.
+    pub fn get(&self, f: usize, sample: u32) -> u32 {
+        let i = self
+            .samples
+            .binary_search(&sample)
+            .expect("FORMAT value requested for a non-carrier sample");
+        self.vals[f][i]
+    }
+}
+
+/// Raw bits of element `i` of a staged column.
+#[inline]
+fn staged_bits(c: &StagedColumn, i: usize) -> u32 {
+    match c {
+        StagedColumn::Int(v) => v[i] as u32,
+        StagedColumn::Float(v) => v[i].to_bits(),
+    }
 }
 
 /// One complete tile. `sites` is sorted by (class, pos, key), SNP before
@@ -171,8 +210,10 @@ pub struct CallsetSites {
     pub snp_key: Vec<u32>,
     pub indel_pos: Vec<u32>,
     pub indel_key: Vec<u32>,
-    /// Per INFO field. Always empty until Task 10.
-    pub info: Vec<Vec<f64>>,
+    /// Per INFO field: staged bits per SNP row (parallel to `snp_pos`).
+    pub snp_info: Vec<Vec<u32>>,
+    /// Per INFO field: staged bits per indel row (parallel to `indel_pos`).
+    pub indel_info: Vec<Vec<u32>>,
 }
 
 /// A deletion whose continuation rows are still owed to later tiles.
@@ -184,6 +225,7 @@ struct PendingDel {
     last_tile: u64,
     carriers: Arc<HapSet>,
     missing: Arc<HapSet>,
+    format: Arc<SiteFormat>,
 }
 
 pub struct Tiler {
@@ -198,6 +240,9 @@ pub struct Tiler {
     pending: Vec<PendingDel>,
     last_pos: u32,
     sites: CallsetSites,
+    /// Staged INFO / FORMAT columns every `DenseChunk` must carry.
+    n_info: usize,
+    n_format: usize,
 }
 
 #[inline]
@@ -220,7 +265,19 @@ impl Tiler {
             pending: Vec::new(),
             last_pos: 0,
             sites: CallsetSites::default(),
+            n_info: 0,
+            n_format: 0,
         }
+    }
+
+    /// Expect `n_info` INFO and `n_format` FORMAT staged columns in every
+    /// `DenseChunk` (the reader's requested fields, per category).
+    pub fn with_fields(mut self, n_info: usize, n_format: usize) -> Self {
+        self.n_info = n_info;
+        self.n_format = n_format;
+        self.sites.snp_info = vec![Vec::new(); n_info];
+        self.sites.indel_info = vec![Vec::new(); n_info];
+        self
     }
 
     /// Push one chunk; returns every tile that is now complete.
@@ -238,6 +295,16 @@ impl Tiler {
             (s * p) as u64,
             self.n_haps as u64,
             "DenseChunk columns != Tiler n_haps"
+        );
+        assert_eq!(
+            chunk.info_staged.len(),
+            self.n_info,
+            "INFO columns != Tiler n_info"
+        );
+        assert_eq!(
+            chunk.format_staged.len(),
+            self.n_format,
+            "FORMAT columns != Tiler n_format (carrier-sparse FORMAT is unsupported)"
         );
         let mut out = Vec::new();
         for v in 0..nv {
@@ -266,6 +333,32 @@ impl Tiler {
                 VarKey::Snp(c) => (Class::Snp, c as u32, 0),
                 VarKey::Indel(key) => (Class::Indel, key, svar2_codec::deletion_len(key)),
             };
+            let info = chunk
+                .info_staged
+                .iter()
+                .map(|c| staged_bits(c, v))
+                .collect();
+            let format = if self.n_format == 0 {
+                SiteFormat::default()
+            } else {
+                let p = p as u32;
+                let mut samples: Vec<u32> = carriers.slice(0, self.n_haps);
+                for h in &mut samples {
+                    *h /= p;
+                }
+                samples.dedup();
+                let vals = chunk
+                    .format_staged
+                    .iter()
+                    .map(|c| {
+                        samples
+                            .iter()
+                            .map(|&smp| staged_bits(c, v * s + smp as usize))
+                            .collect()
+                    })
+                    .collect();
+                SiteFormat { samples, vals }
+            };
             self.open.push(TileSite {
                 pos,
                 class,
@@ -275,7 +368,8 @@ impl Tiler {
                 cont_start: None,
                 carriers: Arc::new(carriers),
                 missing: Arc::new(missing),
-                info: Vec::new(),
+                info,
+                format: Arc::new(format),
             });
         }
         out
@@ -322,13 +416,17 @@ impl Tiler {
 
         originals.sort_by_key(|s| (class_rank(s.class), s.pos, s.key));
         for s in &mut originals {
-            let (pos_list, key_list) = match s.class {
-                Class::Snp => (&mut self.sites.snp_pos, &mut self.sites.snp_key),
-                Class::Indel => (&mut self.sites.indel_pos, &mut self.sites.indel_key),
+            let cs = &mut self.sites;
+            let (pos_list, key_list, info) = match s.class {
+                Class::Snp => (&mut cs.snp_pos, &mut cs.snp_key, &mut cs.snp_info),
+                Class::Indel => (&mut cs.indel_pos, &mut cs.indel_key, &mut cs.indel_info),
             };
             s.cs_row = u32::try_from(pos_list.len()).expect("callset site list exceeds u32 rows");
             pos_list.push(s.pos);
             key_list.push(s.key);
+            for (col, &x) in info.iter_mut().zip(&s.info) {
+                col.push(x);
+            }
         }
 
         let mut sites: Vec<TileSite> = Vec::with_capacity(originals.len() + self.pending.len());
@@ -348,6 +446,7 @@ impl Tiler {
                     carriers: Arc::clone(&d.carriers),
                     missing: Arc::clone(&d.missing),
                     info: Vec::new(),
+                    format: Arc::clone(&d.format),
                 });
             }
         }
@@ -365,6 +464,7 @@ impl Tiler {
                         last_tile,
                         carriers: Arc::clone(&s.carriers),
                         missing: Arc::clone(&s.missing),
+                        format: Arc::clone(&s.format),
                     });
                 }
             }
@@ -516,6 +616,66 @@ mod tests {
         assert_eq!(tiles[4].sites[0].pos, 420);
         assert_eq!(cs.indel_pos, vec![150]);
         assert_eq!(cs.snp_pos, vec![5, 420]);
+    }
+
+    /// INFO lands in the callset list in cs_row order; FORMAT keeps the
+    /// carrier samples' values, shared by continuation rows.
+    #[test]
+    fn carries_info_and_format() {
+        let (b, _rx) = bank();
+        let mut t = Tiler::new(100, 6, b).with_fields(1, 2);
+        let mut c = chunk(
+            &[
+                (150, -120, b"A", vec![1, 4, 5], vec![]),
+                (160, 0, b"G", vec![], vec![0]),
+                (170, 0, b"T", vec![2], vec![]),
+            ],
+            3,
+            2,
+        );
+        c.info_staged = vec![StagedColumn::Int(vec![7, 8, -3])];
+        // variant-major, 3 samples
+        c.format_staged = vec![
+            StagedColumn::Float(vec![0.5, 1.5, 2.5, 9.0, 9.0, 9.0, 3.0, 4.0, 5.0]),
+            StagedColumn::Int(vec![10, 11, 12, 0, 0, 0, i32::MIN, 21, 22]),
+        ];
+        let mut tiles = t.push(&c);
+        let (rest, cs, _) = t.finish();
+        tiles.extend(rest);
+        assert_eq!(indices(&tiles), vec![1, 2]);
+        assert_eq!(cs.snp_info, vec![vec![(-3i32) as u32]]);
+        assert_eq!(cs.indel_info, vec![vec![7]]);
+        let del = tiles[0]
+            .sites
+            .iter()
+            .find(|s| s.class == Class::Indel)
+            .unwrap();
+        assert_eq!(del.info, vec![7]);
+        assert_eq!(del.format.samples, vec![0, 2]);
+        assert_eq!(
+            del.format.vals,
+            vec![vec![0.5f32.to_bits(), 2.5f32.to_bits()], vec![10, 12]]
+        );
+        let snp = tiles[0]
+            .sites
+            .iter()
+            .find(|s| s.class == Class::Snp)
+            .unwrap();
+        assert_eq!(snp.format.samples, vec![1]);
+        assert_eq!(snp.format.get(0, 1), 4.0f32.to_bits());
+        assert_eq!(snp.format.get(1, 1), 21);
+        let cont = &tiles[1].sites[0];
+        assert_eq!(cont.cont_start, Some(-50));
+        assert!(Arc::ptr_eq(&cont.format, &del.format));
+        assert!(cont.info.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "FORMAT columns")]
+    fn rejects_missing_format_columns() {
+        let (b, _rx) = bank();
+        let mut t = Tiler::new(100, 4, b).with_fields(0, 1);
+        t.push(&chunk(&[(10, 0, b"C", vec![0], vec![])], 2, 2));
     }
 
     #[test]

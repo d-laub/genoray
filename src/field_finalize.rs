@@ -50,7 +50,7 @@ pub struct ResolvedField {
 /// staged domains) plus whether a missing sentinel was observed, across
 /// every file staged for one field.
 #[derive(Debug, Clone, Copy)]
-struct ScanStats {
+pub(crate) struct ScanStats {
     min: f64,
     max: f64,
     has_missing: bool,
@@ -58,7 +58,7 @@ struct ScanStats {
 }
 
 impl ScanStats {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         ScanStats {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
@@ -81,7 +81,7 @@ impl ScanStats {
     /// commutative — safe to use as a rayon reduction: `min`/`max` combine via
     /// plain comparison (both start at +-infinity so an empty side is a
     /// no-op), `has_missing`/`any_values` combine via `||`.
-    fn merge(&mut self, other: ScanStats) {
+    pub(crate) fn merge(&mut self, other: ScanStats) {
         if other.min < self.min {
             self.min = other.min;
         }
@@ -91,6 +91,52 @@ impl ScanStats {
         self.has_missing |= other.has_missing;
         self.any_values |= other.any_values;
     }
+}
+
+impl Default for ScanStats {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl ScanStats {
+    /// Observe one staged element of `field` (its raw 4 bytes as a u32), as
+    /// [`finalize_fields`]' scan does for a staged file.
+    #[cfg(feature = "conversion")]
+    pub(crate) fn observe_staged(&mut self, field: &FieldSpec, bits: u32) {
+        let is_float = field.stage_is_float();
+        let v = decode_elem(bits.to_le_bytes(), is_float);
+        if field.default.is_none() && is_staged_missing(v, is_float) {
+            self.has_missing = true;
+        } else {
+            self.observe(v);
+        }
+    }
+}
+
+/// Resolve `field` from its global `stats` (the same rule as
+/// [`finalize_fields`]), for writers that collect stats themselves (SVAR3).
+#[cfg(feature = "conversion")]
+pub(crate) fn resolve_field(
+    field: &FieldSpec,
+    stats: &ScanStats,
+) -> Result<ResolvedField, ConversionError> {
+    Ok(ResolvedField {
+        name: field.name.clone(),
+        category: field.category,
+        dtype: resolve_dtype(field, stats)?,
+        default: field.default,
+    })
+}
+
+/// Append staged element `bits` of a field (staged float iff `is_float`) to
+/// `out` in `field`'s resolved dtype, mapping the staged missing sentinel to
+/// the dtype's own (only when the field has no `default`).
+#[cfg(feature = "conversion")]
+pub(crate) fn encode_staged(out: &mut Vec<u8>, field: &ResolvedField, is_float: bool, bits: u32) {
+    let v = decode_elem(bits.to_le_bytes(), is_float);
+    let is_missing = field.default.is_none() && is_staged_missing(v, is_float);
+    encode(out, field.dtype, v, is_missing);
 }
 
 fn bad(msg: impl Into<String>) -> ConversionError {

@@ -50,6 +50,14 @@
 //! | `allele_offsets` | `Vec<i64>` | `n_calls + 1` | call `j`'s ALT is `alleles[ao[j]..ao[j+1]]`  |
 //! | `alleles`        | `Vec<u8>`  | total bytes   | ALT bytes back to back (empty for a pure DEL)|
 //!
+//! Selected fields ([`ContigReader3::query_batch_fields`], indices into
+//! `meta.fields`) add `CallsCsr::fields`: per field, `n_calls * itemsize`
+//! bytes in its `meta.json` dtype, parallel to `pos` (calls only; missing
+//! records carry no values). INFO comes from the callset's
+//! `info/{name}.bin` row of the call's site; FORMAT from the chunk's
+//! `fields` section, converted from the staged domain to the dtype with the
+//! SVAR2 finalize rule (missing → the dtype's sentinel unless a `default`).
+//!
 //! Within a cell, calls follow the per-hap order above. `missing` lists the
 //! atoms the hap is a no-call at, with the same layout; when `want_missing`
 //! is false it has `n_cells + 1` zero offsets and no calls. Offsets are
@@ -73,9 +81,11 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use svar2_codec::{MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode_snp_2bit};
 
-use super::chunk::{CallKind, ChunkView, Class, SiteOut};
+use super::chunk::{CallKind, CallLoc, ChunkView, Class, FormatCols, SiteOut};
 use super::layout::Paths3;
 use super::meta::Meta3;
+use crate::field::FieldCategory;
+use crate::field_finalize::{ResolvedField, encode};
 
 /// Chunk views parsed by one [`HapOut`] are kept up to this many at a time
 /// (consecutive cells usually share region and block, so the same chunks).
@@ -171,6 +181,11 @@ pub struct Call<'a> {
     pub class: Class,
     /// SNP: 2-bit code; indel: svar2 u32 key.
     pub key: u32,
+    /// Row of the site in its class's callset site list.
+    pub cs_row: u32,
+    /// Index of this call's values in [`HapOut::field_vals`] (calls read
+    /// with fields only; 0 otherwise).
+    pub fidx: u32,
 }
 
 /// Small cache of parsed chunks: [`ChunkView::parse`] validates every hap
@@ -179,7 +194,8 @@ pub struct Call<'a> {
 struct ViewCache<'a> {
     /// Address of the reader the cached views belong to.
     owner: usize,
-    views: Vec<(u64, ChunkView<'a>)>,
+    /// Chunk row, view, FORMAT columns (parsed on first need).
+    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>)>,
 }
 
 /// Reusable per-hap output (and scratch): [`ContigReader3::query_hap`] clears
@@ -188,6 +204,9 @@ struct ViewCache<'a> {
 pub struct HapOut<'a> {
     pub calls: Vec<Call<'a>>,
     pub missing: Vec<Call<'a>>,
+    /// Per selected field: values of `calls` in read order (before the
+    /// sort), `itemsize` bytes each; call `c`'s are at `c.fidx`.
+    pub field_vals: Vec<Vec<u8>>,
     views: ViewCache<'a>,
 }
 
@@ -199,10 +218,12 @@ pub struct CallsCsr {
     pub ilen: Vec<i32>,
     pub allele_offsets: Vec<i64>,
     pub alleles: Vec<u8>,
+    /// Per selected field: `(itemsize, values)`, values parallel to `pos`.
+    pub fields: Vec<(usize, Vec<u8>)>,
 }
 
 impl CallsCsr {
-    fn with_cells(n_cells: usize) -> Self {
+    fn with_cells(n_cells: usize, itemsizes: &[usize]) -> Self {
         let mut offsets = Vec::with_capacity(n_cells + 1);
         offsets.push(0);
         CallsCsr {
@@ -211,15 +232,22 @@ impl CallsCsr {
             ilen: Vec::new(),
             allele_offsets: vec![0],
             alleles: Vec::new(),
+            fields: itemsizes.iter().map(|&w| (w, Vec::new())).collect(),
         }
     }
 
-    fn push_cell(&mut self, calls: &[Call]) {
+    /// Append one cell; `vals` are the cell's [`HapOut::field_vals`] (empty
+    /// slice when no field is selected).
+    fn push_cell(&mut self, calls: &[Call], vals: &[Vec<u8>]) {
         for c in calls {
             self.pos.push(c.pos);
             self.ilen.push(c.ilen);
             self.alleles.extend_from_slice(c.alt.bytes());
             self.allele_offsets.push(self.alleles.len() as i64);
+            for ((w, out), v) in self.fields.iter_mut().zip(vals) {
+                let at = c.fidx as usize * *w;
+                out.extend_from_slice(&v[at..at + *w]);
+            }
         }
         self.offsets.push(self.pos.len() as i64);
     }
@@ -234,6 +262,10 @@ impl CallsCsr {
             ilen: Vec::with_capacity(n_calls),
             allele_offsets: Vec::with_capacity(n_calls + 1),
             alleles: Vec::with_capacity(n_bytes),
+            fields: parts
+                .first()
+                .map(|p| p.fields.iter().map(|&(w, _)| (w, Vec::new())).collect())
+                .unwrap_or_default(),
         };
         out.offsets.push(0);
         out.allele_offsets.push(0);
@@ -245,6 +277,9 @@ impl CallsCsr {
             out.pos.extend_from_slice(&p.pos);
             out.ilen.extend_from_slice(&p.ilen);
             out.alleles.extend_from_slice(&p.alleles);
+            for ((_, o), (_, v)) in out.fields.iter_mut().zip(&p.fields) {
+                o.extend_from_slice(v);
+            }
         }
         out
     }
@@ -280,6 +315,8 @@ struct CallsetSites {
     n_haps: u64,
     pos: [Bytes; 2],
     key: [Bytes; 2],
+    /// Per `meta.fields` entry: its `info/{name}.bin` (INFO fields only).
+    info: Vec<Option<Bytes>>,
 }
 
 impl CallsetSites {
@@ -318,8 +355,24 @@ pub struct ContigReader3 {
     block_hap_end: Vec<u32>,
     tile_size: u32,
     callsets: Vec<CallsetSites>,
+    /// Callset of each block.
+    block_callset: Vec<u32>,
+    /// `meta.fields`, and per field its item size and (FORMAT only) index
+    /// among the chunks' FORMAT fields.
+    fields: Vec<ResolvedField>,
+    field_layout: Vec<(usize, Option<u32>)>,
     /// Rows of `lut_offsets` (`n_long + 1`, or 0 when absent).
     n_lut_offsets: usize,
+}
+
+/// One selected field, resolved for a query.
+#[derive(Clone, Copy)]
+struct Sel<'r> {
+    field: &'r ResolvedField,
+    itemsize: usize,
+    /// FORMAT index in the chunk, or `None` for INFO.
+    fmt: Option<u32>,
+    meta_idx: usize,
 }
 
 impl ContigReader3 {
@@ -395,6 +448,19 @@ impl ContigReader3 {
                 )));
             }
         }
+        let mut field_layout = Vec::with_capacity(meta.fields.len());
+        let mut n_fmt = 0u32;
+        for f in &meta.fields {
+            let w = f
+                .dtype
+                .width_bytes()
+                .ok_or_else(|| invalid(format!("field {} has no concrete dtype", f.name)))?;
+            let fmt = (f.category == FieldCategory::Format).then(|| {
+                n_fmt += 1;
+                n_fmt - 1
+            });
+            field_layout.push((w, fmt));
+        }
         let mut callsets = Vec::with_capacity(meta.callsets.len());
         for (i, cs) in meta.callsets.iter().enumerate() {
             let blocks = meta
@@ -419,10 +485,27 @@ impl ContigReader3 {
                     )));
                 }
             }
+            let n_rows = (pos[0].len + pos[1].len) / 4;
+            let mut info = Vec::with_capacity(meta.fields.len());
+            for (f, &(w, fmt)) in meta.fields.iter().zip(&field_layout) {
+                if fmt.is_some() {
+                    info.push(None);
+                    continue;
+                }
+                let b = open_col(p.callset_info_bin(i, &f.name))?;
+                if b.len != n_rows * w {
+                    return Err(invalid(format!(
+                        "callset {i} INFO {} of {contig} has {} bytes for {n_rows} sites",
+                        f.name, b.len
+                    )));
+                }
+                info.push(Some(b));
+            }
             callsets.push(CallsetSites {
                 n_haps: blocks.iter().map(|b| b.n_haps as u64).sum(),
                 pos,
                 key,
+                info,
             });
         }
         Ok(ContigReader3 {
@@ -437,7 +520,37 @@ impl ContigReader3 {
             block_row_start,
             block_hap_end,
             tile_size: meta.tile_size,
+            block_callset: meta.blocks.iter().map(|b| b.callset).collect(),
+            fields: meta.fields.clone(),
+            field_layout,
         })
+    }
+
+    /// `meta.fields` of the store this reader was opened on.
+    pub fn fields(&self) -> &[ResolvedField] {
+        &self.fields
+    }
+
+    /// Item size of each of `fields` (indices into [`Self::fields`]).
+    /// Panics on an index out of range.
+    pub fn field_itemsizes(&self, fields: &[usize]) -> Vec<usize> {
+        fields.iter().map(|&i| self.field_layout[i].0).collect()
+    }
+
+    fn selection(&self, fields: &[usize]) -> Vec<Sel<'_>> {
+        fields
+            .iter()
+            .map(|&i| {
+                assert!(i < self.fields.len(), "field {i} out of range");
+                let (itemsize, fmt) = self.field_layout[i];
+                Sel {
+                    field: &self.fields[i],
+                    itemsize,
+                    fmt,
+                    meta_idx: i,
+                }
+            })
+            .collect()
     }
 
     /// Total haplotypes over all blocks.
@@ -535,8 +648,41 @@ impl ContigReader3 {
         want_missing: bool,
         out: &mut HapOut<'a>,
     ) {
+        self.query_hap_fields(hap, qs, qe, want_missing, &[], out);
+    }
+
+    /// [`Self::query_hap`], also reading `fields` (indices into
+    /// [`Self::fields`]) for every call into `out.field_vals`. Panics on a
+    /// field index out of range.
+    pub fn query_hap_fields<'a>(
+        &'a self,
+        hap: u32,
+        qs: u32,
+        qe: u32,
+        want_missing: bool,
+        fields: &[usize],
+        out: &mut HapOut<'a>,
+    ) {
+        let sel = self.selection(fields);
+        self.query_hap_sel(hap, qs, qe, want_missing, &sel, out);
+    }
+
+    fn query_hap_sel<'a>(
+        &'a self,
+        hap: u32,
+        qs: u32,
+        qe: u32,
+        want_missing: bool,
+        sel: &[Sel<'a>],
+        out: &mut HapOut<'a>,
+    ) {
         out.calls.clear();
         out.missing.clear();
+        out.field_vals.resize_with(sel.len(), Vec::new);
+        for v in &mut out.field_vals {
+            v.clear();
+        }
+        let want_fmt = sel.iter().any(|s| s.fmt.is_some());
         let owner = self as *const Self as usize;
         if out.views.owner != owner {
             out.views.owner = owner;
@@ -547,6 +693,8 @@ impl ContigReader3 {
         if qs > qe || nt == 0 {
             return;
         }
+        let callset = &self.callsets[self.block_callset[b] as usize];
+        let n_snp_rows = callset.pos[0].len / 4;
         // An empty region `[qs, qs)` still matches deletions strictly
         // covering `qs` under the decision 9 rule (as in SVAR2's
         // `overlap_range`). Candidates are gathered as for `[qs, qs + 1)`, a
@@ -557,18 +705,30 @@ impl ContigReader3 {
         let t_hi = (((qe_scan - 1) / t_size as u64) as u32).min(nt - 1);
         for t in t_lo..=t_hi {
             let row = self.block_row_start[b] + t as u64;
-            let cached = out.views.views.iter().find(|(r, _)| *r == row);
-            let view = match cached {
-                Some(&(_, v)) => v,
+            let at = match out.views.views.iter().position(|(r, _, _)| *r == row) {
+                Some(i) => i,
                 None => {
                     let Some(v) = self.chunk(row) else { continue };
                     if out.views.views.len() == VIEW_CACHE_CAP {
                         out.views.views.clear();
                     }
-                    out.views.views.push((row, v));
-                    v
+                    out.views.views.push((row, v, None));
+                    out.views.views.len() - 1
                 }
             };
+            let entry = &mut out.views.views[at];
+            let view = entry.1;
+            if want_fmt && entry.2.is_none() {
+                entry.2 = view.format_cols();
+            }
+            let cols = if want_fmt { entry.2.clone() } else { None };
+            if want_fmt {
+                let n = cols.as_ref().map_or(0, |c| c.n_fields());
+                assert!(
+                    sel.iter().all(|s| s.fmt.is_none_or(|f| f < n)),
+                    "SVAR3 chunk row {row} has {n} FORMAT fields, meta.json has more"
+                );
+            }
             assert!(
                 local < view.n_haps(),
                 "SVAR3 chunk row {row} has {} haps, block {b} needs {}",
@@ -599,14 +759,28 @@ impl ContigReader3 {
                     &[CallKind::Carrier]
                 };
                 for &kind in kinds {
-                    let dst = match kind {
-                        CallKind::Carrier => &mut out.calls,
-                        CallKind::Missing => &mut out.missing,
+                    let is_call = kind == CallKind::Carrier;
+                    let (dst, vals) = match kind {
+                        CallKind::Carrier => (&mut out.calls, &mut out.field_vals),
+                        CallKind::Missing => (&mut out.missing, &mut out.field_vals),
                     };
-                    view.hap_calls(local, range.clone(), kind, |idx| {
+                    view.hap_calls_at(local, range.clone(), kind, |idx, loc| {
                         let s = view.site(idx);
                         if let Some(pos) = keep(&s) {
                             let (ilen, alt) = self.decode(s.class, s.key);
+                            let fidx = if is_call && !sel.is_empty() {
+                                let fidx = dst.len() as u32;
+                                let row = match s.class {
+                                    Class::Snp => s.cs_row as usize,
+                                    Class::Indel => n_snp_rows + s.cs_row as usize,
+                                };
+                                for (sl, v) in sel.iter().zip(vals.iter_mut()) {
+                                    self.push_value(sl, callset, row, cols.as_ref(), local, loc, v);
+                                }
+                                fidx
+                            } else {
+                                0
+                            };
                             dst.push(Call {
                                 pos,
                                 ilen,
@@ -616,6 +790,8 @@ impl ContigReader3 {
                                 chunk_site: idx,
                                 class: s.class,
                                 key: s.key,
+                                cs_row: s.cs_row,
+                                fidx,
                             });
                         }
                     });
@@ -627,6 +803,42 @@ impl ContigReader3 {
         let order = |c: &Call| (c.pos, c.class as u8, c.key);
         out.calls.sort_unstable_by_key(order);
         out.missing.sort_unstable_by_key(order);
+    }
+
+    /// Append the value of `sel` for one call to `out`: INFO from the
+    /// callset row `row`, FORMAT from the chunk at (`local` hap, `loc`).
+    #[allow(clippy::too_many_arguments)]
+    fn push_value(
+        &self,
+        sel: &Sel,
+        callset: &CallsetSites,
+        row: usize,
+        cols: Option<&FormatCols>,
+        local: u32,
+        loc: CallLoc,
+        out: &mut Vec<u8>,
+    ) {
+        match sel.fmt {
+            None => {
+                let b = callset.info[sel.meta_idx]
+                    .as_ref()
+                    .expect("INFO file opened for every INFO field")
+                    .get();
+                let at = row * sel.itemsize;
+                let v = b
+                    .get(at..at + sel.itemsize)
+                    .unwrap_or_else(|| panic!("SVAR3 INFO {} has no row {row}", sel.field.name));
+                out.extend_from_slice(v);
+            }
+            Some(f) => {
+                let cols = cols.expect("FORMAT columns parsed for FORMAT fields");
+                let v = cols.value(f, local, loc);
+                let is_float = cols.is_float(f);
+                let missing = sel.field.default.is_none()
+                    && crate::field_finalize::is_staged_missing(v, is_float);
+                encode(out, sel.field.dtype, v, missing);
+            }
+        }
     }
 
     /// Per-site counts for the sites overlapping `[qs, qe)` (same overlap
@@ -742,6 +954,20 @@ impl ContigReader3 {
         regions: &[(u32, u32)],
         want_missing: bool,
     ) -> BatchOut3 {
+        self.query_batch_fields(cells, regions, want_missing, &[])
+    }
+
+    /// [`Self::query_batch`], also returning `fields` (indices into
+    /// [`Self::fields`]) for every call in `calls.fields` (module doc).
+    pub fn query_batch_fields(
+        &self,
+        cells: &[(u32, u32)],
+        regions: &[(u32, u32)],
+        want_missing: bool,
+        fields: &[usize],
+    ) -> BatchOut3 {
+        let sel = self.selection(fields);
+        let sizes: Vec<usize> = sel.iter().map(|s| s.itemsize).collect();
         let per_task = cells
             .len()
             .div_ceil(rayon::current_num_threads() * 4)
@@ -751,14 +977,14 @@ impl ContigReader3 {
             .map(|chunk| {
                 let mut scratch = HapOut::default();
                 let mut part = BatchOut3 {
-                    calls: CallsCsr::with_cells(chunk.len()),
-                    missing: CallsCsr::with_cells(chunk.len()),
+                    calls: CallsCsr::with_cells(chunk.len(), &sizes),
+                    missing: CallsCsr::with_cells(chunk.len(), &[]),
                 };
                 for &(r, hap) in chunk {
                     let (qs, qe) = regions[r as usize];
-                    self.query_hap(hap, qs, qe, want_missing, &mut scratch);
-                    part.calls.push_cell(&scratch.calls);
-                    part.missing.push_cell(&scratch.missing);
+                    self.query_hap_sel(hap, qs, qe, want_missing, &sel, &mut scratch);
+                    part.calls.push_cell(&scratch.calls, &scratch.field_vals);
+                    part.missing.push_cell(&scratch.missing, &[]);
                 }
                 part
             })

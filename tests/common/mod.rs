@@ -342,6 +342,7 @@ pub fn build_svar3_store(
         long_allele_capacity: 1 << 16,
         concurrent_contigs: 1,
         encode_threads: 1,
+        fields: Vec::new(),
     };
     let source = genoray_core::orchestrator::SourceSpec::Vcf {
         vcf_path: bcf.to_str().unwrap().to_string(),

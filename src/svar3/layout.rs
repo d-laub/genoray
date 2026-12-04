@@ -12,7 +12,7 @@
 //!     ├── block_ntiles.bin            # u32 LE, one per block: its row count
 //!     ├── ilen_prefix.bin             # optional, i32 LE (decision 2; Task 14)
 //!     ├── callsets/{i}/{snp,indel}/{pos,key}.bin   # u32 LE (decision 12)
-//!     ├── callsets/{i}/info/{name}.bin             # Task 10
+//!     ├── callsets/{i}/info/{name}.bin             # INFO: SNP rows then indel rows, resolved dtype
 //!     └── indel/
 //!         ├── long_alleles.bin        # LUT bytes, append-only
 //!         └── long_allele_offsets.bin # u64 LE, append-only (ruling R4)
@@ -138,7 +138,8 @@ impl Paths3 {
         self.callset_class_dir(callset, class).join("key.bin")
     }
 
-    /// `callsets/{i}/info/{name}.bin` (Task 10).
+    /// `callsets/{i}/info/{name}.bin`: one INFO value per callset site (SNP
+    /// rows, then indel rows), in the field's resolved `meta.json` dtype.
     pub fn callset_info_bin(&self, callset: usize, name: &str) -> PathBuf {
         self.callset_dir(callset)
             .join("info")

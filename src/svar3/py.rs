@@ -22,7 +22,7 @@ use crate::svar3::write::{WriteParams, convert};
 /// commit its `meta.json`. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None))]
+#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None))]
 pub fn run_svar3_conversion(
     py: Python,
     vcf_path: String,
@@ -30,6 +30,7 @@ pub fn run_svar3_conversion(
     output_dir: String,
     regions: crate::pipeline_args::RegionSpec,
     plan: crate::pipeline_args::PlanSettings,
+    fields: Option<crate::pipeline_args::FieldSpec>,
     ploidy: usize,
     tile_size: u32,
     block_size: u32,
@@ -52,6 +53,18 @@ pub fn run_svar3_conversion(
         max_mem_bytes,
     } = plan;
     let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
+    // INFO then FORMAT: the `meta.json` field order (as SVAR2).
+    let crate::pipeline_args::FieldSpec {
+        info: mut raw_fields,
+        format: format_fields,
+    } = fields.unwrap_or_default();
+    raw_fields.extend(format_fields);
+    let fields = crate::field::parse_manifest(raw_fields)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let n_format = fields
+        .iter()
+        .filter(|f| f.category == crate::field::FieldCategory::Format)
+        .count();
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
     if ploidy == 0
         || tile_size == 0
@@ -81,8 +94,10 @@ pub fn run_svar3_conversion(
                 _ => std::thread::available_parallelism().map_or(1, |n| n.get()),
             };
             let usable_cores = available_cores.saturating_sub(1).max(1);
-            // Genotype grid + missing grid.
-            let per_variant_bytes = ((2 * samples.len() * ploidy / 8) as u64)
+            // Genotype grid + missing grid + staged FORMAT values.
+            let per_variant_bytes = ((2 * samples.len() * ploidy / 8
+                + n_format * samples.len() * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT)
+                as u64)
                 .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT);
             let costs = crate::contig_cost::estimate_contig_costs(&vcf_path, &chroms);
             let max_contig_records = if costs.exact_counts {
@@ -161,6 +176,7 @@ pub fn run_svar3_conversion(
                     long_allele_capacity,
                     concurrent_contigs: sharded.concurrent_chroms,
                     encode_threads: usable_cores,
+                    fields: fields.clone(),
                 },
                 &sink,
             )
@@ -201,6 +217,16 @@ fn csr_into_dict<'py>(
         format!("{prefix}off"),
         PyArray1::from_slice(py, &csr.offsets),
     )?;
+    if prefix.is_empty() {
+        // Raw bytes per selected field; Python views them in the field's
+        // `meta.json` dtype.
+        let vals: Vec<Bound<'py, PyArray1<u8>>> = csr
+            .fields
+            .iter()
+            .map(|(_, v)| PyArray1::from_slice(py, v))
+            .collect();
+        d.set_item("fields", vals)?;
+    }
     Ok(())
 }
 
@@ -211,8 +237,18 @@ impl PyContigReader3 {
         cells: Vec<(u32, u32)>,
         regions: Vec<(u32, u32)>,
         missing: bool,
+        fields: Vec<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let out = py.detach(|| self.inner.query_batch(&cells, &regions, missing));
+        let n_fields = self.inner.fields().len();
+        if let Some(&f) = fields.iter().find(|&&f| f >= n_fields) {
+            return Err(PyValueError::new_err(format!(
+                "field index {f} out of range (store has {n_fields} fields)"
+            )));
+        }
+        let out = py.detach(|| {
+            self.inner
+                .query_batch_fields(&cells, &regions, missing, &fields)
+        });
         let d = PyDict::new(py);
         csr_into_dict(py, &d, "", &out.calls)?;
         if missing {
@@ -254,14 +290,17 @@ impl PyContigReader3 {
 
     /// Calls (and, if `missing`, no-call atoms) of every requested hap in
     /// every region, cells region-major: `cell = r * len(haps) + j`. `haps`
-    /// defaults to all haps of the store. Releases the GIL while querying.
-    #[pyo3(signature = (regions, haps=None, missing=false))]
+    /// defaults to all haps of the store. `fields` (indices into
+    /// `meta.fields`) adds a `fields` list: per field, the calls' values as
+    /// raw bytes in its dtype. Releases the GIL while querying.
+    #[pyo3(signature = (regions, haps=None, missing=false, fields=Vec::new()))]
     fn decode_batch<'py>(
         &self,
         py: Python<'py>,
         regions: Vec<(u32, u32)>,
         haps: Option<Vec<u32>>,
         missing: bool,
+        fields: Vec<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let haps = haps.unwrap_or_else(|| (0..self.inner.n_haps()).collect());
         for &h in &haps {
@@ -271,7 +310,7 @@ impl PyContigReader3 {
         for r in 0..regions.len() as u32 {
             cells.extend(haps.iter().map(|&h| (r, h)));
         }
-        self.run(py, cells, regions, missing)
+        self.run(py, cells, regions, missing, fields)
     }
 
     /// Per-site call counts for each region, from stored counts only (no hap
@@ -322,6 +361,8 @@ impl PyContigReader3 {
 
     /// One `(region i, sample samples[i])` pair per row; cells are
     /// `i * ploidy + p`. `samples` are sample indices into `meta.samples`.
+    /// `fields` as in `decode_batch`.
+    #[pyo3(signature = (starts, ends, samples, missing, fields=Vec::new()))]
     fn decode_pairs<'py>(
         &self,
         py: Python<'py>,
@@ -329,6 +370,7 @@ impl PyContigReader3 {
         ends: Vec<u32>,
         samples: Vec<u32>,
         missing: bool,
+        fields: Vec<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if starts.len() != ends.len() || starts.len() != samples.len() {
             return Err(PyValueError::new_err(
@@ -348,6 +390,6 @@ impl PyContigReader3 {
             }
         }
         let regions: Vec<(u32, u32)> = starts.into_iter().zip(ends).collect();
-        self.run(py, cells, regions, missing)
+        self.run(py, cells, regions, missing, fields)
     }
 }

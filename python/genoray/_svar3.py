@@ -22,12 +22,18 @@ from natsort import natsorted
 
 from genoray import _core
 from genoray._errors import MissingnessUnknownError
-from genoray._pipeline_args import PlanSettings, RegionSpec
+from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
 from genoray._svar2 import (
     _ensure_bgzipped,
     _ensure_index,
     _normalize_svar2_regions,
     _validate_check_ref,
+)
+from genoray._svar2_fields import (
+    StoredField,
+    _load_field_manifest,
+    _resolve_fields,
+    _resolve_read_fields,
 )
 from genoray._utils import detect_memory_budget, parse_memory
 
@@ -35,6 +41,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from seqpro.rag import Ragged
+
+    from genoray._svar2_fields import FormatField, InfoField
 
 # Reader knobs not (yet) exposed on `from_vcf`; same values as SVAR2's defaults.
 _CHUNK_SIZE = 25_000
@@ -50,16 +58,13 @@ class SparseVar3:
 
     Args:
         path: Store directory (contains `meta.json`).
-        fields: INFO/FORMAT fields to read alongside calls. Not implemented
-            yet: any non-`None` value raises `NotImplementedError`.
+        fields: INFO/FORMAT fields `decode` returns alongside calls, as keys
+            of `available_fields` (the bare name when unique across INFO and
+            FORMAT, else `INFO/<name>` / `FORMAT/<name>`). `None` (default)
+            reads none. An unknown key raises `ValueError`.
     """
 
     def __init__(self, path: str | Path, *, fields: Sequence[str] | None = None):
-        if fields is not None:
-            raise NotImplementedError(
-                "fields= is not implemented for SparseVar3 yet (INFO/FORMAT "
-                "reading is a later milestone)."
-            )
         self.path = Path(path)
         meta_path = self.path / "meta.json"
         if not meta_path.is_file():
@@ -71,11 +76,27 @@ class SparseVar3:
                 "SparseVar3 reads format_version 3."
             )
         self._meta = meta
+        #: Fields stored in this store, by canonical key (as SVAR2).
+        self.available_fields: dict[str, StoredField] = _load_field_manifest(meta)
+        self._fields: list[StoredField] = _resolve_read_fields(
+            fields, self.available_fields
+        )
+        # Index of each stored field in `meta.json`'s `fields` (the reader's
+        # field numbering).
+        order = {(e["name"], e["category"]): i for i, e in enumerate(meta["fields"])}
+        self._field_idx = [order[(f.name, f.category)] for f in self._fields]
         from genoray._contigs import ContigNormalizer
 
         self._cnorm = ContigNormalizer(self.contigs)
         self._sample_idx = {s: i for i, s in enumerate(meta["samples"])}
         self._readers: dict[str, Any] = {}
+
+    def with_fields(self, fields: Sequence[str]) -> SparseVar3:
+        """A new reader over the same store that also decodes `fields`.
+
+        Keys are those of `available_fields`.
+        """
+        return SparseVar3(self.path, fields=fields)
 
     @property
     def contigs(self) -> list[str]:
@@ -155,8 +176,7 @@ class SparseVar3:
         P = self.ploidy
         return [i * P + p for i in self._sample_indices(samples) for p in range(P)]
 
-    @staticmethod
-    def _to_ragged(d: dict, prefix: str, shape: tuple[int | None, ...]) -> Ragged:
+    def _to_ragged(self, d: dict, prefix: str, shape: tuple[int | None, ...]) -> Ragged:
         from seqpro.rag import Ragged
 
         off = d[f"{prefix}off"]
@@ -170,6 +190,17 @@ class SparseVar3:
                 str_offsets=d[f"{prefix}str_off"],
             ),
         }
+        if not prefix:
+            # Selected fields ride along with calls only (missing records
+            # carry no values), in their stored dtype, sentinels as stored.
+            n = len(d["pos"])
+            for f, raw in zip(self._fields, d["fields"], strict=True):
+                if raw.nbytes != n * f.dtype.itemsize:
+                    raise RuntimeError(
+                        f"field {f.key!r}: {raw.nbytes} bytes for {n} calls "
+                        f"of dtype {f.dtype}"
+                    )
+                rec[f.key] = Ragged.from_offsets(raw.view(f.dtype), shape, off)
         return Ragged.from_fields(rec)
 
     def decode(
@@ -186,6 +217,11 @@ class SparseVar3:
         for deletions), `ilen` (i32, ALT minus REF length) and `allele`
         (opaque ALT bytes; empty for a pure deletion), shape
         `(R, S, P, None)`. Within a cell, calls are ordered by position.
+        Each field selected at construction (`fields=`) is one more record
+        field, keyed as in `available_fields`, in its stored dtype: INFO is
+        the site's value, FORMAT the sample's. A missing value is the dtype's
+        sentinel (`iinfo.max` unsigned, `iinfo.min` signed, NaN float)
+        unless the field was written with a `default`.
 
         Args:
             contig: Contig name; `chr1`/`1` spellings are interchangeable.
@@ -206,7 +242,7 @@ class SparseVar3:
         reg = _validate_regions(regions)
         haps = self._haps(samples)
         reader = self._reader(contig)
-        d = reader.decode_batch(reg, haps, missing)
+        d = reader.decode_batch(reg, haps, missing, self._field_idx)
         S = self.n_samples if haps is None else len(haps) // self.ploidy
         shape = (len(reg), S, self.ploidy, None)
         calls = self._to_ragged(d, "", shape)
@@ -300,7 +336,7 @@ class SparseVar3:
         if len(idx) != len(reg):
             raise ValueError("starts, ends and samples must have the same length")
         d = self._reader(contig).decode_pairs(
-            [r[0] for r in reg], [r[1] for r in reg], idx, missing
+            [r[0] for r in reg], [r[1] for r in reg], idx, missing, self._field_idx
         )
         shape = (len(reg), self.ploidy, None)
         calls = self._to_ragged(d, "", shape)
@@ -327,6 +363,8 @@ class SparseVar3:
         progress: bool = False,
         log_level: str | int = "info",
         max_mem: int | str | None = None,
+        info_fields: Sequence[str | InfoField] | None = None,
+        format_fields: Sequence[str | FormatField] | None = None,
     ) -> int:
         """Convert a bgzipped VCF (`.vcf.gz`/`.vcf.bgz`) or BCF to an SVAR3 store.
 
@@ -359,6 +397,13 @@ class SparseVar3:
                 int or a string like `"64GiB"`. `None` detects one (80% of the
                 cgroup limit or of total memory), or plans by core count only
                 if detection fails.
+            info_fields: INFO fields to store, as in `SparseVar2.from_vcf`
+                (scalar Integer/Float/Flag; a bare name or an `InfoField` with
+                explicit `dtype`/`default`). Stored once per callset site.
+            format_fields: FORMAT fields to store, as in
+                `SparseVar2.from_vcf` (scalar Integer/Float; a bare name or a
+                `FormatField`). Stored per carrier call; no-calls carry none.
+                Auto dtypes are narrowed from the values actually stored.
         """
         from cyvcf2 import VCF as _CyVCF
 
@@ -400,6 +445,9 @@ class SparseVar3:
         contigs, region_ranges = _resolve_contigs(v, regions)
         if not contigs:
             raise ValueError(f"No variants found in {source}.")
+        flds = _resolve_fields(str(source), info_fields, format_fields)
+        info = [t for t in flds if t[1] == "info"]
+        format_ = [t for t in flds if t[1] == "format"]
 
         if max_mem is None:
             try:
@@ -443,6 +491,7 @@ class SparseVar3:
                     long_allele_capacity=_LONG_ALLELE_CAPACITY,
                     max_mem_bytes=max_mem_bytes,
                 ),
+                fields=FieldSpec(info=info, format=format_),
                 ploidy=ploidy,
                 tile_size=tile_size,
                 block_size=block_size,

@@ -10,6 +10,13 @@
 //! callset site list and the long-allele LUT are written when the contig's
 //! stream ends. See [`super::layout`] for the file contract.
 //!
+//! Fields (spec §5.4, §5.7): chunks hold FORMAT values in the staged domain
+//! (see [`super::chunk`]); INFO goes to `callsets/{i}/info/{name}.bin`,
+//! first staged (4 bytes), then rewritten to the field's dtype. Each field's
+//! dtype is resolved once every contig is done, from stats over the values
+//! actually stored (as SVAR2's finalize pass), and recorded in
+//! `meta.fields`.
+//!
 //! [`write_callset`] only updates the in-memory [`Meta3`]; the caller commits
 //! (`meta.json` is the commit point, decision 3). [`convert`] does both.
 
@@ -23,11 +30,13 @@ use crossbeam_channel::bounded;
 use rayon::prelude::*;
 
 use crate::error::ConversionError;
+use crate::field::{FieldCategory, FieldSpec};
+use crate::field_finalize::{ScanStats, encode_staged, resolve_field};
 use crate::logging::EventSink;
 use crate::nrvk::LongAlleleTableWriter;
 use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
 
-use super::chunk::{ChunkIn, Class, SiteIn, encode_chunk};
+use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, encode_chunk};
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, sync_dir};
 use super::tile::{CallsetSites, Tile, Tiler};
@@ -56,12 +65,51 @@ pub struct WriteParams {
     pub concurrent_contigs: usize,
     /// Threads encoding the blocks of one tile, shared by every contig.
     pub encode_threads: usize,
+    /// INFO and FORMAT fields to store (SVAR2 manifest semantics); their
+    /// order is the `meta.fields` order.
+    pub fields: Vec<FieldSpec>,
 }
 
 /// What one contig's write produced.
 struct ContigOut {
     committed: CommittedLens,
     dropped: u64,
+    /// Per `WriteParams::fields` entry: stats over the stored values.
+    stats: Vec<ScanStats>,
+}
+
+/// FORMAT layout every chunk of a callset shares.
+struct FormatSpec {
+    ploidy: u32,
+    /// Per FORMAT field (in `fields` order): staged float?, dense fill bits.
+    fields: Vec<(bool, u32)>,
+}
+
+impl FormatSpec {
+    fn new(fields: &[FieldSpec], ploidy: u32) -> Self {
+        let fields = fields
+            .iter()
+            .filter(|f| f.category == FieldCategory::Format)
+            .map(|f| (f.stage_is_float(), staged_bits(f, f.missing_sentinel())))
+            .collect();
+        FormatSpec { ploidy, fields }
+    }
+}
+
+/// `v` as the staged 4-byte element of `f` (i32 or f32 bits).
+fn staged_bits(f: &FieldSpec, v: f64) -> u32 {
+    if f.stage_is_float() {
+        (v as f32).to_bits()
+    } else {
+        v as i32 as u32
+    }
+}
+
+/// Indices into `fields` of the given category, in order.
+fn field_idx(fields: &[FieldSpec], cat: FieldCategory) -> Vec<usize> {
+    (0..fields.len())
+        .filter(|&i| fields[i].category == cat)
+        .collect()
 }
 
 fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> ConversionError {
@@ -98,14 +146,30 @@ fn file_len(path: &Path) -> Result<u64, ConversionError> {
 /// Encode block `[lo, hi)` of `tile`: every row with at least one carrier or
 /// missing call in the block (spec §5.3). `None` when no row qualifies, i.e.
 /// an empty chunk.
-fn encode_block(tile: &Tile, tile_start: u32, lo: u32, hi: u32) -> Option<Vec<u8>> {
+fn encode_block(
+    tile: &Tile,
+    tile_start: u32,
+    lo: u32,
+    hi: u32,
+    fmt: &FormatSpec,
+) -> Option<Vec<u8>> {
     let mut snp = Vec::new();
     let mut indel = Vec::new();
+    // Per FORMAT field, per class: one value row per kept site.
+    let mut vals: Vec<[Vec<Vec<u32>>; 2]> = fmt.fields.iter().map(|_| Default::default()).collect();
     for s in &tile.sites {
         let carriers = s.carriers.slice(lo, hi);
         let missing = s.missing.slice(lo, hi);
         if carriers.is_empty() && missing.is_empty() {
             continue;
+        }
+        for (f, v) in vals.iter_mut().enumerate() {
+            v[s.class as usize].push(
+                carriers
+                    .iter()
+                    .map(|&h| s.format.get(f, (h + lo) / fmt.ploidy))
+                    .collect(),
+            );
         }
         let row = SiteIn {
             pos_off: s.pos - tile_start,
@@ -124,10 +188,22 @@ fn encode_block(tile: &Tile, tile_start: u32, lo: u32, hi: u32) -> Option<Vec<u8
     if snp.is_empty() && indel.is_empty() {
         return None;
     }
+    let format = fmt
+        .fields
+        .iter()
+        .zip(vals)
+        .map(|(&(is_float, fill), [s, i])| FormatIn {
+            is_float,
+            fill,
+            values: s.into_iter().chain(i).collect(),
+        })
+        .collect();
     Some(encode_chunk(&ChunkIn {
         n_haps: hi - lo,
+        ploidy: fmt.ploidy,
         snp,
         indel,
+        format,
     }))
 }
 
@@ -173,6 +249,7 @@ impl ChunkWriter {
         tile: &Tile,
         tile_size: u32,
         blocks: &[(u32, u32)],
+        fmt: &FormatSpec,
         pool: &rayon::ThreadPool,
     ) -> Result<(), ConversionError> {
         assert!(
@@ -192,7 +269,7 @@ impl ChunkWriter {
         let encoded: Vec<Option<Vec<u8>>> = pool.install(|| {
             blocks
                 .par_iter()
-                .map(|&(lo, hi)| encode_block(tile, tile_start, lo, hi))
+                .map(|&(lo, hi)| encode_block(tile, tile_start, lo, hi, fmt))
                 .collect()
         });
         for (b, chunk) in encoded.into_iter().enumerate() {
@@ -329,7 +406,7 @@ fn write_contig(
             skip_out_of_scope: cx.params.skip_out_of_scope,
             check_ref: cx.params.check_ref,
             processing_threads: cx.params.processing_threads,
-            fields: Vec::new(),
+            fields: cx.params.fields.clone(),
             shard_worker_tids: Arc::new(Mutex::new(Vec::new())),
             pending_gauge: Arc::new(crate::monitor::PendingGauge::default()),
             // The Tiler needs the per-record missing mask.
@@ -348,21 +425,31 @@ fn write_contig(
 
     // The Tiler owns the LUT bank (and so `tx_long`): it is dropped when this
     // closure returns, on success or error, which ends the LUT writer.
+    let fields = &cx.params.fields;
+    let info_idx = field_idx(fields, FieldCategory::Info);
+    let fmt_idx = field_idx(fields, FieldCategory::Format);
+    let fmt = FormatSpec::new(fields, cx.ploidy as u32);
+    let mut stats = vec![ScanStats::empty(); fields.len()];
     let consumed = (|| -> Result<(CallsetSites, Vec<u64>, u64), ConversionError> {
         let bank = LongAlleleTableWriter::new(tx_long, cx.params.long_allele_capacity);
-        let mut tiler = Tiler::new(cx.tile_size, n_haps, bank);
+        let mut tiler =
+            Tiler::new(cx.tile_size, n_haps, bank).with_fields(info_idx.len(), fmt_idx.len());
         let mut cw = ChunkWriter::create(&paths.chunks_bin(), cx.blocks.len())?;
         let mut atoms = 0u64;
+        let mut write = |tile: &Tile, cw: &mut ChunkWriter| {
+            observe_format(tile, fields, &fmt_idx, &mut stats);
+            cw.write_tile(tile, cx.tile_size, cx.blocks, &fmt, cx.encode_pool)
+        };
         for chunk in rx_dense.iter() {
             atoms += chunk.pos.len() as u64;
             for tile in tiler.push(&chunk) {
-                cw.write_tile(&tile, cx.tile_size, cx.blocks, cx.encode_pool)?;
+                write(&tile, &mut cw)?;
             }
             cx.sink.tick(contig, chunk.pos.len() as u64);
         }
         let (tiles, sites, lut_offsets) = tiler.finish();
         for tile in &tiles {
-            cw.write_tile(tile, cx.tile_size, cx.blocks, cx.encode_pool)?;
+            write(tile, &mut cw)?;
         }
         cw.finish(&paths)?;
         Ok((sites, lut_offsets, atoms))
@@ -402,8 +489,29 @@ fn write_contig(
         snp_key,
         indel_pos,
         indel_key,
-        info: _,
+        snp_info,
+        indel_info,
     } = sites;
+    // INFO, staged (4 bytes per row); narrowed in `write_callset` once every
+    // contig's stats are in.
+    let info_dir = paths.callset_dir(cx.callset).join("info");
+    if !info_idx.is_empty() {
+        create_dir(&info_dir)?;
+    }
+    for ((&fi, s), i) in info_idx.iter().zip(&snp_info).zip(&indel_info) {
+        let f = &fields[fi];
+        for &x in s.iter().chain(i) {
+            stats[fi].observe_staged(f, x);
+        }
+        let rows: Vec<u32> = s.iter().chain(i).copied().collect();
+        write_synced(
+            &paths.callset_info_bin(cx.callset, &f.name),
+            &u32s_le(&rows),
+        )?;
+    }
+    if !info_idx.is_empty() {
+        sync_dir(&info_dir).map_err(io_err(format!("fsync dir {}", info_dir.display())))?;
+    }
     write_synced(
         &paths.callset_pos_bin(cx.callset, Class::Snp),
         &u32s_le(&snp_pos),
@@ -447,7 +555,56 @@ fn write_contig(
         dropped + ref_excluded,
         started.elapsed().as_millis() as u64,
     );
-    Ok(ContigOut { committed, dropped })
+    Ok(ContigOut {
+        committed,
+        dropped,
+        stats,
+    })
+}
+
+/// Fold the FORMAT values of `tile`'s original rows into `stats`
+/// (continuation rows repeat an original's values).
+fn observe_format(tile: &Tile, fields: &[FieldSpec], fmt_idx: &[usize], stats: &mut [ScanStats]) {
+    for s in tile.sites.iter().filter(|s| s.cont_start.is_none()) {
+        for (f, &fi) in fmt_idx.iter().enumerate() {
+            for &x in &s.format.vals[f] {
+                stats[fi].observe_staged(&fields[fi], x);
+            }
+        }
+    }
+}
+
+/// Resolve every field's dtype from the merged per-contig `stats`, then
+/// rewrite each contig's staged INFO files to it.
+fn finalize_fields3(
+    store: &Path,
+    callset: usize,
+    contigs: &[String],
+    fields: &[FieldSpec],
+    stats: &[ScanStats],
+) -> Result<Vec<crate::field_finalize::ResolvedField>, ConversionError> {
+    let resolved = fields
+        .iter()
+        .zip(stats)
+        .map(|(f, st)| resolve_field(f, st))
+        .collect::<Result<Vec<_>, _>>()?;
+    for contig in contigs {
+        let paths = Paths3::new(store, contig);
+        for (f, r) in fields.iter().zip(&resolved) {
+            if f.category != FieldCategory::Info {
+                continue;
+            }
+            let path = paths.callset_info_bin(callset, &f.name);
+            let staged = fs::read(&path).map_err(io_err(format!("read {}", path.display())))?;
+            let mut out = Vec::with_capacity(staged.len());
+            for b in staged.chunks_exact(4) {
+                let bits = u32::from_le_bytes(b.try_into().unwrap());
+                encode_staged(&mut out, r, f.stage_is_float(), bits);
+            }
+            write_synced(&path, &out)?;
+        }
+    }
+    Ok(resolved)
 }
 
 /// Write one callset (`sources`: one `(contig, SourceSpec)` per contig, all
@@ -524,11 +681,16 @@ pub fn write_callset(
 
     let mut dropped = 0u64;
     let mut outs = Vec::with_capacity(results.len());
+    let mut stats = vec![ScanStats::empty(); params.fields.len()];
     for r in results {
         let out = r?;
         dropped += out.dropped;
+        for (a, b) in stats.iter_mut().zip(&out.stats) {
+            a.merge(*b);
+        }
         outs.push(out);
     }
+    let resolved = finalize_fields3(store, callset, &contigs, &params.fields, &stats)?;
     sync_dir(store).map_err(io_err(format!("fsync dir {}", store.display())))?;
 
     let first_block = meta.blocks.len() as u32;
@@ -537,6 +699,7 @@ pub fn write_callset(
         callset: callset as u32,
         n_haps: hi - lo,
     }));
+    meta.fields = resolved;
     meta.callsets.push(CallsetMeta {
         first_block,
         n_blocks: blocks.len() as u32,
@@ -707,6 +870,7 @@ mod tests {
             long_allele_capacity: 1 << 16,
             concurrent_contigs: 1,
             encode_threads: 2,
+            fields: Vec::new(),
         }
     }
 

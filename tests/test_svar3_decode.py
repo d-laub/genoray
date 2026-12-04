@@ -60,8 +60,10 @@ def test_properties(sv3: SparseVar3):
     assert sv3.missingness == "recorded"
 
 
-def test_fields_not_implemented(sv3: SparseVar3):
-    with pytest.raises(NotImplementedError):
+def test_unknown_field_raises(sv3: SparseVar3):
+    # Written without fields: nothing is available, so any key is unknown.
+    assert sv3.available_fields == {}
+    with pytest.raises(ValueError, match="not in this store"):
         SparseVar3(sv3.path, fields=["DP"])
 
 
