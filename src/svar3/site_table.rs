@@ -207,7 +207,10 @@ pub(super) struct SiteTable<'a> {
 
 impl<'a> SiteTable<'a> {
     /// Parse `bytes[st]` (site_table) and `bytes[sub]` (site_subidx),
-    /// checking every column against the header counts.
+    /// checking every column against the header counts. `check_ranks`
+    /// adds the O(sites / 64) checks that the dense flags and sub-index
+    /// ranks agree; skip them only for bytes that already passed them.
+    #[allow(clippy::too_many_arguments)]
     pub fn parse(
         bytes: &'a [u8],
         st: Range<usize>,
@@ -216,6 +219,7 @@ impl<'a> SiteTable<'a> {
         n_indel: u32,
         n_sb: u32,
         n_dense: [u32; 2],
+        check_ranks: bool,
     ) -> Result<Self, ChunkError> {
         let n = n_snp + n_indel;
         let mut cur = Cursor {
@@ -246,7 +250,7 @@ impl<'a> SiteTable<'a> {
         let flags = [cur.words(flag_words)?, cur.words(flag_words)?];
         cur.finish()?;
         for k in 0..2 {
-            if popcount_range(flags[k], 0, n as usize) != n_dense[k] {
+            if check_ranks && popcount_range(flags[k], 0, n as usize) != n_dense[k] {
                 return Err(ChunkError::Corrupt("site_table"));
             }
         }
@@ -272,6 +276,9 @@ impl<'a> SiteTable<'a> {
         let mut sub_cols = |cr: Range<u32>| -> Result<SubCols<'a>, ChunkError> {
             let first = cur.packed(Some(n_sb + 1))?;
             let rank = [cur.packed(Some(n_sb + 1))?, cur.packed(Some(n_sb + 1))?];
+            if !check_ranks {
+                return Ok(SubCols { first, rank });
+            }
             // Each rank must be exactly the dense flags set before `first`:
             // a dense rank derived from it then stays below `n_dense`.
             // `first` is nondecreasing, so count incrementally (O(n / 64)).

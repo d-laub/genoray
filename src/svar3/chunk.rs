@@ -654,6 +654,20 @@ impl<'a> ChunkView<'a> {
     /// `Err`) only by reads of `h` (or a neighbour sharing a bad offset);
     /// reads of other haps of the chunk still succeed.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ChunkError> {
+        Self::parse_impl(bytes, true)
+    }
+
+    /// [`Self::parse`] without its O(sites) checks (dense flag counts and
+    /// sub-index ranks), which dominate its cost; every O(1) check stays.
+    /// Only for bytes that already passed [`Self::parse`] and cannot have
+    /// changed since (the reader's committed, append-only mmap). On other
+    /// bytes a read may give wrong calls or a bounds-check panic, never
+    /// undefined behaviour.
+    pub fn parse_prevalidated(bytes: &'a [u8]) -> Result<Self, ChunkError> {
+        Self::parse_impl(bytes, false)
+    }
+
+    fn parse_impl(bytes: &'a [u8], check_ranks: bool) -> Result<Self, ChunkError> {
         if bytes.len() < HEADER_LEN {
             return Err(ChunkError::TooShort);
         }
@@ -702,7 +716,16 @@ impl<'a> ChunkView<'a> {
             .ok_or(ChunkError::Corrupt("header"))?;
         let b_idx = site_index_width(n) as u8;
         let n_dense = [n_dc, n_dm];
-        let st = SiteTable::parse(bytes, range(0), range(3), n_snp, n_indel, n_sb, n_dense)?;
+        let st = SiteTable::parse(
+            bytes,
+            range(0),
+            range(3),
+            n_snp,
+            n_indel,
+            n_sb,
+            n_dense,
+            check_ranks,
+        )?;
 
         // hap_offsets: only its size here; entries are checked per hap.
         if range(1).len() != (4 * (n_haps as usize + 1)).next_multiple_of(8) {
@@ -1609,6 +1632,24 @@ mod tests {
         assert_eq!(cols.value(0, 0, CallLoc::Sparse(0)), None);
         assert_eq!(cols.value(1, 0, CallLoc::Dense(0)), None);
         assert_eq!(cols.value(0, 0, CallLoc::Dense(0)), Some(1.0));
+    }
+
+    /// `parse_prevalidated` gives the same view as `parse` and skips only
+    /// the O(sites) rank checks; O(1) structure is still checked.
+    #[test]
+    fn parse_prevalidated_skips_only_rank_checks() {
+        let (good, rank_word, _) = dense_chunk_offsets();
+        let full = ChunkView::parse(&good).unwrap();
+        let fast = ChunkView::parse_prevalidated(&good).unwrap();
+        assert_eq!(format!("{full:?}"), format!("{fast:?}"));
+        let mut rank_only = good.clone();
+        rank_only[rank_word] |= 1;
+        assert!(ChunkView::parse(&rank_only).is_err());
+        assert!(ChunkView::parse_prevalidated(&rank_only).is_ok());
+        assert!(ChunkView::parse_prevalidated(&good[..HEADER_LEN - 1]).is_err());
+        let mut bad_magic = good.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(ChunkView::parse_prevalidated(&bad_magic).is_err());
     }
 
     /// Dense carrier sites store a per-sample run; a non-carrier sample in

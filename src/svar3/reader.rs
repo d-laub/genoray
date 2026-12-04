@@ -83,6 +83,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -208,7 +209,8 @@ struct FieldAt {
 }
 
 /// Small per-task cache of parsed chunks, so the haps of one block read in
-/// one task share a parse (and its FORMAT column index).
+/// one task share a parse (and its FORMAT column index). Across tasks and
+/// calls, [`ContigReader3`]'s `validated` flags make a re-parse O(1).
 #[derive(Debug, Default)]
 struct ViewCache<'a> {
     /// Address of the reader the cached views belong to.
@@ -460,6 +462,12 @@ pub struct ContigReader3 {
     /// element of each block's first row (layout.rs).
     ilen_prefix: Option<Bytes>,
     ilen_prefix_start: Vec<u64>,
+    /// Per chunk row: has [`ChunkView::parse`] fully validated it? Later
+    /// reads of the row use [`ChunkView::parse_prevalidated`], skipping the
+    /// O(sites) checks that dominate a warm parse. Atomic flags, so the
+    /// reader stays `Sync` across rayon workers without a lock; two threads
+    /// racing on a row both validate it, which is harmless.
+    validated: Vec<AtomicBool>,
 }
 
 /// One selected field, resolved for a query.
@@ -641,6 +649,7 @@ impl ContigReader3 {
             field_layout,
             ilen_prefix,
             ilen_prefix_start,
+            validated: (0..rows).map(|_| AtomicBool::new(false)).collect(),
         })
     }
 
@@ -726,9 +735,18 @@ impl ContigReader3 {
             .ok_or_else(|| {
                 ReadError::Corrupt(format!("SVAR3 chunk row {row} runs past chunks.bin"))
             })?;
-        ChunkView::parse(bytes)
-            .map(Some)
-            .map_err(|e| ReadError::chunk(row, e))
+        // Committed bytes never change under a reader (see `Bytes::open`),
+        // so a row that passed full validation once needs only the O(1)
+        // structural parse.
+        let flag = &self.validated[r];
+        if flag.load(Ordering::Relaxed) {
+            return ChunkView::parse_prevalidated(bytes)
+                .map(Some)
+                .map_err(|e| ReadError::chunk(row, e));
+        }
+        let v = ChunkView::parse(bytes).map_err(|e| ReadError::chunk(row, e))?;
+        flag.store(true, Ordering::Relaxed);
+        Ok(Some(v))
     }
 
     /// Long allele `row` of the LUT.

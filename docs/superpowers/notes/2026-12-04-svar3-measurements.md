@@ -166,6 +166,8 @@ Lazy validation landed with that error channel: `ChunkView::parse` no longer rea
 
 The 1kGP-like store still misses ≤3, as the page model predicted: the remaining pages are the column-major site table, flags and subidx.
 
+A warm `parse` was then dominated (about 90%) by its O(sites) rank checks. `ContigReader3` now records, per chunk row, that the row passed full validation, and later parses of the row skip those checks (`ChunkView::parse_prevalidated`). Interleaved A/B in one process (min of 20 reps, 16 threads, 16,384 random (region, hap) cells): warm `query_batch` is 1.3–1.5× faster in one call, and 1.1–1.9× faster when split into 64-cell calls, as from Python.
+
 ## Size
 
 ### 1kGP-like

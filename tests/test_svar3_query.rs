@@ -480,6 +480,46 @@ fn small_store(dir: &Path) -> (std::path::PathBuf, Meta3) {
     store_of(dir, 2, 10, 2, &recs)
 }
 
+/// A reader fully validates each chunk once, then reuses the verdict: after
+/// a chunk's dense count is broken in place, a fresh reader reports it but
+/// one that already read the chunk skips the O(sites) check.
+#[test]
+fn chunk_validation_is_memoized_per_reader() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempdir().unwrap();
+    let (store, meta) = small_store(dir.path());
+    let warm = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let want = warm.site_counts(0, 100).unwrap();
+    assert!(!want.is_empty());
+
+    // Header u32 n_dense_c (byte 32) of every non-empty chunk, in place.
+    let p = Paths3::new(&store, CHROM);
+    let (offs, lens) = (
+        read_u64s(&p.chunk_offset_bin()),
+        read_u32s(&p.chunk_len_bin()),
+    );
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .open(p.chunks_bin())
+        .unwrap();
+    let all = fs::read(p.chunks_bin()).unwrap();
+    for (&o, &l) in offs.iter().zip(&lens) {
+        if l == 0 {
+            continue;
+        }
+        let at = o as usize + 32;
+        let n = u32::from_le_bytes(all[at..at + 4].try_into().unwrap()) + 1;
+        f.seek(SeekFrom::Start(at as u64)).unwrap();
+        f.write_all(&n.to_le_bytes()).unwrap();
+    }
+    drop(f);
+
+    let cold = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let err = cold.site_counts(0, 100).unwrap_err();
+    assert!(err.to_string().contains("corrupt"), "{err}");
+    assert_eq!(warm.site_counts(0, 100).unwrap(), want);
+}
+
 /// A chunk row reaching past the committed chunks.bin fails `open`, not a
 /// later query.
 #[test]
