@@ -1019,9 +1019,11 @@ impl<'a> ChunkView<'a> {
         hap: u32,
         range: Range<u32>,
         kind: CallKind,
-        mut f: impl FnMut(u32),
+        f: impl FnMut(u32),
     ) -> Result<(), ChunkError> {
-        self.hap_calls_at(hap, range, kind, |i, _| f(i))
+        let run = self.hap_run(hap)?;
+        self.run_calls(&run, range, kind, f);
+        Ok(())
     }
 
     /// [`ChunkView::hap_calls`], also giving each call's [`CallLoc`] (the
@@ -1047,6 +1049,31 @@ impl<'a> ChunkView<'a> {
         run: &HapRun<'a>,
         range: Range<u32>,
         kind: CallKind,
+        f: impl FnMut(u32, CallLoc),
+    ) {
+        self.run_calls_impl::<true>(run, range, kind, f)
+    }
+
+    /// [`ChunkView::run_calls_at`] without the [`CallLoc`]: skips the
+    /// popcount that locates the hap's first dense call in its row, which
+    /// only FORMAT reads need.
+    pub fn run_calls(
+        &self,
+        run: &HapRun<'a>,
+        range: Range<u32>,
+        kind: CallKind,
+        mut f: impl FnMut(u32),
+    ) {
+        self.run_calls_impl::<false>(run, range, kind, |i, _| f(i))
+    }
+
+    /// `LOC = false` passes `CallLoc::Dense(0)` for every dense call.
+    #[inline]
+    fn run_calls_impl<const LOC: bool>(
+        &self,
+        run: &HapRun<'a>,
+        range: Range<u32>,
+        kind: CallKind,
         mut f: impl FnMut(u32, CallLoc),
     ) {
         let n = self.n_total();
@@ -1058,7 +1085,7 @@ impl<'a> ChunkView<'a> {
         let (sparse, row) = (run.sparse[k], run.rows[k]);
         let (mut si, se) = (sparse.lower_bound(a), sparse.lower_bound(b));
         let rank = self.st.dense_rank(k, a);
-        let mut dense = DenseIter::new(self.st.flags[k], row, a as usize, b as usize, rank);
+        let mut dense = DenseIter::<LOC>::new(self.st.flags[k], row, a as usize, b as usize, rank);
         let mut d = dense.next();
         loop {
             let s = (si < se).then(|| sparse.get(si));
@@ -1086,8 +1113,10 @@ impl<'a> ChunkView<'a> {
 }
 
 /// Iterates the dense-flagged sites in `[a, end)` whose bit is set in a
-/// haplotype's dense row, tracking dense rank as it goes.
-struct DenseIter<'a> {
+/// haplotype's dense row, tracking dense rank as it goes. With `LOC`, also
+/// the index of each call among the row's set bits; without, that index is
+/// always 0 (and the popcount that finds the first one is skipped).
+struct DenseIter<'a, const LOC: bool> {
     flags: &'a [u8],
     row: BitRow<'a>,
     w: usize,
@@ -1099,7 +1128,7 @@ struct DenseIter<'a> {
     nth: Option<u32>,
 }
 
-impl<'a> DenseIter<'a> {
+impl<'a, const LOC: bool> DenseIter<'a, LOC> {
     fn new(flags: &'a [u8], row: BitRow<'a>, a: usize, end: usize, rank: u32) -> Self {
         let mut it = DenseIter {
             flags,
@@ -1123,7 +1152,7 @@ impl<'a> DenseIter<'a> {
     }
 }
 
-impl Iterator for DenseIter<'_> {
+impl<const LOC: bool> Iterator for DenseIter<'_, LOC> {
     /// (site index, index of the call among the row's set bits)
     type Item = (u32, u32);
 
@@ -1141,6 +1170,9 @@ impl Iterator for DenseIter<'_> {
             let r = self.rank;
             self.rank += 1;
             if self.row.get(r) {
+                if !LOC {
+                    return Some(((self.w * 64 + t) as u32, 0));
+                }
                 let k = self.nth.unwrap_or_else(|| self.row.count_below(r));
                 self.nth = Some(k + 1);
                 return Some(((self.w * 64 + t) as u32, k));
@@ -1484,6 +1516,32 @@ mod tests {
                     let r = v.candidate_range(class, 1000, 50_000);
                     let cr = v.class_range(class);
                     prop_assert!(cr.start <= r.start && r.end <= cr.end);
+                }
+            }
+        }
+    }
+
+    /// `run_calls` (no [`CallLoc`]; skips the dense-rank popcount) yields
+    /// exactly the sites `run_calls_at` does.
+    #[test]
+    fn run_calls_matches_run_calls_at() {
+        for seed in 0..16u64 {
+            let c = gen_chunk_with_fields(seed, 37, 90, 70);
+            let bytes = encode_chunk(&c);
+            let v = ChunkView::parse(&bytes).unwrap();
+            let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+            let mut r = Rng(seed);
+            for hap in 0..c.n_haps {
+                let run = v.hap_run(hap).unwrap();
+                for kind in [CallKind::Carrier, CallKind::Missing] {
+                    let (a, b) = (r.below(n as u64 + 1) as u32, r.below(n as u64 + 1) as u32);
+                    for range in [0..n, a.min(b)..a.max(b)] {
+                        let (mut with, mut without) = (vec![], vec![]);
+                        v.run_calls_at(&run, range.clone(), kind, |i, _| with.push(i));
+                        v.run_calls(&run, range.clone(), kind, |i| without.push(i));
+                        assert_eq!(with, without, "seed {seed} hap {hap} {range:?}");
+                        assert_eq!(with, expected_calls(&c, hap, range, kind));
+                    }
                 }
             }
         }

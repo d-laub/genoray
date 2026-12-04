@@ -941,7 +941,7 @@ impl ContigReader3 {
                         CallKind::Missing => (&mut out.missing, &mut out.field_vals),
                     };
                     let mut err: Option<ReadError> = None;
-                    view.run_calls_at(&run, range.clone(), kind, |idx, loc| {
+                    let mut on_call = |idx: u32, loc: CallLoc| {
                         if err.is_some() {
                             return;
                         }
@@ -987,7 +987,16 @@ impl ContigReader3 {
                                 fidx,
                             });
                         }
-                    });
+                    };
+                    // Only FORMAT values need a call's `CallLoc`; without fields the
+                    // loc-free walk skips the dense-rank popcount (`loc` is unused).
+                    if is_call && !sel.is_empty() {
+                        view.run_calls_at(&run, range.clone(), kind, &mut on_call);
+                    } else {
+                        view.run_calls(&run, range.clone(), kind, |idx| {
+                            on_call(idx, CallLoc::Dense(0))
+                        });
+                    }
                     if let Some(e) = err {
                         return Err(e);
                     }
