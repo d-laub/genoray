@@ -10,7 +10,7 @@
 //!     ├── chunk_offset.bin            # u64 LE, ragged block-major (decision 1)
 //!     ├── chunk_len.bin               # u32 LE, parallel to chunk_offset.bin
 //!     ├── block_ntiles.bin            # u32 LE, one per block: its row count
-//!     ├── ilen_prefix.bin             # optional, i32 LE (decision 2; Task 14)
+//!     ├── ilen_prefix.bin             # optional, i32 LE (decision 2; see below)
 //!     ├── callsets/{i}/{snp,indel}/{pos,key}.bin   # u32 LE (decision 12)
 //!     ├── callsets/{i}/info/{name}.bin             # INFO: SNP rows then indel rows, resolved dtype
 //!     └── indel/
@@ -35,6 +35,20 @@
 //! `block_ntiles[b]` is `max tile index + 1` over the tiles the callset
 //! writing block `b` produced on this contig (0 if none): every block of one
 //! callset has the same count.
+//!
+//! # `ilen_prefix.bin` (spec §5.6, decision 2; present iff `meta.ilen_prefix`)
+//!
+//! Block-major like the chunk index: block 0's rows, then block 1's ...
+//! Block `b` has `block_ntiles[b] + 1` rows of `n_haps(b)` i32 each (hap
+//! order within the block). Row `t <= block_ntiles[b]` of hap `h` is the sum
+//! of the full `ilen` (`decode`'s: INS > 0, DEL < 0, SNP 0) of every call of
+//! `h` whose position lies in a tile `< t`, deletions crossing into later
+//! tiles included and counted once, in their start tile. The extra last row
+//! (`t = block_ntiles[b]`) is therefore the hap's total on the contig, which
+//! is also the value of every tile `t > block_ntiles[b]` (a block has no call
+//! there), so readers answer any tile without the block's rows ever being
+//! widened by a later append. The first row of block `b` therefore starts at
+//! element `sum((block_ntiles[c] + 1) * n_haps(c) for c < b)`.
 //!
 //! # Long-allele LUT
 //!
@@ -100,6 +114,12 @@ impl Paths3 {
 
     pub fn ilen_prefix_bin(&self) -> PathBuf {
         self.contig_dir.join(ILEN_PREFIX_BIN)
+    }
+
+    /// Writer scratch: `ilen_prefix.bin` rows tile-major, transposed to
+    /// block-major once the contig ends, then deleted. Never committed.
+    pub fn ilen_prefix_spool(&self) -> PathBuf {
+        self.contig_dir.join("ilen_prefix.spool")
     }
 
     pub fn indel_dir(&self) -> PathBuf {

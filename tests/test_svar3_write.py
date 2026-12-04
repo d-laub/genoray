@@ -146,8 +146,3 @@ def test_overwrite_keeps_store_when_validation_fails(tmp_path: Path, vcf_path: P
 def test_block_size_must_be_multiple_of_ploidy(tmp_path: Path, vcf_path: Path):
     with pytest.raises(ValueError, match="block_size"):
         SparseVar3.from_vcf(tmp_path / "s.svar3", vcf_path, block_size=3)
-
-
-def test_ilen_prefix_not_implemented(tmp_path: Path, vcf_path: Path):
-    with pytest.raises(NotImplementedError):
-        SparseVar3.from_vcf(tmp_path / "s.svar3", vcf_path, ilen_prefix=True)

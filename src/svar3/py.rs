@@ -50,25 +50,29 @@ fn check_shape(ploidy: usize, tile_size: u32, block_size: u32) -> PyResult<()> {
 }
 
 /// The store's `meta.json` when appending (its ploidy must be `ploidy`;
-/// `tile_size`/`block_size` are ignored), else a new store's.
+/// `tile_size`/`block_size` are ignored, and `ilen_prefix` must not ask for
+/// a sidecar the store lacks), else a new store's.
 fn start_meta(
     append: bool,
     output_dir: &str,
     ploidy: usize,
     tile_size: u32,
     block_size: u32,
+    ilen_prefix: bool,
 ) -> PyResult<Meta3> {
     if !append {
         check_shape(ploidy, tile_size, block_size)?;
-        return Ok(Meta3::new(
-            ploidy as u32,
-            tile_size,
-            block_size,
-            Missingness::Recorded,
-        ));
+        let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Recorded);
+        meta.ilen_prefix = ilen_prefix;
+        return Ok(meta);
     }
     let meta = Meta3::load(Path::new(output_dir))
         .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
+    if ilen_prefix && !meta.ilen_prefix {
+        return Err(PyValueError::new_err(
+            "the store has no ilen_prefix.bin; an append cannot add one",
+        ));
+    }
     if meta.ploidy as usize != ploidy {
         return Err(PyValueError::new_err(format!(
             "ploidy mismatch: the store has ploidy {}, the source has {ploidy}",
@@ -135,7 +139,7 @@ fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
 /// commit its `meta.json`. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false))]
+#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
 pub fn run_svar3_conversion(
     py: Python,
     vcf_path: String,
@@ -153,6 +157,7 @@ pub fn run_svar3_conversion(
     log_filter: Option<String>,
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
+    ilen_prefix: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -174,7 +179,14 @@ pub fn run_svar3_conversion(
     raw_fields.extend(format_fields);
     let (fields, n_format) = parse_fields(raw_fields)?;
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
-    let mut meta = start_meta(append, &output_dir, ploidy, tile_size, block_size)?;
+    let mut meta = start_meta(
+        append,
+        &output_dir,
+        ploidy,
+        tile_size,
+        block_size,
+        ilen_prefix,
+    )?;
     let ranges_by_chrom = group_ranges(region_ranges);
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
@@ -278,7 +290,7 @@ pub fn run_svar3_conversion(
 /// Contigs run one at a time. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false))]
+#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
 pub fn run_svar3_vcf_list_conversion(
     py: Python,
     vcf_paths: Vec<String>,
@@ -297,6 +309,7 @@ pub fn run_svar3_vcf_list_conversion(
     log_filter: Option<String>,
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
+    ilen_prefix: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -330,7 +343,14 @@ pub fn run_svar3_vcf_list_conversion(
     raw_fields.extend(format_fields);
     let (fields, _) = parse_fields(raw_fields)?;
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
-    let mut meta = start_meta(append, &output_dir, ploidy, tile_size, block_size)?;
+    let mut meta = start_meta(
+        append,
+        &output_dir,
+        ploidy,
+        tile_size,
+        block_size,
+        ilen_prefix,
+    )?;
     let ranges_by_chrom = group_ranges(region_ranges);
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
@@ -404,7 +424,7 @@ pub fn run_svar3_vcf_list_conversion(
 /// subset. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -426,6 +446,7 @@ pub fn run_svar3_pgen_conversion(
     log_filter: Option<String>,
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
+    ilen_prefix: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -462,7 +483,14 @@ pub fn run_svar3_pgen_conversion(
     }
     let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
-    let mut meta = start_meta(append, &output_dir, ploidy, tile_size, block_size)?;
+    let mut meta = start_meta(
+        append,
+        &output_dir,
+        ploidy,
+        tile_size,
+        block_size,
+        ilen_prefix,
+    )?;
     let ranges_by_chrom = group_ranges(region_ranges);
     // Built before detaching so the `Py` handles move with the specs.
     let sources: Vec<(String, SourceSpec)> = chroms
@@ -572,9 +600,11 @@ fn convert_unknown(
     log_level: String,
     receiver: Option<Py<crate::PyEventReceiver>>,
     label: &'static str,
+    ilen_prefix: bool,
 ) -> PyResult<usize> {
     check_shape(ploidy, tile_size, block_size)?;
     let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Unknown);
+    meta.ilen_prefix = ilen_prefix;
     let sink = event_sink(py, &receiver, plan.chunk_size);
     let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
@@ -625,7 +655,7 @@ fn convert_unknown(
 /// `regions.region_ranges` (none: the whole contig). Returns 0.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None))]
+#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None, ilen_prefix=false))]
 pub fn run_svar3_svar2_conversion(
     py: Python,
     svar2_dir: String,
@@ -640,6 +670,7 @@ pub fn run_svar3_svar2_conversion(
     block_size: u32,
     log_level: String,
     receiver: Option<Py<crate::PyEventReceiver>>,
+    ilen_prefix: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -694,6 +725,7 @@ pub fn run_svar3_svar2_conversion(
         log_level,
         receiver,
         "SVAR2",
+        ilen_prefix,
     )
 }
 
@@ -703,7 +735,7 @@ pub fn run_svar3_svar2_conversion(
 /// (`Svar1RecordSource`). Returns 0.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, svar1_dir, reference_path, output_dir, regions, plan, contig_starts, contig_lens, pos_per_contig, ref_bytes_per_contig, ref_offsets_per_contig, alt_bytes_per_contig, alt_offsets_per_contig, format_fields, format_src_dtypes, sample_idx, ploidy=2, tile_size=1_000_000, block_size=1024, check_ref="e".to_string(), log_level="info".to_string(), receiver=None))]
+#[pyo3(signature = (*, svar1_dir, reference_path, output_dir, regions, plan, contig_starts, contig_lens, pos_per_contig, ref_bytes_per_contig, ref_offsets_per_contig, alt_bytes_per_contig, alt_offsets_per_contig, format_fields, format_src_dtypes, sample_idx, ploidy=2, tile_size=1_000_000, block_size=1024, check_ref="e".to_string(), log_level="info".to_string(), receiver=None, ilen_prefix=false))]
 pub fn run_svar3_svar1_conversion(
     py: Python,
     svar1_dir: String,
@@ -727,6 +759,7 @@ pub fn run_svar3_svar1_conversion(
     check_ref: String,
     log_level: String,
     receiver: Option<Py<crate::PyEventReceiver>>,
+    ilen_prefix: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -804,6 +837,7 @@ pub fn run_svar3_svar1_conversion(
         log_level,
         receiver,
         "SVAR1",
+        ilen_prefix,
     )
 }
 
@@ -935,6 +969,34 @@ impl PyContigReader3 {
             cells.extend(haps.iter().map(|&h| (r, h)));
         }
         self.run(py, cells, regions, missing, fields)
+    }
+
+    /// `ilen_prefix` (spec §5.6) at each of `tiles` for each of `haps`
+    /// (default: every hap), as a flat i32 vector, tile-major. Raises
+    /// `FileNotFoundError` if the store has no `ilen_prefix.bin`.
+    #[pyo3(signature = (tiles, haps=None))]
+    fn ilen_prefix<'py>(
+        &self,
+        py: Python<'py>,
+        tiles: Vec<u32>,
+        haps: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        if !self.inner.has_ilen_prefix() {
+            return Err(pyo3::exceptions::PyFileNotFoundError::new_err(
+                "this SVAR3 store has no ilen_prefix.bin; write it with ilen_prefix=True",
+            ));
+        }
+        let haps = haps.unwrap_or_else(|| (0..self.inner.n_haps()).collect());
+        for &h in &haps {
+            self.check_hap(h)?;
+        }
+        let mut out = Vec::with_capacity(tiles.len() * haps.len());
+        for &t in &tiles {
+            for &h in &haps {
+                out.push(self.inner.ilen_prefix(t, h).expect("checked above"));
+            }
+        }
+        Ok(PyArray1::from_vec(py, out))
     }
 
     /// Per-site call counts for each region, from stored counts only (no hap

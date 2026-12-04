@@ -89,6 +89,11 @@ pub struct Meta3 {
     /// Haplotypes per block.
     pub block_size: u32,
     pub missingness: Missingness,
+    /// The store has `ilen_prefix.bin` on every contig (spec §5.6; layout in
+    /// [`super::layout`]). Fixed at creation: appends write rows for their
+    /// blocks iff this is set.
+    #[serde(default)]
+    pub ilen_prefix: bool,
     /// INFO/FORMAT fields. Always empty until Task 10.
     pub fields: Vec<ResolvedField>,
     pub blocks: Vec<BlockMeta>,
@@ -107,6 +112,7 @@ impl Meta3 {
             tile_size,
             block_size,
             missingness,
+            ilen_prefix: false,
             fields: Vec::new(),
             blocks: Vec::new(),
             callsets: Vec::new(),

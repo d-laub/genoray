@@ -154,6 +154,10 @@ pub struct TileSite {
     /// Deleted reference bases (`svar2_codec::deletion_len`); 0 for SNPs and
     /// insertions. Continuation rows keep the original's value.
     pub del_len: u32,
+    /// ALT minus REF length as `decode` reports it: 0 for SNPs, > 0 for
+    /// insertions, < 0 for deletions. Continuation rows keep the original's
+    /// value.
+    pub ilen: i32,
     /// Row in this class's callset site list.
     pub cs_row: u32,
     /// `Some(original pos - tile start)` (negative) iff a continuation row.
@@ -226,6 +230,7 @@ struct PendingDel {
     pos: u32,
     key: u32,
     del_len: u32,
+    ilen: i32,
     cs_row: u32,
     last_tile: u64,
     carriers: Arc<HapSet>,
@@ -410,6 +415,13 @@ impl Tiler {
                     VarKey::Indel(key) => (Class::Indel, key, svar2_codec::deletion_len(key)),
                 },
             };
+            // `decode`'s rule (reader.rs): a pure DEL's length rides its key,
+            // every other ALT (inline or LUT) is the atom's ALT bytes.
+            let ilen = match class {
+                Class::Snp => 0,
+                Class::Indel if key & 1 == 0 && (key as i32) < 0 => (key as i32) >> 1,
+                Class::Indel => alt.len() as i32 - 1,
+            };
             let info = chunk
                 .info_staged
                 .iter()
@@ -471,6 +483,7 @@ impl Tiler {
                 class,
                 key,
                 del_len,
+                ilen,
                 cs_row: u32::MAX,
                 cont_start: None,
                 carriers: Arc::new(carriers),
@@ -548,6 +561,7 @@ impl Tiler {
                     class: Class::Indel,
                     key: d.key,
                     del_len: d.del_len,
+                    ilen: d.ilen,
                     cs_row: d.cs_row,
                     cont_start: Some(i32::try_from(off).expect("cont_start overflows i32")),
                     carriers: Arc::clone(&d.carriers),
@@ -567,6 +581,7 @@ impl Tiler {
                         pos: s.pos,
                         key: s.key,
                         del_len: s.del_len,
+                        ilen: s.ilen,
                         cs_row: s.cs_row,
                         last_tile,
                         carriers: Arc::clone(&s.carriers),

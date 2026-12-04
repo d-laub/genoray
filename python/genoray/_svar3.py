@@ -329,6 +329,51 @@ class SparseVar3:
         S = self.n_samples if haps is None else len(haps) // self.ploidy
         return np.diff(d["off"]).reshape(len(reg), S, self.ploidy)
 
+    def ilen_prefix(
+        self,
+        contig: str,
+        tiles: Any,
+        samples: str | int | Sequence[str | int] | None = None,
+    ) -> np.ndarray:
+        """Per-haplotype indel-length prefix at the start of each tile.
+
+        Value `[i, s, p]` is the sum of the full `ilen` (as `decode` reports
+        it: insertions positive, deletions negative, SNPs 0) of every call of
+        haplotype `(s, p)` whose position is before tile `tiles[i]`'s start
+        (`tiles[i] * tile_size`), so a deletion starting in an earlier tile
+        counts in full even when it reaches into this one. Add it to a
+        reference coordinate in the tile to get the haplotype coordinate
+        without walking earlier tiles. No-calls contribute nothing. A tile
+        past the last tile with data is the haplotype's total on the contig.
+
+        Args:
+            contig: Contig name; `chr1`/`1` spellings are interchangeable.
+            tiles: Tile indices (integers `>= 0`; tile `k` covers
+                `[k * tile_size, (k + 1) * tile_size)`).
+            samples: Sample names (or indices) to select and reorder; `None`
+                is every sample, in store order.
+
+        Returns:
+            `int32` array of shape `(len(tiles), S, ploidy)`.
+
+        Raises:
+            FileNotFoundError: if the store was written without
+                `ilen_prefix=True`.
+            ValueError: on a negative or non-integer tile, an unknown sample
+                or contig.
+        """
+        t = np.atleast_1d(np.asarray(tiles))
+        if t.size == 0:
+            t = t.astype(np.int64)
+        if t.ndim != 1 or not np.issubdtype(t.dtype, np.integer):
+            raise ValueError("tiles must be a 1-D sequence of integer tile indices")
+        if (t < 0).any() or (t > _U32_MAX).any():
+            raise ValueError(f"tile indices must be in [0, {_U32_MAX}]")
+        haps = self._haps(samples)
+        flat = self._reader(contig).ilen_prefix(t.tolist(), haps)
+        S = self.n_samples if haps is None else len(haps) // self.ploidy
+        return np.asarray(flat, dtype=np.int32).reshape(len(t), S, self.ploidy)
+
     def _decode_pairs(
         self,
         contig: str,
@@ -398,8 +443,10 @@ class SparseVar3:
             ploidy: Haplotypes per sample.
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive multiple of `ploidy`.
-            ilen_prefix: Write the per-(tile, hap) indel-length prefix sidecar.
-                Not implemented yet: `True` raises `NotImplementedError`.
+            ilen_prefix: Also write the per-(tile, haplotype) indel-length
+                prefix sidecar (`ilen_prefix.bin`, 4 bytes per tile and
+                haplotype), read with `ilen_prefix()`. Fixed for the store's
+                lifetime: `append` writes rows for its samples iff it is set.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (it is deleted first).
             check_ref: `"e"` raises on a REF/FASTA mismatch, `"x"` drops the
@@ -442,6 +489,7 @@ class SparseVar3:
             block_size=block_size,
             progress=progress,
             log_level=log_level,
+            ilen_prefix=ilen_prefix,
         )
 
     @classmethod
@@ -493,7 +541,10 @@ class SparseVar3:
             ploidy: Haplotypes per sample.
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive multiple of `ploidy`.
-            ilen_prefix: Not implemented yet: `True` raises `NotImplementedError`.
+            ilen_prefix: Also write the per-(tile, haplotype) indel-length
+                prefix sidecar (`ilen_prefix.bin`, 4 bytes per tile and
+                haplotype), read with `ilen_prefix()`. Fixed for the store's
+                lifetime: `append` writes rows for its samples iff it is set.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (deleted only after every
                 input check passed).
@@ -530,6 +581,7 @@ class SparseVar3:
             block_size=block_size,
             progress=progress,
             log_level=log_level,
+            ilen_prefix=ilen_prefix,
         )
 
     @classmethod
@@ -574,7 +626,10 @@ class SparseVar3:
                 same samples and variant count). Stored per carrier call.
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive even number.
-            ilen_prefix: Not implemented yet: `True` raises `NotImplementedError`.
+            ilen_prefix: Also write the per-(tile, haplotype) indel-length
+                prefix sidecar (`ilen_prefix.bin`, 4 bytes per tile and
+                haplotype), read with `ilen_prefix()`. Fixed for the store's
+                lifetime: `append` writes rows for its samples iff it is set.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (deleted only after every
                 input check passed).
@@ -606,6 +661,7 @@ class SparseVar3:
             block_size=block_size,
             progress=progress,
             log_level=log_level,
+            ilen_prefix=ilen_prefix,
         )
 
     @classmethod
@@ -619,6 +675,7 @@ class SparseVar3:
         fields: Sequence[str] | None = None,
         tile_size: int = 1_000_000,
         block_size: int = 1024,
+        ilen_prefix: bool = False,
         threads: int | None = None,
         overwrite: bool = False,
         progress: bool = False,
@@ -646,6 +703,8 @@ class SparseVar3:
                 Each keeps its SVAR2 dtype and default.
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive multiple of ploidy.
+            ilen_prefix: Also write the indel-length prefix sidecar, as in
+                `from_vcf`.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (deleted only after every
                 input check passed).
@@ -662,7 +721,7 @@ class SparseVar3:
         all_samples = [str(s) for s in meta["samples"]]
         ploidy = int(meta["ploidy"])
         contigs = [str(c) for c in meta["contigs"]]
-        _check_layout(ploidy, tile_size, block_size, False, "e")
+        _check_layout(ploidy, tile_size, block_size, ilen_prefix, "e")
         out = _check_out(out, overwrite)
         if not all_samples:
             raise ValueError(f"No samples found in {source}.")
@@ -722,6 +781,7 @@ class SparseVar3:
                 block_size=block_size,
                 log_level=level,
                 receiver=rx,
+                ilen_prefix=bool(ilen_prefix),
             )
 
     @classmethod
@@ -736,6 +796,7 @@ class SparseVar3:
         fields: Sequence[str] | None = None,
         tile_size: int = 1_000_000,
         block_size: int = 1024,
+        ilen_prefix: bool = False,
         threads: int | None = None,
         overwrite: bool = False,
         check_ref: Literal["e", "x"] = "e",
@@ -760,6 +821,8 @@ class SparseVar3:
                 carries all (except `mutcat`), `[]` none.
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive multiple of ploidy.
+            ilen_prefix: Also write the indel-length prefix sidecar, as in
+                `from_vcf`.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (deleted only after every
                 input check passed).
@@ -780,7 +843,7 @@ class SparseVar3:
         if not source.exists():
             raise FileNotFoundError(source)
         all_samples, ploidy, contigs, fields_meta = _read_svar1_metadata(source)
-        _check_layout(ploidy, tile_size, block_size, False, check_ref)
+        _check_layout(ploidy, tile_size, block_size, ilen_prefix, check_ref)
         out = _check_out(out, overwrite)
         if not all_samples:
             raise ValueError(f"No samples found in {source}.")
@@ -865,6 +928,7 @@ class SparseVar3:
                 check_ref=check_ref,
                 log_level=level,
                 receiver=rx,
+                ilen_prefix=bool(ilen_prefix),
             )
 
     def append(
@@ -895,7 +959,9 @@ class SparseVar3:
             source_type: `"vcf"` (`from_vcf`), `"vcf_list"` (`from_vcf_list`)
                 or `"pgen"` (`from_pgen`).
             **kwargs: That writer's keyword arguments except `tile_size`,
-                `block_size`, `ploidy` and `overwrite` (taken from the store).
+                `block_size`, `ploidy`, `ilen_prefix` and `overwrite` (taken
+                from the store). A store with the `ilen_prefix` sidecar gets
+                rows for the new samples; one without stays without.
 
         Returns:
             The number of out-of-scope ALTs dropped (0, as `from_*`).
@@ -909,8 +975,8 @@ class SparseVar3:
                 store's (`1` vs `chr1`). Also (after writing, before the
                 commit; nothing is committed) if the new values of a field do
                 not fit the store's dtype.
-            TypeError: on `tile_size`, `block_size`, `ploidy`, `overwrite` or
-                an unknown keyword.
+            TypeError: on `tile_size`, `block_size`, `ploidy`, `ilen_prefix`,
+                `overwrite` or an unknown keyword.
         """
         warnings.warn(_APPEND_WARNING, SparseVar3AppendWarning, stacklevel=2)
         builders = {"vcf": _vcf_job, "vcf_list": _vcf_list_job, "pgen": _pgen_job}
@@ -919,15 +985,14 @@ class SparseVar3:
                 f"source_type must be one of {sorted(builders)}, got {source_type!r}"
             )
         fixed = sorted(
-            {"tile_size", "block_size", "ploidy", "overwrite"} & kwargs.keys()
+            {"tile_size", "block_size", "ploidy", "ilen_prefix", "overwrite"}
+            & kwargs.keys()
         )
         if fixed:
             raise TypeError(
                 f"append() takes no {fixed}: they are fixed by the existing store"
             )
         run_kw = {k: kwargs.pop(k) for k in ("progress", "log_level") if k in kwargs}
-        if kwargs.pop("ilen_prefix", False):
-            raise NotImplementedError("ilen_prefix=True is not implemented yet.")
         if self.missingness != "recorded":
             raise ValueError(
                 f"cannot append to {self.path}: its missingness is "
@@ -996,8 +1061,8 @@ def _check_layout(
     ploidy: int, tile_size: int, block_size: int, ilen_prefix: bool, check_ref: str
 ) -> None:
     """Validate the store-shape kwargs every SVAR3 writer takes."""
-    if ilen_prefix:
-        raise NotImplementedError("ilen_prefix=True is not implemented yet.")
+    if not isinstance(ilen_prefix, (bool, np.bool_)):
+        raise TypeError(f"ilen_prefix must be a bool, got {ilen_prefix!r}")
     if ploidy < 1:
         raise ValueError(f"ploidy must be >= 1, got {ploidy}")
     if tile_size < 1:
@@ -1185,6 +1250,7 @@ def _vcf_job(
         progress: bool = False,
         log_level: str | int = "info",
         append: bool = False,
+        ilen_prefix: bool = False,
     ) -> int:
         from ._logging import write_reporting
 
@@ -1213,6 +1279,7 @@ def _vcf_job(
                 log_level=level,
                 receiver=rx,
                 append=append,
+                ilen_prefix=bool(ilen_prefix),
             )
 
     return _Job(selected_samples, flds, contigs, lambda: _vcf_ploidy(source), run)
@@ -1266,6 +1333,7 @@ def _vcf_list_job(
         progress: bool = False,
         log_level: str | int = "info",
         append: bool = False,
+        ilen_prefix: bool = False,
     ) -> int:
         # As SVAR2: the budget sizes the dense chunk (contigs run one at a
         # time). The SVAR3 chunk also holds a missing grid as large as the
@@ -1309,6 +1377,7 @@ def _vcf_list_job(
                 log_level=level,
                 receiver=rx,
                 append=append,
+                ilen_prefix=bool(ilen_prefix),
             )
 
     return _Job(samples, flds, contigs, lambda: _vcf_ploidy(paths[0]), run)
@@ -1378,6 +1447,7 @@ def _pgen_job(
         progress: bool = False,
         log_level: str | int = "info",
         append: bool = False,
+        ilen_prefix: bool = False,
     ) -> int:
         assert ploidy == 2, "PGEN is diploid"
         from ._logging import write_reporting
@@ -1412,6 +1482,7 @@ def _pgen_job(
                 log_level=level,
                 receiver=rx,
                 append=append,
+                ilen_prefix=bool(ilen_prefix),
             )
 
     return _Job(selected, list(dosage_tuples), contigs, lambda: 2, run)

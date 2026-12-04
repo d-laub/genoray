@@ -416,6 +416,10 @@ pub struct ContigReader3 {
     field_layout: Vec<(usize, Option<u32>)>,
     /// Rows of `lut_offsets` (`n_long + 1`, or 0 when absent).
     n_lut_offsets: usize,
+    /// `ilen_prefix.bin` (spec §5.6), if the store has one, and the i32
+    /// element of each block's first row (layout.rs).
+    ilen_prefix: Option<Bytes>,
+    ilen_prefix_start: Vec<u64>,
 }
 
 /// One selected field, resolved for a query.
@@ -514,6 +518,25 @@ impl ContigReader3 {
             });
             field_layout.push((w, fmt));
         }
+        // `ilen_prefix.bin`: block b has (block_ntiles[b] + 1) rows of n_haps(b).
+        let mut ilen_prefix_start = Vec::with_capacity(n_blocks);
+        let mut elems = 0u64;
+        for (b, &n) in block_ntiles.iter().enumerate() {
+            ilen_prefix_start.push(elems);
+            elems += (n as u64 + 1) * meta.blocks[b].n_haps as u64;
+        }
+        let ilen_prefix = match committed.ilen_prefix {
+            Some(len) => {
+                if len != 4 * elems {
+                    return Err(invalid(format!(
+                        "ilen_prefix.bin of {contig} has {len} committed bytes, expected {}",
+                        4 * elems
+                    )));
+                }
+                Some(Bytes::open(&p.ilen_prefix_bin(), len)?)
+            }
+            None => None,
+        };
         let mut callsets = Vec::with_capacity(meta.callsets.len());
         for (i, cs) in meta.callsets.iter().enumerate() {
             let blocks = meta
@@ -576,7 +599,29 @@ impl ContigReader3 {
             block_callset: meta.blocks.iter().map(|b| b.callset).collect(),
             fields: meta.fields.clone(),
             field_layout,
+            ilen_prefix,
+            ilen_prefix_start,
         })
+    }
+
+    /// Whether the store has `ilen_prefix.bin` (written with
+    /// `ilen_prefix=True`).
+    pub fn has_ilen_prefix(&self) -> bool {
+        self.ilen_prefix.is_some()
+    }
+
+    /// Summed `ilen` of global hap `hap`'s calls starting in tiles `< tile`
+    /// (spec §5.6; see layout.rs). Any `tile` is valid: past the hap's block's
+    /// last tile it is the hap's total. `None` when the store has no
+    /// `ilen_prefix.bin`. Panics if `hap >= n_haps()`.
+    pub fn ilen_prefix(&self, tile: u32, hap: u32) -> Option<i32> {
+        let bytes = self.ilen_prefix.as_ref()?;
+        let (b, local) = self.locate(hap);
+        let t = tile.min(self.block_ntiles[b]) as u64;
+        let width =
+            (self.block_hap_end[b] - if b == 0 { 0 } else { self.block_hap_end[b - 1] }) as u64;
+        let i = self.ilen_prefix_start[b] + t * width + local as u64;
+        Some(rd_u32(bytes.get(), i as usize) as i32)
     }
 
     /// `meta.fields` of the store this reader was opened on.

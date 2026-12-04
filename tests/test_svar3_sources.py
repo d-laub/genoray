@@ -151,7 +151,7 @@ def test_vcf_list_matches_merged_vcf(
     tmp_path: Path, cohort: tuple[Path, list[Path]], tile_size: int, block_size: int
 ):
     vcf, parts = cohort
-    kw = dict(tile_size=tile_size, block_size=block_size)
+    kw = {"tile_size": tile_size, "block_size": block_size}
     SparseVar3.from_vcf(tmp_path / "merged.svar3", vcf, **kw)
     SparseVar3.from_vcf_list(tmp_path / "list.svar3", parts, **kw)
     merged = SparseVar3(tmp_path / "merged.svar3")
@@ -207,7 +207,7 @@ def test_vcf_list_format_fields_match_merged_vcf(
     tmp_path: Path, cohort: tuple[Path, list[Path]]
 ):
     vcf, parts = cohort
-    kw = dict(tile_size=16, block_size=2, format_fields=["DS"])
+    kw = {"tile_size": 16, "block_size": 2, "format_fields": ["DS"]}
     SparseVar3.from_vcf(tmp_path / "merged.svar3", vcf, **kw)
     SparseVar3.from_vcf_list(tmp_path / "list.svar3", parts, **kw)
     merged = SparseVar3(tmp_path / "merged.svar3", fields=["DS"])
@@ -280,8 +280,6 @@ def test_vcf_list_overwrite_keeps_store_when_validation_fails(tmp_path: Path):
     assert sorted(p.relative_to(out) for p in out.rglob("*")) == before
     with pytest.raises(FileExistsError):
         SparseVar3.from_vcf_list(out, parts)
-    with pytest.raises(NotImplementedError):
-        SparseVar3.from_vcf_list(tmp_path / "x.svar3", parts, ilen_prefix=True)
 
 
 # ------------------------------------------------------------------ from_pgen
@@ -401,5 +399,3 @@ def test_pgen_samples_and_validation(tmp_path: Path, bial_pgen: Path):
     with pytest.raises(ValueError):
         SparseVar3.from_pgen(out, bial_pgen, samples=["nope"], overwrite=True)
     assert sorted(p.relative_to(out) for p in out.rglob("*")) == before
-    with pytest.raises(NotImplementedError):
-        SparseVar3.from_pgen(tmp_path / "x.svar3", bial_pgen, ilen_prefix=True)
