@@ -27,7 +27,9 @@
 //! `pos < qe && pos + 1 + del_len > qs`. A continuation row reports its true
 //! start `tile_start + cont_start` and is kept only when `qs >= t * T`;
 //! otherwise the query also scans tile `t - 1`, which holds the original row
-//! or an earlier copy, so each deletion is reported once.
+//! or an earlier copy, so each deletion is reported once. The rule applies to
+//! an empty region `[qs, qs)` too (only deletions strictly covering `qs`
+//! match, as in SVAR2); `qs > qe` returns nothing.
 //!
 //! Per hap the output is sorted by `(pos, class Snp < Indel, key)`. Alleles:
 //! SNP → its 2-bit code's base; inline indel key → its ALT bases (`ilen =
@@ -55,8 +57,10 @@
 //!
 //! # Errors
 //!
-//! `open` returns `io::Error` for a missing contig, unreadable files or an
-//! index inconsistent with `meta.json`. Queries do not return errors: a hap
+//! `open` returns `io::Error` for a missing contig, unreadable files, a
+//! `block_ntiles.bin` without exactly one entry per block, an index whose
+//! size disagrees with `meta.json`, or a chunk row reaching past the
+//! committed `chunks.bin` (checked once, O(rows)). Queries do not return errors: a hap
 //! out of range, or chunk / LUT bytes that fail validation (corruption after
 //! `open`), panic with a message naming the bad row.
 
@@ -289,15 +293,15 @@ impl ContigReader3 {
         let n_blocks = meta.blocks.len();
         let ntiles_bytes = Bytes::open(&p.block_ntiles_bin(), committed.block_ntiles)?;
         let raw = ntiles_bytes.get();
-        if raw.len() % 4 != 0 || raw.len() / 4 > n_blocks {
+        // One entry per block of the store (a block with no tiles on this
+        // contig has an explicit 0); any other count is meta/file disagreement.
+        if raw.len() != 4 * n_blocks {
             return Err(invalid(format!(
                 "block_ntiles.bin of {contig} has {} bytes for {n_blocks} blocks",
                 raw.len()
             )));
         }
-        // A block with no entry (none written for this contig) has no tiles.
-        let mut block_ntiles: Vec<u32> = (0..raw.len() / 4).map(|i| rd_u32(raw, i)).collect();
-        block_ntiles.resize(n_blocks, 0);
+        let block_ntiles: Vec<u32> = (0..n_blocks).map(|i| rd_u32(raw, i)).collect();
 
         let mut block_row_start = Vec::with_capacity(n_blocks);
         let mut rows = 0u64;
@@ -326,10 +330,29 @@ impl ContigReader3 {
                 "long_allele_offsets.bin of {contig} is not whole u64s"
             )));
         }
+        let chunks = Bytes::open(&p.chunks_bin(), committed.chunks)?;
+        let chunk_offset = Bytes::open(&p.chunk_offset_bin(), committed.chunk_offset)?;
+        let chunk_len = Bytes::open(&p.chunk_len_bin(), committed.chunk_len)?;
+        // Every non-empty chunk must lie inside the committed chunks.bin, so
+        // queries never index past it.
+        let (offs, lens) = (chunk_offset.get(), chunk_len.get());
+        for r in 0..rows as usize {
+            let len = rd_u32(lens, r) as u64;
+            let in_bounds = rd_u64(offs, r)
+                .checked_add(len)
+                .is_some_and(|end| end <= chunks.len as u64);
+            if len > 0 && !in_bounds {
+                return Err(invalid(format!(
+                    "chunk index row {r} of {contig} runs past the committed chunks.bin \
+                     ({} bytes)",
+                    chunks.len
+                )));
+            }
+        }
         Ok(ContigReader3 {
-            chunks: Bytes::open(&p.chunks_bin(), committed.chunks)?,
-            chunk_offset: Bytes::open(&p.chunk_offset_bin(), committed.chunk_offset)?,
-            chunk_len: Bytes::open(&p.chunk_len_bin(), committed.chunk_len)?,
+            chunks,
+            chunk_offset,
+            chunk_len,
             lut: Bytes::open(&p.long_alleles_bin(), committed.long_alleles)?,
             n_lut_offsets: lut_offsets.len / 8,
             lut_offsets,
@@ -439,11 +462,17 @@ impl ContigReader3 {
         }
         let (b, local) = self.locate(hap);
         let nt = self.block_ntiles[b];
-        if qs >= qe || nt == 0 {
+        if qs > qe || nt == 0 {
             return;
         }
+        // An empty region `[qs, qs)` still matches deletions strictly
+        // covering `qs` under the decision 9 rule (as in SVAR2's
+        // `overlap_range`). Candidates are gathered as for `[qs, qs + 1)`, a
+        // superset, and filtered with the real `qe`.
+        let qe_scan = (qe as u64).max(qs as u64 + 1);
         let t_size = self.tile_size;
-        let (t_lo, t_hi) = (qs / t_size, ((qe - 1) / t_size).min(nt - 1));
+        let t_lo = qs / t_size;
+        let t_hi = (((qe_scan - 1) / t_size as u64) as u32).min(nt - 1);
         for t in t_lo..=t_hi {
             let row = self.block_row_start[b] + t as u64;
             let cached = out.views.views.iter().find(|(r, _)| *r == row);
@@ -468,7 +497,7 @@ impl ContigReader3 {
             // Decision 9: continuation rows only when tile t - 1 isn't scanned.
             let emit_cont = qs as u64 >= ts;
             let qs_off = (qs as u64).saturating_sub(ts) as u32;
-            let qe_off = (qe as u64 - ts).min(u32::MAX as u64) as u32;
+            let qe_off = (qe_scan - ts).min(u32::MAX as u64) as u32;
             let keep = |s: &SiteOut| -> Option<u32> {
                 let pos = match s.cont_start {
                     None => ts + s.pos_off as u64,
