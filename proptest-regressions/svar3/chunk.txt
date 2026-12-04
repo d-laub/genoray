@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 670169796f14355e229deb71170901173baa74d2ed9943a8e31c911a5ec6e813 # shrinks to seed = 5188091241190677852, flips = [(Index(3577289154481057907), 0)]
+cc e9be78ae11cad2bdff4e13ae97f76b2865c5d054321f46c2a6bb98007142b3bf # shrinks to seed = 9860989543598495510, n_haps = 14, class = 4, pick = Index(7094901566811366007)

@@ -990,16 +990,17 @@ impl ContigReader3 {
                     };
                     // Only FORMAT values need a call's `CallLoc`; without fields the
                     // loc-free walk skips the dense-rank popcount (`loc` is unused).
-                    if is_call && !sel.is_empty() {
-                        view.run_calls_at(&run, range.clone(), kind, &mut on_call);
+                    let walked = if is_call && !sel.is_empty() {
+                        view.run_calls_at(&run, range.clone(), kind, &mut on_call)
                     } else {
                         view.run_calls(&run, range.clone(), kind, |idx| {
                             on_call(idx, CallLoc::Dense(0))
-                        });
-                    }
+                        })
+                    };
                     if let Some(e) = err {
                         return Err(e);
                     }
+                    walked.map_err(|e| ReadError::chunk(row, e))?;
                 }
             }
         }
