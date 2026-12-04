@@ -31,6 +31,7 @@ __all__ = [
     "SparseVar",
     "SparseVar2",
     "SparseVar3",
+    "SparseVar3AppendWarning",
     "Strategy",
     "Tuning",
     "cosmic_signatures",
@@ -48,6 +49,7 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "SparseVar2": ("genoray._svar2", "SparseVar2"),
     "SparseVar3": ("genoray._svar3", "SparseVar3"),
     "MissingnessUnknownError": ("genoray._errors", "MissingnessUnknownError"),
+    "SparseVar3AppendWarning": ("genoray._errors", "SparseVar3AppendWarning"),
     "InfoField": ("genoray._svar2_fields", "InfoField"),
     "FormatField": ("genoray._svar2_fields", "FormatField"),
     "DosageField": ("genoray._svar2_fields", "DosageField"),
@@ -78,6 +80,7 @@ def __getattr__(name: str):
 if TYPE_CHECKING:  # pragma: no cover
     from . import exprs as exprs
     from ._errors import MissingnessUnknownError as MissingnessUnknownError
+    from ._errors import SparseVar3AppendWarning as SparseVar3AppendWarning
     from ._pgen import PGEN as PGEN
     from ._reference import Reference as Reference
     from ._signatures import SPA_CONNECTED_GROUPS as SPA_CONNECTED_GROUPS

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import shutil
 import warnings
+from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -21,7 +22,7 @@ import polars as pl
 from natsort import natsorted
 
 from genoray import _core
-from genoray._errors import MissingnessUnknownError
+from genoray._errors import MissingnessUnknownError, SparseVar3AppendWarning
 from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
 from genoray._svar2 import (
     _DENSE_CHUNK_TARGET_BYTES,
@@ -51,7 +52,7 @@ from genoray._svar2_fields import (
 from genoray._utils import detect_memory_budget, parse_memory
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from seqpro.rag import Ragged
 
@@ -418,66 +419,30 @@ class SparseVar3:
                 `FormatField`). Stored per carrier call; no-calls carry none.
                 Auto dtypes are narrowed from the values actually stored.
         """
-        from cyvcf2 import VCF as _CyVCF
-
-        from genoray._sample_select import _normalize_samples
-
         _check_layout(ploidy, tile_size, block_size, ilen_prefix, check_ref)
         out = _check_out(out, overwrite)
-        source = Path(source)
-
-        _ensure_bgzipped(source)
-        _ensure_index(source)
-
-        v = _CyVCF(str(source))
-        available_samples = list(v.samples)
-        selected_samples = (
-            available_samples
-            if samples is None
-            else _normalize_samples(samples, available_samples)
+        job = _vcf_job(
+            source,
+            reference,
+            regions=regions,
+            samples=samples,
+            threads=threads,
+            check_ref=check_ref,
+            max_mem=max_mem,
+            info_fields=info_fields,
+            format_fields=format_fields,
         )
-        if not selected_samples:
-            raise ValueError("from_vcf requires at least one sample")
-
-        contigs, region_ranges = _resolve_contigs(v, regions)
-        if not contigs:
-            raise ValueError(f"No variants found in {source}.")
-        flds = _resolve_fields(str(source), info_fields, format_fields)
-        info = [t for t in flds if t[1] == "info"]
-        format_ = [t for t in flds if t[1] == "format"]
-        max_mem_bytes = _max_mem_bytes(max_mem)
-
         # Delete only after every input check passed, so a bad call with
         # overwrite=True leaves the existing store intact.
         _clear_out(out)
-
-        from ._logging import write_reporting
-
-        with write_reporting(progress, log_level) as (rx, level):
-            return _core.run_svar3_conversion(
-                vcf_path=str(source),
-                reference_path=None if reference is None else str(reference),
-                output_dir=str(out),
-                regions=RegionSpec(
-                    chroms=contigs,
-                    samples=selected_samples,
-                    region_ranges=region_ranges,
-                    regions_overlap="pos",
-                ),
-                plan=PlanSettings(
-                    chunk_size=_CHUNK_SIZE,
-                    max_threads=threads,
-                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
-                    max_mem_bytes=max_mem_bytes,
-                ),
-                fields=FieldSpec(info=info, format=format_),
-                ploidy=ploidy,
-                tile_size=tile_size,
-                block_size=block_size,
-                check_ref=check_ref,
-                log_level=level,
-                receiver=rx,
-            )
+        return job.run(
+            out,
+            ploidy=ploidy,
+            tile_size=tile_size,
+            block_size=block_size,
+            progress=progress,
+            log_level=log_level,
+        )
 
     @classmethod
     def from_vcf_list(
@@ -547,78 +512,25 @@ class SparseVar3:
         """
         _check_layout(ploidy, tile_size, block_size, ilen_prefix, check_ref)
         out = _check_out(out, overwrite)
-        paths = _resolve_vcf_sources(sources)
-        _check_fd_budget(len(paths))
-        samples, per_file_contigs = _probe_vcf_list(paths)
-        contig_set = {c for _p, cs in per_file_contigs for c in cs}
-        contigs = natsorted(contig_set)
-        if not contigs:
-            raise ValueError("No variants found in any input.")
-        region_ranges = _normalize_svar2_regions(
-            regions, sorted(contig_set), merge_overlapping=False
+        job = _vcf_list_job(
+            sources,
+            reference,
+            regions=regions,
+            threads=threads,
+            check_ref=check_ref,
+            max_mem=max_mem,
+            info_fields=info_fields,
+            format_fields=format_fields,
         )
-        if regions is not None:
-            by_contig: dict[str, list[tuple[int, int]]] = {}
-            for chrom, start, end in region_ranges:
-                by_contig.setdefault(chrom, []).append((start, end))
-            contigs = [c for c in contigs if c in by_contig]
-            if not contigs:
-                raise ValueError("No requested regions match any input contig.")
-            region_ranges = [(c, s, e) for c in contigs for s, e in by_contig[c]]
-        flds = _resolve_fields(str(paths[0]), info_fields, format_fields)
-        info = [t for t in flds if t[1] == "info"]
-        format_ = [t for t in flds if t[1] == "format"]
-
-        # As SVAR2: the budget sizes the dense chunk (contigs run one at a
-        # time). The SVAR3 chunk also holds a missing grid as large as the
-        # genotype grid, charged here as a doubled ploidy.
-        max_mem_bytes = _max_mem_bytes(max_mem)
-        target = (
-            None
-            if max_mem_bytes is None
-            else min(
-                _DENSE_CHUNK_TARGET_BYTES,
-                max_mem_bytes
-                // (_VCF_LIST_CONCURRENT_JOBS * _VCF_LIST_IN_FLIGHT_CHUNKS_PER_JOB),
-            )
-        )
-        chunk_size = _auto_chunk_size(
-            len(samples), 2 * ploidy, n_format_fields=len(format_), max_mem=target
-        )
-        membership = [
-            [c in file_contigs for _p, file_contigs in per_file_contigs]
-            for c in contigs
-        ]
-
         _clear_out(out)
-
-        from ._logging import write_reporting
-
-        with write_reporting(progress, log_level) as (rx, level):
-            return _core.run_svar3_vcf_list_conversion(
-                vcf_paths=[str(p) for p in paths],
-                reference_path=None if reference is None else str(reference),
-                output_dir=str(out),
-                regions=RegionSpec(
-                    chroms=contigs,
-                    samples=samples,
-                    region_ranges=region_ranges,
-                    regions_overlap="pos",
-                ),
-                plan=PlanSettings(
-                    chunk_size=chunk_size,
-                    max_threads=threads,
-                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
-                ),
-                contig_membership=membership,
-                fields=FieldSpec(info=info, format=format_),
-                ploidy=ploidy,
-                tile_size=tile_size,
-                block_size=block_size,
-                check_ref=check_ref,
-                log_level=level,
-                receiver=rx,
-            )
+        return job.run(
+            out,
+            ploidy=ploidy,
+            tile_size=tile_size,
+            block_size=block_size,
+            progress=progress,
+            log_level=log_level,
+        )
 
     @classmethod
     def from_pgen(
@@ -674,90 +586,136 @@ class SparseVar3:
                 (PGEN's RAM law, as `SparseVar2.from_pgen`). `None` detects
                 one, or plans by core count only if detection fails.
         """
-        from genoray._pgen import _read_psam
-
         _check_layout(2, tile_size, block_size, ilen_prefix, check_ref)
         out = _check_out(out, overwrite)
-        source = Path(source)
-        if source.suffix != ".pgen":
-            raise ValueError(f"Expected a .pgen file, got {source}")
-        if not source.exists():
-            raise FileNotFoundError(source)
-        pvar = _find_pvar(source)
-        psam = source.with_suffix(".psam")
-        if not psam.exists():
-            raise FileNotFoundError(psam)
-        all_psam_samples = [str(x) for x in _read_psam(psam).tolist()]
-        if not all_psam_samples:
-            raise ValueError(f"No samples found in {psam}.")
-        selected, sample_perm, subset_idx = _pgen_sample_selection(
-            samples, all_psam_samples
-        )
-        dosage_specs, dosage_tuples = _pgen_dosage_specs(dosages)
-
-        contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
-        if not contigs:
-            raise ValueError(f"No variants found in {pvar}.")
-        region_ranges = _normalize_svar2_regions(
-            regions, contigs, merge_overlapping=False
-        )
-        if region_ranges:
-            covering = _pvar_covering_ranges(
-                pvar, contigs, ranges, region_ranges, "pos"
-            )
-            contigs = [c for c in contigs if c in covering]
-            ranges = [covering[c] for c in contigs]
-            if not contigs:
-                raise ValueError(
-                    f"No variants found in requested regions for {source}."
-                )
-        chunk_size = _auto_chunk_size(
-            len(selected), 2 * 2, n_format_fields=len(dosage_specs)
-        )
-        readers, dosage_readers = _open_pgen_readers(
+        job = _pgen_job(
             source,
-            contigs,
-            all_psam_samples,
-            allele_idx_offsets,
-            subset_idx,
-            dosage_specs,
+            reference,
+            regions=regions,
+            samples=samples,
+            dosages=dosages,
+            threads=threads,
+            check_ref=check_ref,
+            max_mem=max_mem,
         )
-        max_mem_bytes = _max_mem_bytes(max_mem)
-
         _clear_out(out)
+        return job.run(
+            out,
+            ploidy=2,
+            tile_size=tile_size,
+            block_size=block_size,
+            progress=progress,
+            log_level=log_level,
+        )
 
-        from ._logging import write_reporting
+    def append(
+        self,
+        source: Any,
+        reference: str | Path | None = None,
+        *,
+        source_type: Literal["vcf", "vcf_list", "pgen"] = "vcf",
+        **kwargs: Any,
+    ) -> int:
+        """Add new samples to this store as a new callset (new blocks).
 
-        with write_reporting(progress, log_level) as (rx, level):
-            return _core.run_svar3_pgen_conversion(
-                pgen_path=str(source),
-                pvar_path=str(pvar),
-                reference_path=None if reference is None else str(reference),
-                output_dir=str(out),
-                regions=RegionSpec(
-                    chroms=contigs,
-                    samples=selected,
-                    region_ranges=region_ranges,
-                    regions_overlap="pos",
-                ),
-                plan=PlanSettings(
-                    chunk_size=chunk_size,
-                    max_threads=threads,
-                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
-                    max_mem_bytes=max_mem_bytes,
-                ),
-                contig_ranges=ranges,
-                dosage_fields=dosage_tuples,
-                # P = 1: one reader per contig (pool of one), as SVAR2.
-                readers=[pool[0] for pool in readers],
-                dosage_readers=[pool[0] for pool in dosage_readers],
-                sample_perm=sample_perm,
-                tile_size=tile_size,
-                block_size=block_size,
-                check_ref=check_ref,
-                log_level=level,
-                receiver=rx,
+        Always emits `SparseVar3AppendWarning` (spec §5.2): a site called in
+        only one callset reads as **unknown** for the other callsets'
+        samples (no call, no missing; excluded from `call_rate`'s
+        denominator), so re-converting jointly called data is the better
+        choice. Appending often is not a supported pattern.
+
+        The store's existing bytes are never modified: new chunks, index rows,
+        long alleles and the new callset's site list are written after the
+        committed lengths, then `meta.json` is replaced atomically. Bytes an
+        interrupted append left past the committed lengths are discarded
+        first. `self` is reloaded afterwards (same `fields` selection).
+
+        Args:
+            source: As the matching `from_*` writer's source argument.
+            reference: FASTA, as in `from_*`.
+            source_type: `"vcf"` (`from_vcf`), `"vcf_list"` (`from_vcf_list`)
+                or `"pgen"` (`from_pgen`).
+            **kwargs: That writer's keyword arguments except `tile_size`,
+                `block_size`, `ploidy` and `overwrite` (taken from the store).
+
+        Returns:
+            The number of out-of-scope ALTs dropped (0, as `from_*`).
+
+        Raises:
+            ValueError: before anything is written, if a sample is already in
+                the store, the source's ploidy differs from the store's, the
+                store's `missingness` is `"unknown"`, the INFO/FORMAT field
+                set differs from the store's (or an explicit dtype/default
+                differs), or a source contig is spelled differently from the
+                store's (`1` vs `chr1`). Also (after writing, before the
+                commit; nothing is committed) if the new values of a field do
+                not fit the store's dtype.
+            TypeError: on `tile_size`, `block_size`, `ploidy`, `overwrite` or
+                an unknown keyword.
+        """
+        warnings.warn(_APPEND_WARNING, SparseVar3AppendWarning, stacklevel=2)
+        builders = {"vcf": _vcf_job, "vcf_list": _vcf_list_job, "pgen": _pgen_job}
+        if source_type not in builders:
+            raise ValueError(
+                f"source_type must be one of {sorted(builders)}, got {source_type!r}"
             )
+        fixed = sorted(
+            {"tile_size", "block_size", "ploidy", "overwrite"} & kwargs.keys()
+        )
+        if fixed:
+            raise TypeError(
+                f"append() takes no {fixed}: they are fixed by the existing store"
+            )
+        run_kw = {k: kwargs.pop(k) for k in ("progress", "log_level") if k in kwargs}
+        if kwargs.pop("ilen_prefix", False):
+            raise NotImplementedError("ilen_prefix=True is not implemented yet.")
+        if self.missingness != "recorded":
+            raise ValueError(
+                f"cannot append to {self.path}: its missingness is "
+                f"{self.missingness!r} (unknown); appending recorded missingness "
+                "to data without it is refused."
+            )
+        job = builders[source_type](source, reference, **kwargs)
+        self._check_append(job)
+        n = job.run(
+            self.path,
+            ploidy=self.ploidy,
+            tile_size=self.tile_size,
+            block_size=self.block_size,
+            append=True,
+            **run_kw,
+        )
+        self.__init__(self.path, fields=[f.key for f in self._fields])
+        return n
+
+    def _check_append(self, job: _Job) -> None:
+        """Validate an append of `job` before anything is written."""
+        dup = sorted(set(job.samples) & set(self._sample_idx))
+        if dup or len(set(job.samples)) != len(job.samples):
+            raise ValueError(
+                f"samples {dup} are already in the store (or repeated); appended "
+                "samples must be new."
+            )
+        src_ploidy = job.ploidy()
+        if src_ploidy is not None and src_ploidy != self.ploidy:
+            raise ValueError(
+                f"ploidy mismatch: the store has ploidy {self.ploidy}, the source "
+                f"has {src_ploidy}."
+            )
+        have = sorted(f"{e['category']}/{e['name']}" for e in self._meta["fields"])
+        got = sorted(f"{t[1]}/{t[0]}" for t in job.fields)
+        if have != got:
+            raise ValueError(
+                f"appended fields must match the store's fields: store has {have}, "
+                f"got {got}."
+            )
+        for c in job.contigs:
+            norm = self._cnorm.norm(c)
+            if norm is not None and norm != c:
+                raise ValueError(
+                    f"source contig {c!r} is spelled {norm!r} in the store; rename "
+                    "it to match before appending."
+                )
 
 
 def _check_layout(
@@ -865,3 +823,321 @@ def _resolve_contigs(
         if length is not None and int(length) > 0
     }
     return contigs, [(c, 0, lengths[c]) for c in contigs if c in lengths]
+
+
+_APPEND_WARNING = (
+    "SparseVar3.append adds a new callset: sites called in only one callset "
+    "read as unknown (no call, no missing) for the other callsets' samples. "
+    "If the samples were called jointly, re-convert them together instead; "
+    "appending often is not a supported pattern."
+)
+
+
+@dataclass
+class _Job:
+    """A validated source, ready to write as one callset.
+
+    `run(out, *, ploidy, tile_size, block_size, progress=False,
+    log_level="info", append=False)` writes it (a new store, or an append to
+    `out`). `ploidy()` is the source's own ploidy, if it has one.
+    """
+
+    samples: list[str]
+    #: Field tuples `(name, category, htype, dtype, default)`.
+    fields: list[tuple]
+    contigs: list[str]
+    ploidy: Callable[[], int | None]
+    run: Callable[..., int]
+
+
+def _vcf_ploidy(path: Path) -> int | None:
+    """Ploidy of the first record of a VCF/BCF (`None` if it has none)."""
+    from cyvcf2 import VCF as _CyVCF
+
+    v = _CyVCF(str(path))
+    try:
+        rec = next(iter(v), None)
+        return None if rec is None else int(rec.ploidy)
+    finally:
+        v.close()
+
+
+def _vcf_job(
+    source: str | Path,
+    reference: str | Path | None = None,
+    *,
+    regions: str | tuple[str, int, int] | PathLike | object | None = None,
+    samples: str | Sequence[str] | PathLike | None = None,
+    threads: int | None = None,
+    check_ref: Literal["e", "x"] = "e",
+    max_mem: int | str | None = None,
+    info_fields: Sequence[str | InfoField] | None = None,
+    format_fields: Sequence[str | FormatField] | None = None,
+) -> _Job:
+    """`from_vcf`'s input checks and its writer call."""
+    from cyvcf2 import VCF as _CyVCF
+
+    from genoray._sample_select import _normalize_samples
+
+    _validate_check_ref(check_ref)
+    source = Path(source)
+    _ensure_bgzipped(source)
+    _ensure_index(source)
+
+    v = _CyVCF(str(source))
+    available_samples = list(v.samples)
+    selected_samples = (
+        available_samples
+        if samples is None
+        else _normalize_samples(samples, available_samples)
+    )
+    if not selected_samples:
+        raise ValueError("from_vcf requires at least one sample")
+
+    contigs, region_ranges = _resolve_contigs(v, regions)
+    if not contigs:
+        raise ValueError(f"No variants found in {source}.")
+    flds = _resolve_fields(str(source), info_fields, format_fields)
+    info = [t for t in flds if t[1] == "info"]
+    format_ = [t for t in flds if t[1] == "format"]
+    max_mem_bytes = _max_mem_bytes(max_mem)
+
+    def run(
+        out: Path,
+        *,
+        ploidy: int,
+        tile_size: int,
+        block_size: int,
+        progress: bool = False,
+        log_level: str | int = "info",
+        append: bool = False,
+    ) -> int:
+        from ._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            return _core.run_svar3_conversion(
+                vcf_path=str(source),
+                reference_path=None if reference is None else str(reference),
+                output_dir=str(out),
+                regions=RegionSpec(
+                    chroms=contigs,
+                    samples=selected_samples,
+                    region_ranges=region_ranges,
+                    regions_overlap="pos",
+                ),
+                plan=PlanSettings(
+                    chunk_size=_CHUNK_SIZE,
+                    max_threads=threads,
+                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
+                    max_mem_bytes=max_mem_bytes,
+                ),
+                fields=FieldSpec(info=info, format=format_),
+                ploidy=ploidy,
+                tile_size=tile_size,
+                block_size=block_size,
+                check_ref=check_ref,
+                log_level=level,
+                receiver=rx,
+                append=append,
+            )
+
+    return _Job(selected_samples, flds, contigs, lambda: _vcf_ploidy(source), run)
+
+
+def _vcf_list_job(
+    sources: str | Path | Sequence[str | Path],
+    reference: str | Path | None = None,
+    *,
+    regions: str | tuple[str, int, int] | PathLike | object | None = None,
+    threads: int | None = None,
+    check_ref: Literal["e", "x"] = "e",
+    max_mem: int | str | None = None,
+    info_fields: Sequence[str | InfoField] | None = None,
+    format_fields: Sequence[str | FormatField] | None = None,
+) -> _Job:
+    """`from_vcf_list`'s input checks and its writer call."""
+    _validate_check_ref(check_ref)
+    paths = _resolve_vcf_sources(sources)
+    _check_fd_budget(len(paths))
+    samples, per_file_contigs = _probe_vcf_list(paths)
+    contig_set = {c for _p, cs in per_file_contigs for c in cs}
+    contigs = natsorted(contig_set)
+    if not contigs:
+        raise ValueError("No variants found in any input.")
+    region_ranges = _normalize_svar2_regions(
+        regions, sorted(contig_set), merge_overlapping=False
+    )
+    if regions is not None:
+        by_contig: dict[str, list[tuple[int, int]]] = {}
+        for chrom, start, end in region_ranges:
+            by_contig.setdefault(chrom, []).append((start, end))
+        contigs = [c for c in contigs if c in by_contig]
+        if not contigs:
+            raise ValueError("No requested regions match any input contig.")
+        region_ranges = [(c, s, e) for c in contigs for s, e in by_contig[c]]
+    flds = _resolve_fields(str(paths[0]), info_fields, format_fields)
+    info = [t for t in flds if t[1] == "info"]
+    format_ = [t for t in flds if t[1] == "format"]
+    max_mem_bytes = _max_mem_bytes(max_mem)
+    membership = [
+        [c in file_contigs for _p, file_contigs in per_file_contigs] for c in contigs
+    ]
+
+    def run(
+        out: Path,
+        *,
+        ploidy: int,
+        tile_size: int,
+        block_size: int,
+        progress: bool = False,
+        log_level: str | int = "info",
+        append: bool = False,
+    ) -> int:
+        # As SVAR2: the budget sizes the dense chunk (contigs run one at a
+        # time). The SVAR3 chunk also holds a missing grid as large as the
+        # genotype grid, charged here as a doubled ploidy.
+        target = (
+            None
+            if max_mem_bytes is None
+            else min(
+                _DENSE_CHUNK_TARGET_BYTES,
+                max_mem_bytes
+                // (_VCF_LIST_CONCURRENT_JOBS * _VCF_LIST_IN_FLIGHT_CHUNKS_PER_JOB),
+            )
+        )
+        chunk_size = _auto_chunk_size(
+            len(samples), 2 * ploidy, n_format_fields=len(format_), max_mem=target
+        )
+        from ._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            return _core.run_svar3_vcf_list_conversion(
+                vcf_paths=[str(p) for p in paths],
+                reference_path=None if reference is None else str(reference),
+                output_dir=str(out),
+                regions=RegionSpec(
+                    chroms=contigs,
+                    samples=samples,
+                    region_ranges=region_ranges,
+                    regions_overlap="pos",
+                ),
+                plan=PlanSettings(
+                    chunk_size=chunk_size,
+                    max_threads=threads,
+                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
+                ),
+                contig_membership=membership,
+                fields=FieldSpec(info=info, format=format_),
+                ploidy=ploidy,
+                tile_size=tile_size,
+                block_size=block_size,
+                check_ref=check_ref,
+                log_level=level,
+                receiver=rx,
+                append=append,
+            )
+
+    return _Job(samples, flds, contigs, lambda: _vcf_ploidy(paths[0]), run)
+
+
+def _pgen_job(
+    source: str | Path,
+    reference: str | Path | None = None,
+    *,
+    regions: str | tuple[str, int, int] | PathLike | object | None = None,
+    samples: str | Sequence[str] | PathLike | None = None,
+    dosages: Sequence[DosageField] | None = None,
+    threads: int | None = None,
+    check_ref: Literal["e", "x"] = "e",
+    max_mem: int | str | None = None,
+) -> _Job:
+    """`from_pgen`'s input checks and its writer call (PGEN is diploid)."""
+    from genoray._pgen import _read_psam
+
+    _validate_check_ref(check_ref)
+    source = Path(source)
+    if source.suffix != ".pgen":
+        raise ValueError(f"Expected a .pgen file, got {source}")
+    if not source.exists():
+        raise FileNotFoundError(source)
+    pvar = _find_pvar(source)
+    psam = source.with_suffix(".psam")
+    if not psam.exists():
+        raise FileNotFoundError(psam)
+    all_psam_samples = [str(x) for x in _read_psam(psam).tolist()]
+    if not all_psam_samples:
+        raise ValueError(f"No samples found in {psam}.")
+    selected, sample_perm, subset_idx = _pgen_sample_selection(
+        samples, all_psam_samples
+    )
+    dosage_specs, dosage_tuples = _pgen_dosage_specs(dosages)
+
+    contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
+    if not contigs:
+        raise ValueError(f"No variants found in {pvar}.")
+    region_ranges = _normalize_svar2_regions(regions, contigs, merge_overlapping=False)
+    if region_ranges:
+        covering = _pvar_covering_ranges(pvar, contigs, ranges, region_ranges, "pos")
+        contigs = [c for c in contigs if c in covering]
+        ranges = [covering[c] for c in contigs]
+        if not contigs:
+            raise ValueError(f"No variants found in requested regions for {source}.")
+    chunk_size = _auto_chunk_size(
+        len(selected), 2 * 2, n_format_fields=len(dosage_specs)
+    )
+    readers, dosage_readers = _open_pgen_readers(
+        source,
+        contigs,
+        all_psam_samples,
+        allele_idx_offsets,
+        subset_idx,
+        dosage_specs,
+    )
+    max_mem_bytes = _max_mem_bytes(max_mem)
+
+    def run(
+        out: Path,
+        *,
+        ploidy: int,
+        tile_size: int,
+        block_size: int,
+        progress: bool = False,
+        log_level: str | int = "info",
+        append: bool = False,
+    ) -> int:
+        assert ploidy == 2, "PGEN is diploid"
+        from ._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            return _core.run_svar3_pgen_conversion(
+                pgen_path=str(source),
+                pvar_path=str(pvar),
+                reference_path=None if reference is None else str(reference),
+                output_dir=str(out),
+                regions=RegionSpec(
+                    chroms=contigs,
+                    samples=selected,
+                    region_ranges=region_ranges,
+                    regions_overlap="pos",
+                ),
+                plan=PlanSettings(
+                    chunk_size=chunk_size,
+                    max_threads=threads,
+                    long_allele_capacity=_LONG_ALLELE_CAPACITY,
+                    max_mem_bytes=max_mem_bytes,
+                ),
+                contig_ranges=ranges,
+                dosage_fields=dosage_tuples,
+                # P = 1: one reader per contig (pool of one), as SVAR2.
+                readers=[pool[0] for pool in readers],
+                dosage_readers=[pool[0] for pool in dosage_readers],
+                sample_perm=sample_perm,
+                tile_size=tile_size,
+                block_size=block_size,
+                check_ref=check_ref,
+                log_level=level,
+                receiver=rx,
+                append=append,
+            )
+
+    return _Job(selected, list(dosage_tuples), contigs, lambda: 2, run)

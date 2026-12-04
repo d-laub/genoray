@@ -21,7 +21,7 @@ use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
 use crate::svar3::reader::{CallsCsr, ContigReader3};
-use crate::svar3::write::{WriteParams, convert};
+use crate::svar3::write::{WriteParams, append_callset, convert};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
 /// the number of FORMAT fields.
@@ -47,6 +47,51 @@ fn check_shape(ploidy: usize, tile_size: u32, block_size: u32) -> PyResult<()> {
         )));
     }
     Ok(())
+}
+
+/// The store's `meta.json` when appending (its ploidy must be `ploidy`;
+/// `tile_size`/`block_size` are ignored), else a new store's.
+fn start_meta(
+    append: bool,
+    output_dir: &str,
+    ploidy: usize,
+    tile_size: u32,
+    block_size: u32,
+) -> PyResult<Meta3> {
+    if !append {
+        check_shape(ploidy, tile_size, block_size)?;
+        return Ok(Meta3::new(
+            ploidy as u32,
+            tile_size,
+            block_size,
+            Missingness::Recorded,
+        ));
+    }
+    let meta = Meta3::load(Path::new(output_dir))
+        .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
+    if meta.ploidy as usize != ploidy {
+        return Err(PyValueError::new_err(format!(
+            "ploidy mismatch: the store has ploidy {}, the source has {ploidy}",
+            meta.ploidy
+        )));
+    }
+    Ok(meta)
+}
+
+/// [`append_callset`] onto `meta` if `append`, else [`convert`] a new store.
+fn write_or_append(
+    append: bool,
+    sources: Vec<(String, SourceSpec)>,
+    store: &Path,
+    meta: &mut Meta3,
+    params: WriteParams,
+    sink: &EventSink,
+) -> Result<u64, crate::error::ConversionError> {
+    if append {
+        append_callset(sources, store, meta, params, sink)
+    } else {
+        convert(sources, store, meta, params, sink)
+    }
 }
 
 fn group_ranges(region_ranges: Vec<(String, u32, u32)>) -> HashMap<String, Vec<(u32, u32)>> {
@@ -90,7 +135,7 @@ fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
 /// commit its `meta.json`. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None))]
+#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false))]
 pub fn run_svar3_conversion(
     py: Python,
     vcf_path: String,
@@ -107,6 +152,7 @@ pub fn run_svar3_conversion(
     log_level: String,
     log_filter: Option<String>,
     receiver: Option<Py<crate::PyEventReceiver>>,
+    append: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -128,7 +174,7 @@ pub fn run_svar3_conversion(
     raw_fields.extend(format_fields);
     let (fields, n_format) = parse_fields(raw_fields)?;
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
-    check_shape(ploidy, tile_size, block_size)?;
+    let mut meta = start_meta(append, &output_dir, ploidy, tile_size, block_size)?;
     let ranges_by_chrom = group_ranges(region_ranges);
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
@@ -197,8 +243,8 @@ pub fn run_svar3_conversion(
                     (chrom.clone(), src)
                 })
                 .collect();
-            let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Recorded);
-            convert(
+            write_or_append(
+                append,
                 sources,
                 Path::new(&output_dir),
                 &mut meta,
@@ -232,7 +278,7 @@ pub fn run_svar3_conversion(
 /// Contigs run one at a time. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None))]
+#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false))]
 pub fn run_svar3_vcf_list_conversion(
     py: Python,
     vcf_paths: Vec<String>,
@@ -250,6 +296,7 @@ pub fn run_svar3_vcf_list_conversion(
     log_level: String,
     log_filter: Option<String>,
     receiver: Option<Py<crate::PyEventReceiver>>,
+    append: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -283,7 +330,7 @@ pub fn run_svar3_vcf_list_conversion(
     raw_fields.extend(format_fields);
     let (fields, _) = parse_fields(raw_fields)?;
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
-    check_shape(ploidy, tile_size, block_size)?;
+    let mut meta = start_meta(append, &output_dir, ploidy, tile_size, block_size)?;
     let ranges_by_chrom = group_ranges(region_ranges);
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
@@ -321,8 +368,8 @@ pub fn run_svar3_vcf_list_conversion(
                     (chrom.clone(), src)
                 })
                 .collect();
-            let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Recorded);
-            convert(
+            write_or_append(
+                append,
                 sources,
                 Path::new(&output_dir),
                 &mut meta,
@@ -357,7 +404,7 @@ pub fn run_svar3_vcf_list_conversion(
 /// subset. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -378,6 +425,7 @@ pub fn run_svar3_pgen_conversion(
     log_level: String,
     log_filter: Option<String>,
     receiver: Option<Py<crate::PyEventReceiver>>,
+    append: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -414,7 +462,7 @@ pub fn run_svar3_pgen_conversion(
     }
     let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
-    check_shape(ploidy, tile_size, block_size)?;
+    let mut meta = start_meta(append, &output_dir, ploidy, tile_size, block_size)?;
     let ranges_by_chrom = group_ranges(region_ranges);
     // Built before detaching so the `Py` handles move with the specs.
     let sources: Vec<(String, SourceSpec)> = chroms
@@ -478,8 +526,8 @@ pub fn run_svar3_pgen_conversion(
                 block_size,
                 "svar3 pipeline config (PGEN)"
             );
-            let mut meta = Meta3::new(ploidy as u32, tile_size, block_size, Missingness::Recorded);
-            convert(
+            write_or_append(
+                append,
                 sources,
                 Path::new(&output_dir),
                 &mut meta,

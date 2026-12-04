@@ -129,6 +129,14 @@ pub(crate) fn resolve_field(
     })
 }
 
+/// Check that values with `stats` fit `field`'s already-resolved dtype, as
+/// an explicit dtype request is checked (SVAR3 append writes a new callset
+/// in the store's dtypes).
+#[cfg(feature = "conversion")]
+pub(crate) fn check_fits(field: &ResolvedField, stats: &ScanStats) -> Result<(), ConversionError> {
+    validate_explicit(field.dtype, stats, &field.name)
+}
+
 /// Append staged element `bits` of a field (staged float iff `is_float`) to
 /// `out` in `field`'s resolved dtype, mapping the staged missing sentinel to
 /// the dtype's own (only when the field has no `default`).

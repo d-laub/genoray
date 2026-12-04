@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
-from genoray import MissingnessUnknownError
+from genoray import MissingnessUnknownError, SparseVar3AppendWarning
 from genoray._svar3 import SparseVar3
 from vcfixture import Seq, VcfBuilder
 
@@ -154,7 +154,6 @@ def test_call_rate_tile_invariance_with_long_deletion(tmp_path: Path):
     assert df.filter(pl.col("region") == 3)["pos"].to_list() == [9, 59]
 
 
-@pytest.mark.xfail(strict=True, reason="needs SparseVar3.append (Task 12)")
 def test_call_rate_excludes_unknown(tmp_path: Path):
     b0 = VcfBuilder(samples=["a", "b"], contigs=[("chr1", None)]).fmt("GT")
     b0.record("chr1", 100, ref="A", alt=[Seq("G")], gt=["0|1", "1|1"])
@@ -165,7 +164,9 @@ def test_call_rate_excludes_unknown(tmp_path: Path):
     out = tmp_path / "s.svar3"
     SparseVar3.from_vcf(out, v0, tile_size=64, block_size=2)
     sv = SparseVar3(out)
-    with pytest.warns(UserWarning):
-        sv = sv.append(v1)  # type: ignore[attr-defined]
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(v1)
     df = sv.call_rate("chr1", [(0, 1000)])
+    # Sample c's callset never listed 99: its 2 haps are unknown there.
     assert df.filter(pl.col("pos") == 99)["n_listed"].to_list() == [4]
+    assert df.filter(pl.col("pos") == 199)["n_listed"].to_list() == [2]

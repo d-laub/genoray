@@ -18,10 +18,27 @@
 //! `meta.fields`.
 //!
 //! [`write_callset`] only updates the in-memory [`Meta3`]; the caller commits
-//! (`meta.json` is the commit point, decision 3). [`convert`] does both.
+//! (`meta.json` is the commit point, decision 3). [`convert`] does both for a
+//! new store; [`append_callset`] adds a callset to an existing one (spec §8).
+//!
+//! # Append (spec §6, globals decision 3)
+//!
+//! Every append-only file is opened at its committed length and written past
+//! it; nothing before that length is touched. The new callset's blocks get
+//! their own chunk-index rows (block-major, so they follow the old rows) and
+//! `block_ntiles` entries, which may cover more tiles than older blocks.
+//! Its long insertions continue the contig's LUT (rows after the committed
+//! count); one already in the LUT at the same position reuses that row, so
+//! a site two callsets list has one key. A contig the store has but the
+//! callset lacks gets an empty site list and `block_ntiles` zeros; a contig
+//! new to the store gets empty site lists for every older callset and zeros
+//! for every older block. Fields must be the store's (same names and
+//! categories); the new values are checked against, and written in, the
+//! store's resolved dtypes, which never change.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -30,16 +47,16 @@ use crossbeam_channel::bounded;
 use rayon::prelude::*;
 
 use crate::error::ConversionError;
-use crate::field::{FieldCategory, FieldSpec};
-use crate::field_finalize::{ScanStats, encode_staged, resolve_field};
+use crate::field::{FieldCategory, FieldSpec, StorageDtype};
+use crate::field_finalize::{ResolvedField, ScanStats, check_fits, encode_staged, resolve_field};
 use crate::logging::EventSink;
 use crate::nrvk::LongAlleleTableWriter;
 use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
 
 use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, encode_chunk};
 use super::layout::Paths3;
-use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, sync_dir};
-use super::tile::{CallsetSites, Tile, Tiler};
+use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, sync_dir};
+use super::tile::{CallsetSites, LutKnown, Tile, Tiler};
 
 /// Knobs for one [`write_callset`] call. Store-wide settings (`tile_size`,
 /// `block_size`, `ploidy`) come from the [`Meta3`] being written.
@@ -134,6 +151,49 @@ fn file_len(path: &Path) -> Result<u64, ConversionError> {
         .len())
 }
 
+/// Open `path` (created if absent) for writing at byte `base`: anything past
+/// `base` (an uncommitted write) is dropped, earlier bytes are kept.
+fn open_at(path: &Path, base: u64) -> Result<File, ConversionError> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_err(format!("open {}", path.display())))?;
+    f.set_len(base)
+        .and_then(|_| f.seek(SeekFrom::Start(base)).map(|_| ()))
+        .map_err(io_err(format!("truncate {} to {base}", path.display())))?;
+    Ok(f)
+}
+
+/// Write `bytes` to `path` at byte `base` (see [`open_at`]) and fsync it.
+fn append_synced(path: &Path, base: u64, bytes: &[u8]) -> Result<(), ConversionError> {
+    let mut f = open_at(path, base)?;
+    f.write_all(bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(io_err(format!("write {}", path.display())))
+}
+
+/// The first `len` bytes of `path` (its committed prefix).
+fn read_prefix(path: &Path, len: u64) -> Result<Vec<u8>, ConversionError> {
+    let mut b = fs::read(path).map_err(io_err(format!("read {}", path.display())))?;
+    if (b.len() as u64) < len {
+        return Err(ConversionError::Input(format!(
+            "{} has {} bytes, fewer than its committed {len}",
+            path.display(),
+            b.len()
+        )));
+    }
+    b.truncate(len as usize);
+    Ok(b)
+}
+
+fn le_u32s(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
 /// Encode block `[lo, hi)` of `tile`: every row with at least one carrier or
 /// missing call in the block (spec §5.3). `None` when no row qualifies, i.e.
 /// an empty chunk.
@@ -213,16 +273,13 @@ struct ChunkWriter {
 }
 
 impl ChunkWriter {
-    fn create(path: &Path, n_blocks: usize) -> Result<Self, ConversionError> {
-        let f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map_err(io_err(format!("create {}", path.display())))?;
+    /// Write chunks to `path` after its first `base` bytes (0 for a new
+    /// contig).
+    fn create(path: &Path, n_blocks: usize, base: u64) -> Result<Self, ConversionError> {
+        let f = open_at(path, base)?;
         Ok(Self {
             out: BufWriter::with_capacity(1 << 20, f),
-            end: 0,
+            end: base,
             offsets: vec![Vec::new(); n_blocks],
             lens: vec![Vec::new(); n_blocks],
             next_tile: 0,
@@ -289,8 +346,16 @@ impl ChunkWriter {
         Ok(())
     }
 
-    /// Flush + fsync `chunks.bin`, then write the index files.
-    fn finish(self, paths: &Paths3) -> Result<(), ConversionError> {
+    /// Flush + fsync `chunks.bin`, then append this callset's rows to the
+    /// index files after their committed lengths (`base`). `old_blocks`
+    /// zero `block_ntiles` entries come first: earlier blocks of a contig
+    /// new to the store.
+    fn finish(
+        self,
+        paths: &Paths3,
+        base: &CommittedLens,
+        old_blocks: usize,
+    ) -> Result<(), ConversionError> {
         let ChunkWriter {
             out,
             offsets,
@@ -304,12 +369,21 @@ impl ChunkWriter {
         f.sync_all().map_err(io_err("fsync chunks.bin"))?;
         // One entry per block, even when the contig produced no tile (all
         // zeros then): every block of this callset covers the same tiles.
-        let ntiles = vec![next_tile; offsets.len()];
+        let mut ntiles = vec![0; old_blocks];
+        ntiles.extend(std::iter::repeat_n(next_tile, offsets.len()));
         let flat_off: Vec<u64> = offsets.into_iter().flatten().collect();
         let flat_len: Vec<u32> = lens.into_iter().flatten().collect();
-        write_synced(&paths.chunk_offset_bin(), &u64s_le(&flat_off))?;
-        write_synced(&paths.chunk_len_bin(), &u32s_le(&flat_len))?;
-        write_synced(&paths.block_ntiles_bin(), &u32s_le(&ntiles))
+        append_synced(
+            &paths.chunk_offset_bin(),
+            base.chunk_offset,
+            &u64s_le(&flat_off),
+        )?;
+        append_synced(&paths.chunk_len_bin(), base.chunk_len, &u32s_le(&flat_len))?;
+        append_synced(
+            &paths.block_ntiles_bin(),
+            base.block_ntiles,
+            &u32s_le(&ntiles),
+        )
     }
 }
 
@@ -320,6 +394,10 @@ struct ContigCtx<'a> {
     tile_size: u32,
     ploidy: usize,
     blocks: &'a [(u32, u32)],
+    /// Blocks the store had before this callset.
+    old_blocks: usize,
+    /// Committed lengths before this callset (absent: a new contig).
+    committed: &'a BTreeMap<String, CommittedLens>,
     params: &'a WriteParams,
     encode_pool: &'a rayon::ThreadPool,
     sink: &'a EventSink,
@@ -382,6 +460,28 @@ fn write_contig(
         create_dir(&paths.callset_class_dir(cx.callset, class))?;
     }
     let n_haps = (cx.params.samples.len() * cx.ploidy) as u32;
+    let old = cx.committed.get(contig);
+    let base = old.cloned().unwrap_or_default();
+    // A contig new to the store: every earlier callset lists no site here,
+    // and every earlier block has no tile (its `block_ntiles` zeros are
+    // written by `ChunkWriter::finish`).
+    let old_blocks = if old.is_none() {
+        for j in 0..cx.callset {
+            write_empty_site_list(&paths, j, &cx.params.fields)?;
+        }
+        cx.old_blocks
+    } else {
+        0
+    };
+    // Long insertions continue the committed LUT; ones already in it are
+    // reused (one key per site across callsets).
+    let lut_rows = u32::try_from((base.long_allele_offsets / 8).saturating_sub(1))
+        .map_err(|_| ConversionError::Input("long-allele LUT exceeds u32 rows".into()))?;
+    let lut_known = match old {
+        Some(b) => lut_known(&paths, cx.callset, b)?,
+        None => HashMap::new(),
+    };
+    let lut_file = open_at(&paths.long_alleles_bin(), base.long_alleles)?;
 
     let (tx_dense, rx_dense) = bounded::<crate::types::DenseChunk>(cx.params.dense_cap.max(1));
     let (tx_long, rx_long) = bounded::<Vec<u8>>(2);
@@ -409,8 +509,7 @@ fn write_contig(
         .name(format!("lw3-{contig}"))
         .spawn({
             let out = paths.long_alleles_bin();
-            let label = contig.to_string();
-            move || crate::writer::run_long_allele_writer(rx_long, &out, &label)
+            move || run_lut_writer(rx_long, lut_file, &out)
         })
         .expect("spawn long allele writer");
 
@@ -422,11 +521,13 @@ fn write_contig(
     let fmt = FormatSpec::new(fields, cx.ploidy as u32);
     let mut stats = vec![ScanStats::empty(); fields.len()];
     let consumed = (|| -> Result<(CallsetSites, Vec<u64>, u64), ConversionError> {
-        let bank = LongAlleleTableWriter::new(tx_long, cx.params.long_allele_capacity);
+        let bank = LongAlleleTableWriter::new(tx_long, cx.params.long_allele_capacity)
+            .with_base(lut_rows, base.long_alleles);
         let mut tiler = Tiler::new(cx.tile_size, n_haps, bank)
             .with_fields(info_idx.len(), fmt_idx.len())
-            .with_format_specs(fmt_idx.iter().map(|&i| fields[i].clone()).collect());
-        let mut cw = ChunkWriter::create(&paths.chunks_bin(), cx.blocks.len())?;
+            .with_format_specs(fmt_idx.iter().map(|&i| fields[i].clone()).collect())
+            .with_lut_known(lut_known);
+        let mut cw = ChunkWriter::create(&paths.chunks_bin(), cx.blocks.len(), base.chunks)?;
         let mut atoms = 0u64;
         let mut write = |tile: &Tile, cw: &mut ChunkWriter| {
             observe_format(tile, fields, &fmt_idx, &mut stats);
@@ -443,7 +544,7 @@ fn write_contig(
         for tile in &tiles {
             write(tile, &mut cw)?;
         }
-        cw.finish(&paths)?;
+        cw.finish(&paths, &base, old_blocks)?;
         Ok((sites, lut_offsets, atoms))
     })();
     // Unblock the reader if we stopped early (its send then fails).
@@ -472,7 +573,18 @@ fn write_contig(
     File::open(&lut)
         .and_then(|f| f.sync_all())
         .map_err(io_err(format!("fsync {}", lut.display())))?;
-    write_synced(&paths.long_allele_offsets_bin(), &u64s_le(&lut_offsets))?;
+    // `lut_offsets` starts with the committed end; an existing contig's file
+    // already holds it.
+    let new_offsets = if old.is_some() {
+        &lut_offsets[1..]
+    } else {
+        &lut_offsets[..]
+    };
+    append_synced(
+        &paths.long_allele_offsets_bin(),
+        base.long_allele_offsets,
+        &u64s_le(new_offsets),
+    )?;
 
     // Callset site list (decision 12). Written once per callset, so not in
     // `committed`.
@@ -531,15 +643,7 @@ fn write_contig(
         sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
 
-    let committed = CommittedLens {
-        chunks: file_len(&paths.chunks_bin())?,
-        chunk_offset: file_len(&paths.chunk_offset_bin())?,
-        chunk_len: file_len(&paths.chunk_len_bin())?,
-        block_ntiles: file_len(&paths.block_ntiles_bin())?,
-        ilen_prefix: None,
-        long_alleles: file_len(&lut)?,
-        long_allele_offsets: file_len(&paths.long_allele_offsets_bin())?,
-    };
+    let committed = committed_lens(&paths)?;
     cx.sink.flush(contig);
     cx.sink.contig_done(
         contig,
@@ -554,6 +658,290 @@ fn write_contig(
     })
 }
 
+/// Current lengths of a contig's append-only files.
+fn committed_lens(paths: &Paths3) -> Result<CommittedLens, ConversionError> {
+    Ok(CommittedLens {
+        chunks: file_len(&paths.chunks_bin())?,
+        chunk_offset: file_len(&paths.chunk_offset_bin())?,
+        chunk_len: file_len(&paths.chunk_len_bin())?,
+        block_ntiles: file_len(&paths.block_ntiles_bin())?,
+        ilen_prefix: None,
+        long_alleles: file_len(&paths.long_alleles_bin())?,
+        long_allele_offsets: file_len(&paths.long_allele_offsets_bin())?,
+    })
+}
+
+/// Drain `rx` into `file` (opened at the LUT's committed end), then flush.
+fn run_lut_writer(
+    rx: crossbeam_channel::Receiver<Vec<u8>>,
+    file: File,
+    path: &Path,
+) -> Result<(), ConversionError> {
+    let mut w = BufWriter::with_capacity(1 << 20, file);
+    while let Ok(buf) = rx.recv() {
+        w.write_all(&buf)
+            .map_err(io_err(format!("write {}", path.display())))?;
+    }
+    w.flush()
+        .map_err(io_err(format!("flush {}", path.display())))
+}
+
+/// Long insertions of the committed LUT that callsets `0..n_callsets` list
+/// on this contig: position -> `(ALT bytes, LUT row)`.
+fn lut_known(
+    paths: &Paths3,
+    n_callsets: usize,
+    base: &CommittedLens,
+) -> Result<LutKnown, ConversionError> {
+    let mut known = LutKnown::new();
+    if n_callsets == 0 {
+        return Ok(known);
+    }
+    let lut = read_prefix(&paths.long_alleles_bin(), base.long_alleles)?;
+    let offs: Vec<u64> = read_prefix(&paths.long_allele_offsets_bin(), base.long_allele_offsets)?
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let read_u32s = |path: std::path::PathBuf| -> Result<Vec<u32>, ConversionError> {
+        Ok(le_u32s(
+            &fs::read(&path).map_err(io_err(format!("read {}", path.display())))?,
+        ))
+    };
+    for j in 0..n_callsets {
+        let pos = read_u32s(paths.callset_pos_bin(j, Class::Indel))?;
+        let key = read_u32s(paths.callset_key_bin(j, Class::Indel))?;
+        for (&p, &k) in pos.iter().zip(&key) {
+            let svar2_codec::DecodedKey::Lookup { row } = svar2_codec::decode_key(k) else {
+                continue;
+            };
+            let r = row as usize;
+            let bytes = match (offs.get(r), offs.get(r + 1)) {
+                (Some(&a), Some(&b)) if a <= b && b as usize <= lut.len() => {
+                    &lut[a as usize..b as usize]
+                }
+                _ => {
+                    return Err(ConversionError::Input(format!(
+                        "callset {j} of {} lists LUT row {row}, outside the committed LUT",
+                        paths.contig_dir().display()
+                    )));
+                }
+            };
+            let rows = known.entry(p).or_default();
+            if !rows.iter().any(|(a, _)| a == bytes) {
+                rows.push((bytes.to_vec(), row));
+            }
+        }
+    }
+    Ok(known)
+}
+
+/// Write callset `callset`'s site list on this contig as empty (it lists no
+/// site here), with a 0-row file per INFO field of `fields`.
+fn write_empty_site_list(
+    paths: &Paths3,
+    callset: usize,
+    fields: &[FieldSpec],
+) -> Result<(), ConversionError> {
+    for class in [Class::Snp, Class::Indel] {
+        let dir = paths.callset_class_dir(callset, class);
+        create_dir(&dir)?;
+        write_synced(&paths.callset_pos_bin(callset, class), &[])?;
+        write_synced(&paths.callset_key_bin(callset, class), &[])?;
+        sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
+    }
+    let info: Vec<&FieldSpec> = fields
+        .iter()
+        .filter(|f| f.category == FieldCategory::Info)
+        .collect();
+    if !info.is_empty() {
+        let dir = paths.callset_dir(callset).join("info");
+        create_dir(&dir)?;
+        for f in info {
+            write_synced(&paths.callset_info_bin(callset, &f.name), &[])?;
+        }
+        sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
+    }
+    for dir in [
+        paths.callset_dir(callset),
+        paths.contig_dir().join("callsets"),
+    ] {
+        sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
+    }
+    Ok(())
+}
+
+/// A contig the store has but callset `callset` lacks: an empty site list
+/// and `n_blocks` zero `block_ntiles` entries (no tile) after `base`.
+fn write_absent_contig(
+    store: &Path,
+    contig: &str,
+    callset: usize,
+    n_blocks: usize,
+    base: &CommittedLens,
+    fields: &[FieldSpec],
+) -> Result<CommittedLens, ConversionError> {
+    let paths = Paths3::new(store, contig);
+    write_empty_site_list(&paths, callset, fields)?;
+    append_synced(
+        &paths.block_ntiles_bin(),
+        base.block_ntiles,
+        &u32s_le(&vec![0; n_blocks]),
+    )?;
+    let mut out = base.clone();
+    out.block_ntiles += 4 * n_blocks as u64;
+    Ok(out)
+}
+
+/// Check that callset `params` can be added to `meta`, before anything is
+/// written, and align `params.fields` to `meta.fields`' order. On a store
+/// with no callset yet this only checks the samples.
+///
+/// An append requires: sample names new to the store (and unique), a
+/// `recorded` store (appending recorded missingness to `unknown` data would
+/// mix semantics), no `ilen_prefix.bin` (Task 14), and the store's field set
+/// (same names and categories; an explicit dtype or default must equal the
+/// store's, and INFO/FORMAT must stage in the store's numeric kind).
+pub fn check_append(meta: &Meta3, params: &mut WriteParams) -> Result<(), ConversionError> {
+    let bad = |m: String| Err(ConversionError::Input(m));
+    let mut seen: std::collections::HashSet<&str> =
+        meta.samples.iter().map(String::as_str).collect();
+    let dup: Vec<&str> = params
+        .samples
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !seen.insert(s))
+        .collect();
+    if !dup.is_empty() {
+        return bad(format!(
+            "samples {dup:?} are already in the store (or repeated); appended samples must be new"
+        ));
+    }
+    if meta.callsets.is_empty() {
+        return Ok(());
+    }
+    if meta.missingness == Missingness::Unknown {
+        return bad(
+            "cannot append to a store whose missingness is 'unknown': appending recorded \
+             missingness to data without it is refused"
+                .into(),
+        );
+    }
+    if meta.committed.values().any(|c| c.ilen_prefix.is_some()) {
+        return bad("appending to a store with ilen_prefix.bin is not supported yet".into());
+    }
+    let names = |it: &mut dyn Iterator<Item = (String, FieldCategory)>| {
+        let mut v: Vec<String> = it.map(|(n, c)| format!("{}/{n}", c.as_str())).collect();
+        v.sort();
+        v
+    };
+    let store_names = names(&mut meta.fields.iter().map(|f| (f.name.clone(), f.category)));
+    let new_names = names(&mut params.fields.iter().map(|f| (f.name.clone(), f.category)));
+    if store_names != new_names {
+        return bad(format!(
+            "appended fields must match the store's fields: store has {store_names:?}, got \
+             {new_names:?}"
+        ));
+    }
+    let mut aligned = Vec::with_capacity(meta.fields.len());
+    for rf in &meta.fields {
+        let spec = params
+            .fields
+            .iter()
+            .find(|f| f.name == rf.name && f.category == rf.category)
+            .expect("same field set");
+        if spec.dtype != StorageDtype::Auto && spec.dtype != rf.dtype {
+            return bad(format!(
+                "field {}: requested dtype {} but the store's is {}",
+                rf.name,
+                spec.dtype.as_str(),
+                rf.dtype.as_str()
+            ));
+        }
+        if spec.default != rf.default {
+            return bad(format!(
+                "field {}: default {:?} differs from the store's {:?}",
+                rf.name, spec.default, rf.default
+            ));
+        }
+        let store_float = matches!(rf.dtype, StorageDtype::F16 | StorageDtype::F32);
+        if store_float != spec.stage_is_float() {
+            return bad(format!(
+                "field {}: the source's type does not match the store's dtype {}",
+                rf.name,
+                rf.dtype.as_str()
+            ));
+        }
+        aligned.push(spec.clone());
+    }
+    params.fields = aligned;
+    Ok(())
+}
+
+/// Truncate every append-only file of every committed contig to its
+/// committed length (recovers from a crashed append), and delete callset
+/// directories `meta` does not know, plus the directories of `new_contigs`
+/// (contigs not in `meta`, so anything there is uncommitted).
+fn recover_uncommitted(
+    store: &Path,
+    meta: &Meta3,
+    new_contigs: &[String],
+) -> Result<(), ConversionError> {
+    for (contig, c) in &meta.committed {
+        let p = Paths3::new(store, contig);
+        let mut files = vec![
+            (p.chunks_bin(), c.chunks),
+            (p.chunk_offset_bin(), c.chunk_offset),
+            (p.chunk_len_bin(), c.chunk_len),
+            (p.block_ntiles_bin(), c.block_ntiles),
+            (p.long_alleles_bin(), c.long_alleles),
+            (p.long_allele_offsets_bin(), c.long_allele_offsets),
+        ];
+        if let Some(n) = c.ilen_prefix {
+            files.push((p.ilen_prefix_bin(), n));
+        }
+        for (path, len) in files {
+            let have = file_len(&path)?;
+            if have < len {
+                return Err(ConversionError::Input(format!(
+                    "{} has {have} bytes, fewer than its committed {len}; the store is damaged",
+                    path.display()
+                )));
+            }
+            if have > len {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(io_err(format!("open {}", path.display())))?;
+                f.set_len(len)
+                    .and_then(|_| f.sync_all())
+                    .map_err(io_err(format!("truncate {}", path.display())))?;
+            }
+        }
+        let cs_dir = p.contig_dir().join("callsets");
+        if let Ok(rd) = fs::read_dir(&cs_dir) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let known = name
+                    .to_str()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|i| i < meta.callsets.len());
+                if !known {
+                    let path = e.path();
+                    fs::remove_dir_all(&path)
+                        .map_err(io_err(format!("remove {}", path.display())))?;
+                }
+            }
+        }
+    }
+    for contig in new_contigs {
+        let dir = Paths3::new(store, contig).contig_dir().to_path_buf();
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir).map_err(io_err(format!("remove {}", dir.display())))?;
+        }
+    }
+    sync_dir(store).map_err(io_err(format!("fsync dir {}", store.display())))
+}
+
 /// Fold the FORMAT values of `tile`'s original rows into `stats`
 /// (continuation rows repeat an original's values).
 fn observe_format(tile: &Tile, fields: &[FieldSpec], fmt_idx: &[usize], stats: &mut [ScanStats]) {
@@ -566,20 +954,36 @@ fn observe_format(tile: &Tile, fields: &[FieldSpec], fmt_idx: &[usize], stats: &
     }
 }
 
-/// Resolve every field's dtype from the merged per-contig `stats`, then
-/// rewrite each contig's staged INFO files to it.
+/// Resolve every field's dtype from the merged per-contig `stats` (or, on
+/// an append, check the values fit the store's `existing` dtypes and keep
+/// them), then rewrite callset `callset`'s staged INFO files to it.
 fn finalize_fields3(
     store: &Path,
     callset: usize,
     contigs: &[String],
     fields: &[FieldSpec],
     stats: &[ScanStats],
-) -> Result<Vec<crate::field_finalize::ResolvedField>, ConversionError> {
-    let resolved = fields
-        .iter()
-        .zip(stats)
-        .map(|(f, st)| resolve_field(f, st))
-        .collect::<Result<Vec<_>, _>>()?;
+    existing: Option<&[ResolvedField]>,
+) -> Result<Vec<ResolvedField>, ConversionError> {
+    let resolved = match existing {
+        Some(store_fields) => {
+            for (rf, st) in store_fields.iter().zip(stats) {
+                check_fits(rf, st).map_err(|e| {
+                    ConversionError::Input(format!(
+                        "appended values do not fit the store's {} dtype {}: {e}",
+                        rf.name,
+                        rf.dtype.as_str()
+                    ))
+                })?;
+            }
+            store_fields.to_vec()
+        }
+        None => fields
+            .iter()
+            .zip(stats)
+            .map(|(f, st)| resolve_field(f, st))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     for contig in contigs {
         let paths = Paths3::new(store, contig);
         for (f, r) in fields.iter().zip(&resolved) {
@@ -605,19 +1009,18 @@ fn finalize_fields3(
 /// write `meta.json`; the caller commits. Returns the number of out-of-scope
 /// ALTs dropped by the readers.
 ///
-/// Appending to a store that already has a callset is Task 12 and is refused.
+/// On a store that already has callsets this appends (see the module docs):
+/// [`check_append`] runs first, and the store's append-only files must
+/// already be at their committed lengths ([`append_callset`] ensures it).
 pub fn write_callset(
     sources: Vec<(String, SourceSpec)>,
     store: &Path,
     meta: &mut Meta3,
-    params: WriteParams,
+    mut params: WriteParams,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
-    if !meta.callsets.is_empty() {
-        return Err(ConversionError::Input(
-            "appending a callset to an existing SVAR3 store is not supported yet".into(),
-        ));
-    }
+    check_append(meta, &mut params)?;
+    let appending = !meta.callsets.is_empty();
     if params.samples.is_empty() {
         return Err(ConversionError::Input(
             "an SVAR3 callset needs at least one sample".into(),
@@ -663,6 +1066,8 @@ pub fn write_callset(
         tile_size: meta.tile_size,
         ploidy,
         blocks: &blocks,
+        old_blocks: meta.blocks.len(),
+        committed: &meta.committed,
         params: &params,
         encode_pool: &encode_pool,
         sink,
@@ -682,7 +1087,28 @@ pub fn write_callset(
         }
         outs.push(out);
     }
-    let resolved = finalize_fields3(store, callset, &contigs, &params.fields, &stats)?;
+    // Contigs the store has but this callset lacks.
+    let mut absent = Vec::new();
+    for contig in meta.contigs.iter().filter(|c| !contigs.contains(c)) {
+        let base = meta.committed.get(contig).ok_or_else(|| {
+            ConversionError::Input(format!("contig {contig} has no committed lengths"))
+        })?;
+        let c = write_absent_contig(store, contig, callset, blocks.len(), base, &params.fields)?;
+        absent.push((contig.clone(), c));
+    }
+    let all_contigs: Vec<String> = contigs
+        .iter()
+        .chain(absent.iter().map(|(c, _)| c))
+        .cloned()
+        .collect();
+    let resolved = finalize_fields3(
+        store,
+        callset,
+        &all_contigs,
+        &params.fields,
+        &stats,
+        appending.then_some(meta.fields.as_slice()),
+    )?;
     sync_dir(store).map_err(io_err(format!("fsync dir {}", store.display())))?;
 
     let first_block = meta.blocks.len() as u32;
@@ -703,6 +1129,45 @@ pub fn write_callset(
         }
         meta.committed.insert(contig, out.committed);
     }
+    for (contig, c) in absent {
+        meta.committed.insert(contig, c);
+    }
+    Ok(dropped)
+}
+
+/// Append one callset (new samples, as new blocks) to the existing store at
+/// `store`, whose `meta.json` is `meta` (spec §8): validate
+/// ([`check_append`]), truncate every append-only file to its committed
+/// length and delete uncommitted callset/contig directories (recovering a
+/// crashed append), [`write_callset`], then commit `meta.json`. Old bytes
+/// are never modified. On error nothing is committed and `meta` is left as
+/// it was.
+pub fn append_callset(
+    sources: Vec<(String, SourceSpec)>,
+    store: &Path,
+    meta: &mut Meta3,
+    mut params: WriteParams,
+    sink: &EventSink,
+) -> Result<u64, ConversionError> {
+    if meta.callsets.is_empty() {
+        return Err(ConversionError::Input(
+            "append needs a store with at least one callset".into(),
+        ));
+    }
+    check_append(meta, &mut params)?;
+    let new_contigs: Vec<String> = sources
+        .iter()
+        .map(|(c, _)| c.clone())
+        .filter(|c| !meta.committed.contains_key(c))
+        .collect();
+    recover_uncommitted(store, meta, &new_contigs)?;
+    let mut next = meta.clone();
+    let dropped = write_callset(sources, store, &mut next, params, sink)?;
+    next.commit(store).map_err(io_err(format!(
+        "commit {}",
+        super::layout::meta_json(store).display()
+    )))?;
+    *meta = next;
     Ok(dropped)
 }
 
@@ -1185,5 +1650,89 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("block_size"));
+    }
+
+    /// Append writes only past the committed lengths, adds rows for the new
+    /// blocks, and recovers from bytes a crashed append left behind.
+    #[test]
+    fn append_keeps_old_bytes_and_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, meta) = write_store(tmp.path());
+        let p = Paths3::new(&store, "chr1");
+        let files = [
+            p.chunks_bin(),
+            p.chunk_offset_bin(),
+            p.chunk_len_bin(),
+            p.block_ntiles_bin(),
+            p.long_alleles_bin(),
+            p.long_allele_offsets_bin(),
+        ];
+        let before: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+        // Garbage past the committed end, and an orphan callset dir.
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(p.chunks_bin())
+            .unwrap();
+        f.write_all(&[0xAB; 13]).unwrap();
+        fs::create_dir_all(p.callset_dir(1).join("snp")).unwrap();
+        fs::write(p.callset_pos_bin(1, Class::Snp), b"junk").unwrap();
+
+        let bcf = tmp.path().join("new.bcf");
+        build_bcf(
+            &bcf,
+            "chr1",
+            &["t0"],
+            &[(950, b"A", b"G", vec![1, -1])], // tile 9 > old last tile 5
+        );
+        let mut m = meta.clone();
+        append_callset(
+            vec![("chr1".into(), vcf_source(&bcf))],
+            &store,
+            &mut m,
+            params(&["t0"]),
+            &EventSink::disabled(),
+        )
+        .unwrap();
+        assert_eq!(Meta3::load(&store).unwrap(), m);
+        assert_eq!(m.blocks.len(), 4);
+        assert_eq!(m.callsets[1].first_block, 3);
+        for (f, old) in files.iter().zip(&before) {
+            assert_eq!(&fs::read(f).unwrap()[..old.len()], &old[..], "{f:?}");
+        }
+        assert_eq!(read_u32s(&p.block_ntiles_bin()), vec![6, 6, 6, 10]);
+        assert_eq!(read_u32s(&p.callset_pos_bin(1, Class::Snp)), vec![950]);
+        // Uncommitted bytes were dropped: the new chunk starts where the old
+        // committed chunks.bin ended.
+        let offs = read_u64s(&p.chunk_offset_bin());
+        let lens = read_u32s(&p.chunk_len_bin());
+        assert_eq!(offs.len(), 18 + 10);
+        assert_eq!(offs[18 + 9], meta.committed["chr1"].chunks);
+        assert!(lens[18 + 9] > 0);
+
+        // Appending the same samples again is refused before any write.
+        let snapshot: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+        let err = append_callset(
+            vec![("chr1".into(), vcf_source(&bcf))],
+            &store,
+            &mut m,
+            params(&["t0"]),
+            &EventSink::disabled(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already in the store"), "{err}");
+        let after: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
+        assert_eq!(snapshot, after);
+    }
+
+    #[test]
+    fn append_refuses_unknown_store() {
+        let mut meta = Meta3::new(2, 100, 2, Missingness::Unknown);
+        meta.callsets.push(CallsetMeta {
+            first_block: 0,
+            n_blocks: 0,
+            sources: Vec::new(),
+        });
+        let err = check_append(&meta, &mut params(&["x"])).unwrap_err();
+        assert!(err.to_string().contains("unknown"), "{err}");
     }
 }

@@ -31,6 +31,7 @@
 //! Memory: no per-tile dense `n_sites x n_haps` grid is built. Each site's
 //! `HapSet`s are cut straight from its `DenseChunk` row (decision 7).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::field::FieldSpec;
@@ -232,6 +233,9 @@ struct PendingDel {
     format: Arc<SiteFormat>,
 }
 
+/// Long insertions already in a contig's LUT: position -> `(ALT bytes, LUT row)`.
+pub type LutKnown = HashMap<u32, Vec<(Vec<u8>, u32)>>;
+
 pub struct Tiler {
     tile_size: u32,
     n_haps: u32,
@@ -250,6 +254,11 @@ pub struct Tiler {
     /// FORMAT `FieldSpec`s, in staged-column order; needed only to stage
     /// carrier-sparse FORMAT (`DenseChunk::format_by_carrier`).
     format_specs: Vec<FieldSpec>,
+    /// Long insertions already in the contig's LUT (an append, spec §5.2):
+    /// by position, `(ALT bytes, LUT row)`. A matching atom reuses the row's
+    /// key instead of spilling a new one, so a site listed by two callsets
+    /// has one key.
+    lut_known: LutKnown,
 }
 
 #[inline]
@@ -275,7 +284,15 @@ impl Tiler {
             n_info: 0,
             n_format: 0,
             format_specs: Vec::new(),
+            lut_known: HashMap::new(),
         }
+    }
+
+    /// Reuse these long-insertion LUT rows (position -> `(ALT, row)`) for
+    /// matching atoms instead of spilling them again (append dedupe).
+    pub fn with_lut_known(mut self, known: LutKnown) -> Self {
+        self.lut_known = known;
+        self
     }
 
     /// Expect `n_info` INFO and `n_format` FORMAT staged columns in every
@@ -361,10 +378,16 @@ impl Tiler {
             }
             let missing = HapSet::from_bits(&chunk.missing, v);
             let alt = &chunk.alt[chunk.alt_offsets[v] as usize..chunk.alt_offsets[v + 1] as usize];
-            let (class, key, del_len) = match classify_variant(chunk.ilens[v], alt, &mut self.bank)
-            {
-                VarKey::Snp(c) => (Class::Snp, c as u32, 0),
-                VarKey::Indel(key) => (Class::Indel, key, svar2_codec::deletion_len(key)),
+            let known = (chunk.ilens[v] > 0 && alt.len() > svar2_codec::MAX_INLINE_ALT_LEN)
+                .then(|| self.lut_known.get(&pos))
+                .flatten()
+                .and_then(|rows| rows.iter().find(|(a, _)| a == alt).map(|&(_, r)| r));
+            let (class, key, del_len) = match known {
+                Some(row) => (Class::Indel, svar2_codec::encode_lookup(row), 0),
+                None => match classify_variant(chunk.ilens[v], alt, &mut self.bank) {
+                    VarKey::Snp(c) => (Class::Snp, c as u32, 0),
+                    VarKey::Indel(key) => (Class::Indel, key, svar2_codec::deletion_len(key)),
+                },
             };
             let info = chunk
                 .info_staged
