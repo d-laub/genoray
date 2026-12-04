@@ -7,8 +7,15 @@
 //! dense class table row (`dense/{snp,indel}`, sorted by position, one
 //! carrier bit per haplotype). This source k-way merges every selected
 //! haplotype's two var_key columns with the two dense tables, keyed by
-//! `(pos, class, key)`, and emits ONE [`RawRecord`] per distinct atom in
-//! position order, with [`Calls::Sparse`] carriers. Nothing is materialized
+//! `(pos, class, key)`, and emits [`RawRecord`]s in position order, with
+//! [`Calls::Sparse`] carriers, merging the streams' heads that hold the same
+//! atom into one record. That is one record per atom only if every stream is
+//! sorted by `(pos, class, key)`; SVAR2 dense rows are sorted by position
+//! only (arrival order within a position), so an atom can surface as more
+//! than one record (and more than one SVAR3 site) when other atoms at its
+//! position interleave between its heads. Each haplotype's calls, and so
+//! `decode`, are unchanged; only the site table can hold such a duplicate.
+//! Nothing is materialized
 //! beyond one heap entry per stream (`2 * haplotypes + 2`) and the current
 //! atom's carriers.
 //!

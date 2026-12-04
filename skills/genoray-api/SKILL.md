@@ -1321,8 +1321,8 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   calls = sv.decode("chr1", [(81_000, 82_000)])
   calls["DP"], calls["AF"]   # Ragged, same shape/offsets as calls["pos"]
   ```
-- `from_vcf(out, source, reference=None, *, regions=, samples=, ploidy=2,
-  tile_size=1_000_000, block_size=1024, ilen_prefix=False, check_ref="e",
+- `from_vcf(out, source, reference=None, *, regions=, merge_overlapping=False,
+  samples=, ploidy=2, tile_size=1_000_000, block_size=1024, ilen_prefix=False, check_ref="e",
   overwrite=False, info_fields=None, format_fields=None, ...)`
   returns the count of dropped out-of-scope (symbolic/breakend) ALTs; this is
   currently always 0 (`skip_out_of_scope` is not exposed).
@@ -1342,7 +1342,8 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   `FileNotFoundError` (message names `ilen_prefix=True`). The sidecar is a
   store-wide choice fixed at creation: `append` writes rows for the new
   samples iff the store has it, and does not accept `ilen_prefix=`.
-- `from_vcf_list(out, sources, reference=None, *, regions=None, ploidy=2,
+- `from_vcf_list(out, sources, reference=None, *, regions=None,
+  merge_overlapping=False, ploidy=2,
   tile_size=1_000_000, block_size=1024, ilen_prefix=False, threads=None,
   overwrite=False, check_ref="e", progress=False, log_level="info",
   max_mem=None, info_fields=None, format_fields=None) -> int` merges N
@@ -1355,8 +1356,8 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   one file, two records yielding the same atom (`GAT>A` and `G>A` both give the
   `G>A` SNP) collapse to one call, last record wins, as SVAR2's list merge
   does, so such a file can differ from `from_vcf` on the merged VCF.
-- `from_pgen(out, source, reference=None, *, regions=None, samples=None,
-  dosages=None, tile_size=1_000_000, block_size=1024, ilen_prefix=False,
+- `from_pgen(out, source, reference=None, *, regions=None,
+  merge_overlapping=False, samples=None, dosages=None, tile_size=1_000_000, block_size=1024, ilen_prefix=False,
   threads=None, overwrite=False, check_ref="e", progress=False,
   log_level="info", max_mem=None) -> int` converts a `.pgen` (+ `.pvar`/
   `.pvar.zst` + `.psam`) through pgenlib, as `SparseVar2.from_pgen`. Diploid
@@ -1365,7 +1366,8 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   among the selected samples is dropped, with its no-calls. `dosages=` takes
   `DosageField`s and stores each as a FORMAT field, per carrier call
   (`SparseVar3(path, fields=["dosage"])`).
-- `from_svar2(out, source, *, regions=None, samples=None, fields=None,
+- `from_svar2(out, source, *, regions=None, merge_overlapping=False,
+  samples=None, fields=None,
   tile_size=1_000_000, block_size=1024, ilen_prefix=False, threads=None,
   overwrite=False,
   progress=False, log_level="info") -> int` converts a finished SVAR2 store.
@@ -1377,15 +1379,33 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   unknown raises `ValueError`); each keeps its SVAR2 dtype and default, so
   `meta.json` `fields` match the source's. `missingness` is `"unknown"`.
   Returns 0.
-- `from_svar1(out, source, reference=None, *, regions=None, samples=None,
-  fields=None, tile_size=1_000_000, block_size=1024, ilen_prefix=False,
+- `from_svar1(out, source, reference=None, *, regions=None,
+  merge_overlapping=False, samples=None, fields=None, tile_size=1_000_000, block_size=1024, ilen_prefix=False,
   threads=None, overwrite=False, check_ref="e", progress=False,
   log_level="info") -> int` converts a **biallelic** SVAR1 (`SparseVar`) store directly (no SVAR2
   step), as `SparseVar2.from_svar1`: `reference=None` trusts the store to be
   normalized; `fields=` selects SVAR1 FORMAT fields (`None` = all except
   `mutcat`, `[]` = none). `missingness` is `"unknown"`. Returns 0.
 - All SVAR3 writers validate every input before deleting an existing `out`
-  under `overwrite=True`.
+  under `overwrite=True`. `out` that is a symlink (even a dangling one) counts
+  as existing.
+- Every SVAR3 writer (`from_*` and `append`) takes `merge_overlapping=False`:
+  overlapping regions raise `ValueError` unless `merge_overlapping=True`,
+  which coalesces overlapping and abutting regions (as SVAR2).
+- **Single writer.** A store takes one writer at a time: every write
+  (`from_*` creating or overwriting a store, and `append`) holds an exclusive
+  `flock` on `<store>/.lock` until it commits. A second writer does not wait:
+  it raises `OSError` ("store is being written by another process") and
+  changes nothing; `overwrite=True` on a store being written raises the same
+  without deleting it. `append` also refuses (`ValueError`, nothing written)
+  if another writer committed after `sv` was opened; reopen and retry.
+  Readers never lock; they see the last committed `meta.json`. The lock is
+  advisory and local-host only (`flock` semantics, so do not rely on it over
+  NFS).
+- A corrupt store (a chunk or index that fails to parse) makes `decode`,
+  `region_counts`, `call_rate` and `ilen_prefix` raise
+  `OSError("store is corrupt: ...")`.
+- `SparseVar2(<svar3 store>)` raises `ValueError` pointing to `SparseVar3`.
 - `sv.append(source, reference=None, *, source_type="vcf", **kwargs) -> int`
   adds **new samples** as a new **callset** (new haplotype blocks) to an
   existing store. `source_type` is `"vcf"`, `"vcf_list"` or `"pgen"`; kwargs

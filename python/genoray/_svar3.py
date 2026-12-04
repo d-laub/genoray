@@ -707,9 +707,11 @@ class SparseVar3:
         SVAR2 stores carriers only, with no record of no-calls, so the new
         store's `missingness` is `"unknown"`: `decode(missing=True)` and
         `call_rate` raise `MissingnessUnknownError`, and `append` is refused.
-        `decode(missing=False)` returns the same calls, in the same order, as
-        `SparseVar2.decode`. Atoms are copied as stored (already normalized),
-        so no reference is taken. Returns 0 (no ALT is dropped).
+        `decode(missing=False)` returns the same calls as `SparseVar2.decode`,
+        in position order; where a SNP and an indel share a position, SVAR3
+        puts the SNP first and SVAR2 the indel, so sort within a position
+        before comparing. Atoms are copied as stored (already normalized), so
+        no reference is taken. Returns 0 (no ALT is dropped).
 
         Args:
             out: Store directory to create.
