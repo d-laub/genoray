@@ -382,3 +382,68 @@ That is consistent with unaligned bit-offset reads and the popcount that
 locates a hap's dense values. The other rows are within the noise; A's
 16.2k round on the biobank-width store is an outlier. All 24 runs had
 0 equivalence mismatches.
+
+### Review fixes after Wave B (SV3C v1 changed in place)
+
+Three changes:
+
+- **One `hap_index` record per hap.** `dv_start` moved out of the fields
+  section, and a hap's `sc_start`, `sm_start` and `dv_start` entries are now
+  one bit-packed record. The section is a 16-byte head (the three totals and
+  widths) followed by `n_haps` records with no padding between them. Entry
+  `n_haps` of each column is its total, read from the head. There is no FOR
+  base: each width is the bit length of the column's total.
+- **No dense-rank popcount on genotype-only reads.** The popcount that
+  locates a dense call's FORMAT value now runs only when a FORMAT field is
+  read.
+- **Sparse lists are validated as they are read.** Entries must be strictly
+  ascending, in range, and routed sparse. The check runs inside the merge
+  loop, with no extra pass. The chunk module doc lists what is still
+  undetectable.
+
+Size is exact and essentially unchanged. The `hap_index` loses its
+per-column FOR overhead; the FORMAT store's index grows because `dv_start`
+now sits in it, and its fields section shrinks by the same amount.
+
+| Store | Wave B | Now | Ratio vs SVAR2 |
+|---|---|---|---|
+| 1kGP-like | 94,646,262 B | 94,641,510 B | 0.93668× → **0.93664×** |
+| Biobank-width | 530,818,499 B | 530,629,571 B | 1.03870× → **1.03833×** |
+| FORMAT DP+GQ | 132,920,766 B | 132,906,678 B | 0.41485× → **0.41481×** |
+
+Cold reads use the same settings as Wave B, on stores rebuilt with this
+layout:
+
+| Corpus | L | Pages / occupied tile, mean (max), Wave B → now | Pages / query, Wave B → now |
+|---|---|---|---|
+| 1kGP-like | 1 kb | 16.3 (20) → 15.8 (19) | 18.8 → 18.2 |
+| 1kGP-like | 10 kb | 17.4 (21) → 16.9 (20) | 20.0 → 19.4 |
+| 1kGP-like | 100 kb | 19.1 (23) → 18.7 (23) | 24.1 → 23.6 |
+| Biobank-width | 1 kb | 2.8 (4) → 2.7 (4) | 3.3 → 3.2 |
+| Biobank-width | 10 kb | 3.4 (5) → 3.3 (5) | 3.5 → 3.5 |
+| Biobank-width | 100 kb | 3.4 (4) → 3.3 (4) | 3.9 → 3.8 |
+
+The page model (256 queries, seed 0) agrees.
+
+- **1kGP-like.** As built, 14.44 → 13.87 pages per tile at 1 kb and
+  16.56 → 16.13 at 100 kb. The `hap_index` costs 1.88 → 1.44 pages: one
+  hap's record is one page, plus the head when the two pages differ.
+- **Biobank-width.** 3.51 → 3.46 at 1 kb and 3.47 → 3.45 at 100 kb.
+
+Throughput uses an in-process interleaved A/B. Both `.so` builds are loaded
+in one process, and the order alternates each round. The pod's load average
+was about 200. An A/A calibration put the noise at ±5–10% of the median
+per-round ratio. Warm queries/s, 1kGP-like store, 1 kb, 8 batches of 1024:
+
+| A | B | Rounds | B / A, median per round | B faster |
+|---|---|---|---|---|
+| 815dc3b, Wave B store | this build, new store | 40 | 1.084 | 23 / 40 |
+| this build, new store | 815dc3b, Wave B store | 40 | 1.001 | 19 / 40 (A faster) |
+| layout only, no list check | with list check (same store) | 40 | 1.050 | 24 / 40 |
+| with list check | layout only, no list check | 40 | 0.977 | 23 / 40 (A faster) |
+
+The review fixes are throughput-neutral at 1 kb on the 1kGP-like store: the
+two orders disagree in sign, and both are within the noise. The sparse-list
+check costs nothing measurable. Taken alone, the popcount skip measured
+1.06× (23/40) in one order and 1/0.85 in the swapped order. Both favour the
+skip, but the size of the gain is not resolved.
