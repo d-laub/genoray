@@ -89,6 +89,10 @@ def test_corrupt_chunk_raises_oserror(store: Path):
         lambda: sv.region_counts("chr1", [(0, 10_000)]),
         lambda: sv.call_rate("chr1", [(0, 10_000)]),
         lambda: sv._decode_pairs("chr1", [0], [10_000], [0]),
+        lambda: sv.decode("chr1", [(0, 10_000)], haplotypes=[1]),
+        lambda: sv.decode("chr1", [(0, 10_000)], regions_overlap="pos"),
+        lambda: sv.region_ilen("chr1", [(0, 10_000)]),
+        lambda: sv.call_rate("chr1", [(0, 10_000)], regions_overlap="pos"),
     ]
     for call in calls:
         try:
@@ -169,6 +173,10 @@ def test_corrupt_hap_run_is_lazy(tmp_path: Path):
         lambda: sv.decode("chr1", reg),
         lambda: sv.region_counts("chr1", reg, samples=["b"]),
         lambda: sv._decode_pairs("chr1", [64], [128], ["b"]),
+        lambda: sv.decode("chr1", reg, haplotypes=[2]),
+        lambda: sv.decode("chr1", reg, samples=["b"], regions_overlap="pos"),
+        lambda: sv.region_ilen("chr1", reg, samples=["b"]),
+        lambda: sv.region_ilen("chr1", reg, haplotypes=[2]),
     ]:
         # `Err(ReadError::Corrupt)`, not the panic backstop: the message names
         # the chunk row. (The quiet panic hook hides panics from stderr, so
@@ -177,6 +185,10 @@ def test_corrupt_hap_run_is_lazy(tmp_path: Path):
             call()
     assert _cells(sv.decode("chr1", reg, samples=["a"])) == want_a
     sv._decode_pairs("chr1", [64], [128], ["a"])
+    # Hap selection reads only the selected haps' runs: haps 0 and 1
+    # (sample a) still read, though chunk 1 also holds corrupt haps 2 and 3.
+    assert _cells(sv.decode("chr1", reg, haplotypes=[0, 1])) == want_a
+    sv.region_ilen("chr1", reg, haplotypes=[1, 0])
     # call_rate reads site tables only, never hap runs.
     sv.call_rate("chr1", reg)
 
@@ -191,9 +203,15 @@ def test_corrupt_format_dv_start_is_err(tmp_path: Path):
         .fmt("DS", Number.ONE, Type.FLOAT)
     )
     b.record("chr1", 100, ref="A", alt=[Seq("C")], gt=["0|1", "0|0"], DS=[[0.5], [0.0]])
-    b.record("chr1", 110, ref="G", alt=[Seq("T")], gt=["1|1", "1|1"], DS=[[1.5], [1.75]])
-    b.record("chr1", 120, ref="C", alt=[Seq("A")], gt=["0|0", "1|0"], DS=[[0.0], [0.25]])
-    b.record("chr1", 130, ref="T", alt=[Seq("G")], gt=["0|0", "0|1"], DS=[[0.0], [0.75]])
+    b.record(
+        "chr1", 110, ref="G", alt=[Seq("T")], gt=["1|1", "1|1"], DS=[[1.5], [1.75]]
+    )
+    b.record(
+        "chr1", 120, ref="C", alt=[Seq("A")], gt=["0|0", "1|0"], DS=[[0.0], [0.25]]
+    )
+    b.record(
+        "chr1", 130, ref="T", alt=[Seq("G")], gt=["0|0", "0|1"], DS=[[0.0], [0.75]]
+    )
     vcf = b.write(tmp_path / "d.vcf.gz", bgzip=True, index=True)
     out = tmp_path / "d.svar3"
     # Site 110 is carrier-dense (all 4 haps), so `dv_start` = 0,1,2,3,4.

@@ -62,6 +62,10 @@ _CHUNK_SIZE = 25_000
 _LONG_ALLELE_CAPACITY = 8 * 1024 * 1024
 _U32_MAX = 2**32 - 1
 
+#: `haplotypes=`: flat hap indices (`sample_index * ploidy + ploid`) and/or
+#: `(sample, ploid)` pairs, or an `(H, 2)` integer array of pairs.
+Haplotypes = Any
+
 
 class SparseVar3:
     """An SVAR3 store: tiled, appendable, missingness-aware sparse variants.
@@ -193,6 +197,68 @@ class SparseVar3:
         P = self.ploidy
         return [i * P + p for i in self._sample_indices(samples) for p in range(P)]
 
+    def _hap_indices(self, haplotypes: Any) -> list[int]:
+        """Flat hap indices (`sample_index * ploidy + ploid`) of `haplotypes=`.
+
+        Entries are flat hap indices and/or `(sample, ploid)` pairs.
+        """
+        P = self.ploidy
+        n = self.n_samples * P
+        if isinstance(haplotypes, np.ndarray):
+            if haplotypes.ndim == 2 and haplotypes.shape[1] == 2:
+                items: list[Any] = [tuple(r) for r in haplotypes.tolist()]
+            elif haplotypes.ndim <= 1:
+                items = np.atleast_1d(haplotypes).tolist()
+            else:
+                raise ValueError(
+                    "haplotypes must be 1-D hap indices or an (H, 2) array of "
+                    f"(sample, ploid) pairs; got shape {haplotypes.shape}"
+                )
+        elif isinstance(haplotypes, (int, np.integer)):
+            items = [haplotypes]
+        else:
+            items = list(haplotypes)
+
+        def is_int(x: Any) -> bool:
+            return isinstance(x, (int, np.integer)) and not isinstance(x, bool)
+
+        out: list[int] = []
+        for x in items:
+            if is_int(x):
+                h = int(x)
+                if not 0 <= h < n:
+                    raise ValueError(
+                        f"Haplotype index {h} out of range for {n} haplotypes"
+                    )
+            elif isinstance(x, (tuple, list)) and len(x) == 2:
+                smp, ploid = x
+                if not is_int(ploid) or not 0 <= int(ploid) < P:
+                    raise ValueError(f"ploid {ploid!r} out of range for ploidy {P}")
+                h = self._sample_indices([smp])[0] * P + int(ploid)
+            else:
+                raise ValueError(
+                    "haplotypes entries must be hap indices (sample_index * ploidy "
+                    f"+ ploid) or (sample, ploid) pairs; got {x!r}"
+                )
+            out.append(h)
+        return out
+
+    def _select(
+        self, samples: Any, haplotypes: Any
+    ) -> tuple[list[int] | None, tuple[int, ...]]:
+        """Flat haps to read (`None`: all) and the per-region cell shape.
+
+        The shape is `(S, ploidy)` for `samples=`, `(H,)` for `haplotypes=`.
+        """
+        if haplotypes is not None:
+            if samples is not None:
+                raise ValueError("samples and haplotypes are mutually exclusive")
+            haps = self._hap_indices(haplotypes)
+            return haps, (len(haps),)
+        haps = self._haps(samples)
+        S = self.n_samples if haps is None else len(haps) // self.ploidy
+        return haps, (S, self.ploidy)
+
     def _to_ragged(self, d: dict, prefix: str, shape: tuple[int | None, ...]) -> Ragged:
         from seqpro.rag import Ragged
 
@@ -226,7 +292,9 @@ class SparseVar3:
         regions: Iterable[tuple[int, int]],
         *,
         samples: str | int | Sequence[str | int] | None = None,
+        haplotypes: Haplotypes | None = None,
         missing: bool = False,
+        regions_overlap: Literal["variant", "pos"] = "variant",
     ) -> Ragged | tuple[Ragged, Ragged]:
         """Materialize the calls overlapping each region for `contig`.
 
@@ -246,6 +314,13 @@ class SparseVar3:
                 clamp to 0; `end < start` raises `ValueError`.
             samples: Sample names (or indices) to select and reorder; `None`
                 is every sample, in store order.
+            haplotypes: Haplotypes to select and reorder instead of whole
+                samples (mutually exclusive with `samples`): flat hap indices
+                `sample_index * ploidy + ploid`, `(sample, ploid)` pairs
+                (sample a name or index), or an `(H, 2)` integer array of
+                pairs. The shape is then `(R, H, None)`. Only the selected
+                haplotypes' data is read, so a small subset reads
+                proportionally less.
             missing: If `False` (default), no-calls are omitted, so a
                 haplotype that is no-call at a site reads as reference there
                 (spec anti-goal 1: nothing is imputed). If `True`, returns
@@ -253,15 +328,23 @@ class SparseVar3:
                 `missing` lists the atoms each haplotype is a no-call at (a
                 `./.` on a multi-allelic record lists every atom). Requires a
                 store whose `missingness` is `"recorded"`.
+            regions_overlap: Which sites a region selects. `"variant"`
+                (default): every site whose reference span overlaps the
+                region, so a deletion (anchored at `pos`, removing
+                `[pos + 1, pos + 1 - ilen)`) appears in every region holding
+                its anchor or a base it removes. `"pos"`: only sites whose
+                `pos` is in `[start, end)`, so abutting regions tiling a
+                contig list each site exactly once. Names follow SVAR2's
+                write-time `regions_overlap`; `"record"` is not offered.
         """
         if missing:
             self._require_recorded("decode(missing=True)")
+        _check_overlap(regions_overlap)
         reg = _validate_regions(regions)
-        haps = self._haps(samples)
+        haps, cell = self._select(samples, haplotypes)
         reader = self._reader(contig)
-        d = reader.decode_batch(reg, haps, missing, self._field_idx)
-        S = self.n_samples if haps is None else len(haps) // self.ploidy
-        shape = (len(reg), S, self.ploidy, None)
+        d = reader.decode_batch(reg, haps, missing, self._field_idx, regions_overlap)
+        shape = (len(reg), *cell, None)
         calls = self._to_ragged(d, "", shape)
         if not missing:
             return calls
@@ -275,7 +358,11 @@ class SparseVar3:
             )
 
     def call_rate(
-        self, contig: str, regions: Iterable[tuple[int, int]]
+        self,
+        contig: str,
+        regions: Iterable[tuple[int, int]],
+        *,
+        regions_overlap: Literal["variant", "pos"] = "variant",
     ) -> pl.DataFrame:
         """Per-site call rate for each region, from stored per-chunk counts.
 
@@ -290,13 +377,21 @@ class SparseVar3:
         never listed the site are unknown and count in neither. Atoms with no
         carrier in a callset are dropped at write time and do not appear.
 
+        With the default `regions_overlap="variant"` a deletion is listed in
+        every region it overlaps, so summing over abutting windows counts it
+        once per window. Pass `regions_overlap="pos"` (a site belongs to the
+        region holding its `pos`, the anchor base) to count each site
+        exactly once over windows that tile a contig; see `decode`.
+
         Raises:
             MissingnessUnknownError: if the store's `missingness` is `"unknown"`.
-            ValueError: if a region has `end < start` or the contig is unknown.
+            ValueError: if a region has `end < start`, the contig is unknown,
+                or `regions_overlap` is not `"variant"` / `"pos"`.
         """
         self._require_recorded("call_rate")
+        _check_overlap(regions_overlap)
         reg = _validate_regions(regions)
-        d = self._reader(contig).call_rate_batch(reg)
+        d = self._reader(contig).call_rate_batch(reg, regions_overlap)
         buf, off = d["allele"].tobytes(), d["str_off"]
         allele = [buf[a:b] for a, b in zip(off[:-1].tolist(), off[1:].tolist())]
         n_listed, n_missing = d["n_listed"], d["n_missing"]
@@ -320,23 +415,74 @@ class SparseVar3:
         regions: Iterable[tuple[int, int]],
         *,
         samples: str | int | Sequence[str | int] | None = None,
+        haplotypes: Haplotypes | None = None,
+        regions_overlap: Literal["variant", "pos"] = "variant",
     ) -> np.ndarray:
         """Number of calls per `(region, sample, ploid)`, shape `(R, S, P)`.
 
-        Counts calls only (no-calls are not included). Same `regions` and
-        `samples` semantics as `decode`.
+        With `haplotypes=`, per `(region, haplotype)`, shape `(R, H)`.
+        Counts calls only (no-calls are not included). Same `regions`,
+        `samples`, `haplotypes` and `regions_overlap` semantics as `decode`.
+        """
+        _check_overlap(regions_overlap)
+        reg = _validate_regions(regions)
+        haps, cell = self._select(samples, haplotypes)
+        d = self._reader(contig).decode_batch(reg, haps, False, [], regions_overlap)
+        return np.diff(d["off"]).reshape(len(reg), *cell)
+
+    def region_ilen(
+        self,
+        contig: str,
+        regions: Iterable[tuple[int, int]],
+        *,
+        samples: str | int | Sequence[str | int] | None = None,
+        haplotypes: Haplotypes | None = None,
+    ) -> np.ndarray:
+        """Per-haplotype length change over each region, without decoding alleles.
+
+        Haplotype `(s, p)` spans `end - start + out[r, s, p]` bases over
+        region `r`.
+
+        Sums the `ilen` of the haplotype's calls overlapping the region (the
+        default `regions_overlap="variant"` set of `decode`), with
+        GenVarLoader's rule (`hap_diffs_svar2`), walking calls in `decode`
+        order:
+
+        - A deletion at `pos` (the anchor base) removes `[pos + 1, pos + 1 -
+          ilen)`; only its removed bases inside `[start, end)` count:
+          `ilen + max(start - pos - 1, 0) + max(pos + 1 - ilen - end, 0)`.
+          Insertions and SNPs count their full `ilen`.
+        - A call starting at or after `start` inside the reference span an
+          earlier counted call already consumed (e.g. a deletion at the
+          same base as a SNP) is skipped, as GVL skips it when building the
+          haplotype.
+        - No-calls count nothing.
+
+        Unlike `ilen_prefix` (tile boundaries only, a sidecar), this takes
+        arbitrary regions and needs no sidecar. Named for `region_counts`:
+        one reduction per `(region, haplotype)` cell.
+
+        Args:
+            contig: Contig name; `chr1`/`1` spellings are interchangeable.
+            regions: 0-based half-open `(start, end)` pairs, as `decode`.
+            samples: As `decode`.
+            haplotypes: As `decode`; the shape is then `(R, H)`.
+
+        Returns:
+            `int32` array of shape `(R, S, ploidy)`, or `(R, H)`.
         """
         reg = _validate_regions(regions)
-        haps = self._haps(samples)
-        d = self._reader(contig).decode_batch(reg, haps, False)
-        S = self.n_samples if haps is None else len(haps) // self.ploidy
-        return np.diff(d["off"]).reshape(len(reg), S, self.ploidy)
+        haps, cell = self._select(samples, haplotypes)
+        flat = self._reader(contig).region_ilen_batch(reg, haps)
+        return np.asarray(flat, dtype=np.int32).reshape(len(reg), *cell)
 
     def ilen_prefix(
         self,
         contig: str,
         tiles: Any,
         samples: str | int | Sequence[str | int] | None = None,
+        *,
+        haplotypes: Haplotypes | None = None,
     ) -> np.ndarray:
         """Per-haplotype indel-length prefix at the start of each tile.
 
@@ -355,9 +501,12 @@ class SparseVar3:
                 `[k * tile_size, (k + 1) * tile_size)`).
             samples: Sample names (or indices) to select and reorder; `None`
                 is every sample, in store order.
+            haplotypes: As `decode` (mutually exclusive with `samples`); the
+                shape is then `(len(tiles), H)`.
 
         Returns:
-            `int32` array of shape `(len(tiles), S, ploidy)`.
+            `int32` array of shape `(len(tiles), S, ploidy)`, or
+            `(len(tiles), H)` with `haplotypes=`.
 
         Raises:
             FileNotFoundError: if the store was written without
@@ -372,10 +521,9 @@ class SparseVar3:
             raise ValueError("tiles must be a 1-D sequence of integer tile indices")
         if (t < 0).any() or (t > _U32_MAX).any():
             raise ValueError(f"tile indices must be in [0, {_U32_MAX}]")
-        haps = self._haps(samples)
+        haps, cell = self._select(samples, haplotypes)
         flat = self._reader(contig).ilen_prefix(t.tolist(), haps)
-        S = self.n_samples if haps is None else len(haps) // self.ploidy
-        return np.asarray(flat, dtype=np.int32).reshape(len(t), S, self.ploidy)
+        return np.asarray(flat, dtype=np.int32).reshape(len(t), *cell)
 
     def _decode_pairs(
         self,
@@ -1144,6 +1292,13 @@ def _max_mem_bytes(max_mem: int | str | None) -> int | None:
             stacklevel=3,
         )
         return None
+
+
+def _check_overlap(regions_overlap: str) -> None:
+    if regions_overlap not in ("variant", "pos"):
+        raise ValueError(
+            f"regions_overlap must be 'variant' or 'pos'; got {regions_overlap!r}"
+        )
 
 
 def _validate_regions(regions: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:

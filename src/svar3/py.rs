@@ -22,7 +22,7 @@ use crate::logging::EventSink;
 use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
-use crate::svar3::reader::{CallsCsr, ContigReader3, ReadError};
+use crate::svar3::reader::{CallsCsr, ContigReader3, Overlap, ReadError};
 use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
@@ -918,6 +918,17 @@ fn run_counted<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// `regions_overlap` as the reader's [`Overlap`].
+fn parse_overlap(s: &str) -> PyResult<Overlap> {
+    match s {
+        "variant" => Ok(Overlap::Variant),
+        "pos" => Ok(Overlap::Pos),
+        _ => Err(PyValueError::new_err(format!(
+            "regions_overlap must be 'variant' or 'pos'; got {s:?}"
+        ))),
+    }
+}
+
 /// A reader error as a Python exception: corruption is
 /// `OSError("store is corrupt: ...")`, a field/meta mismatch `ValueError`.
 fn read_err(e: ReadError) -> PyErr {
@@ -981,6 +992,7 @@ impl PyContigReader3 {
         regions: Vec<(u32, u32)>,
         missing: bool,
         fields: Vec<usize>,
+        overlap: Overlap,
     ) -> PyResult<Bound<'py, PyDict>> {
         if missing && self.missingness != Missingness::Recorded {
             return Err(PyValueError::new_err(
@@ -998,7 +1010,7 @@ impl PyContigReader3 {
             .detach(|| {
                 guard(|| {
                     self.inner
-                        .query_batch_fields(&cells, &regions, missing, &fields)
+                        .query_batch_overlap(&cells, &regions, missing, &fields, overlap)
                 })
             })?
             .map_err(read_err)?;
@@ -1008,6 +1020,20 @@ impl PyContigReader3 {
             csr_into_dict(py, &d, "m_", &out.missing)?;
         }
         Ok(d)
+    }
+
+    /// Region-major `(region, hap)` cells over `n_regions` regions and
+    /// `haps` (default: every hap), each hap checked.
+    fn cells(&self, n_regions: usize, haps: Option<Vec<u32>>) -> PyResult<Vec<(u32, u32)>> {
+        let haps = haps.unwrap_or_else(|| (0..self.inner.n_haps()).collect());
+        for &h in &haps {
+            self.check_hap(h)?;
+        }
+        let mut cells = Vec::with_capacity(n_regions * haps.len());
+        for r in 0..n_regions as u32 {
+            cells.extend(haps.iter().map(|&h| (r, h)));
+        }
+        Ok(cells)
     }
 
     fn check_hap(&self, h: u32) -> PyResult<()> {
@@ -1051,8 +1077,9 @@ impl PyContigReader3 {
     /// every region, cells region-major: `cell = r * len(haps) + j`. `haps`
     /// defaults to all haps of the store. `fields` (indices into
     /// `meta.fields`) adds a `fields` list: per field, the calls' values as
-    /// raw bytes in its dtype. Releases the GIL while querying.
-    #[pyo3(signature = (regions, haps=None, missing=false, fields=Vec::new()))]
+    /// raw bytes in its dtype. `overlap` is `"variant"` (default) or
+    /// `"pos"` ([`Overlap`]). Releases the GIL while querying.
+    #[pyo3(signature = (regions, haps=None, missing=false, fields=Vec::new(), overlap="variant"))]
     fn decode_batch<'py>(
         &self,
         py: Python<'py>,
@@ -1060,16 +1087,29 @@ impl PyContigReader3 {
         haps: Option<Vec<u32>>,
         missing: bool,
         fields: Vec<usize>,
+        overlap: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let haps = haps.unwrap_or_else(|| (0..self.inner.n_haps()).collect());
-        for &h in &haps {
-            self.check_hap(h)?;
-        }
-        let mut cells = Vec::with_capacity(regions.len() * haps.len());
-        for r in 0..regions.len() as u32 {
-            cells.extend(haps.iter().map(|&h| (r, h)));
-        }
-        self.run(py, cells, regions, missing, fields)
+        let overlap = parse_overlap(overlap)?;
+        let cells = self.cells(regions.len(), haps)?;
+        self.run(py, cells, regions, missing, fields, overlap)
+    }
+
+    /// GVL-clipped length change (`ContigReader3::region_ilen`) of every
+    /// requested hap (default: all) in every region, as a flat i32 vector,
+    /// cells region-major as `decode_batch`. Reads no allele bytes; releases
+    /// the GIL while querying.
+    #[pyo3(signature = (regions, haps=None))]
+    fn region_ilen_batch<'py>(
+        &self,
+        py: Python<'py>,
+        regions: Vec<(u32, u32)>,
+        haps: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        let cells = self.cells(regions.len(), haps)?;
+        let out = py
+            .detach(|| guard(|| self.inner.region_ilen_batch(&cells, &regions)))?
+            .map_err(read_err)?;
+        Ok(PyArray1::from_vec(py, out))
     }
 
     /// `ilen_prefix` (spec §5.6) at each of `tiles` for each of `haps`
@@ -1106,17 +1146,21 @@ impl PyContigReader3 {
     /// Per-site call counts for each region, from stored counts only (no hap
     /// scan). Rows are region-major, sorted by `(pos, class, key)` within a
     /// region; `allele`/`str_off` are the ALT bytes (empty for a pure DEL).
+    /// `overlap` as in `decode_batch`.
+    #[pyo3(signature = (regions, overlap="variant"))]
     fn call_rate_batch<'py>(
         &self,
         py: Python<'py>,
         regions: Vec<(u32, u32)>,
+        overlap: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let overlap = parse_overlap(overlap)?;
         let per_region: Vec<Vec<crate::svar3::reader::SiteCount>> = py
             .detach(|| {
                 guard(|| {
                     regions
                         .iter()
-                        .map(|&(s, e)| self.inner.site_counts(s, e))
+                        .map(|&(s, e)| self.inner.site_counts_overlap(s, e, overlap))
                         .collect::<Result<_, _>>()
                 })
             })?
@@ -1188,7 +1232,7 @@ impl PyContigReader3 {
             }
         }
         let regions: Vec<(u32, u32)> = starts.into_iter().zip(ends).collect();
-        self.run(py, cells, regions, missing, fields)
+        self.run(py, cells, regions, missing, fields, Overlap::Variant)
     }
 }
 

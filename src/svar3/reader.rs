@@ -31,6 +31,13 @@
 //! an empty region `[qs, qs)` too (only deletions strictly covering `qs`
 //! match, as in SVAR2); `qs > qe` returns nothing.
 //!
+//! That is [`Overlap::Variant`], the default. The `*_overlap` entry points
+//! also take [`Overlap::Pos`]: keep a site iff its POS (the anchor base, for
+//! an indel) is in `[qs, qe)`; continuation rows are never emitted then, so
+//! abutting regions select each site exactly once.
+//! [`ContigReader3::region_ilen`] reduces a hap's variant-overlap calls to
+//! GVL's region-clipped length change without decoding ALT bytes.
+//!
 //! Per hap the output is sorted by `(pos, class Snp < Indel, key)`. Alleles:
 //! SNP → its 2-bit code's base; inline indel key → its ALT bases (`ilen =
 //! len - 1`); pure DEL → empty ALT, `ilen < 0`; LUT key → a slice of the
@@ -87,7 +94,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
-use svar2_codec::{MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode_snp_2bit};
+use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode_snp_2bit};
 
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::layout::Paths3;
@@ -314,6 +321,21 @@ pub struct BatchOut3 {
     pub missing: CallsCsr,
 }
 
+/// Which sites a region `[qs, qe)` selects (names as SVAR2's write-time
+/// `regions_overlap`, bcftools `--regions-overlap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overlap {
+    /// The site's reference span overlaps the region (decision 9): `pos <
+    /// qe && pos + 1 + del_len > qs`, so a deletion is in every region that
+    /// holds its anchor base or a base it removes. The default.
+    #[default]
+    Variant,
+    /// The site's POS (its anchor base) is in `[qs, qe)`. Abutting regions
+    /// tiling a contig select each site exactly once; an empty region
+    /// selects nothing.
+    Pos,
+}
+
 /// One site (unioned over callsets by `(pos, class, key)`) of
 /// [`ContigReader3::site_counts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +500,24 @@ struct Sel<'r> {
     /// FORMAT index in the chunk, or `None` for INFO.
     fmt: Option<u32>,
     meta_idx: usize,
+}
+
+/// What one hap query returns.
+#[derive(Clone, Copy)]
+struct How {
+    want_missing: bool,
+    overlap: Overlap,
+    /// Decode ALT bytes (`false`: `Call::alt` is empty, `ilen` still set).
+    alleles: bool,
+}
+
+/// Is a site at `pos` deleting `del_len` bases in `[qs, qe)` under `overlap`?
+#[inline]
+fn site_in(overlap: Overlap, pos: u64, del_len: u32, qs: u32, qe: u32) -> bool {
+    match overlap {
+        Overlap::Variant => pos < qe as u64 && pos + 1 + del_len as u64 > qs as u64,
+        Overlap::Pos => pos >= qs as u64 && pos < qe as u64,
+    }
 }
 
 impl ContigReader3 {
@@ -794,6 +834,35 @@ impl ContigReader3 {
         })
     }
 
+    /// `ilen` of a site's key as [`Self::decode`] gives it, without reading
+    /// allele bytes. `Err` exactly when `decode` would be.
+    #[inline]
+    fn ilen_of(&self, class: Class, key: u32) -> Result<i32, ReadError> {
+        Ok(match class {
+            Class::Snp => 0,
+            Class::Indel if key & 1 == 1 => {
+                let row = key >> 1;
+                let r = row as usize;
+                if r + 1 >= self.n_lut_offsets {
+                    return Err(ReadError::Corrupt(format!(
+                        "SVAR3 long-allele row {row} out of range"
+                    )));
+                }
+                let offs = self.lut_offsets.get();
+                let (a, b) = (rd_u64(offs, r), rd_u64(offs, r + 1));
+                if a > b || b > self.lut.len as u64 {
+                    return Err(ReadError::Corrupt(format!(
+                        "SVAR3 long-allele row {row} runs past the LUT"
+                    )));
+                }
+                (b - a) as i32 - 1
+            }
+            Class::Indel if (key as i32) < 0 => (key as i32) >> 1,
+            // As `decode_alt_inline_into`: the length field, clamped.
+            Class::Indel => ((key >> ILEN_SHIFT) as usize + 1).min(MAX_INLINE_ALT_LEN) as i32 - 1,
+        })
+    }
+
     /// Calls (and, if `want_missing`, missing records) of global hap `hap`
     /// overlapping `[qs, qe)`, into `out` (cleared first). See the module
     /// doc for the overlap and dedup rules and the output order. Panics if
@@ -823,7 +892,110 @@ impl ContigReader3 {
         out: &mut HapOut<'a>,
     ) -> Result<(), ReadError> {
         let sel = self.selection(fields);
-        self.query_hap_sel(hap, qs, qe, want_missing, &sel, out)
+        let how = How {
+            want_missing,
+            overlap: Overlap::Variant,
+            alleles: true,
+        };
+        self.query_hap_sel(hap, qs, qe, how, &sel, out)
+    }
+
+    /// [`Self::query_hap`] with the overlap rule `overlap` ([`Overlap`]).
+    pub fn query_hap_overlap<'a>(
+        &'a self,
+        hap: u32,
+        qs: u32,
+        qe: u32,
+        want_missing: bool,
+        overlap: Overlap,
+        out: &mut HapOut<'a>,
+    ) -> Result<(), ReadError> {
+        let how = How {
+            want_missing,
+            overlap,
+            alleles: true,
+        };
+        self.query_hap_sel(hap, qs, qe, how, &[], out)
+    }
+
+    /// Summed length change (`ilen`) of global hap `hap` over `[qs, qe)`
+    /// with GVL's rule (`svar2::hap_diffs_svar2`), so the haplotype spans
+    /// `qe - qs + region_ilen` bases over the region. Walks the hap's calls
+    /// (decision 9 overlap, reader order `(pos, class, key)`); no-calls
+    /// count nothing. With `ref_idx = qs`, for each call, `end = pos + 1 +
+    /// del_len` (a deletion is anchored at `pos` and removes `[pos + 1,
+    /// end)`):
+    ///
+    /// - a call starting at or after `qs` but before `ref_idx` overlaps an
+    ///   applied call and is skipped; otherwise it is applied and `ref_idx
+    ///   = max(ref_idx, end)`;
+    /// - an applied deletion counts only its removed bases inside the
+    ///   region: `ilen + max(qs - pos - 1, 0) + max(end - qe, 0)`
+    ///   (insertions and SNPs count their full `ilen`).
+    ///
+    /// Reads no allele bytes: an indel's length comes from its key (a long
+    /// insertion's from the LUT offsets). `out` is scratch. The sum
+    /// saturates at the `i32` range. Panics if `hap >= n_haps()`; corrupt
+    /// store bytes give [`ReadError::Corrupt`].
+    pub fn region_ilen<'a>(
+        &'a self,
+        hap: u32,
+        qs: u32,
+        qe: u32,
+        out: &mut HapOut<'a>,
+    ) -> Result<i32, ReadError> {
+        let how = How {
+            want_missing: false,
+            overlap: Overlap::Variant,
+            alleles: false,
+        };
+        self.query_hap_sel(hap, qs, qe, how, &[], out)?;
+        let (qs, qe) = (qs as i64, qe as i64);
+        let (mut ref_idx, mut acc) = (qs, 0i64);
+        for c in &out.calls {
+            let (start, mut v) = (c.pos as i64, c.ilen as i64);
+            let end = start - v.min(0) + 1;
+            // Every returned call has `end > qs` and `start < qe` (decision
+            // 9), except an empty region's covering deletions, which the
+            // clipping below zeroes.
+            if start >= qs && start < ref_idx {
+                continue;
+            }
+            ref_idx = ref_idx.max(end);
+            if v < 0 {
+                v += (qs - start - 1).max(0);
+            }
+            v += (end - qe).max(0);
+            acc += v;
+        }
+        Ok(acc.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+    }
+
+    /// [`Self::region_ilen`] for every `(region, hap)` cell, in parallel, in
+    /// cell order (as [`Self::query_batch`]).
+    pub fn region_ilen_batch(
+        &self,
+        cells: &[(u32, u32)],
+        regions: &[(u32, u32)],
+    ) -> Result<Vec<i32>, ReadError> {
+        let per_task = cells
+            .len()
+            .div_ceil(rayon::current_num_threads() * 4)
+            .max(1);
+        let parts: Vec<Vec<i32>> = cells
+            .par_chunks(per_task)
+            .map(|chunk| -> Result<Vec<i32>, ReadError> {
+                let mut scratch = HapOut::default();
+                chunk
+                    .iter()
+                    .map(|&(r, hap)| {
+                        let (qs, qe) = regions[r as usize];
+                        self.region_ilen(hap, qs, qe, &mut scratch)
+                    })
+                    .collect()
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(parts.concat())
     }
 
     fn query_hap_sel<'a>(
@@ -831,10 +1003,15 @@ impl ContigReader3 {
         hap: u32,
         qs: u32,
         qe: u32,
-        want_missing: bool,
+        how: How,
         sel: &[Sel<'a>],
         out: &mut HapOut<'a>,
     ) -> Result<(), ReadError> {
+        let How {
+            want_missing,
+            overlap,
+            alleles,
+        } = how;
         out.calls.clear();
         out.missing.clear();
         out.field_vals.resize_with(sel.len(), Vec::new);
@@ -909,10 +1086,12 @@ impl ContigReader3 {
             let keep = |s: &SiteOut| -> Option<u32> {
                 let pos = match s.cont_start {
                     None => ts + s.pos_off as u64,
-                    Some(_) if !emit_cont => return None,
+                    // A continuation row's POS is in an earlier tile, so
+                    // before `qs` whenever the row would be emitted.
+                    Some(_) if !emit_cont || overlap == Overlap::Pos => return None,
                     Some(c) => u64::try_from(ts as i64 + c as i64).ok()?,
                 };
-                (pos < qe as u64 && pos + 1 + s.del_len as u64 > qs as u64).then_some(pos as u32)
+                site_in(overlap, pos, s.del_len, qs, qe).then_some(pos as u32)
             };
             for class in [Class::Snp, Class::Indel] {
                 let range = view.candidate_range(class, qs_off, qe_off);
@@ -947,7 +1126,13 @@ impl ContigReader3 {
                         }
                         let s = view.site(idx);
                         if let Some(pos) = keep(&s) {
-                            let (ilen, alt) = match self.decode(s.class, s.key) {
+                            let decoded = if alleles {
+                                self.decode(s.class, s.key)
+                            } else {
+                                self.ilen_of(s.class, s.key)
+                                    .map(|il| (il, AltRef::Inline([0; MAX_INLINE_ALT_LEN], 0)))
+                            };
+                            let (ilen, alt) = match decoded {
                                 Ok(x) => x,
                                 Err(e) => {
                                     err = Some(e);
@@ -1071,14 +1256,26 @@ impl ContigReader3 {
     /// original row. A hap in a callset that does not list the site is
     /// unknown and in neither count (spec §5.2).
     pub fn site_counts(&self, qs: u32, qe: u32) -> Result<Vec<SiteCount>, ReadError> {
+        self.site_counts_overlap(qs, qe, Overlap::Variant)
+    }
+
+    /// [`Self::site_counts`] with the overlap rule `overlap`. Under
+    /// [`Overlap::Pos`] only sites whose POS is in `[qs, qe)` count, so
+    /// abutting windows count each site once (continuation rows, whose POS
+    /// is in an earlier tile, are never needed).
+    pub fn site_counts_overlap(
+        &self,
+        qs: u32,
+        qe: u32,
+        overlap: Overlap,
+    ) -> Result<Vec<SiteCount>, ReadError> {
         let mut acc: BTreeMap<(u32, u8, u32), (Class, u64)> = BTreeMap::new();
         if qs > qe {
             return Ok(Vec::new());
         }
         let qe_scan = (qe as u64).max(qs as u64 + 1);
         let t_size = self.tile_size as u64;
-        let overlaps =
-            |pos: u64, del_len: u32| pos < qe as u64 && pos + 1 + del_len as u64 > qs as u64;
+        let overlaps = |pos: u64, del_len: u32| site_in(overlap, pos, del_len, qs, qe);
         for (b, &nt) in self.block_ntiles.iter().enumerate() {
             let t_lo = qs as u64 / t_size;
             if t_lo >= nt as u64 {
@@ -1109,7 +1306,7 @@ impl ContigReader3 {
                                     e.1 += s.n_missing as u64;
                                 }
                             }
-                            Some(_) if t != t_lo => {}
+                            Some(_) if t != t_lo || overlap == Overlap::Pos => {}
                             Some(c) => {
                                 let Some(pos) = u64::try_from(ts as i64 + c as i64).ok() else {
                                     continue;
@@ -1183,6 +1380,23 @@ impl ContigReader3 {
         want_missing: bool,
         fields: &[usize],
     ) -> Result<BatchOut3, ReadError> {
+        self.query_batch_overlap(cells, regions, want_missing, fields, Overlap::Variant)
+    }
+
+    /// [`Self::query_batch_fields`] with the overlap rule `overlap`.
+    pub fn query_batch_overlap(
+        &self,
+        cells: &[(u32, u32)],
+        regions: &[(u32, u32)],
+        want_missing: bool,
+        fields: &[usize],
+        overlap: Overlap,
+    ) -> Result<BatchOut3, ReadError> {
+        let how = How {
+            want_missing,
+            overlap,
+            alleles: true,
+        };
         let sel = self.selection(fields);
         let sizes: Vec<usize> = sel.iter().map(|s| s.itemsize).collect();
         let per_task = cells
@@ -1199,7 +1413,7 @@ impl ContigReader3 {
                 };
                 for &(r, hap) in chunk {
                     let (qs, qe) = regions[r as usize];
-                    self.query_hap_sel(hap, qs, qe, want_missing, &sel, &mut scratch)?;
+                    self.query_hap_sel(hap, qs, qe, how, &sel, &mut scratch)?;
                     part.calls.push_cell(&scratch.calls, &scratch.field_vals);
                     part.missing.push_cell(&scratch.missing, &[]);
                 }

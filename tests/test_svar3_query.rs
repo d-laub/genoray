@@ -10,7 +10,9 @@ use std::path::Path;
 use common::{OwnedRecord, build_svar3_store};
 use genoray_core::svar3::layout::Paths3;
 use genoray_core::svar3::meta::Meta3;
-use genoray_core::svar3::reader::{AltRef, BatchOut3, Call, ContigReader3, HapOut, ReadError};
+use genoray_core::svar3::reader::{
+    AltRef, BatchOut3, Call, ContigReader3, HapOut, Overlap, ReadError,
+};
 use proptest::prelude::*;
 use tempfile::tempdir;
 
@@ -647,7 +649,215 @@ fn corrupt_hap_index_is_err_not_panic() {
         let e = reader.query_batch(&[(0, hap)], &[(0, 100)], true);
         let e = e.err().unwrap_or_else(|| panic!("hap {hap}"));
         assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+        // The new entry points read the same runs: same guarantee.
+        let e = reader.query_hap_overlap(hap, 0, 100, false, Overlap::Pos, &mut out);
+        let e = e.expect_err(&format!("pos hap {hap}"));
+        assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+        let e = reader.region_ilen(hap, 0, 100, &mut out);
+        let e = e.expect_err(&format!("ilen hap {hap}"));
+        assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+        let e = reader.region_ilen_batch(&[(0, hap)], &[(0, 100)]);
+        let e = e.err().unwrap_or_else(|| panic!("ilen batch hap {hap}"));
+        assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
     }
     reader.query_hap(2, 0, 100, true, &mut out).unwrap();
     reader.query_batch(&[(0, 3)], &[(0, 100)], true).unwrap();
+    reader.region_ilen(2, 0, 100, &mut out).unwrap();
+    reader.region_ilen_batch(&[(0, 3)], &[(0, 100)]).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Overlap modes and `region_ilen` (reader capabilities for GVL / LAI).
+
+/// `Overlap::Pos`: a site is in `[qs, qe)` iff its POS is.
+fn pos_in(r: &OwnedRecord, qs: u32, qe: u32) -> bool {
+    (qs as i64..qe as i64).contains(&r.pos)
+}
+
+/// GVL's per-hap length delta (`svar2::hap_diffs_svar2`), walked over a
+/// hap's calls in reader order: a call ending at or before `qs` is ignored,
+/// one starting at or after `qe` ends the walk, one starting at or after
+/// `qs` inside the ref span an earlier applied call consumed is skipped; a
+/// deletion's removed bases `[pos + 1, pos + 1 - ilen)` are clipped to the
+/// region on both sides.
+fn gvl_ilen(calls: &[Expect], qs: u32, qe: u32) -> i32 {
+    let (qs, qe) = (qs as i64, qe as i64);
+    let (mut ref_idx, mut acc) = (qs, 0i64);
+    for &(pos, ilen, _) in calls {
+        let (v_start, mut v) = (pos as i64, ilen as i64);
+        let v_end = v_start - v.min(0) + 1;
+        if v_end <= qs {
+            continue;
+        }
+        if v_start >= qe {
+            break;
+        }
+        if v_start >= qs && v_start < ref_idx {
+            continue;
+        }
+        ref_idx = ref_idx.max(v_end);
+        if v < 0 {
+            v += (qs - v_start - 1).max(0);
+        }
+        v += (v_end - qe).max(0);
+        acc += v;
+    }
+    acc as i32
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+    /// `Overlap::Pos` keeps exactly the oracle's sites whose POS is in the
+    /// region; `region_ilen` is GVL's clipped sum over the variant-overlap
+    /// calls; both agree cell by cell with their batch forms. Tiling
+    /// `[0, 400)` into abutting windows lists every site once under `Pos`.
+    #[test]
+    fn overlap_pos_and_region_ilen((tile, block, n_samples, recs, regions) in arb_case()) {
+        let dir = tempdir().unwrap();
+        let (store, meta) = store_of(dir.path(), n_samples, tile, block, &recs);
+        let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+        let n_haps = (n_samples * 2) as u32;
+        let keys = rec_keys(&recs);
+
+        let mut out = HapOut::default();
+        let (mut cells, mut want_pos, mut want_ilen) = (Vec::new(), Vec::new(), Vec::new());
+        for (r, &(qs, qe)) in regions.iter().enumerate() {
+            for hap in 0..n_haps {
+                reader
+                    .query_hap_overlap(hap, qs, qe, true, Overlap::Pos, &mut out)
+                    .unwrap();
+                check_sorted(&out.calls);
+                let kept: Vec<usize> =
+                    (0..recs.len()).filter(|&i| pos_in(&recs[i], qs, qe)).collect();
+                let sub: Vec<OwnedRecord> = kept.iter().map(|&i| recs[i].clone()).collect();
+                let sub_keys: Vec<(u8, u32)> = kept.iter().map(|&i| keys[i]).collect();
+                // A record with POS in the region also overlaps it under
+                // decision 9, so the oracle over the kept records with
+                // `[0, MAX)` lists exactly them.
+                let (exp_c, exp_m) = oracle(&sub, &sub_keys, hap as usize, 0, u32::MAX);
+                let got_c: Vec<Expect> = out.calls.iter().map(as_expect).collect();
+                let got_m: Vec<Expect> = out.missing.iter().map(as_expect).collect();
+                prop_assert_eq!(&got_c, &exp_c, "pos calls hap {} [{}, {})", hap, qs, qe);
+                prop_assert_eq!(&got_m, &exp_m, "pos missing hap {} [{}, {})", hap, qs, qe);
+
+                let (var_c, _) = oracle(&recs, &keys, hap as usize, qs, qe);
+                let il = reader.region_ilen(hap, qs, qe, &mut out).unwrap();
+                prop_assert_eq!(il, gvl_ilen(&var_c, qs, qe), "ilen hap {} [{}, {})", hap, qs, qe);
+
+                cells.push((r as u32, hap));
+                want_pos.push(got_c);
+                want_ilen.push(il);
+            }
+        }
+        let batch = reader
+            .query_batch_overlap(&cells, &regions, false, &[], Overlap::Pos)
+            .unwrap();
+        for (i, c) in want_pos.iter().enumerate() {
+            prop_assert_eq!(&batch_cell(&batch, i, false), c);
+        }
+        prop_assert_eq!(reader.region_ilen_batch(&cells, &regions).unwrap(), want_ilen);
+
+        // Variant is the default: same as query_batch.
+        let var = reader
+            .query_batch_overlap(&cells, &regions, true, &[], Overlap::Variant)
+            .unwrap();
+        prop_assert_eq!(var, reader.query_batch(&cells, &regions, true).unwrap());
+
+        // Abutting windows under Pos list each site once.
+        let whole = reader.site_counts_overlap(0, 400, Overlap::Pos).unwrap();
+        for w in [1u32, 7, 16, 50] {
+            let mut tiled = Vec::new();
+            for s in (0..400).step_by(w as usize) {
+                let e = (s + w).min(400);
+                let part = reader.site_counts_overlap(s, e, Overlap::Pos).unwrap();
+                prop_assert!(part.iter().all(|c| c.pos >= s && c.pos < e));
+                tiled.extend(part);
+            }
+            prop_assert_eq!(&tiled, &whole, "window {}", w);
+        }
+        // Variant site counts are unchanged by the new entry point.
+        for &(qs, qe) in &regions {
+            prop_assert_eq!(
+                reader.site_counts_overlap(qs, qe, Overlap::Variant).unwrap(),
+                reader.site_counts(qs, qe).unwrap()
+            );
+        }
+    }
+}
+
+/// Hand values for `region_ilen`. T = 100. Hap 0: a DEL anchored at 150
+/// removing `[151, 411)` (copied into tiles 2..4), an INS +3 at 420, a SNP
+/// and a DEL -2 (removing `[431, 433)`) both at 430. Hap 1: the INS and the
+/// DEL -2.
+#[test]
+fn region_ilen_hand_values() {
+    let dir = tempdir().unwrap();
+    let mut del = vec![b'A'];
+    del.extend(std::iter::repeat_n(b'C', 260));
+    let recs = vec![
+        rec(150, &del, b"A", vec![1, 0]),
+        rec(420, b"G", b"GTTA", vec![1, 1]),
+        rec(430, b"A", b"C", vec![1, 0]),
+        rec(430, b"ACC", b"A", vec![1, 1]),
+    ];
+    let (store, meta) = store_of(dir.path(), 1, 100, 2, &recs);
+    let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let mut out = HapOut::default();
+    let mut il = |hap, qs, qe| reader.region_ilen(hap, qs, qe, &mut out).unwrap();
+    // Whole deletion inside the region.
+    assert_eq!(il(0, 0, 411), -260);
+    // Region starts inside the deletion, on a tile boundary and off it.
+    assert_eq!(il(0, 200, 300), -100);
+    assert_eq!(il(0, 300, 400), -100);
+    assert_eq!(il(0, 151, 411), -260);
+    assert_eq!(il(0, 152, 411), -259);
+    // Region ends inside it: only [151, qe) is removed in the region.
+    assert_eq!(il(0, 0, 200), -49);
+    assert_eq!(il(0, 0, 151), 0);
+    // The anchor base alone: none of the deletion is in [150, 151).
+    assert_eq!(il(0, 150, 151), 0);
+    // Empty regions add nothing, even inside the deletion.
+    assert_eq!(il(0, 200, 200), 0);
+    assert_eq!(il(0, 0, 0), 0);
+    // INS +3 at 420; at 430 the SNP is applied and the DEL at the same base
+    // is skipped (GVL's overlap rule), so hap 0 gets no -2.
+    assert_eq!(il(0, 411, 500), 3);
+    assert_eq!(il(1, 411, 500), 3 - 2);
+    assert_eq!(il(0, 0, 1000), -260 + 3);
+    // DEL -2 at 430: a region ending or starting at 432 clips it.
+    assert_eq!(il(1, 425, 432), -1);
+    assert_eq!(il(1, 432, 440), -1);
+    assert_eq!(il(1, 433, 440), 0);
+    assert_eq!(
+        reader
+            .region_ilen_batch(&[(0, 0), (1, 1), (0, 1)], &[(0, 1000), (425, 432)])
+            .unwrap(),
+        vec![-257, -1, 1]
+    );
+}
+
+/// `region_ilen` reads no allele bytes, yet a LUT key whose row the LUT
+/// lacks is still `Err`, not a panic or a garbage length.
+#[test]
+fn region_ilen_corrupt_lut_is_err() {
+    let dir = tempdir().unwrap();
+    let long_alt = b"ACGTTGCAACGTTGCAACGC".to_vec();
+    let recs = vec![rec(40, b"A", &long_alt, vec![1, 0])];
+    let (store, mut meta) = store_of(dir.path(), 1, 64, 2, &recs);
+    {
+        let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+        let mut out = HapOut::default();
+        assert_eq!(reader.region_ilen(0, 0, 100, &mut out).unwrap(), 19);
+    }
+    // Commit no LUT offsets: row 0 is past the LUT.
+    meta.committed.get_mut(CHROM).unwrap().long_allele_offsets = 0;
+    let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    let mut out = HapOut::default();
+    let e = reader.region_ilen(0, 0, 100, &mut out).unwrap_err();
+    assert!(matches!(e, ReadError::Corrupt(_)), "{e}");
+    let e = reader
+        .region_ilen_batch(&[(0, 0)], &[(0, 100)])
+        .unwrap_err();
+    assert!(matches!(e, ReadError::Corrupt(_)), "{e}");
 }
