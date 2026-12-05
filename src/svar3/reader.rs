@@ -96,8 +96,19 @@
 //! (SNPs at a marker, indels whose span holds one) are found once from the
 //! site table, then each selected hap of the block is probed site by site
 //! ([`ChunkView::run_has`]: one bit for a dense-routed site, a forward
-//! gallop through the hap's sparse list otherwise). Only selected haps'
+//! walk through the hap's sparse list otherwise, validating every entry;
+//! [`ChunkView::run_has_finish`] validates the rest). Only selected haps'
 //! runs are read and validated.
+//!
+//! Multi-callset stores (`append`): a site that some callset's site list
+//! holds and a block's callset's list does not is *unknown* for that
+//! block's haps (spec §5.2), and reads MISSING over every marker in its
+//! span, like a no-call of the site. Sites are matched by `(pos, class,
+//! key)`, so a different site at the same `P` in the block's own callset
+//! counts separately (its call, if any, outranks the MISSING). Positions no
+//! callset lists stay REF. Found from the callset site lists alone (one
+//! lower bound per marker for SNPs, one sweep of the markers' extent for
+//! indels), once per call; skipped for single-callset stores.
 //!
 //! # Errors
 //!
@@ -120,6 +131,7 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use memmap2::Mmap;
@@ -464,6 +476,8 @@ struct CallsetSites {
     key: [Bytes; 2],
     /// Per `meta.fields` entry: its `info/{name}.bin` (INFO fields only).
     info: Vec<Option<Bytes>>,
+    /// Largest `del_len` over the indel list (computed on first use).
+    max_del: OnceLock<u32>,
 }
 
 impl CallsetSites {
@@ -483,6 +497,49 @@ impl CallsetSites {
             }
         }
         lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key
+    }
+
+    /// Rows of `class`'s list.
+    fn n_rows(&self, class: Class) -> usize {
+        self.pos[class as usize].len / 4
+    }
+
+    /// First row of `class`'s list at or after `from` whose POS is `>= pos`.
+    fn lower_bound(&self, class: Class, from: usize, pos: u32) -> usize {
+        let p = self.pos[class as usize].get();
+        let (mut lo, mut hi) = (from, self.n_rows(class));
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if rd_u32(p, mid) < pos {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Largest deletion length among the indel sites.
+    fn max_del(&self) -> u32 {
+        *self.max_del.get_or_init(|| {
+            let k = self.key[Class::Indel as usize].get();
+            (0..self.n_rows(Class::Indel))
+                .map(|i| key_del_len(rd_u32(k, i)))
+                .max()
+                .unwrap_or(0)
+        })
+    }
+}
+
+/// `del_len` of an indel key: bases a pure deletion removes (key lane
+/// bit 31, `ilen = key >> 1` as i32), else 0. Atomized records make every
+/// deletion a pure DEL; LUT and inline keys are insertions.
+#[inline]
+fn key_del_len(key: u32) -> u32 {
+    if key & 1 == 0 && (key as i32) < 0 {
+        ((key as i32) >> 1).unsigned_abs()
+    } else {
+        0
     }
 }
 
@@ -700,6 +757,7 @@ impl ContigReader3 {
                 pos,
                 key,
                 info,
+                max_del: OnceLock::new(),
             });
         }
         Ok(ContigReader3 {
@@ -1632,7 +1690,78 @@ impl ContigReader3 {
         };
         tasks.par_iter().try_for_each(|&(b, (t, lo, hi))| {
             self.slab_tile(b, t, lo..hi, positions, alleles, &by_block[b], slab)
-        })
+        })?;
+        // Sites another callset lists but a block's callset does not are
+        // unknown for that block's haps: MISSING over their markers. After
+        // the tile tasks (cells are max-ranked, so order is free); blocks own
+        // disjoint columns.
+        if self.callsets.len() > 1 {
+            let unknown = self.slab_unknown(positions);
+            by_block.par_iter().enumerate().for_each(|(b, sel)| {
+                for &(lo, hi) in &unknown[self.block_callset[b] as usize] {
+                    for &(col, _) in sel {
+                        slab.put(col as usize, lo, hi, SLAB_MISSING);
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Per callset, the marker ranges `[lo, hi)` (indices into `positions`)
+    /// covered by a site that some other callset lists and it does not
+    /// (spec §5.2 "unknown"): every `(pos, class, key)` in any callset's
+    /// site list whose span `[pos, pos + 1 + del_len)` holds a marker. Reads
+    /// only the callset site lists: SNPs by one lower-bound per marker,
+    /// indels over the markers' extent (looked back by the callset's
+    /// largest deletion).
+    fn slab_unknown(&self, positions: &[u32]) -> Vec<Vec<(u32, u32)>> {
+        let n = positions.len();
+        let (first, last) = (positions[0], positions[n - 1]);
+        let mut hits: Vec<(u32, u8, u32, u32, u32)> = Vec::new();
+        for cs in &self.callsets {
+            let (sp, sk) = (cs.pos[0].get(), cs.key[0].get());
+            let mut r = 0;
+            for (i, &p) in positions.iter().enumerate() {
+                r = cs.lower_bound(Class::Snp, r, p);
+                let mut j = r;
+                while j < cs.n_rows(Class::Snp) && rd_u32(sp, j) == p {
+                    hits.push((p, Class::Snp as u8, rd_u32(sk, j), i as u32, i as u32 + 1));
+                    j += 1;
+                }
+            }
+            let (ip, ik) = (cs.pos[1].get(), cs.key[1].get());
+            let from = first.saturating_sub(cs.max_del());
+            let mut j = cs.lower_bound(Class::Indel, 0, from);
+            while j < cs.n_rows(Class::Indel) && rd_u32(ip, j) <= last {
+                let (pos, key) = (rd_u32(ip, j), rd_u32(ik, j));
+                let end = pos as u64 + 1 + key_del_len(key) as u64;
+                let lo = positions.partition_point(|&p| p < pos);
+                let hi = positions.partition_point(|&p| (p as u64) < end);
+                if lo < hi {
+                    hits.push((pos, Class::Indel as u8, key, lo as u32, hi as u32));
+                }
+                j += 1;
+            }
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        self.callsets
+            .iter()
+            .map(|cs| {
+                hits.iter()
+                    .filter(|h| {
+                        let class = if h.1 == Class::Snp as u8 {
+                            Class::Snp
+                        } else {
+                            Class::Indel
+                        };
+                        !cs.lists(class, h.0, h.2)
+                    })
+                    .map(|h| (h.3, h.4))
+                    .collect()
+            })
+            .collect()
     }
 
     /// One (block, tile) of [`Self::dense_slab`]: markers `marks` (all in
@@ -1689,6 +1818,12 @@ impl ContigReader3 {
                     {
                         out.put(col as usize, s.m_lo, s.m_hi, SLAB_MISSING);
                     }
+                }
+                // Validate the rest of both sparse lists: a corrupt entry the
+                // probes skipped is an `Err`, not a silent REF.
+                for (kind, c) in [(CallKind::Carrier, cur[0]), (CallKind::Missing, cur[1])] {
+                    view.run_has_finish(&run, kind, c)
+                        .map_err(|e| ReadError::chunk(row, e))?;
                 }
             }
             Ok(())

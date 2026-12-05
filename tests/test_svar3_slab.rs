@@ -379,3 +379,76 @@ fn corrupt_hap_run_is_err() {
         .dense_slab(&pos, None, &[2, 3], SlabLayout::Hap, &mut vec![0u8; 8])
         .unwrap();
 }
+
+/// Multi-callset store (`append`): a site in one callset's site list but
+/// not another's is unknown for the other callset's haps (spec §5.2), and
+/// reads MISSING there, over the site's whole span, like a no-call of it.
+/// A site both callsets list reads normally; a different site at the same
+/// position counts per site (MISSING from the other's, plus its own call).
+/// Callset A = haps 0..4 (s0, s1), callset B = haps 4..6 (t0).
+#[test]
+fn appended_callset_unknown_is_missing() {
+    for (tile, block) in [(8u32, 2u32), (16, 4), (1000, 8)] {
+        let dir = tempdir().unwrap();
+        let a_recs = vec![
+            rec(10, b"C", b"G", vec![1, 0, 0, 0]),
+            rec(30, b"ACCC", b"A", vec![0, 1, 0, 0]),
+            rec(50, b"A", b"T", vec![1, 0, 0, 0]),
+            rec(70, b"A", b"C", vec![1, 0, 0, 0]),
+        ];
+        let b_recs = vec![
+            rec(50, b"A", b"T", vec![0, 1]),
+            rec(70, b"A", b"G", vec![1, 0]),
+            rec(90, b"G", b"A", vec![1, 0]),
+        ];
+        let (store, mut meta) =
+            build_svar3_store(dir.path(), CHROM, &["s0", "s1"], 2, tile, block, &a_recs);
+        common::append_svar3_store(dir.path(), "b", &store, &mut meta, CHROM, &["t0"], &b_recs);
+        assert_eq!(meta.callsets.len(), 2);
+        let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
+        let pos = [10u32, 30, 31, 32, 50, 70, 90, 200];
+        let haps = [0u32, 1, 2, 3, 4, 5];
+        let mut got = vec![9u8; pos.len() * haps.len()];
+        reader
+            .dense_slab(&pos, None, &haps, SlabLayout::Hap, &mut got)
+            .unwrap();
+        let (r, a, m, g) = (SLAB_REF, SLAB_ALT, SLAB_MISSING, SLAB_GAP);
+        let want: [[u8; 8]; 6] = [
+            //10 30 31 32 50 70 90 200
+            [a, r, r, r, a, a, m, r],
+            [r, r, g, g, r, m, m, r],
+            [r, r, r, r, r, m, m, r],
+            [r, r, r, r, r, m, m, r],
+            [m, m, m, m, r, a, a, r],
+            [m, m, m, m, a, m, r, r],
+        ];
+        for (j, w) in want.iter().enumerate() {
+            assert_eq!(
+                &got[j * pos.len()..(j + 1) * pos.len()],
+                w,
+                "tile {tile} hap {j}"
+            );
+        }
+        // alleles: 70 names G, so hap 0's C is UNKNOWN; hap 4's G is ALT.
+        reader
+            .dense_slab(
+                &pos,
+                Some(b"GAAAAGAA"),
+                &[0, 4],
+                SlabLayout::Site,
+                &mut got[..16],
+            )
+            .unwrap();
+        assert_eq!(
+            &got[10..12],
+            &[SLAB_UNKNOWN, a],
+            "tile {tile} alleles at 70"
+        );
+        // A selection of one callset's haps only still sees the other's sites.
+        let mut one = vec![9u8; pos.len()];
+        reader
+            .dense_slab(&pos, None, &[5], SlabLayout::Site, &mut one)
+            .unwrap();
+        assert_eq!(&one, &want[5], "tile {tile} hap 5 alone");
+    }
+}

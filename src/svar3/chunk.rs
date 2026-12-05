@@ -137,6 +137,10 @@
 //! loop itself (no extra pass): entries must be strictly ascending, below
 //! `n_sites`, and name sites routed sparse for that kind. A read over a
 //! sub-range validates only the entries in that sub-range.
+//! [`ChunkView::run_has`] (point probes, for the dense slab) validates the
+//! same way every entry it walks past, and [`ChunkView::run_has_finish`]
+//! the rest of the list, so a probed hap's sparse lists are validated in
+//! full: a non-ascending list is an `Err`, never a skipped call.
 //!
 //! There is no checksum and no scan over all haps, so the records' global
 //! invariant (each column is a monotone prefix sum from 0 to its total, so
@@ -1190,10 +1194,13 @@ impl<'a> ChunkView<'a> {
     /// Does `run`'s hap have a `kind` call at site `idx`? `slot` is
     /// [`Self::dense_slot`]`(kind, idx)`. `cursor` is the hap's position in
     /// its `kind` sparse list: start it at 0 and probe sites in ascending
-    /// order, so the list is walked forward once (galloping).
+    /// order, so the list is walked forward once, linearly.
     ///
-    /// Validates the sparse entry it lands on (below `n_sites`, above its
-    /// predecessor): `Err` for a list that is not ascending there. A dense
+    /// Validates every sparse entry it passes or lands on, as
+    /// [`Self::run_calls`] does (strictly ascending, below `n_sites`,
+    /// sparse-routed): `Err` if one is not. A probe can land on an entry
+    /// above `idx` whose successor is corrupt; finish a hap with
+    /// [`Self::run_has_finish`] to validate the rest of the list. A dense
     /// probe reads one bit of the run's row (in range by construction).
     #[inline]
     pub fn run_has(
@@ -1209,35 +1216,44 @@ impl<'a> ChunkView<'a> {
             return Ok(run.rows[k].get(r as usize));
         }
         let sp = run.sparse[k];
-        let n = sp.len;
+        let (n, n_sites, flags) = (sp.len, self.n_total(), self.st.flags[k]);
         let mut lo = (*cursor).min(n);
-        // Gallop: grow `hi` until `sp[hi] >= idx` (or the end), keeping every
-        // entry before `lo` below `idx`.
-        let mut step = 1u32;
-        let mut hi = lo;
-        while hi < n && sp.get(hi) < idx {
-            lo = hi + 1;
-            hi = lo.saturating_add(step);
-            step = step.saturating_mul(2);
-        }
-        let mut hi = hi.min(n);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if sp.get(mid) < idx {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+        // Walk forward, validating every entry passed or landed on (the
+        // checks of `run_calls_impl`): strictly ascending, below `n_sites`,
+        // sparse-routed. Entries before `cursor` were validated by earlier
+        // probes, so `sp[lo - 1]` is a trusted lower bound.
+        let mut prev = if lo > 0 { Some(sp.get(lo - 1)) } else { None };
+        while lo < n {
+            let v = sp.get(lo);
+            if v >= n_sites || prev.is_some_and(|p| p >= v) || bit_at(flags, v as usize) {
+                *cursor = lo;
+                return Err(ChunkError::Corrupt("hap_runs"));
             }
+            if v >= idx {
+                *cursor = lo;
+                return Ok(v == idx);
+            }
+            prev = Some(v);
+            lo += 1;
         }
         *cursor = lo;
-        if lo >= n {
-            return Ok(false);
-        }
-        let v = sp.get(lo);
-        if v >= self.n_total() || (lo > 0 && sp.get(lo - 1) >= v) {
-            return Err(ChunkError::Corrupt("hap_runs"));
-        }
-        Ok(v == idx)
+        Ok(false)
+    }
+
+    /// Validate `run`'s `kind` sparse entries from `cursor` to the end of
+    /// the list, as [`Self::run_has`] validates the entries it passes. Call
+    /// after the last probe of a hap so a corrupt entry past the last
+    /// landing point (which a probe may have skipped over) is an `Err`, not
+    /// a silent miss.
+    pub fn run_has_finish(
+        &self,
+        run: &HapRun<'a>,
+        kind: CallKind,
+        cursor: u32,
+    ) -> Result<(), ChunkError> {
+        let mut cur = cursor;
+        self.run_has(run, kind, u32::MAX, None, &mut cur)
+            .map(|_| ())
     }
 
     /// `LOC = false` passes `CallLoc::Dense(0)` for every dense call.
@@ -1756,6 +1772,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sparse list made non-ascending (entry 1 raised past entry 2) is an
+    /// `Err` from `run_has` once a probe passes it, as from `run_calls`;
+    /// never a silent `Ok(false)` for the skipped entry. Also an entry
+    /// naming a dense-routed site, and one past `n_sites`.
+    #[test]
+    fn run_has_validates_sparse_entries() {
+        let mut tried = [0u32; 3];
+        for seed in 0..40u64 {
+            let c = gen_chunk(seed, 41, 120, 90);
+            let good = encode_chunk(&c);
+            let v = ChunkView::parse(&good).unwrap();
+            let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+            let (b, nd) = (v.b_idx as usize, (v.n_dense[0] + v.n_dense[1]) as usize);
+            for h in 0..c.n_haps as usize {
+                let run = v.hap_run(h as u32).unwrap();
+                let sp = run.sparse[0];
+                if sp.len < 3 {
+                    continue;
+                }
+                let e2 = sp.get(2);
+                let dense = (0..n).find(|&i| v.dense_slot(CallKind::Carrier, i).is_some());
+                let width_max = if b >= 32 { u32::MAX } else { (1u32 << b) - 1 };
+                // (case, the value written to entry 1)
+                let cases = [
+                    (0, (e2 + 1 < n).then_some(e2 + 1)),
+                    (1, dense.filter(|&d| d > sp.get(0) && d < e2)),
+                    (2, (n <= width_max).then_some(n)),
+                ];
+                for (case, val) in cases {
+                    let Some(val) = val else { continue };
+                    let mut bad = good.clone();
+                    let bit = (entry(&good, 0, h) + entry(&good, 1, h)) as usize * b + h * nd + b;
+                    let at = v.sections[2].0 as usize;
+                    for j in 0..b {
+                        let i = bit + j;
+                        let m = 1u8 << (i % 8);
+                        if (val >> j) & 1 == 1 {
+                            bad[at + i / 8] |= m;
+                        } else {
+                            bad[at + i / 8] &= !m;
+                        }
+                    }
+                    let bv = ChunkView::parse(&bad).unwrap();
+                    let run = bv.hap_run(h as u32).unwrap();
+                    assert_eq!(run.sparse[0].get(1), val);
+                    let mut cur = 0u32;
+                    let res: Result<Vec<bool>, _> = (0..n)
+                        .map(|i| {
+                            let slot = bv.dense_slot(CallKind::Carrier, i);
+                            bv.run_has(&run, CallKind::Carrier, i, slot, &mut cur)
+                        })
+                        .collect();
+                    let res = res
+                        .and_then(|r| bv.run_has_finish(&run, CallKind::Carrier, cur).map(|_| r));
+                    assert!(res.is_err(), "seed {seed} hap {h} case {case}: {res:?}");
+                    tried[case] += 1;
+                }
+            }
+        }
+        assert!(tried.iter().all(|&t| t > 0), "{tried:?}");
     }
 
     #[test]
