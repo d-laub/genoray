@@ -655,7 +655,8 @@ at 10 and 100 kb. On bb, 1,024 random samples out of 200k make SVAR3 read
    key decode, no flat re-split). Variants-only and FORMAT reads, which skip
    assembly, keep most of the decode win: 1.7–19×, and 200–2,100× with
    fields.
-2. **Missing reader capabilities, reported rather than added:**
+2. **Missing reader capabilities** (added since: see "Reader capabilities
+   added" below):
    - no public hap-level selection (`decode` takes samples; the 1-hap stream
      needed the internal `PyContigReader3.decode_batch`);
    - no lengths-only query for arbitrary regions: `ilen_prefix` gives
@@ -676,6 +677,115 @@ at 10 and 100 kb. On bb, 1,024 random samples out of 200k make SVAR3 read
    For random GVL batches, `MADV_RANDOM` cuts SVAR3's cold pages 9× (8.3k →
    0.9k on kgp) at no cost to cold time. GVL should advise random access on
    `chunks.bin` and order batches by tile.
+
+### Reader capabilities added (2026-12-05)
+
+The three capabilities from "Missing reader capabilities" above are now
+public on `SparseVar3`:
+
+- `haplotypes=` on `decode`, `region_counts`, `region_ilen` and `ilen_prefix`;
+- `region_ilen`, plus the private pair form `_region_ilen_pairs` for GVL
+  batches;
+- `regions_overlap="variant"|"pos"` on `decode`, `region_counts` and
+  `call_rate`.
+
+The bench now uses them:
+
+- `hap-stream` streams one hap with `decode(haplotypes=)`.
+- `gvl-haps` takes SVAR3 lengths from `_region_ilen_pairs`. The numpy
+  `hap_diffs` walk stays for SVAR2, and also runs on SVAR3's decoded calls as
+  the A/B (`lengths_numpy_s`).
+- `lai` uses `regions_overlap="pos"`, with the `"variant"` forms interleaved
+  as the A/B.
+
+**Settings.** The stores and settings are those of the use-case runs above,
+at commit 899c71f. The pod load average was 35–60. The runs are scratch
+scripts in the job directory: `run_caps.sh`, `caps_ab.py` and
+`caps_cold_contig.py`.
+
+**Equivalence.** All checks passed:
+
+- **GVL batches:** `_region_ilen_pairs` matched the numpy GVL walk on every
+  checked row, against both SVAR3's and SVAR2's decoded calls. It also
+  matched the reconstructed byte counts. That is 128 rows per L, over 3 L on
+  2 corpora, with 0 mismatches.
+- **One-hap stream:** `decode(haplotypes=)` matched the old `decode_batch`
+  calls on 8 tiles per corpus.
+- **LAI:** the `"pos"` and `"variant"` decodes gave the same per-site ALT and
+  no-call counts.
+
+**GVL lengths stage (per 64-row batch, warm).**
+
+| Corpus | L | `_region_ilen_pairs` | numpy walk on decoded calls | decode stage | Lengths without decode: store vs decode + numpy |
+|---|---|---|---|---|---|
+| kgp | 1 kb | 0.42 ms | 0.13 ms | 1.31 ms | **3.4×** |
+| kgp | 16 kb | 0.46 ms | 0.22 ms | 1.90 ms | **4.6×** |
+| kgp | 128 kb | 0.56 ms | 0.80 ms | 1.69 ms | **4.4×** |
+| bb | 1 kb | 0.30 ms | 0.12 ms | 1.16 ms | **4.3×** |
+| bb | 16 kb | 0.33 ms | 0.14 ms | 1.32 ms | **4.4×** |
+| bb | 128 kb | 0.44 ms | 0.17 ms | 1.58 ms | **4.0×** |
+
+When the calls are already decoded for reconstruction, the numpy walk is
+cheaper at small L. The store query pays a second chunk read and the call
+overhead. `region_ilen` pays off when lengths are needed without the alleles:
+sizing or padding a batch, or GVL's shifts. That is 3–5× cheaper than decode
+plus walk. End-to-end gvl-haps speedups are unchanged within noise: kgp
+1.6/1.6/1.3×, bb 0.96/1.4/1.04×. Reconstruction is still 70–99% of the time.
+
+**One-hap stream, `decode_batch` vs `decode(haplotypes=)` (interleaved, 9 rounds).**
+
+| Corpus | Per tile: `decode_batch` / `haplotypes=` | One call: `decode_batch` / `haplotypes=` |
+|---|---|---|
+| kgp (22 tiles) | 2.36 / 2.58 ms | 1.19 / 1.39 ms |
+| bb (46 tiles) | 0.25 / 1.32 ms | 1.01 / 0.71 ms |
+
+The public path costs about 20 µs more per call. A bb profile puts it in
+building the result `Ragged`: `decode_batch` takes 4.9 µs per call against
+24 µs for `decode(haplotypes=[0])`. Selection itself is free. For comparison,
+`decode(samples=[0])` takes 87 µs per call on bb, so `samples=` has overhead
+that grows with the cohort, while `haplotypes=` with indices does not.
+
+The hap-stream rerun gave these one-hap best-vs-best speedups (old value in
+parentheses):
+
+- kgp 5.4× (3.6×);
+- bb 0.47× (1.6×), on medians under 2 ms.
+
+**Cold pages vs selection (one mid tile, `MADV_RANDOM`).**
+
+| Corpus | Selection | 1 hap | 1% | 10% | all |
+|---|---|---|---|---|---|
+| kgp | contiguous haps | 37 | 47 | 123 | 1,062 |
+| kgp | random haps | 38 | 287 | 722 | 1,062 |
+| bb | contiguous haps | 5 | 54 | 503 | 5,000 |
+| bb | random haps | 6 | 3,206 | 5,000 | 5,000 |
+
+Only the selected haps' runs are read. A contiguous selection reads about
+its share of hap data: 1.1% and 10% of the pages on bb. On kgp, about 33
+pages of block site table are paid once per touched block. A random
+selection touches every page holding any selected run. Each page of a
+chunk's hap-run section holds the runs of many adjacent haps, so on bb 1% of random haps already touches 64% of the
+pages. Callers that can choose should select haps in index order and in
+clusters.
+
+**LAI with `regions_overlap="pos"`.**
+
+| Corpus, window | Haps | `"pos"` | `"variant"` | SVAR2 gather | Speedup (pos) |
+|---|---|---|---|---|---|
+| kgp, 167,667 | 1% | 191 ms | 166 ms | 227 ms | 1.2× |
+| kgp, 167,667 | 10% | 584 ms | 595 ms | 1.20 s | 2.1× |
+| kgp, 167,667 | all | 4.47 s | 4.79 s | 10.2 s | 2.3× |
+| kgp, 1,000 | 1% | 255 ms | 257 ms | 1.31 s | 5.2× |
+| kgp, 1,000 | all | 2.92 s | 3.04 s | 25.1 s | 8.6× |
+| bb, 2,684 | 1% | 152 ms | 149 ms | 285 ms | 1.9× |
+| bb, 2,684 | all | 8.35 s | 8.42 s | 27.0 s | 3.2× |
+
+`"pos"` and `"variant"` cost the same within noise. On kgp, over the 500
+windows of 1,000 sites, `call_rate(regions_overlap="pos")` returns 499,337
+rows. The `"variant"` form returns 499,349 rows: 12 deletions are listed in
+two windows. That form also counts 10 extra no-calls (439,730 against
+439,720). With `"pos"`, the summed no-calls equal the decoded no-calls with
+no filtering. `call_rate` takes 0.25 s either way. Cold pages are unchanged.
 
 ### Reproduce
 
