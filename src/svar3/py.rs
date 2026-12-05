@@ -929,6 +929,16 @@ fn parse_overlap(s: &str) -> PyResult<Overlap> {
     }
 }
 
+/// `genoray.MissingnessUnknownError(msg)` (a `ValueError` subclass), as the
+/// Python layer raises; plain `ValueError` if it cannot be imported.
+fn missingness_unknown(py: Python<'_>, msg: &str) -> PyErr {
+    py.import("genoray._errors")
+        .and_then(|m| m.getattr("MissingnessUnknownError"))
+        .and_then(|cls| cls.call1((msg,)))
+        .map(PyErr::from_value)
+        .unwrap_or_else(|_| PyValueError::new_err(msg.to_string()))
+}
+
 /// A reader error as a Python exception: corruption is
 /// `OSError("store is corrupt: ...")`, a field/meta mismatch `ValueError`.
 fn read_err(e: ReadError) -> PyErr {
@@ -995,7 +1005,8 @@ impl PyContigReader3 {
         overlap: Overlap,
     ) -> PyResult<Bound<'py, PyDict>> {
         if missing && self.missingness != Missingness::Recorded {
-            return Err(PyValueError::new_err(
+            return Err(missingness_unknown(
+                py,
                 "missing=True needs a store whose missingness is 'recorded'; this \
                  store's is 'unknown' (no-calls were never stored)",
             ));
@@ -1255,7 +1266,8 @@ impl PyContigReader3 {
             }
         };
         if self.missingness != Missingness::Recorded {
-            return Err(PyValueError::new_err(
+            return Err(missingness_unknown(
+                py,
                 "dense_slab needs a store whose missingness is 'recorded'; this \
                  store's is 'unknown' (no-calls were never stored)",
             ));
@@ -1278,7 +1290,13 @@ impl PyContigReader3 {
             SlabLayout::Site => [pos.len(), haps.len()],
             SlabLayout::Hap => [haps.len(), pos.len()],
         };
-        let mut rw = out.readwrite();
+        // `try_`: `out` may alias `positions` / `alleles` (held readonly).
+        let mut rw = out.try_readwrite().map_err(|_| {
+            PyValueError::new_err(
+                "out must be a writeable array that does not share memory with \
+                 positions or alleles",
+            )
+        })?;
         if rw.shape() != want {
             return Err(PyValueError::new_err(format!(
                 "out has shape {:?}, expected {want:?}",

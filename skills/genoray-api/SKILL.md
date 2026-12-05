@@ -1361,7 +1361,12 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   base; `SLAB_GAP`=4 a deletion call removing `P` (a deletion's `pos` is its
   anchor base, which it keeps; the removed bases may lie in later tiles). An
   insertion/deletion called *at* `P` leaves it REF. Precedence when several
-  apply: GAP > UNKNOWN > ALT > MISSING > REF. `out=`: a preallocated
+  apply: GAP > UNKNOWN > ALT > MISSING > REF. After `append` (several
+  callsets), a site another callset lists but the haplotype's callset does
+  not is unknown for it and reads `SLAB_MISSING` over the site's span
+  (matched by position + allele: a different site of its own callset at `P`
+  still counts, and its call outranks MISSING); `decode` reports neither a
+  call nor a no-call there. Positions no callset lists stay REF. `out=`: a preallocated
   C-contiguous writeable `uint8` array of exactly that shape, overwritten and
   returned (`ValueError` otherwise).
 - **`missing=False` (default) omits no-calls, so a no-call haplotype reads as

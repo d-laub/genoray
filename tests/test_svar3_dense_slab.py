@@ -310,3 +310,112 @@ def test_matches_decode_oracle(tmp_path: Path, tile: int):
             np.testing.assert_array_equal(got, want, err_msg=f"{contig} {al!r}")
             got = sv.dense_slab(contig, pos, alleles=al, haplotypes=haps, layout="hap")
             np.testing.assert_array_equal(got, want.T)
+
+
+# --- review fixes ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+def test_unsigned_unsorted_positions(sv: SparseVar3, dtype):
+    from genoray._svar3 import _slab_positions
+
+    # np.diff wraps on unsigned input: [5, 4] must still be refused, by the
+    # Python validation itself (not only by the Rust backstop).
+    for bad in ([5, 4], [3, 3]):
+        with pytest.raises(ValueError, match="strictly increasing"):
+            _slab_positions(np.array(bad, dtype))
+        with pytest.raises(ValueError, match="strictly increasing"):
+            sv.dense_slab("chr1", np.array(bad, dtype))
+    got = sv.dense_slab("chr1", np.array([10, 20], dtype), haplotypes=[0, 4])
+    np.testing.assert_array_equal(got, WANT[[0, 4]][:, [0, 5]].T)
+
+
+def test_out_aliasing_positions(sv: SparseVar3):
+    # A C-contiguous uint32 positions array is passed through uncopied, so
+    # `out` can be a view of it: a ValueError, never a panic.
+    pos = np.array([10, 12, 13, 16], np.uint32)
+    out = pos.view(np.uint8).reshape(4, 4)
+    with pytest.raises(ValueError, match="share memory"):
+        sv.dense_slab("chr1", pos, haplotypes=[0, 1, 2, 3], out=out)
+    # (`SparseVar3` copies alleles; the binding refuses aliasing too.)
+    al = np.frombuffer(b"GAAA", np.uint8).copy()
+    with pytest.raises(ValueError, match="share memory"):
+        sv._reader("chr1").dense_slab(pos, al.reshape(4, 1), [0], al)
+
+
+def test_rust_binding_raises_missingness_unknown(tmp_path: Path, vcf: Path):
+    s2 = tmp_path / "s.svar2"
+    SparseVar2.from_vcf(s2, vcf, no_reference=True)
+    s3 = tmp_path / "s.svar3"
+    SparseVar3.from_svar2(s3, s2, tile_size=TILE, block_size=BLOCK)
+    r = SparseVar3(s3)._reader("chr1")
+    with pytest.raises(MissingnessUnknownError, match="recorded"):
+        r.dense_slab(np.asarray(POS, np.uint32), np.zeros((len(POS), 6), np.uint8))
+    with pytest.raises(MissingnessUnknownError, match="recorded"):
+        r.decode_batch([(0, 10_000)], None, True)
+
+
+# --- multi-callset stores (append) -------------------------------------------
+
+# Callset A (samples a, b: haps 0-3) and an appended callset B (sample c:
+# haps 4, 5). 1-based POS; markers are 0-based.
+A_RECS = [
+    (11, "C", ["G"], ["1|0", "0|0"]),  # 10: A only
+    (31, "ACCC", ["A"], ["0|1", "0|0"]),  # 30: DEL [31, 34), A only
+    (51, "A", ["T"], ["1|0", "0|0"]),  # 50: in both
+    (71, "A", ["C"], ["1|0", "0|0"]),  # 70: A's site; B has another
+]
+B_RECS = [
+    (51, "A", ["T"], ["0|1"]),
+    (71, "A", ["G"], ["1|0"]),  # 70: a different site at the same POS
+    (91, "G", ["A"], ["1|0"]),  # 90: B only
+]
+APP_POS = [10, 30, 31, 33, 34, 50, 70, 90, 500]
+APP_WANT = np.array(
+    [
+        #  10 30 31 33 34 50 70 90 500
+        [A, R, R, R, R, A, A, M, R],
+        [R, R, G, G, R, R, M, M, R],
+        [R, R, R, R, R, R, M, M, R],
+        [R, R, R, R, R, R, M, M, R],
+        [M, M, M, M, R, R, A, A, R],
+        [M, M, M, M, R, A, M, R, R],
+    ],
+    np.uint8,
+)
+
+
+def _app_vcf(tmp: Path, name: str, samples: list[str], recs) -> Path:
+    bld = VcfBuilder(samples=samples, contigs=[("chr1", None)]).fmt("GT")
+    for pos, ref, alts, gts in recs:
+        bld.record("chr1", pos, ref=ref, alt=[Seq(x) for x in alts], gt=gts)
+    return bld.write(tmp / f"{name}.vcf.gz", bgzip=True, index=True)
+
+
+@pytest.mark.parametrize("tile, block", [(8, 2), (16, 4), (1_000_000, 8)])
+def test_appended_callset_unknown_is_missing(tmp_path: Path, tile: int, block: int):
+    """A site one callset lists and another does not is unknown for the
+    other callset's haps (see `SparseVar3AppendWarning`): MISSING over its
+    whole span, like a no-call of it. Positions in no callset stay REF."""
+    from genoray import SparseVar3AppendWarning
+
+    out = tmp_path / "s.svar3"
+    va = _app_vcf(tmp_path, "a", ["a", "b"], A_RECS)
+    SparseVar3.from_vcf(out, va, tile_size=tile, block_size=block)
+    sv = SparseVar3(out)
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(_app_vcf(tmp_path, "b", ["c"], B_RECS))
+    sv = SparseVar3(out)
+    np.testing.assert_array_equal(
+        sv.dense_slab("chr1", APP_POS, layout="hap"), APP_WANT
+    )
+    np.testing.assert_array_equal(sv.dense_slab("chr1", APP_POS), APP_WANT.T)
+    # One callset's haps alone, in any order.
+    got = sv.dense_slab("chr1", APP_POS, samples=["c"], layout="hap")
+    np.testing.assert_array_equal(got, APP_WANT[[4, 5]])
+    got = sv.dense_slab("chr1", APP_POS, haplotypes=[5, 1], layout="hap")
+    np.testing.assert_array_equal(got, APP_WANT[[5, 1]])
+    # alleles naming G at 70: A's C call is UNKNOWN, B's G call ALT.
+    al = "GAAAAAGAA"
+    got = sv.dense_slab("chr1", APP_POS, alleles=al, haplotypes=[0, 4], layout="hap")
+    assert got[:, 6].tolist() == [U, A]

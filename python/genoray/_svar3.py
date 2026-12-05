@@ -580,7 +580,18 @@ class SparseVar3:
           ilen)`, including bases in later tiles.
 
         An insertion or deletion called *at* `P` keeps the anchor base, so on
-        its own it leaves the cell `SLAB_REF`. When several codes apply, the
+        its own it leaves the cell `SLAB_REF`.
+
+        In a store with several callsets (`append`), a site that another
+        callset lists but the haplotype's callset does not is unknown for
+        that haplotype (see `SparseVar3AppendWarning`) and counts as a
+        no-call of it: `SLAB_MISSING` over every marker in its span. Sites
+        are matched by position, class and allele, so if the haplotype's own
+        callset has a *different* site at `P`, that site still counts (a
+        call on it outranks the `SLAB_MISSING`). A position no callset lists
+        stays `SLAB_REF`. (`decode` returns neither a call nor a no-call for
+        an unknown site; `dense_slab` marks it, so a slab never reads
+        unknown as reference.) When several codes apply, the
         highest precedence wins: GAP > UNKNOWN > ALT > MISSING > REF (a
         removed base beats any call on it; a called base beats a no-call on
         another record over it).
@@ -1442,7 +1453,7 @@ def _slab_positions(positions: Any) -> np.ndarray:
         raise ValueError(f"positions must be integers; got dtype {pos.dtype}")
     if pos.min() < 0 or pos.max() > _U32_MAX:
         raise ValueError(f"positions must be in [0, {_U32_MAX}]")
-    if (np.diff(pos) <= 0).any():
+    if (np.diff(pos.astype(np.int64)) <= 0).any():  # unsigned diff wraps
         raise ValueError("positions must be strictly increasing")
     return np.ascontiguousarray(pos, dtype=np.uint32)
 
