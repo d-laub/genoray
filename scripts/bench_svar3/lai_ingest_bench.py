@@ -38,6 +38,13 @@ Forms (a missing input is skipped):
   samples covering the chunk, calls unpacked to `(pos, row)` (no key
   decode), scattered by position. SVAR2 stores no missingness, so its slab
   never holds MISSING: it does strictly less work (genotype only).
+- `dense_slab`: `SparseVar3.dense_slab` (native Rust slab, GIL released)
+  called once for the whole slab (all markers, the chunk's haplotypes, the
+  markers' ALT bases as `alleles=`, `layout="site"` for the panel and
+  `"hap"` for chunks). It ignores `--site-block` / `--cell-cap`: its
+  footprint is the output slab. Its alphabet is wider (UNKNOWN=3, GAP=4: a
+  deletion removing the marker), so it is checked against the SVAR3 slab
+  under a containment rule (below). Needs `missingness == "recorded"`.
 - `pgen`: genoray `PGEN.read_ranges` over 1-bp ranges (pgenlib dense
   read of only those variants, `set_samples` to the covering samples), the
   columns of the markers kept (a mask fixed at setup drops variants that
@@ -47,8 +54,19 @@ Each form reports total, store (the reader calls) and scatter (the numpy
 that turns the reader output into the slab) seconds. Equivalence, checked
 on every slab outside the timed region: the two SVAR3 forms are identical;
 SVAR2 equals SVAR3 wherever SVAR3 is not MISSING (and is REF where SVAR3 is
-MISSING); PGEN equals SVAR3 wherever both are not MISSING. A mismatch raises
-`EquivalenceError`.
+MISSING); PGEN equals SVAR3 wherever both are not MISSING. `dense_slab` equals SVAR3 wherever it
+is REF or ALT; where SVAR3 is ALT it is ALT, UNKNOWN or GAP; where SVAR3 is
+MISSING it is MISSING, UNKNOWN or GAP; where SVAR3 is REF it is REF,
+MISSING or GAP (a no-call / call of a deletion over the marker, which
+`regions_overlap="pos"` does not see). A mismatch raises `EquivalenceError`.
+
+Memory, per form: `peak_rss_mb`, the largest rise of the process's peak RSS
+over its RSS before the call across the timed rounds (`VmHWM`, reset with
+`/proc/self/clear_refs` before each call; counts Rust and numpy
+allocations, and the output slab), and `tracemalloc_peak_mb`, the
+`tracemalloc` peak of one extra untimed run on round 0's chunk (Python and
+numpy allocations only; Rust's are invisible to it). `--no-tracemalloc`
+skips that run.
 
 Timing as `usecase_bench`: CPUs pinned (`--cpus`), the form order
 alternating each round, medians over `--rounds`. Before the rounds each form
@@ -80,8 +98,15 @@ from scripts.bench_svar3.usecase_bench import (
     windows_by_sites,
 )
 
-REF, ALT, MISSING = 0, 1, 2
-FORMS = ("svar3_points", "svar3_span", "svar2_points", "svar2_span", "pgen")
+REF, ALT, MISSING, UNKNOWN, GAP = 0, 1, 2, 3, 4
+FORMS = (
+    "svar3_points",
+    "svar3_span",
+    "svar2_points",
+    "svar2_span",
+    "pgen",
+    "dense_slab",
+)
 _WHOLE = (0, 2**31 - 1)
 
 
@@ -195,6 +220,7 @@ class Bench:
     block: int
     recorded: bool
     pg_keep: dict[tuple[int, int], np.ndarray]
+    alleles: bytes | None = None
 
 
 class Timer:
@@ -330,6 +356,62 @@ def run_pgen(b: Bench, sel: Sel, site_major: bool):
     return out, t
 
 
+def run_dense(b: Bench, sel: Sel, site_major: bool):
+    t = Timer()
+    out = b.sv3.dense_slab(
+        b.contig,
+        b.sites,
+        alleles=b.alleles,
+        haplotypes=sel.haps,
+        layout="site" if site_major else "hap",
+    )
+    t.lap("store")
+    return out, t
+
+
+def marker_alleles(sv3, contig: str, sites: np.ndarray) -> bytes:
+    """The ALT base of each marker (each a single-atom biallelic SNP)."""
+    cr = sv3.call_rate(contig, [_WHOLE], regions_overlap="pos")
+    pos = cr["pos"].to_numpy().astype(np.int64)
+    k = np.isin(pos, sites)
+    if not np.array_equal(pos[k], sites):
+        raise ValueError("markers do not map 1:1 to call_rate rows")
+    al = cr["allele"].gather(np.flatnonzero(k)).to_list()
+    if any(len(a) != 1 for a in al):
+        raise ValueError("a marker's ALT is not one base")
+    return b"".join(al)
+
+
+def _vm(field: str) -> int:
+    """`/proc/self/status` field `field` in bytes."""
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith(field + ":"):
+                return int(line.split()[1]) * 1024
+    raise KeyError(field)
+
+
+def _reset_hwm() -> int:
+    """Reset the peak RSS to the current RSS; return the current RSS."""
+    with open("/proc/self/clear_refs", "w") as f:
+        f.write("5")
+    return _vm("VmRSS")
+
+
+def tracemalloc_peak(fn: Callable[[], object]) -> float:
+    """`tracemalloc` peak (MiB) of one call of `fn`."""
+    import gc
+    import tracemalloc
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1] / 2**20
+    finally:
+        tracemalloc.stop()
+
+
 def _per_call(b: Bench, n_haps: int) -> int:
     """Markers per store call: at most `cell_cap` markers x haps."""
     return max(1, min(b.block, b.a.cell_cap // max(n_haps, 1)))
@@ -345,6 +427,8 @@ def form_fns(b: Bench) -> dict[str, Callable]:
         fns["svar2_span"] = lambda s, m: run_svar2(b, s, m, False)
     if b.pg is not None:
         fns["pgen"] = lambda s, m: run_pgen(b, s, m)
+    if b.recorded:
+        fns["dense_slab"] = lambda s, m: run_dense(b, s, m)
     return {k: v for k, v in fns.items() if k in b.a.forms}
 
 
@@ -378,7 +462,26 @@ def check(ref: np.ndarray, name: str, got: np.ndarray, where: str) -> dict:
     if got.shape != ref.shape:
         raise EquivalenceError(f"{where} {name}: shape {got.shape} != {ref.shape}")
     rm = ref == MISSING
-    if name.startswith("svar3"):
+    if name == "dense_slab":
+        ok = np.where(
+            (got == REF) | (got == ALT),
+            got == ref,
+            np.where(
+                ref == ALT,
+                (got == UNKNOWN) | (got == GAP),
+                np.where(rm, got != REF, (got == MISSING) | (got == GAP)),
+            ),
+        )
+        bad = int((~ok).sum())
+        out = {
+            "mismatch_cells": bad,
+            **{
+                f"{c}_cells": int((got == v).sum())
+                for c, v in (("missing", MISSING), ("unknown", UNKNOWN), ("gap", GAP))
+            },
+            "extra_missing_cells": int(((got == MISSING) & ~rm).sum()),
+        }
+    elif name.startswith("svar3"):
         bad = int((got != ref).sum())
         out = {"mismatch_cells": bad}
     elif name.startswith("svar2"):
@@ -415,6 +518,7 @@ def run_shape(b: Bench, name: str, draw: Callable[[int], np.ndarray | None],
     fns = form_fns(b)
     stores = {
         "svar3": b.a.svar3,
+        "dense": b.a.svar3,
         "svar2": b.a.svar2,
         "pgen": b.a.pgen and Path(b.a.pgen).parent,
     }
@@ -426,6 +530,11 @@ def run_shape(b: Bench, name: str, draw: Callable[[int], np.ndarray | None],
             fn(sel0, site_major)
             continue
         cold[k] = cold_run(lambda fn=fn: fn(sel0, site_major), root)
+    tm = {}
+    if not b.a.no_tracemalloc:
+        for k, fn in fns.items():
+            tm[k] = tracemalloc_peak(lambda fn=fn: fn(sel0, site_major))
+    rss: dict[str, list[float]] = {k: [] for k in fns}
     times: dict[str, dict[str, list[float]]] = {
         k: {"total": [], "store": [], "scatter": []} for k in fns
     }
@@ -437,19 +546,23 @@ def run_shape(b: Bench, name: str, draw: Callable[[int], np.ndarray | None],
         n_cells = sel.n * b.sites.shape[0]
         slabs = {}
         for k in names if r % 2 == 0 else names[::-1]:
+            base = _reset_hwm()
             t0 = time.perf_counter()
             slab, t = fns[k](sel, site_major)
             times[k]["total"].append(time.perf_counter() - t0)
+            rss[k].append((_vm("VmHWM") - base) / 2**20)
             times[k]["store"].append(t.store)
             times[k]["scatter"].append(t.scatter)
             slabs[k] = slab
         ref = slabs.get("svar3_points", slabs.get("svar3_span"))
         for k, s in slabs.items():
+            if ref is None:
+                break
             e = check(ref, k, s, f"{name} round {r}")
             for kk, v in e.items():
                 eq.setdefault(k, {}).setdefault(kk, 0)
                 eq[k][kk] += v
-        if r == 0:
+        if r == 0 and ref is not None:
             eq["missing_cells_round0"] = int((ref == MISSING).sum())
             eq["alt_cells_round0"] = int((ref == ALT).sum())
         del slabs, ref
@@ -464,6 +577,8 @@ def run_shape(b: Bench, name: str, draw: Callable[[int], np.ndarray | None],
             "scatter_share": med(tt["scatter"]) / tot,
             "cells_per_s": n_cells / tot,
             "rounds_s": tt["total"],
+            "peak_rss_mb": max(rss[k]),
+            "tracemalloc_peak_mb": tm.get(k),
         }
     v3 = {k: res[k]["median_s"] for k in fns if k.startswith("svar3")}
     v2 = {k: res[k]["median_s"] for k in fns if k.startswith("svar2")}
@@ -476,6 +591,11 @@ def run_shape(b: Bench, name: str, draw: Callable[[int], np.ndarray | None],
             res["speedup_vs_svar2"] = v2[best2] / v3[best3]
         if "pgen" in fns:
             res["speedup_vs_pgen"] = res["pgen"]["median_s"] / v3[best3]
+        if "dense_slab" in fns:
+            d = res["dense_slab"]["median_s"]
+            res["dense_speedup_vs_svar3_best"] = v3[best3] / d
+            if "pgen" in fns:
+                res["dense_speedup_vs_pgen"] = res["pgen"]["median_s"] / d
     res["cold"] = cold
     res["equivalence"] = eq
     return res
@@ -503,6 +623,7 @@ def main(argv: list[str] | None = None) -> dict:
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no-cold", action="store_true")
+    p.add_argument("--no-tracemalloc", action="store_true")
     p.add_argument("--cpus", type=int, default=None)
     p.add_argument("--out", type=Path, default=None)
     a = p.parse_args(argv)
@@ -531,6 +652,8 @@ def main(argv: list[str] | None = None) -> dict:
     )  # fmt: skip
     if pg is not None:
         b.pg_keep = pgen_keep(b, pg)
+    if b.recorded and "dense_slab" in a.forms:
+        b.alleles = marker_alleles(sv3, contig, sites)
     S, P = sv3.n_samples, sv3.ploidy
     H = S * P
     setup_s = time.perf_counter() - t_setup

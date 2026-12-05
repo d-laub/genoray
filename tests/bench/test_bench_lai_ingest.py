@@ -33,15 +33,17 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
 
 
 def run(tmp_path: Path, *args: str) -> dict:
-    from scripts.bench_svar3 import lai_ingest_bench
+    from scripts.bench_svar3 import lai_ingest_bench as m
 
     out = tmp_path / "res.json"
-    lai_ingest_bench.main([*args, "--contig", "chr1", "--marker-frac", "1.0",
+    m.main([*args, "--contig", "chr1", "--marker-frac", "1.0",
                            "--rounds", "2", "--out", str(out)])  # fmt: skip
     return json.loads(out.read_text())
 
 
 def test_lai_ingest(stores, tmp_path):
+    from scripts.bench_svar3 import lai_ingest_bench as m
+
     sv2, sv3, pg = stores
     o = run(tmp_path, "--svar3", str(sv3), "--svar2", str(sv2), "--pgen", str(pg),
             "--chunk-haps", "2", "--chunk-kinds", "contiguous", "random")  # fmt: skip
@@ -50,13 +52,17 @@ def test_lai_ingest(stores, tmp_path):
     r = o["results"]
     for shape in ("panel", "chunk2_contiguous", "chunk2_random"):
         res = r[shape]
-        for k in ("svar3_points", "svar3_span", "svar2_points", "svar2_span", "pgen"):
+        for k in m.FORMS:
             assert res[k]["median_s"] > 0
             assert res[k]["store_median_s"] + res[k]["scatter_median_s"] <= (
                 res[k]["median_s"] * 1.5 + 1e-3
             )
             assert res["equivalence"][k]["mismatch_cells"] == 0
+            assert res[k]["peak_rss_mb"] >= 0 and res[k]["tracemalloc_peak_mb"] >= 0
         assert res["speedup_vs_svar2"] > 0 and res["speedup_vs_pgen"] > 0
+        assert res["dense_speedup_vs_svar3_best"] > 0
+    # dense_slab reads the same codes here (no deletion over the marker)
+    assert r["panel"]["equivalence"]["dense_slab"]["missing_cells"] == 2 * 2
     # panel: 1|0 and ./. -> haps (ALT, REF, MISSING, MISSING)
     eq = r["panel"]["equivalence"]
     assert eq["alt_cells_round0"] == 1 and eq["missing_cells_round0"] == 2
