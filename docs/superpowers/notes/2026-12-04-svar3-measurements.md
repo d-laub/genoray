@@ -1,0 +1,1158 @@
+# SVAR3 measurements: read benchmark, size, tile/block sweep
+
+**All numbers in this note are synthetic.** No real 1kGP or biobank data was
+read. Slurm was unreachable (ruling R27), so `scripts/bench_svar3/sweep.sbatch`
+is written but was not submitted; everything below ran locally on one shared
+pod (120 cores, load average 90 to 112 throughout, so timings carry roughly
+±30% noise; read numbers are medians over seeds).
+
+## Verdict
+
+| Target | Result | Pass? |
+|---|---|---|
+| Read throughput ≥5× SVAR2 (random (region, sample) pairs) | 1kGP-like 70× / 251× / 209× at 1 / 10 / 100 kb (worst seed 55×); biobank-width 20× / 19× / 18× (worst 16×). Equal-work cross product (1024 regions × 1024 samples): only 3.2× / 1.9× / 1.2× | PASS for pairs; **not met for equal-work cross product** |
+| Size ≤1.25× SVAR2 | 1kGP-like 0.965×; biobank-width 1.443× | PASS on 1kGP-like, **FAIL on biobank-width** |
+| ≤3 distinct 4 KB pages per occupied tile per (region, hap), cold | 1kGP-like 146 mean, 167 max; biobank-width 16.4 mean, 19 max | **FAIL** |
+
+Defaults stay at `tile_size=1_000_000`, `block_size=1024` (see
+[Default decision](#default-decision)).
+
+**Equivalence was checked, not assumed.** Outside every timed region,
+`read_bench.py` compares SVAR2 (from its own `_gather_ranges` output: sparse
+`vk_off` spans plus set `dense_present` bits) against SVAR3 `_decode_pairs`:
+
+- per (pair, hap) call counts for every SVAR2-timed pair;
+- per (pair, hap) sorted positions on 96 pairs per run (32 cold pairs plus the first 64 of the first batch).
+
+Any mismatch raises `EquivalenceError`. Over 3 seeds × 3 region lengths there were **0 mismatches** on both corpora:
+
+| Corpus | Count-checked pairs | Position-checked pairs | Calls compared by position |
+|---|---|---|---|
+| 1kGP-like | 26,112 | 864 | 67,864 |
+| Biobank-width | 11,520 | 864 | 1,991 |
+
+SVAR2 calls/s is computed from SVAR2's own output.
+
+## Caveats to read first
+
+1. **R6: the SVAR2 baseline is not GVL's read path.** The baseline is
+   `SparseVar2._find_ranges` + `_gather_ranges` on one batch of pairs. SVAR2's
+   query is a regions × samples cross product (vk ranges shaped
+   `(R*S*P, 2)` and one `sample_cols` per call), so a batch of 1024 random
+   pairs is served best by one 1024 × 1024 cross product, keeping the
+   diagonal ("cross" mode). Calling it once per pair ("pairs" mode) is also
+   timed; the faster of the two is the baseline. GVL's exact path was not
+   checked.
+2. **The 5× pass is workload-specific.** If a caller wants the full cross
+   product (SVAR2's native shape), SVAR3's `decode` over 1024 regions × 1024
+   samples beats SVAR2 cross by only **3.2× / 1.9× / 1.2×** at 1 / 10 / 100 kb
+   (0.174 / 0.565 / 4.91 s vs 0.556 / 1.05 / 5.96 s per batch). This does not
+   meet 5×.
+3. **The corpora are synthetic.**
+   - "1kGP-like": vcfixture `germline-1kgp-varskew`, 3,202 samples, chr22,
+     seed 1, 21.36 Mb span, 499,331 records (63,980 indels), after removing
+     669 symbolic `<DEL>` ALTs that `SparseVar2.from_vcf` rejects
+     (`bcftools view -e 'ALT~"<"'`).
+   - "Biobank-width": `scripts/bench_svar2/scale_corpus.py`, 200,000 samples ×
+     10,000 variants, chr22, seed 1. Genotypes are uniform with a 28% carrier
+     probability, so every site is common and sites are sparse (about 0.2 per
+     kb, 29 occupied 1 Mb tiles). This is the worst case for per-chunk fixed
+     overhead. A 535k-sample corpus was started and abandoned to keep within
+     the 2 h measurement budget.
+4. **Cold-cache method: `fadvise`.** `/proc/sys/vm/drop_caches` is read-only
+   in the container. Pages are evicted with `madvise(MADV_DONTNEED)` on this
+   process's own mappings of the store (from `/proc/self/maps`), then
+   `posix_fadvise(POSIX_FADV_DONTNEED)` per file. Before each probe the store
+   mappings get `MADV_RANDOM`, which disables mmap read-around readahead
+   (otherwise a fault reads about 32 pages either side). "Pages" is the mincore delta. "Bytes" is the
+   `/proc/self/io` `read_bytes` delta. Readahead variants (`MADV_NORMAL`) are
+   reported as `readahead_*`.
+
+## Read throughput (1kGP-like, T=1M, B=1024)
+
+Settings: batch 1024 pairs, 16 batches, 16 pinned CPUs, medians of seeds 1 to 3.
+SVAR3 reads with `_decode_pairs`. Every number comes from the committed
+`read_bench.py` with `--cold-method fadvise` (fix round 1, `results/fix1`).
+SVAR2 calls/s is counted from SVAR2's own output; "best" is the faster SVAR2 mode.
+
+| L | SVAR3 q/s | SVAR3 calls/s | SVAR2 cross q/s (calls/s) | SVAR2 pairs q/s (calls/s) | Speedup (worst seed) |
+|---|---|---|---|---|---|
+| 1 kb | 123,753 | 265 k | 1,759 (3.7 k) | 423 (0.9 k) | 70× (55×) |
+| 10 kb | 214,117 | 4.56 M | 852 (18.1 k) | 426 (9.0 k) | 251× (100×) |
+| 100 kb | 86,653 | 18.4 M | 161 (34.1 k) | 437 (92.0 k) | 209× (181×) |
+
+An earlier run of the pre-fix script measured SVAR3 at about 255 k q/s at 1 kb.
+The gap is host noise: the pod was at load 63 to 112 throughout.
+
+### Cold I/O per query
+
+These are the MADV_RANDOM numbers for SVAR3 / SVAR2.
+
+| L | Pages | Bytes |
+|---|---|---|
+| 1 kb | 149 / 135 | 595 KB / 540 KB |
+| 10 kb | 152 / 136 | 609 KB / 544 KB |
+| 100 kb | 171 / 137 | 683 KB / 548 KB |
+
+Pages by file at 10 kb, seed 1, from `results/fix1/kgp_L10000_s1.json` (committed script):
+
+| Store | File | Pages |
+|---|---|---|
+| SVAR3 | `chunks.bin` | 150 |
+| SVAR3 | `chunk_offset.bin` | 1 |
+| SVAR3 | `chunk_len.bin` | 1 |
+| SVAR2 | `dense/snp/positions.bin` | 69 |
+| SVAR2 | `indel/long_alleles.bin` | 27 |
+| SVAR2 | `dense/*/alleles.bin` | 18 |
+| SVAR2 | each other file | under 15 |
+
+## Read throughput (biobank-width, T=1M, B=1024)
+
+Settings: 200k samples, batch 1024, 8 SVAR3 batches, 1 SVAR2 batch, 16 CPUs, medians of seeds 1 to 3 (committed script). The sites are sparse, so a query returns only 0.1 / 0.7 / 7 calls.
+
+| L | SVAR3 q/s | SVAR2 cross q/s | SVAR2 pairs q/s | Speedup (worst) | Cold pages/query, SVAR3 / SVAR2 |
+|---|---|---|---|---|---|
+| 1 kb | 135,920 | 2,168 | 5,822 | 20.4× (15.6×) | 12.0 / 11.2 |
+| 10 kb | 105,849 | 1,619 | 5,727 | 18.9× (16.0×) | 12.0 / 11.6 |
+| 100 kb | 111,122 | 1,454 | 5,945 | 17.7× (16.2×) | 13.7 / 11.7 |
+
+Pages of `chunks.bin` per tile per (region, hap), mean (max), in two normalizations:
+
+| L | Per occupied tile (verdict) | Per overlapped tile, empty tiles included |
+|---|---|---|
+| 1 kb | 16.4 (19) | 10.3 (19) |
+| 10 kb | 16.4 (19) | 10.4 (19) |
+| 100 kb | 16.4 (19) | 10.7 (19) |
+
+- 17 of the contig's 46 tiles are empty. In each run, 10 to 16 of the 32 probed regions overlap no occupied tile, and those regions pull the overlapped-tile mean down.
+- The first report's 8.6 used the overlapped-tile normalization, so it understated the cost.
+- Per occupied tile, a cold read touches about the whole chunk. Chunks here average about 65 KB (16 pages). The figure is lower than on the 1kGP-like store only because these chunks are smaller.
+
+## Pages per tile per (region, hap)
+
+The target is ≤3 per occupied tile. On the 1kGP-like store every tile is occupied, so both normalizations agree. The as-built reader touches **146 pages** (mean) of `chunks.bin` per tile, 167 at most. That is about the whole chunk.
+
+Cause: `ChunkView::parse` (src/svar3/chunk.rs) validates every hap run in the block. It reads every hap's counters and dense-row tail before returning a view. A cold single-hap read therefore faults in nearly the whole chunk.
+
+`scripts/bench_svar3/page_model.py` computes the pages the format itself needs (sampled queries; mean pages per tile):
+
+| Model | Pages per tile |
+|---|---|
+| Lazy parse, current column layout | 14 to 16 |
+| Row-major site table (R8) | 4.3 to 6.6 |
+
+With a lazy parse, the column layout still spreads one (region, hap) read across these pages:
+- the header
+- slices of the 6 per-row site columns × 2 classes
+- the flag bitsets
+- the 6 subidx columns
+- hap_offsets
+- the hap run
+
+So **≤3 pages is not reachable without changing the format.** Lazy validation alone gives about a 10× cut. It must land with a `Result`-returning error channel from the reader's `chunk()` and per-hap accessors, so corruption found lazily is still reported as an error rather than a panic or an out-of-bounds read.
+
+### After lazy per-hap validation
+
+Lazy validation landed with that error channel: `ChunkView::parse` no longer reads hap runs, `hap_offsets` entries or `sv_start` entries, and `ChunkView::hap_run` / `FormatCols::check_run` validate one hap on read. Same `read_bench.py` runs (`--page-samples 32 --cold-method fadvise --cpus 16 --batch 1024`, seeds 1–2, medians; load average about 210 to 250, so q/s is noisy):
+
+| Corpus | L | Pages / occupied tile, mean (max), before → after | Pages / query, before → after |
+|---|---|---|---|
+| 1kGP-like | 1 kb | 147.4 (164) → 16.1 (20) | 149.8 → 18.5 |
+| 1kGP-like | 10 kb | 148.6 (164) → 17.2 (21) | 153.2 → 19.7 |
+| 1kGP-like | 100 kb | 150.5 (167) → 19.1 (23) | 172.6 → 24.0 |
+| Biobank-width | 1 kb | 16.1 (19) → 2.7 (5) | 11.1 → 3.2 |
+| Biobank-width | 10 kb | 16.1 (19) → 3.6 (5) | 10.9 → 3.6 |
+| Biobank-width | 100 kb | 16.2 (19) → 3.6 (5) | 12.3 → 4.0 |
+
+The 1kGP-like store still misses ≤3, as the page model predicted: the remaining pages are the column-major site table, flags and subidx.
+
+A warm `parse` was then dominated (about 90%) by its O(sites) rank checks. `ContigReader3` now records, per chunk row, that the row passed full validation, and later parses of the row skip those checks (`ChunkView::parse_prevalidated`). Interleaved A/B in one process (min of 20 reps, 16 threads, 16,384 random (region, hap) cells): warm `query_batch` is 1.3–1.5× faster in one call, and 1.1–1.9× faster when split into 64-cell calls, as from Python.
+
+## Size
+
+### 1kGP-like
+
+SVAR2 is 101.0 MB; SVAR3 at the defaults is 97.5 MB (0.965×). Components at the defaults:
+- Fixed overhead per chunk: 11,066 B on average. That is 1.75% of the store. The spec estimated about 4 KB.
+  - A full 1024-hap block costs 12,376 B per chunk: header 80 B + hap_offsets 4,104 B + per-hap counters 8,192 B.
+  - 3,202 samples is 6,404 haps, so the store has 6 full blocks plus a last block of 260 haps. The last block costs 3,208 B per chunk.
+  - Average: (6 × 12,376 + 3,208) / 7 = 11,066 B.
+  - Biobank-width: 400,000 haps is 390 full blocks plus 640 haps, giving 12,364 B.
+- `unaccounted_bytes` (total minus the disjoint categories) is 0 on both stores. `cont_row_bytes` overlaps `site_table_bytes` and `hap_run_bytes` and is not added to them.
+- Continuation rows: 0 to 2 rows, ≤24 B in total. Negligible.
+
+### Biobank-width (200k samples)
+
+SVAR2 is 511.0 MB; SVAR3 is 737.6 MB (**1.443×, FAIL**). Components:
+- Fixed overhead: 140.2 MB, 19% of the store, 12,364 B per chunk over 11,339 chunks.
+  - Per-hap counters (`n_sparse_c` / `n_sparse_m`, 8 B per hap): 92.8 MB.
+  - hap_offsets: 46.5 MB.
+- hap runs: 568.8 MB.
+- Almost every site routes dense (82,694 of 82,711 sampled sites). That gives the same 1 bit per hap per site that SVAR2's dense store uses.
+- Excluding fixed overhead, SVAR3 would be 1.17×.
+
+The overhead costs about 12 B per hap per chunk. That matters only when a tile holds few calls per hap. Here a tile holds about 345 sites, about 43 B of dense bits per hap. Real WGS tiles have orders of magnitude more sites, so this corpus overstates the overhead fraction. The per-hap counters are still the largest avoidable cost. Recommendation: pack the per-hap counters (FOR width, like the other columns) and derive hap_offsets from them, or elide both when a chunk has no sparse calls.
+
+## Tile/block sweep (1kGP-like)
+
+The SVAR3 numbers are medians of seeds 1 and 2 at 16 CPUs. SVAR2 was not re-timed per point.
+
+### Size ratio vs SVAR2
+
+Each cell gives the ratio, then the fixed overhead per chunk and its share of the store.
+
+| T | B=256 | B=1024 | B=4096 |
+|---|---|---|---|
+| 256 k | 1.199 (3,044 B, 5.5%) | 1.010 (11,066 B, 6.4%) | 0.924 (38,512 B, 6.9%) |
+| 1 M | 1.172 (3,044 B, 1.5%) | **0.965** (11,066 B, 1.75%) | 0.875 (38,512 B, 1.9%) |
+| 4 M | 1.207 (3,044 B, 0.4%) | 0.985 (11,066 B, 0.5%) | 0.888 (38,512 B, 0.5%) |
+
+### Warm SVAR3 queries/s
+
+Each cell gives L = 1 kb / 10 kb / 100 kb.
+
+| T | B=256 | B=1024 | B=4096 |
+|---|---|---|---|
+| 256 k | 281 k / 251 k / 105 k | 250 k / 221 k / 83 k | 131 k / 142 k / 70 k |
+| 1 M | 219 k / 280 k / 107 k | **186–256 k / 227–254 k / 100 k** | 170 k / 135 k / 77 k |
+| 4 M | 140 k / 194 k / 100 k | 153 k / 158 k / 90 k | 133 k / 118 k / 77 k |
+
+The default cell gives the sweep run and the 3-seed main run.
+
+### Cold `chunks.bin` pages per tile per (region, hap), as built
+
+Values are the mean, then the max.
+
+| T | B=256 | B=1024 | B=4096 |
+|---|---|---|---|
+| 256 k | 14.5 / 15 | 46 / 49 | 138 / 173 |
+| 1 M | 45 / 48 | **151 / 165** | 484 / 612 |
+| 4 M | 156 / 167 | 578 / 606 | 1,911 / 2,350 |
+
+### Lazy-parse page model
+
+Mean pages per tile (as built / row-major) range from 7.2 / 4.0 at (256 k, 256) to 22.5 / 8.3 at (4 M, 4096). No point reaches ≤3.
+
+## Default decision
+
+**Keep `tile_size=1_000_000`, `block_size=1024`.** Reasons:
+
+1. **Warm throughput:** no clear win anywhere. Every point within T ≤ 1 M and B ≤ 1024 lands within the run-to-run noise of the default (the default itself spans 186 k to 256 k q/s at 1 kb across runs). B=4096 and T=4M are slower.
+2. **Cold pages:** small T and B win, but only because chunk size ∝ T × B and the current parse touches the whole chunk.
+   - After the parse is made lazy, the model gap shrinks to about 2× (7.2 vs about 14 pages), and no point meets ≤3.
+   - The only point at about 14 cold pages (256 k, 256) costs +24% size (1.199×, close to the 1.25× limit).
+   - At biobank width, that point would quadruple the per-chunk overhead that already fails the size target.
+3. **Fallback:** if the lazy parse does not land before release, (256 k, 1024) is the fallback. It cuts cold pages 3.3× (46 vs 151) at 1.010× size.
+
+## Deferred ledger items
+
+| Item | Measurement | Matters? | Recommendation |
+|---|---|---|---|
+| Per-chunk fixed overhead | 11.1 KB/chunk average, 12.4 KB per full 1024-hap block (spec guess about 4 KB); 1.75% of the 1kGP-like store, 19% of the biobank-width store | **Yes** at biobank width | Pack per-hap counters, derive hap_offsets, skip when no sparse calls |
+| Writer peak RSS vs SVAR2 RAM law | Unpinned: 1kGP-like SVAR3 3.60 GB vs SVAR2 2.87 GB (1.25×); sweep points 3.0 to 3.6 GB; biobank 6.94 vs 6.72 GB (1.03×); FORMAT corpus 3.96 vs 4.01 GB | No: same order as SVAR2, inside the RamLaw::VCF plan | None |
+| `encode_threads` oversubscription | Pinned to 16 cores, `threads` 16 / 8 / 4: wall 8.9–10.7 / 21.7–21.9 / 54.5–54.7 s, CPU 57.0–61.5 s at every setting | No: CPU time is flat, so the extra encode threads do not burn cycles | None now; revisit if a profile shows contention |
+| View-cache linear scan + per-hap `sort_unstable` | Single thread: random pairs 16.6 µs/pair vs same-chunk pairs 1.3 µs/pair at 1 kb (45 vs 20 µs at 100 kb). Chunk re-parse on cache miss is about 92% of random-pair time at 1 kb and 55% at 100 kb. `sort_unstable` could not be isolated (`perf_event_paranoid=4`; py-spy does not see rayon threads) | **Yes**: the parse, not the scan | Lazy per-hap validation in `ChunkView::parse`; a view cache that outlives one `par_chunks` task. Lazy validation must land together with a `Result`-returning error channel from the reader's `chunk()` (and the per-hap accessors): today a corrupt chunk is caught by the eager parse and panics, mapped to `OSError` only at the Python boundary; deferring validation to per-hap reads without a `Result` path would move the failure into unchecked slicing deep in the decode loop |
+| `region_counts` via full decode | 2.33 ms vs `decode` 2.33 ms (1 kb, 64 × 32); 31.5 vs 36.6 ms (100 kb) | Low | A count-only path later, if callers rely on it |
+| `csr_into_dict` copies + u32→i32 pos | 1 thread, 100 kb, 434 k calls: pos copy 0.09 ms, all dict bytes (7.6 MB) 0.22 ms, against 92 ms decode (0.24%); 16 threads 1.7% | No | None. Note: the Python wrapper `_decode_pairs` adds 26 ms over the Rust call at 100 kb single-thread (28%); worth a look |
+| FORMAT staged 32-bit (R16) | DP+GQ (u8 resolved) corpus, 3,202 × 50 k: SVAR3 fields 280.1 MB vs SVAR2 fields 102.5 MB (2.73×); store totals 327.6 vs 320.4 MB (1.022×) | **Yes** | Narrow the stored FORMAT width (u8 here would save about 75% of the fields section). Not directly possible for auto dtypes: chunks are encoded per tile while the contig streams, and `finalize_fields3` resolves the dtype only after the last tile, so the resolved `meta.json` width is unknown at encode time. Options: (a) FOR-pack FORMAT columns per chunk (frame of reference + minimal bit width, like the other columns; no global dtype needed, works for auto dtypes and appends); (b) a dtype pre-scan pass over the source before encoding (doubles the read of FORMAT values); (c) narrow only when the width is known up front: explicit dtypes, and appends (the store's dtype is fixed). (a) is the general fix |
+| `PackedView` `u64::from_le_bytes` (R7) | Not isolable without a native profiler; on x86_64 it compiles to one unaligned load | No evidence | None |
+| `ilen_prefix` finish transpose + list crossing | Pinned 16 cores: wall 8.9 / 8.6 s with the sidecar vs 8.9 / 10.7 s without; size +0.59 MB (+0.6%) | No | None |
+
+## Reproduce
+
+```bash
+pixi run maturin develop --release
+python -m scripts.bench_svar3.convert --vcf X.vcf.gz --out S3 --format svar3
+python -m scripts.bench_svar3.convert --vcf X.vcf.gz --out S2 --format svar2
+python -m scripts.bench_svar3.size_report S3 --svar2 S2
+python -m scripts.bench_svar3.page_model S3 --region-len 10000
+pixi run bench-svar3 --svar2 S2 --svar3 S3 --region-len 10000 --cpus 16
+sbatch --export=ALL,KGP_VCF=... scripts/bench_svar3/sweep.sbatch
+```
+
+## Optimization pass (2026-12-04)
+
+Two waves on the same stores and corpora as above (T = 1M, B = 1024). Size
+numbers are exact byte counts. The pod's load average was 200 to 380, so
+throughput is noisy; the only timing claim below comes from an interleaved
+A/B.
+
+### Wave A: lazy per-hap validation
+
+Recorded above in [After lazy per-hap validation](#after-lazy-per-hap-validation):
+cold `chunks.bin` pages per occupied tile went from 147–151 to 16–19 on the
+1kGP-like store and from 16 to 2.7–3.6 on the biobank-width store. Sizes did
+not change (0.965× and 1.443× SVAR2).
+
+### Wave B: disk footprint (SV3C v1 changed in place)
+
+Where the bytes went, measured on the stores built before Wave B:
+
+- **Per-hap fixed overhead.** Biobank-width: 140.2 MB of 737.6 MB. The
+  per-hap counters took 92.8 MB and `hap_offsets` 46.5 MB.
+- **Hap runs.** Biobank-width: 568.8 MB against SVAR2's 511.0 MB for the
+  whole store. Almost every site routes dense, and each hap's dense row was
+  padded to whole u64 words: 566.4 MB as words against 499.6 MB of exact
+  bits (66.8 MB of padding). Sparse-list padding was about 2.1 MB.
+- **FORMAT (DP+GQ corpus, 3,202 samples).** Fields took 280.1 MB against
+  SVAR2's 102.5 MB (2.73×). The cause is not value width: the per-chunk FOR
+  columns were already 7 bits wide. Dense sites stored one value per hap,
+  carrier or not, so 115.2M of the 160.0M dense codes per field (72%) were
+  the non-carrier fill. SVAR2 stores 1 B per carrier sample only.
+
+The layout changes:
+
+- `hap_index` replaces `hap_offsets` and the counters. It is two FOR-packed
+  prefix-sum columns of `n_haps + 1` entries (`sc_start`, `sm_start`), and a
+  column costs 16 B when the chunk has no sparse calls of its kind.
+  Considered and rejected: packed counts plus checkpoints, which are about
+  10 instead of 17 bits per hap on the 1kGP-like store. That saves about
+  0.8 KB per chunk (0.1% of the store) at the cost of a second lookup.
+- `hap_runs` is one bitstream with no per-hap padding. Hap `h` starts at bit
+  `(sc_start[h] + sm_start[h]) * b_idx + h * (n_dense_c + n_dense_m)`.
+- FORMAT: `sv_start` is gone. A `dv_start` column indexes the dense values,
+  which are stored for carrier haps only.
+
+Size, before → after:
+
+| Store | SVAR2 | SVAR3 before | SVAR3 after | Ratio vs SVAR2 |
+|---|---|---|---|---|
+| 1kGP-like | 101.0 MB | 97.5 MB | 94.6 MB | 0.965× → **0.937×** |
+| Biobank-width | 511.0 MB | 737.6 MB | 530.8 MB | 1.443× → **1.039×** |
+| FORMAT DP+GQ | 320.4 MB | 327.6 MB | 132.9 MB | 1.022× → **0.415×** |
+
+Components:
+
+| Component | 1kGP-like | Biobank-width | FORMAT DP+GQ |
+|---|---|---|---|
+| Fixed overhead, B per chunk | 11,066 → 3,415 | 12,364 → 203 | 11,066 → 199 |
+| Fixed overhead, total | 1.70 → 0.53 MB | 140.2 → 2.30 MB | 3.87 → 0.07 MB |
+| Hap runs | 74.9 → 73.2 MB | 568.8 → 500.0 MB | 41.2 → 40.0 MB |
+| Fields | n/a | n/a | 280.1 → 90.4 MB (0.88× SVAR2's fields) |
+
+The biobank-width hap runs are now exactly 1 bit per hap per site, and at
+500.0 MB they are smaller than SVAR2's whole store. The rest of the
+SVAR3 store is the site table (22.6 MB), `meta.json` (3.0 MB), the
+sub-index (2.6 MB), and the header plus `hap_index` (2.3 MB).
+
+Cold reads (`read_bench.py --page-samples 32 --cold-method fadvise --cpus 16
+--batch 1024`, seeds 1–2, medians; 16 batches on the 1kGP-like store, 8 on
+the biobank-width store). The before column is Wave A's final build on the
+old stores.
+
+| Corpus | L | Pages / occupied tile, mean (max), before → after | Pages / query, before → after |
+|---|---|---|---|
+| 1kGP-like | 1 kb | 15.9 (20) → 16.3 (20) | 18.3 → 18.8 * |
+| 1kGP-like | 10 kb | 17.1 (21) → 17.4 (21) | 19.5 → 20.0 |
+| 1kGP-like | 100 kb | 19.0 (23) → 19.1 (23) | 23.8 → 24.1 |
+| Biobank-width | 1 kb | 2.7 (5) → 2.8 (4) | 3.2 → 3.3 |
+| Biobank-width | 10 kb | 3.6 (5) → 3.4 (5) | 3.6 → 3.5 |
+| Biobank-width | 100 kb | 3.6 (5) → 3.4 (4) | 4.0 → 3.9 |
+
+\* One seed-1 run measured 167 pages per query, all in `chunks.bin`, while
+its per-tile figure was a normal 16.25. A rerun with the same seed measured
+18.5, and that rerun is the one used here.
+
+The page model (`page_model.py`, 256 queries, seed 0) agrees.
+
+- **1kGP-like.** 14.0 → 14.4 pages per tile at 1 kb and 16.2 → 16.6 at
+  100 kb.
+- **Why the 1kGP-like store gains pages.** A hap's `hap_index` entries and
+  the column total sit on different pages more often than the old 8-byte
+  `hap_offsets` pair did (1.0 → 1.9 pages). The totals are read once at
+  parse.
+- **Biobank-width.** 4.05 → 3.5, since the smaller chunk (16.5 → 12.2 pages)
+  puts more of the parts on one page.
+
+Equivalence: every run's 96 position-checked pairs had 0 mismatches.
+
+Throughput, interleaved A/B: 3 rounds, alternating A (Wave A's build on the
+old stores) with B (this layout on the new stores). Same bench settings,
+seed = round. Warm `query_batch` queries/s:
+
+| Corpus | L | A, per round | B, per round | B / A (medians) |
+|---|---|---|---|---|
+| 1kGP-like | 1 kb | 62.9k, 57.5k, 55.8k | 52.2k, 47.4k, 55.1k | 0.91 |
+| 1kGP-like | 100 kb | 31.5k, 33.8k, 28.9k | 31.8k, 30.6k, 32.2k | 1.01 |
+| Biobank-width | 1 kb | 56.6k, 40.5k, 40.1k | 39.8k, 43.7k, 42.9k | 1.06 |
+| Biobank-width | 100 kb | 16.2k, 34.2k, 30.9k | 41.9k, 40.7k, 35.2k | 1.31 |
+
+At 1 kb on the 1kGP-like store, B was slower in every round, by up to 18%.
+That is consistent with unaligned bit-offset reads and the popcount that
+locates a hap's dense values. The other rows are within the noise; A's
+16.2k round on the biobank-width store is an outlier. All 24 runs had
+0 equivalence mismatches.
+
+### Review fixes after Wave B (SV3C v1 changed in place)
+
+Three changes:
+
+- **One `hap_index` record per hap.** `dv_start` moved out of the fields
+  section, and a hap's `sc_start`, `sm_start` and `dv_start` entries are now
+  one bit-packed record. The section is a 16-byte head (the three totals and
+  widths) followed by `n_haps` records with no padding between them. Entry
+  `n_haps` of each column is its total, read from the head. There is no FOR
+  base: each width is the bit length of the column's total.
+- **No dense-rank popcount on genotype-only reads.** The popcount that
+  locates a dense call's FORMAT value now runs only when a FORMAT field is
+  read.
+- **Sparse lists are validated as they are read.** Entries must be strictly
+  ascending, in range, and routed sparse. The check runs inside the merge
+  loop, with no extra pass. The chunk module doc lists what is still
+  undetectable.
+
+Size is exact and essentially unchanged. The `hap_index` loses its
+per-column FOR overhead; the FORMAT store's index grows because `dv_start`
+now sits in it, and its fields section shrinks by the same amount.
+
+| Store | Wave B | Now | Ratio vs SVAR2 |
+|---|---|---|---|
+| 1kGP-like | 94,646,262 B | 94,641,510 B | 0.93668× → **0.93664×** |
+| Biobank-width | 530,818,499 B | 530,629,571 B | 1.03870× → **1.03833×** |
+| FORMAT DP+GQ | 132,920,766 B | 132,906,678 B | 0.41485× → **0.41481×** |
+
+Cold reads use the same settings as Wave B, on stores rebuilt with this
+layout:
+
+| Corpus | L | Pages / occupied tile, mean (max), Wave B → now | Pages / query, Wave B → now |
+|---|---|---|---|
+| 1kGP-like | 1 kb | 16.3 (20) → 15.8 (19) | 18.8 → 18.2 |
+| 1kGP-like | 10 kb | 17.4 (21) → 16.9 (20) | 20.0 → 19.4 |
+| 1kGP-like | 100 kb | 19.1 (23) → 18.7 (23) | 24.1 → 23.6 |
+| Biobank-width | 1 kb | 2.8 (4) → 2.7 (4) | 3.3 → 3.2 |
+| Biobank-width | 10 kb | 3.4 (5) → 3.3 (5) | 3.5 → 3.5 |
+| Biobank-width | 100 kb | 3.4 (4) → 3.3 (4) | 3.9 → 3.8 |
+
+The page model (256 queries, seed 0) agrees.
+
+- **1kGP-like.** As built, 14.44 → 13.87 pages per tile at 1 kb and
+  16.56 → 16.13 at 100 kb. The `hap_index` costs 1.88 → 1.44 pages: one
+  hap's record is one page, plus the head when the two pages differ.
+- **Biobank-width.** 3.51 → 3.46 at 1 kb and 3.47 → 3.45 at 100 kb.
+
+Throughput uses an in-process interleaved A/B. Both `.so` builds are loaded
+in one process, and the order alternates each round. The pod's load average
+was about 200. An A/A calibration put the noise at ±5–10% of the median
+per-round ratio. Warm queries/s, 1kGP-like store, 1 kb, 8 batches of 1024:
+
+| A | B | Rounds | B / A, median per round | B faster |
+|---|---|---|---|---|
+| 815dc3b, Wave B store | this build, new store | 40 | 1.084 | 23 / 40 |
+| this build, new store | 815dc3b, Wave B store | 40 | 1.001 | 19 / 40 (A faster) |
+| layout only, no list check | with list check (same store) | 40 | 1.050 | 24 / 40 |
+| with list check | layout only, no list check | 40 | 0.977 | 23 / 40 (A faster) |
+
+The review fixes are throughput-neutral at 1 kb on the 1kGP-like store: the
+two orders disagree in sign, and both are within the noise. The sparse-list
+check costs nothing measurable. Taken alone, the popcount skip measured
+1.06× (23/40) in one order and 1/0.85 in the swapped order. Both favour the
+skip, but the size of the gain is not resolved.
+
+## Use-case benchmarks (2026-12-04)
+
+These runs measure SVAR3 on the reads its consumers actually do, not on the
+synthetic pairs workload above. Every scenario compares SVAR3 against the
+best SVAR2 equivalent, on the 1kGP-like (kgp, 3,202 samples) and
+biobank-width (bb, 200k samples) corpora, plus the FORMAT DP+GQ corpus (fmt)
+where fields matter. The script is `scripts/bench_svar3/usecase_bench.py`
+(pixi task `bench-svar3-usecase`), and its smoke test is
+`tests/bench/test_bench_usecase.py`.
+
+**Settings.**
+
+- Stores were rebuilt at 41057d9 with `ilen_prefix=True`, T = 1M and B = 1024, with missingness recorded.
+- Runs are pinned to 16 CPUs. The pod's load average was about 34.
+- Warm times are medians over 5 rounds (3 for LAI and cross). The order of the forms alternates each round.
+- Cold runs evict with `fadvise` plus `madvise(DONTNEED)` on the store's own mappings, then count pages by mincore delta. Each cold run is done twice: with default advice, and with `MADV_RANDOM` ("no RA").
+- Each scenario checks that both stores return the same output, on its first batch or window, before timing it.
+
+"SVAR2 best" is the faster of the SVAR2 forms. For GVL batches, that is
+nearly always one `_find_ranges` + `_gather_ranges` over the batch's regions
+× samples, keeping the diagonal. Calling SVAR2 once per pair is 3–40×
+slower.
+
+### Conventions the bench had to match
+
+- **Deletions are anchored.** SVAR3 and SVAR2 both report a deletion at its
+  anchor position, with an empty ALT and ilen < 0. The deletion removes ref
+  `[pos + 1, pos + 1 − ilen)`. This is GVL's `v_end = pos − min(ilen, 0) + 1`
+  convention, and both the length and reconstruct code here use it.
+- **`call_rate` uses overlap semantics.** It lists every site *overlapping* a
+  region. A deletion anchored just before a window is therefore listed in that
+  window too: 12 extra rows over 500 windows of 1,000 sites (kgp).
+  `decode(missing=True)` reports calls by position. Restricted to sites whose
+  position falls inside the window, `call_rate` no-calls match the decoded
+  no-calls exactly (439,720 on kgp). A per-window LAI consumer that sums
+  `call_rate` will count those deletions twice.
+
+### 1. GVL haplotypes (`gvl-haps`)
+
+Mirrors GVL `Svar2Haps.get_haps_and_shifts`
+(`python/genvarloader/_dataset/_svar2_haps.py`, GVL 889700e). The flow is a
+memoized gather (`_gathered_groups`), then `hap_diffs_svar2`
+(`src/svar2/mod.rs`) for clipped lengths, then
+`reconstruct_haplotypes_from_svar2_readbound` (`reconstruct_haplotype_core`,
+`src/reconstruct/mod.rs`).
+
+GVL normally reads ranges from a write-time cache built with
+`_find_ranges_chunked_sparse`. Here SVAR2 searches at read time, so its
+gather stage is an upper bound on GVL's.
+
+Lengths and reconstruction are shared numpy code that applies GVL's rules:
+
+- skip calls with v_end ≤ start;
+- skip calls that start inside an already-applied span;
+- clip ilen at the region bounds.
+
+For each batch, the bench checks that lengths agree with the reconstructed
+byte counts and that the haplotype bytes are identical between stores.
+
+The workload is 64 random (region, sample) rows per batch and 8 batches
+(1 batch = one GVL `__getitem__`). Times are per round. "Decode" is the
+store-side stage only.
+
+| Corpus | L | SVAR3 | SVAR2 gather | Speedup, end to end | Speedup, decode stage | Reconstruct share of SVAR3 | Cold pages, SVAR3 / SVAR2 (no RA) |
+|---|---|---|---|---|---|---|---|
+| kgp | 1 kb | 29 ms | 65 ms | **2.2×** | 5.5× | 69% | 8,276 / 10,339 (895 / 975) |
+| kgp | 16 kb | 82 ms | 140 ms | **1.7×** | 8.1× | 79% | 8,146 / 10,409 (910 / 955) |
+| kgp | 128 kb | 714 ms | 881 ms | **1.2×** | 21× | 86% | 8,279 / 10,212 (1,061 / 972) |
+| bb | 1 kb | 83 ms | 89 ms | **1.07×** | 1.4× | 89% | 2,528 / 4,107 (151 / 100) |
+| bb | 16 kb | 140 ms | 144 ms | **1.03×** | 1.3× | 94% | 2,716 / 3,979 (178 / 113) |
+| bb | 128 kb | 829 ms | 832 ms | **1.00×** | 1.4× | 99% | 2,550 / 3,979 (174 / 114) |
+
+The haplotype bytes matched on every row checked: 128 per L, with zero
+length/reconstruct mismatches. On a GVL batch, SVAR3's store-side cost is at
+most 1.5 ms (kgp) and at most 1.8 ms (bb). After that, haplotype assembly
+dominates.
+
+### 2. GVL variants only (`gvl-vars`)
+
+Mirrors GVL `Svar2Haps._decode_variants` /
+`decode_variants_from_svar2_readbound`. The bench decodes per-row variant
+lists (pos, ilen, ALT) and, on fmt, the DP and GQ FORMAT fields.
+
+SVAR2's `_gather_ranges` returns no FORMAT fields. Its only field path is
+`decode`, which reads the full cohort with no sample selection. The fmt table
+therefore shows both comparisons:
+
+- against the gather with no fields, which is a lower bound;
+- against the full decode with fields.
+
+| Corpus | L | SVAR3 | SVAR2 gather | Speedup | Cold pages, SVAR3 / SVAR2 (no RA) |
+|---|---|---|---|---|---|
+| kgp | 1 kb | 9.1 ms | 46 ms | **5.1×** | 8,213 / 10,339 (895 / 975) |
+| kgp | 16 kb | 5.2 ms | 73 ms | **14×** | 8,208 / 10,409 (910 / 955) |
+| kgp | 128 kb | 14 ms | 270 ms | **19×** | 8,418 / 10,212 (1,061 / 972) |
+| bb | 1 kb | 5.0 ms | 9.2 ms | **1.8×** | 2,528 / 4,107 (151 / 100) |
+| bb | 16 kb | 6.2 ms | 10.5 ms | **1.7×** | 2,716 / 3,979 (178 / 113) |
+| bb | 128 kb | 9.3 ms | 25 ms | **2.6×** | 2,550 / 3,979 (174 / 114) |
+
+| fmt, DP+GQ | L | SVAR3 with fields | SVAR2 gather, no fields | SVAR2 decode with fields | vs gather | vs decode | Cold pages: SVAR3 / gather / decode |
+|---|---|---|---|---|---|---|---|
+| | 1 kb | 4.6 ms | 41 ms | 910 ms | 8.8× | **198×** | 7,711 / 8,152 / 78,182 |
+| | 16 kb | 10 ms | 49 ms | 2.16 s | 4.7× | **208×** | 7,262 / 8,655 / 78,182 |
+| | 128 kb | 4.6 ms | 62 ms | 9.68 s | 14× | **2,100×** | 7,399 / 8,333 / 78,182 |
+
+The kgp 1 kb SVAR3 median (9.1 ms) is above the 16 kb median (5.2 ms), and
+the fmt 16 kb median is above its 128 kb median. Both are host noise at these
+millisecond scales, so read those rows as order-of-magnitude.
+
+### 3. LAI window scan (`lai`)
+
+**cuevo has no LAI code.** Its only genoray consumer is
+`benchmarks/human_evolution/vcf_readers/{readers,campaign}.py`. It does
+whole-contig chunked reads reduced to per-variant ALT and missing counts,
+with chunk = `max(64, 2^30 // (2 · samples))` variants. This scenario uses
+that window: 167,667 variants on kgp and 2,684 on bb. It also runs 1,000-variant
+windows on kgp.
+
+- SVAR3 uses `decode(missing=True)` over each window for a hap subset, plus
+  one `call_rate` over all windows.
+- SVAR2 has no missingness. Its form is gather + per-site ALT counts, so
+  SVAR3 does strictly more work (it also counts no-calls).
+- SVAR2 `decode` (full cohort) was timed on kgp at the cuevo window size and
+  took 16.0–16.4 s per round.
+
+| Corpus, window | Haps | SVAR3 | SVAR2 gather | Speedup | Cold pages, SVAR3 / SVAR2 |
+|---|---|---|---|---|---|
+| kgp, 167,667 (3 windows) | 1% (64) | 129 ms | 164 ms | **1.3×** | 21,292 / 6,604 |
+| kgp, 167,667 | 10% (640) | 600 ms | 1.10 s | **1.8×** | 22,111 / 21,128 |
+| kgp, 167,667 | all (6,404) | 4.28 s | 10.1 s | **2.4×** | 22,124 / 24,628 |
+| kgp, 1,000 (500 windows) | 1% | 241 ms | 1.51 s | **6.3×** (4.9–6.3 over 3 runs) | 21,417 / 6,604 |
+| kgp, 1,000 | all | 2.71 s | 24.6 s | **9.1×** (7.7–9.1) | 22,124 / 24,628 |
+| bb, 2,684 (first 2 windows) | 1% (4,000) | 135 ms | 274 ms | **2.0×** | 69,861 / 75,498 |
+| bb, 2,684 | 10% | 913 ms | 2.57 s | **2.8×** | 69,922 / 122,080 |
+| bb, 2,684 | all (400k) | 8.39 s | 25.5 s | **3.0×** | 69,986 / 122,082 |
+
+`call_rate` over the whole kgp contig takes 0.25–0.28 s. That is about 15×
+cheaper than decoding all haps when only per-site call rates are needed.
+The bb corpus has no missing calls, so its `call_rate` check is trivial.
+
+The SVAR2 per-call overhead grows with the number of windows: 24.6 s for 500
+small windows against 10.1 s for 3 large ones. SVAR3's time falls instead.
+At 1% of haps, SVAR3 reads 3.2× SVAR2's cold pages (21k vs 6.6k): a hap
+subset still touches nearly every `chunks.bin` page.
+
+### 4. Hap-major stream (`hap-stream`)
+
+The bench streams one hap, or 1, 8 or 64 samples, across every tile of the
+contig: 22 tiles on kgp and 46 on bb. It times two shapes per store:
+
+- per tile, one call each;
+- one call over all tile regions.
+
+One hap goes through the reader's internal `decode_batch(regions, haps)`,
+because the public API has no hap selection. The `ilen_prefix` totals
+matched the decoded ilen sums in every case.
+
+| Corpus | Selection | SVAR3 (per tile / one call) | SVAR2 gather (per tile / one call) | Best vs best | Per tile | Cold pages, SVAR3 / SVAR2 (no RA) |
+|---|---|---|---|---|---|---|
+| kgp | 1 hap | 1.9 / 1.5 ms | 58 / 5.3 ms | **3.6×** | 31× | 4,237 / 511 (734 / 140) |
+| kgp | 1 sample | 3.6 / 1.7 ms | 61 / 8.5 ms | **5.0×** | 17× | 4,156 / 511 (741 / 140) |
+| kgp | 8 samples | 15 / 8.5 ms | 99 / 69 ms | **8.2×** | 6.5× | 16,216 / 2,607 (2,908 / 235) |
+| kgp | 64 samples | 57 / 60 ms | 479 / 666 ms | **8.4×** | 8.4× | 21,863 / 10,147 (6,044 / 972) |
+| bb | 1 hap | 0.3 / 0.7 ms | 11 / 0.5 ms | **1.6×** | 33× | 1,910 / 75 (103 / 13) |
+| bb | 1 sample | 4.0 / 0.9 ms | 11 / 0.7 ms | **0.8×** | 2.7× | 1,910 / 75 (106 / 13) |
+| bb | 8 samples | 9.6 / 0.9 ms | 15 / 4.6 ms | **4.9×** | 1.5× | 14,793 / 523 (828 / 24) |
+| bb | 64 samples | 20 / 3.2 ms | 42 / 45 ms | **13×** | 2.2× | 72,910 / 3,957 (5,927 / 116) |
+
+The bb timings are under 1 ms and noisy. The bb 1-hap and 1-sample rows are
+a tie within noise, not a win.
+
+**Cold, SVAR3 is worse here.** Without readahead it reads 5–8× SVAR2's pages
+on kgp and 8–51× on bb. With readahead, `chunks.bin` pulls about 4k pages for
+one kgp hap. SVAR2's per-sample columns are contiguous across the contig,
+while SVAR3 spreads one hap over every tile's chunk.
+
+### 5. Equal-work cross product (`cross`)
+
+The previous verdict row: "Equal-work cross product (1024 regions × 1024
+samples): only 3.2× / 1.9× / 1.2×". This rerun uses 1,024 regions × 1,024
+samples (sorted), SVAR3 `decode` vs SVAR2 find + gather, and per-cell call
+counts checked equal.
+
+| Corpus | L | SVAR3 | SVAR2 | Speedup (before) | Cold pages, SVAR3 / SVAR2 |
+|---|---|---|---|---|---|
+| kgp | 1 kb | 114 ms | 493 ms | **4.3×** (3.2×) | 22,122 / 24,582 |
+| kgp | 10 kb | 400 ms | 948 ms | **2.4×** (1.9×) | 22,119 / 24,574 |
+| kgp | 100 kb | 3.43 s | 5.36 s | **1.6×** (1.2×) | 22,120 / 24,559 |
+| bb | 1 kb | 60 ms | 298 ms | **5.0×** | 128,767 / 48,745 |
+| bb | 10 kb | 52 ms | 318 ms | **6.1×** | 128,758 / 47,833 |
+| bb | 100 kb | 151 ms | 445 ms | **2.9×** | 128,756 / 49,873 |
+
+The kgp cross product improved by about 1.3× at every L since the verdict was
+measured, after Waves A and B and the review fixes. It still sits below 5×
+at 10 and 100 kb. On bb, 1,024 random samples out of 200k make SVAR3 read
+2.6× SVAR2's cold pages.
+
+### Findings for the GVL read path
+
+1. **Reconstruction, not decode, bounds a GVL haplotype batch.** SVAR3's
+   store stage is at most 1.8 ms per 64-row batch on both corpora, which is
+   5–21× faster than SVAR2 on kgp. Haplotype assembly is 69–99% of SVAR3's
+   time, so the end-to-end gain is only 1.0–2.2×. A SVAR3 GVL path should
+   feed the decoded arrays straight into `reconstruct_haplotype_core` (no
+   key decode, no flat re-split). Variants-only and FORMAT reads, which skip
+   assembly, keep most of the decode win: 1.7–19×, and 200–2,100× with
+   fields.
+2. **Missing reader capabilities** (added since: see "Reader capabilities
+   added" below):
+   - no public hap-level selection (`decode` takes samples; the 1-hap stream
+     needed the internal `PyContigReader3.decode_batch`);
+   - no lengths-only query for arbitrary regions: `ilen_prefix` gives
+     tile-aligned prefixes only, so GVL's `hap_diffs` still needs a full
+     decode;
+   - `call_rate` lists overlapping deletions in each window, so the semantics
+     differ from decode.
+
+   Per-call overhead matters too. One call over all tiles was up to 10×
+   faster than per-tile calls, so GVL should batch every region of a
+   `__getitem__` into one call.
+3. **Cold I/O favours SVAR2 for hap-major and wide-sample access.**
+   - One hap streamed across the contig reads 5× (kgp) to 8× (bb) more pages
+     than SVAR2 without readahead, and 8–25× with readahead.
+   - A 1,024-sample cross product on bb reads 2.6× SVAR2's pages.
+   - A 1% LAI subset reads 3.2× SVAR2's pages.
+
+   For random GVL batches, `MADV_RANDOM` cuts SVAR3's cold pages 9× (8.3k →
+   0.9k on kgp) at no cost to cold time. GVL should advise random access on
+   `chunks.bin` and order batches by tile.
+
+### Reader capabilities added (2026-12-05)
+
+The three capabilities from "Missing reader capabilities" above are now
+public on `SparseVar3`:
+
+- `haplotypes=` on `decode`, `region_counts`, `region_ilen` and `ilen_prefix`;
+- `region_ilen`, plus the private pair form `_region_ilen_pairs` for GVL
+  batches;
+- `regions_overlap="variant"|"pos"` on `decode`, `region_counts` and
+  `call_rate`.
+
+The bench now uses them:
+
+- `hap-stream` streams one hap with `decode(haplotypes=)`.
+- `gvl-haps` takes SVAR3 lengths from `_region_ilen_pairs`. The numpy
+  `hap_diffs` walk stays for SVAR2, and also runs on SVAR3's decoded calls as
+  the A/B (`lengths_numpy_s`).
+- `lai` uses `regions_overlap="pos"`, with the `"variant"` forms interleaved
+  as the A/B.
+
+**Settings.** The stores and settings are those of the use-case runs above,
+at commit 899c71f. The pod load average was 35–60. The runs are scratch
+scripts in the job directory: `run_caps.sh`, `caps_ab.py` and
+`caps_cold_contig.py`.
+
+**Equivalence.** All checks passed:
+
+- **GVL batches:** `_region_ilen_pairs` matched the numpy GVL walk on every
+  checked row, against both SVAR3's and SVAR2's decoded calls. It also
+  matched the reconstructed byte counts. That is 128 rows per L, over 3 L on
+  2 corpora, with 0 mismatches.
+- **One-hap stream:** `decode(haplotypes=)` matched the old `decode_batch`
+  calls on 8 tiles per corpus.
+- **LAI:** the `"pos"` and `"variant"` decodes gave the same per-site ALT and
+  no-call counts.
+
+**GVL lengths stage (per 64-row batch, warm).**
+
+| Corpus | L | `_region_ilen_pairs` | numpy walk on decoded calls | decode stage | Lengths without decode: store vs decode + numpy |
+|---|---|---|---|---|---|
+| kgp | 1 kb | 0.42 ms | 0.13 ms | 1.31 ms | **3.4×** |
+| kgp | 16 kb | 0.46 ms | 0.22 ms | 1.90 ms | **4.6×** |
+| kgp | 128 kb | 0.56 ms | 0.80 ms | 1.69 ms | **4.4×** |
+| bb | 1 kb | 0.30 ms | 0.12 ms | 1.16 ms | **4.3×** |
+| bb | 16 kb | 0.33 ms | 0.14 ms | 1.32 ms | **4.4×** |
+| bb | 128 kb | 0.44 ms | 0.17 ms | 1.58 ms | **4.0×** |
+
+When the calls are already decoded for reconstruction, the numpy walk is
+cheaper at small L. The store query pays a second chunk read and the call
+overhead. `region_ilen` pays off when lengths are needed without the alleles:
+sizing or padding a batch, or GVL's shifts. That is 3–5× cheaper than decode
+plus walk. End-to-end gvl-haps speedups are unchanged within noise: kgp
+1.6/1.6/1.3×, bb 0.96/1.4/1.04×. Reconstruction is still 70–99% of the time.
+
+**One-hap stream, `decode_batch` vs `decode(haplotypes=)` (interleaved, 9 rounds).**
+
+| Corpus | Per tile: `decode_batch` / `haplotypes=` | One call: `decode_batch` / `haplotypes=` |
+|---|---|---|
+| kgp (22 tiles) | 2.36 / 2.58 ms | 1.19 / 1.39 ms |
+| bb (46 tiles) | 0.25 / 1.32 ms | 1.01 / 0.71 ms |
+
+The public path costs about 20 µs more per call. A bb profile puts it in
+building the result `Ragged`: `decode_batch` takes 4.9 µs per call against
+24 µs for `decode(haplotypes=[0])`. Selection itself is free. For comparison,
+`decode(samples=[0])` takes 87 µs per call on bb, so `samples=` has overhead
+that grows with the cohort, while `haplotypes=` with indices does not.
+
+The hap-stream rerun gave these one-hap best-vs-best speedups (old value in
+parentheses):
+
+- kgp 5.4× (3.6×);
+- bb 0.47× (1.6×), on medians under 2 ms.
+
+**Cold pages vs selection (one mid tile, `MADV_RANDOM`).**
+
+| Corpus | Selection | 1 hap | 1% | 10% | all |
+|---|---|---|---|---|---|
+| kgp | contiguous haps | 37 | 47 | 123 | 1,062 |
+| kgp | random haps | 38 | 287 | 722 | 1,062 |
+| bb | contiguous haps | 5 | 54 | 503 | 5,000 |
+| bb | random haps | 6 | 3,206 | 5,000 | 5,000 |
+
+Only the selected haps' runs are read. A contiguous selection reads about
+its share of hap data: 1.1% and 10% of the pages on bb. On kgp, about 33
+pages of block site table are paid once per touched block. A random
+selection touches every page holding any selected run. Each page of a
+chunk's hap-run section holds the runs of many adjacent haps, so on bb 1% of random haps already touches 64% of the
+pages. Callers that can choose should select haps in index order and in
+clusters.
+
+**LAI with `regions_overlap="pos"`.**
+
+| Corpus, window | Haps | `"pos"` | `"variant"` | SVAR2 gather | Speedup (pos) |
+|---|---|---|---|---|---|
+| kgp, 167,667 | 1% | 191 ms | 166 ms | 227 ms | 1.2× |
+| kgp, 167,667 | 10% | 584 ms | 595 ms | 1.20 s | 2.1× |
+| kgp, 167,667 | all | 4.47 s | 4.79 s | 10.2 s | 2.3× |
+| kgp, 1,000 | 1% | 255 ms | 257 ms | 1.31 s | 5.2× |
+| kgp, 1,000 | all | 2.92 s | 3.04 s | 25.1 s | 8.6× |
+| bb, 2,684 | 1% | 152 ms | 149 ms | 285 ms | 1.9× |
+| bb, 2,684 | all | 8.35 s | 8.42 s | 27.0 s | 3.2× |
+
+`"pos"` and `"variant"` cost the same within noise. On kgp, over the 500
+windows of 1,000 sites, `call_rate(regions_overlap="pos")` returns 499,337
+rows. The `"variant"` form returns 499,349 rows: 12 deletions are listed in
+two windows. That form also counts 10 extra no-calls (439,730 against
+439,720). With `"pos"`, the summed no-calls equal the decoded no-calls with
+no filtering. `call_rate` takes 0.25 s either way. Cold pages are unchanged.
+
+### LAI ingest pattern (cuevo PR 508 design)
+
+The window-scan scenario above has the wrong shape for local ancestry. cuevo
+PR 508 (GPU LAI) ships no genoray reader. Its design spec
+(`docs/superpowers/specs/2026-11-30-local-ancestry-design.md`, "The
+production ingest path", ~L568–830) makes genoray the ingest layer. This
+scenario mirrors that design:
+
+- **Sites.** One shared marker set of common biallelic SNPs, used for both
+  the panel and the targets (spec ~L330). Here that means MAF ≥ 5% among
+  called haps, at a position holding exactly one atom, with a one-base ALT.
+  A random 10% of qualifying sites is taken and sorted.
+- **Output.** A dense `uint8` slab coded REF=0, ALT=1, MISSING=2. Missing
+  never reads as hom-ref (spec L174–179).
+- **Panel shape.** Site-major `(n_sites, H)`, built in 4,096-site blocks. The
+  panel counts are per-site reductions over haps.
+- **Target shape.** Hap-major `(H_chunk, n_sites)`, one row per target hap,
+  as the device kernel walks it. Chunks are 50 and 1,024 haps, either
+  contiguous or random, over the whole contig.
+
+The script is `scripts/bench_svar3/lai_ingest_bench.py`, and its smoke test is
+`tests/bench/test_bench_lai_ingest.py`.
+
+| Corpus | Qualifying SNPs | Markers | Mean spacing |
+|---|---|---|---|
+| kgp | 56,824 of 435,353 biallelic SNPs | 5,682 | 3.8 kb |
+| bb | 10,000 of 10,000 | 1,000 | 46 kb |
+
+The kgp density, about 1 marker per 3.8 kb, is the spec's 1e6-markers-per-genome
+tier. bb has only 10k variants, all of them common.
+
+**Forms.** One store call covers at most 2^23 marker × hap cells.
+
+- **`svar3_points`:** `decode(haplotypes=…, missing=True,
+  regions_overlap="pos")` over one 1-bp region per marker. The slab is
+  `diff(offsets) > 0` for the calls and the no-calls, so no position matching
+  is needed. `region_counts` is the same `decode_batch` reduced to offsets, so
+  this form is the region_counts approach with the no-calls included.
+- **`svar3_span`:** one region spanning the call's markers, then a
+  searchsorted scatter of the calls that land on markers.
+- **`svar2_points` / `svar2_span`:** the same two shapes through
+  `_find_ranges` + `_gather_ranges`, unpacked to `(pos, row)` with no key
+  decode. SVAR2 stores no missingness, so it is timed genotype-only and does
+  strictly less work.
+- **`pgen`:** genoray `PGEN.read_ranges` over the 1-bp ranges, with a column
+  mask fixed at setup, then `-1 → 2`. The PGEN was made with
+  `plink2 --vcf … --vcf-half-call m --make-pgen`.
+
+**Equivalence.** Every slab of every round was checked outside the timed
+region:
+
+- The two SVAR3 forms are identical.
+- SVAR2 equals SVAR3 on every non-MISSING cell, and is REF where SVAR3 is
+  MISSING.
+- PGEN equals SVAR3 on cells that are non-missing in both. The missing sets
+  are also identical: 0 cells differ on either side.
+- kgp has 4,998 MISSING cells in the panel. bb has no no-calls.
+
+**Run settings.** 16 CPUs pinned, load about 35–60. Medians over 5 rounds
+(kgp) or 3 rounds (bb), with a fresh chunk each round and the form order
+alternating.
+
+The table below is warm throughput, in marker × hap cells per second. PGEN
+speedups come from an interleaved `svar3_points` vs `pgen` rerun with correct
+eviction.
+
+| Corpus | Shape | SVAR3 best | SVAR2 best | PGEN | vs SVAR2 | vs PGEN |
+|---|---|---|---|---|---|---|
+| kgp | panel (6,404 haps) | points 1.85 s (19.7 M/s) | points 8.35 s | 0.41 s | **4.5×** | **0.28×** |
+| kgp | 50 contiguous | points 21 ms | points 52 ms | 81 ms | **2.5×** | **3.5×** |
+| kgp | 50 random | points 26 ms | points 79 ms | 99 ms | **3.1×** | **3.5×** |
+| kgp | 1,024 contiguous | points 293 ms | points 1.23 s | 182 ms | **4.2×** | **0.67×** |
+| kgp | 1,024 random | points 303 ms | points 1.80 s | 213 ms | **6.0×** | **0.75×** |
+| bb | panel (400k haps) | points 13.0 s (30.7 M/s) | span 58.0 s | 2.05 s | **4.5×** | **0.14×** |
+| bb | 50 contiguous | points 6 ms | span 7 ms | 51 ms | **1.2×** | **12×** |
+| bb | 50 random | span 3 ms | points 12 ms | 58 ms | **3.6×** | **6.8×** |
+| bb | 1,024 contiguous | points 35 ms | span 135 ms | 65 ms | **3.9×** | **2.0×** |
+| bb | 1,024 random | points 50 ms | points 289 ms | 96 ms | **5.8×** | **2.0×** |
+
+The bb 50-hap rows are single-digit milliseconds and noisy.
+
+**Store vs scatter.** For `svar3_points`, the numpy scatter is 6–17% of the
+time and the store is 83–94%:
+
+| Shape | Store | Scatter |
+|---|---|---|
+| kgp panel | 1.63 s | 0.18 s |
+| bb panel | 10.8 s | 2.25 s |
+| kgp 1,024-hap chunk | 0.25 s | 0.04 s |
+
+For the span forms, the scatter dominates (56–65% for SVAR3, up to 74% for
+SVAR2). Those forms decode every site in the span: 145M calls on the kgp
+panel to fill 36M cells. That makes `points` the best form, 2–5× faster than
+`span` except on bb's 50-hap chunks.
+
+A kgp panel probe split the points store time further:
+
+| Step | Time |
+|---|---|
+| raw `decode_batch`, calls + no-calls | 1.17 s (32 ns/cell) |
+| raw `decode_batch`, calls only | 0.95 s |
+| public `decode` (adds the Ragged wrap) | 1.30 s |
+| raw span decode of all 145M calls in the same spans | 1.37 s |
+
+So the per-cell point lookup costs about as much as decoding everything.
+
+**Cold pages, round 0's chunk, default readahead.**
+
+| Shape | SVAR3 | SVAR2 | PGEN |
+|---|---|---|---|
+| kgp panel | 22,091 | 24,213 | 16,067 |
+| bb panel | 128,792 | 122,082 | 52,515 |
+| kgp 50 contiguous | 4,196 | 765 | 16,067 |
+| kgp 50 random | 21,698 | 8,155 | 16,067 |
+| bb 50 random | 63,562 | 3,076 | 52,515 |
+| bb 1,024 random | 128,727 | 48,391 | 52,515 |
+
+- Contiguous chunks read proportionally less on SVAR3.
+- Random chunks touch nearly every SVAR3 page, as in the caps notes.
+- PGEN's cold page count does not change with chunk size, because pgenlib
+  reads whole variant records.
+- The first full run measured PGEN with no eviction: the PGEN path was a file,
+  not a directory. The PGEN columns above come from the corrected rerun.
+
+**Findings.**
+
+1. **SVAR3 beats SVAR2 on every shape**: 4.5× on the panels and 1.2–6.0× on
+   target chunks, while SVAR3 also decodes no-calls that SVAR2 cannot represent.
+2. **PGEN wins for all-hap and wide site-major reads**: 3.6× faster on the kgp
+   panel and 7× on the bb panel, and also ahead on kgp 1,024-hap chunks. That
+   is expected for common markers stored dense. It is the spec's own argument
+   (L688: dense beats sparse above about 2.9% hap occupancy).
+3. **SVAR3 wins for target-sized hap chunks**: 3.5–12× faster than PGEN at 50
+   haps and 2× at 1,024 on bb. PGEN pays per variant for the whole cohort
+   whatever the sample subset; SVAR3 pays per selected hap.
+
+**Recommendation on a native dense-slab API.** Worth having, but not for
+speed: the expected speed gain is modest.
+
+The proposed signature:
+
+```python
+SparseVar3.dense_slab(
+    contig: str,
+    positions: ArrayLike,          # sorted int, 0-based; one atom per position
+    *,
+    haplotypes: Haplotypes | None = None,
+    samples: ... | None = None,
+    alleles: ArrayLike | None = None,   # optional ALT per position for multi-atom sites
+    layout: Literal["site", "hap"] = "site",   # (n_sites, H) or (H, n_sites), C-contiguous
+    missing_code: int = 2,          # REF=0, ALT=1
+    out: np.ndarray | None = None,  # uint8, reused across blocks
+) -> np.ndarray
+```
+
+- **Speed: only modest gains expected.** About 1.3–2× on panels. The numpy
+  scatter is only 6–17% of the points form. The store time sits near the
+  cost of decoding the whole span (1.17 s against 1.37 s), so a per-hap
+  merge-walk over runs against the sorted markers can at best drop the Ragged
+  and offset materialization (about 0.14 s) plus part of the per-cell
+  search. It would still be about 2× slower than PGEN on all-hap reads.
+- **Memory is the real gain.** The points form materializes two int64
+  offset arrays per cell, 16 B per cell, against 1 B per cell of output:
+  134 MB per 2^23-cell call, and 580 MB for the whole kgp panel in one call.
+  That is why calls must be capped at 2^23 cells. A native slab writes 1 B per cell directly into
+  `out`, which matches the spec's "peak memory is one tile".
+- **Also simpler and safer.** It removes the "one atom per position"
+  invariant that consumers would otherwise have to verify themselves.
+- **Panel ingest stays on dense formats.** For panel ingest (all haps ×
+  markers), the spec's plan of compiling markers into a dense store remains
+  the right call. SVAR3 is the better source for hap-chunked target reads.
+
+#### Native `dense_slab` (measured)
+
+`SparseVar3.dense_slab(contig, positions, *, alleles=None, haplotypes=None,
+samples=None, layout="site", out=None)` now exists. It differs from the
+proposed signature above in three ways:
+
+- `missing_code` is gone. The codes are fixed (cuevo's LAI alphabet):
+  REF=0, ALT=1, MISSING=2, UNKNOWN=3, GAP=4.
+- The "one atom per position" rule is gone too. A SNP call whose base is
+  not `alleles[i]` reads UNKNOWN.
+- A deletion that removes the marker reads GAP, even when the deletion is
+  anchored in an earlier tile. A deletion's `pos` is its anchor base, which
+  it keeps.
+
+When several codes apply to a cell, precedence is GAP > UNKNOWN > ALT >
+MISSING > REF.
+
+The slab is built in Rust and written straight into the output. The GIL is
+released, and the work runs in parallel over (block, tile) and hap chunks.
+For each hap, a sorted list of candidate sites is checked against the hap's
+run: a forward walk on the sparse list that validates every entry (the
+rest of the list is validated after the last probe), or a rank lookup on
+the dense row. (The table below was measured with an unvalidated galloping
+search; see "After validation" for the re-run.)
+
+How it was measured:
+
+- Bench arm `dense_slab` in `lai_ingest_bench`.
+- One call for the whole slab, with the markers' ALT bases passed as
+  `alleles=`.
+- Interleaved with the existing forms: 16 pinned CPUs; 5 rounds on kgp and
+  3 rounds on bb.
+
+**Equivalence.** On every slab, `dense_slab` equals `svar3_points` wherever
+`dense_slab` is REF or ALT. Elsewhere it only refines that slab: there were
+0 mismatches.
+
+On the kgp panel:
+
+- 113,200 cells are GAP (0.3%). In the `regions_overlap="pos"` slab these
+  read REF or ALT, because a deletion anchored before the marker removes the
+  marker's base.
+- 250 cells are a MISSING that only `dense_slab` reports: a no-call deletion
+  over the marker.
+- No cells are UNKNOWN, as expected, because each marker holds one atom.
+
+bb has no no-calls at its markers and no GAP cells.
+
+**Time** is the median. "× points" is the speedup of `dense_slab` over the
+best existing SVAR3 form (`svar3_points` on every row except bb's 50-hap
+chunks, where `svar3_span` is best).
+
+| Corpus | Shape | `dense_slab` | Best SVAR3 form | PGEN | × points | × PGEN |
+|---|---|---|---|---|---|---|
+| kgp | panel (6,404 × 5,682) | 36.5 ms (1.0 G cells/s) | 1.51 s | 438 ms | **41×** | **12×** |
+| kgp | 50 contiguous | 1.8 ms | 22.4 ms | 84 ms | **12×** | **46×** |
+| kgp | 50 random | 3.7 ms | 25.7 ms | 97 ms | **7.0×** | **27×** |
+| kgp | 1,024 contiguous | 9.9 ms | 276 ms | 173 ms | **28×** | **17×** |
+| kgp | 1,024 random | 9.2 ms | 292 ms | 219 ms | **32×** | **24×** |
+| bb | panel (400k × 1,000) | 205 ms (1.95 G cells/s) | 13.7 s | 2.00 s | **67×** | **9.8×** |
+| bb | 50 contiguous | 1.2 ms | 3.2 ms | 51 ms | **2.6×** | **41×** |
+| bb | 50 random | 2.5 ms | 3.9 ms | 61 ms | **1.6×** | **25×** |
+| bb | 1,024 contiguous | 2.6 ms | 31.6 ms | 66 ms | **12×** | **25×** |
+| bb | 1,024 random | 7.2 ms | 47.3 ms | 97 ms | **6.6×** | **14×** |
+
+**After validation** (8889e02: the walk validates each probed hap's sparse
+lists in full; multi-callset unknown sites read MISSING, a phase skipped for
+these single-callset stores). Re-run of the `dense_slab` arm alone, same
+flags; bb's chunk rows repeated twice more with 7 rounds:
+
+| Corpus | Shape | Before | After |
+|---|---|---|---|
+| kgp | panel | 36.5 ms | 32.7 ms |
+| kgp | 50 contiguous | 1.8 ms | 2.0 ms |
+| kgp | 50 random | 3.7 ms | 2.0 ms |
+| kgp | 1,024 contiguous | 9.9 ms | 7.5 ms |
+| kgp | 1,024 random | 9.2 ms | 8.8 ms |
+| bb | panel | 205 ms | 166 ms |
+| bb | 50 contiguous | 1.2 ms | 1.1 / 1.2 / 1.1 ms |
+| bb | 50 random | 2.5 ms | 5.4 / 6.5 / 3.6 ms |
+| bb | 1,024 contiguous | 2.6 ms | 2.0 / 2.1 / 2.1 ms |
+| bb | 1,024 random | 7.2 ms | 6.1 / 7.1 / 6.6 ms |
+
+The full-list validation is within noise everywhere except bb 50 random,
+which is noisy (cold mmapped pages, 90 MiB RSS rise) and now 1.4-2.6× slower:
+each of 50 scattered haps walks its whole sparse list in every touched
+chunk. There it is now level with `svar3_span` (3.9 ms) and about 10× faster
+than PGEN (61 ms).
+
+**Validation memo** (cc12c8c). The reader now memoizes "sparse lists
+validated" per (chunk row, hap) in a lazily allocated per-row bitset. A
+hap's first probe in a row validates both lists in full; after that, and on
+every later slab, the probes gallop without checks. A failed validation
+leaves the bit unset, so corruption is still always an `Err`.
+
+The full interleaved bench was re-run (all forms, same flags). At the time
+the pod's load average was 40–60 from other sessions' unpinned jobs, so its
+bb chunk rows were dominated by contention:
+
+- bb 1,024 contiguous measured 9.7 ms; a dense-only re-run of the same row
+  measured 2.2 ms.
+- kgp was unaffected: panel 34 ms, 50 contiguous 1.6 ms, 1,024 contiguous
+  8.1 ms, 1,024 random 10.0 ms.
+- Equivalence: 0 mismatches on every slab.
+
+To get a trustworthy before/after, I ran an A/B instead:
+
+- Old build: 33fd6fa, which gallops with no validation, i.e. before the
+  regression.
+- New build: cc12c8c.
+- The two ran in alternating processes on bb with the LAI markers, 6 seeds
+  each, hap-major.
+- "Fresh" means new haps drawn on every call (the bench's pattern). "Repeat"
+  means the same haps called again, so the memo hits.
+
+Median over the 6 runs:
+
+| Shape | old fresh | new fresh | old repeat | new repeat |
+|---|---|---|---|---|
+| 50 random | 0.78 ms | 0.85 ms | 0.64 ms | 0.66 ms |
+| 50 contiguous | 0.27 ms | 0.26 ms | 0.24 ms | 0.21 ms |
+| 1,024 random | 5.32 ms | 5.24 ms | 4.54 ms | 3.94 ms |
+| 1,024 contiguous | 1.16 ms | 1.20 ms | 1.09 ms | 1.09 ms |
+
+With the memo, the build is back to the unvalidated build's speed: within
+10% on fresh haps, and level or faster on repeats. The 2.5 → 3.6–6.5 ms bb
+50-random regression recorded above was mostly load on the pod.
+
+Decode (`run_calls_impl`) validates each entry as it streams through a
+range, so the memo would only let it skip those per-entry checks. That is
+left unchanged.
+
+**Cold pages** are the same as `svar3_points`. For example, the kgp panel
+reads 22,091 pages and the bb panel 128,792. Random chunks still touch
+nearly every page.
+
+**Memory.** Two measures:
+
+- `tracemalloc` peak: one untimed run, Python and numpy allocations only.
+- Peak-RSS rise: the rise of the process's peak RSS (`VmHWM`) over each
+  timed call, maximum over the rounds.
+
+Peak-RSS rise has two limits:
+
+- It is a lower bound for heap use, because the allocator reuses freed
+  pages that are already resident.
+- It also counts mmapped store pages that the call touches. For example,
+  `dense_slab` shows 91 MiB on bb 50 random.
+
+| Corpus | Shape | `dense_slab` tracemalloc / RSS rise | `svar3_points` | `svar3_span` | PGEN |
+|---|---|---|---|---|---|
+| kgp | panel | 34.7 MiB (= the output) / ~0 | 370 MiB / 4 MiB | 1,273 / 1,230 MiB | 115 / 103 MiB |
+| kgp | 1,024 random | 5.6 MiB / 0.1 MiB | 126 / 0 MiB | 621 / 7 MiB | 94 / 40 MiB |
+| bb | panel | 381.5 MiB (= the output) / 387 MiB | 673 / 796 MiB | 1,174 / 1,125 MiB | 458 / 385 MiB |
+| bb | 1,024 random | 1.0 MiB / 4.4 MiB | 29 / 2 MiB | 60 / 25 MiB | 25 / 0.1 MiB |
+
+The `svar3_points` figures already include the per-call cap of 2^23 cells.
+Without that cap, its offsets alone come to 16 B per cell. `dense_slab`
+needs no cap: its extra memory over the 1 B/cell output is the per-task
+site lists. For the panel, that means the peak is the output.
+
+**What this changes in the recommendation above.**
+
+The speed gain is far larger than the 1.3–2× estimated:
+
+- 41–67× on panels and 2–32× on target chunks.
+- It now beats PGEN on every shape: 9.8–12× on all-hap panels and 13–46× on
+  chunks.
+
+Why the estimate was wrong:
+
+- It assumed per-cell lookups that cost as much as a decode.
+- The native path instead tests only the sites that can touch a marker,
+  once per hap per tile, against a run that is already in cache.
+- It writes no Ragged and no offsets, and it uses every core. The Python
+  forms parallelize only inside `decode_batch`.
+
+So SVAR3, through `dense_slab`, is now the faster ingest source for both
+panel and target slabs on these corpora. The case for compiling markers
+into a separate dense store now rests on device-side layout, not on read
+speed.
+
+### Reproduce
+
+```bash
+pixi run maturin develop --release
+pixi run bench-svar3-usecase gvl-haps --svar2 S2 --svar3 S3 --cpus 16 --rounds 5 --n-batches 8
+pixi run bench-svar3-usecase gvl-vars --svar2 S2 --svar3 S3 --cpus 16 [--fields DP GQ]
+pixi run bench-svar3-usecase lai --svar2 S2 --svar3 S3 --cpus 16 --rounds 3 [--window-variants 1000] [--svar2-decode]
+pixi run bench-svar3-usecase hap-stream --svar2 S2 --svar3 S3 --cpus 16 --rounds 5
+pixi run bench-svar3-usecase cross --svar2 S2 --svar3 S3 --cpus 16 --region-lens 1000 10000 100000 --rounds 3
+plink2 --vcf CORPUS.vcf.gz --vcf-half-call m --make-pgen --out PGDIR/corpus  # LAI ingest PGEN
+pixi run python -m scripts.bench_svar3.lai_ingest_bench --svar3 S3 --svar2 S2 --pgen PGDIR/corpus.pgen --cpus 16 --rounds 5
+```
+
+The SVAR3 store needs `ilen_prefix=True` for the `hap-stream` check, and
+missingness recorded for the LAI no-call counts.

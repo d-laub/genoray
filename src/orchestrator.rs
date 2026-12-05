@@ -142,6 +142,19 @@ pub enum SourceSpec {
         /// per-contig. See `Svar1RecordSource::new`'s bucket remap.
         sample_idx: Vec<usize>,
     },
+    /// A finished SVAR2 store's contig, re-emitted atom by atom
+    /// (`Svar2RecordSource`) for `SparseVar3.from_svar2`. SVAR2 has no
+    /// missingness: run with `track_missing = false`.
+    Svar2 {
+        store: String,
+        /// The store's sample count (its `meta.json` `samples`).
+        n_samples: usize,
+        /// Original sample index per output sample, in output order.
+        sample_idx: Vec<usize>,
+        /// Sorted, non-overlapping `[start, end)`; a record is kept iff its
+        /// position lies in one. Empty = the whole contig.
+        regions: Vec<(u32, u32)>,
+    },
 }
 
 /// Wraps `VcfListRecordSource`, mirroring its running `dropped_out_of_scope()`
@@ -331,133 +344,56 @@ fn with_pgen_shard_context(
 /// duplicated.
 pub const VCF_LIST_DENSE_CHANNEL_CAP: usize = 6;
 
-//The rust pipeline (Per chromosome conversion from Dense to Sparse)
-#[allow(clippy::too_many_arguments)]
-pub fn process_chromosome(
+/// Everything the reader thread needs besides the source and the output
+/// channel, owned so it can be sent into the thread. Built by
+/// `process_chromosome` (and, later, the SVAR3 writer).
+pub(crate) struct ReaderCtx {
+    pub fasta: Option<String>,
+    pub chrom: String,
+    pub samples: Vec<String>,
+    pub chunk_size: usize,
+    pub ploidy: usize,
+    pub skip_out_of_scope: bool,
+    pub check_ref: crate::normalize::CheckRef,
+    pub processing_threads: usize,
+    pub fields: Vec<crate::field::FieldSpec>,
+    /// Registry of `shard-worker-*` OS TIDs; see `shard_exec::run`.
+    pub shard_worker_tids: Arc<Mutex<Vec<i32>>>,
+    /// Reorder-backlog high-water gauge; see `shard_exec::run`.
+    pub pending_gauge: Arc<crate::monitor::PendingGauge>,
+    /// Forwarded to every `ChunkAssembler` (per-record missing mask).
+    pub track_missing: bool,
+}
+
+/// `(dropped_out_of_scope, ref_excluded, normalized_total)` so the caller can
+/// feed `EventSink::contig_done`'s `excluded` arg (and the left-alignment
+/// summary log) without a second cross-thread channel.
+pub(crate) type ReaderTotals = (u64, u64, u64);
+
+/// Spawn the reader thread (`read-{chrom}`): builds the record source for
+/// `source` and streams `DenseChunk`s into `tx_dense`.
+pub(crate) fn spawn_reader(
     source: SourceSpec,
-    fasta_path: Option<&str>,
-    chrom: &str,
-    base_out_dir: &str,
-    samples: &[&str],
-    chunk_size: usize,
-    ploidy: usize,
-    long_allele_capacity: usize,
-    skip_out_of_scope: bool,
-    check_ref: crate::normalize::CheckRef,
-    processing_threads: usize,
-    tuning: crate::tuning::ResolvedTuning,
-    signatures: bool,
-    fields: &[crate::field::FieldSpec],
-    sink: &crate::logging::EventSink,
-) -> Result<u64, ConversionError> {
-    let contig_started = std::time::Instant::now();
-    sink.contig_start(chrom, None); // streaming: total unknown
-    rss_mark(chrom, "contig_enter");
-
-    // Directory Formatting: svar2/{contig}/var_key/{snp,indel}
-    let paths = crate::layout::ContigPaths::new(base_out_dir, chrom);
-
-    // Stream dirs keyed by tag, built up front (no side effects — StreamMap::from_fn
-    // can't propagate a Result out of its closure). Adding a new stream means
-    // extending `streams::REGISTRY` only — nothing here needs to change.
-    let stream_dirs: StreamMap<std::path::PathBuf> = StreamMap::from_fn(|tag| {
-        let spec = &REGISTRY[tag.index()];
-        std::path::Path::new(base_out_dir)
-            .join(chrom)
-            .join(spec.subdir)
-    });
-    // Actually create the directories in a separate loop, where `?` is available.
-    for (_, dir) in stream_dirs.iter() {
-        fs::create_dir_all(dir).map_err(|e| ConversionError::Io {
-            context: format!("create_dir_all {:?}", dir),
-            source: e,
-        })?;
-    }
-    // Shared per-contig indel LUT dir (long alleles for var_key + dense indels).
-    fs::create_dir_all(paths.shared_indel_dir()).map_err(|e| ConversionError::Io {
-        context: format!("create_dir_all {:?}", paths.shared_indel_dir()),
-        source: e,
-    })?;
-
-    // Dense per-class dirs, built up front the same way as `stream_dirs`.
-    let dense_dirs: crate::dense::DenseMap<std::path::PathBuf> =
-        crate::dense::DenseMap::from_fn(|c| {
-            let spec = &crate::dense::DENSE_REGISTRY[c.index()];
-            std::path::Path::new(base_out_dir)
-                .join(chrom)
-                .join(spec.subdir)
-        });
-    for spec in &crate::dense::DENSE_REGISTRY {
-        let dir = dense_dirs.get(spec.class);
-        fs::create_dir_all(dir).map_err(|e| ConversionError::Io {
-            context: format!("create_dir_all {:?}", dir),
-            source: e,
-        })?;
-    }
-
-    // Channel capacities tuned for cohort-scale workloads.
-    // - tx_dense=VCF_LIST_DENSE_CHANNEL_CAP: smooths HTSlib BGZF block-boundary
-    //   jitter so the executor never starves on `rx_dense.recv()`. Each DenseChunk
-    //   is ~chunk_size × S × P / 8 bytes. Exported to Python -- see the constant's
-    //   doc comment above for why.
-    // - tx_sparse=8: a SparseChunk IN FLIGHT is small -- its calls, plus one
-    //   `sample_lengths` row per stream, so `2 x columns x 4 B` of the total.
-    //   That is ~8.6 MB at 535,662 diploid samples, not the "hundreds of KB"
-    //   this comment used to claim; a queue of 8 is still cheap, but the
-    //   reassurance was about the wrong object. What did NOT survive cohort
-    //   width was RETAINING those rows for the whole contig (#183) -- the
-    //   writer now spills them to each stream's ledger.bin instead.
-    // - tx_long=2: each buffer is up to long_allele_capacity bytes — keep small.
-    let (tx_dense, rx_dense) = bounded::<crate::types::DenseChunk>(tuning.dense_cap);
-    let (tx_sparse, rx_sparse) = bounded::<crate::types::SparseChunk>(8);
-    let (tx_long, rx_long) = bounded::<Vec<u8>>(2);
-
-    // Registry of `shard-worker-*` OS TIDs for THIS contig, populated by
-    // `shard_exec::run` (sharded VCF/PGEN branches only) and read by the
-    // monitor sampler below to de-lie its `read=0%` column -- see
-    // `shard_exec::run`'s `worker_tids` doc comment for why a shared registry
-    // is required instead of matching threads by `comm` name.
-    let shard_worker_tids: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
-
-    // Reorder-backlog high-water for THIS contig: written by
-    // `shard_exec::run`'s collector, read by the sampler below. Stays zero on
-    // the single-reader fallback path (nothing inserts into a `pending` map
-    // there).
-    let pending_gauge: Arc<crate::monitor::PendingGauge> =
-        Arc::new(crate::monitor::PendingGauge::default());
-
-    // Executor-pool TID registry; see `monitor::TidRegistry`.
-    let exec_worker_tids: crate::monitor::TidRegistry = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-    // Periodic monitoring sampler. Owns Sender clones for read-only len()/capacity()
-    // introspection. The clones drop when the sampler joins, allowing the executor's
-    // rx_dense.recv() to see channel-close once the reader's Sender also drops.
-    let stop_sampler = Arc::new(AtomicBool::new(false));
-    let sampler_thread = monitor::spawn_sampler(
-        chrom.to_string(),
-        tx_dense.clone(),
-        tx_sparse.clone(),
-        tx_long.clone(),
-        stop_sampler.clone(),
-        monitor::PipelineProbes {
-            shard_worker_tids: Arc::clone(&shard_worker_tids),
-            exec_worker_tids: Arc::clone(&exec_worker_tids),
-            pending_gauge: Arc::clone(&pending_gauge),
-        },
-        tuning.sample_interval as u64,
-    );
-
-    // Step 1 -> The Producer
-    let reader_thread = thread::Builder::new()
-        .name(format!("read-{}", chrom))
+    ctx: ReaderCtx,
+    tx_dense: crossbeam_channel::Sender<crate::types::DenseChunk>,
+) -> thread::JoinHandle<Result<ReaderTotals, ConversionError>> {
+    thread::Builder::new()
+        .name(format!("read-{}", ctx.chrom))
         .spawn({
-            let fasta = fasta_path.map(|s| s.to_string());
-            let chr = chrom.to_string();
-            // Convert references into owned Strings that can safely live forever in the thread
-            let s_owned: Vec<String> = samples.iter().map(|&s| s.to_string()).collect();
-            let fields_owned: Vec<crate::field::FieldSpec> = fields.to_vec();
-            let shard_worker_tids = Arc::clone(&shard_worker_tids);
-            let pending_gauge = Arc::clone(&pending_gauge);
+            let ReaderCtx {
+                fasta,
+                chrom: chr,
+                samples: s_owned,
+                chunk_size,
+                ploidy,
+                skip_out_of_scope,
+                check_ref,
+                processing_threads,
+                fields: fields_owned,
+                shard_worker_tids,
+                pending_gauge,
+                track_missing,
+            } = ctx;
 
             // Returns `(dropped_out_of_scope, ref_excluded, normalized_total)` so
             // the caller can feed `EventSink::contig_done`'s `excluded` arg (and
@@ -602,6 +538,7 @@ pub fn process_chromosome(
                                         check_ref,
                                         &fields_owned,
                                         Some((unit.own_start, unit.own_end)),
+                                        track_missing,
                                     ))
                                 },
                                 |e, unit| {
@@ -794,6 +731,7 @@ pub fn process_chromosome(
                                         check_ref,
                                         &fields_owned,
                                         Some((unit.own_start, unit.own_end)),
+                                        track_missing,
                                     ))
                                 },
                                 |e, unit| with_pgen_shard_context(e, &chr, unit),
@@ -874,6 +812,20 @@ pub fn process_chromosome(
                         overlap,
                         sample_idx,
                     )?),
+                    SourceSpec::Svar2 {
+                        store,
+                        n_samples,
+                        sample_idx,
+                        regions,
+                    } => Box::new(crate::svar2_record_source::Svar2RecordSource::new(
+                        &store,
+                        &chr,
+                        n_samples,
+                        ploidy,
+                        &sample_idx,
+                        &fields_owned,
+                        regions,
+                    )?),
                 };
 
                 // Dedicated rayon pool for reader-side CPU work: bounded per-record
@@ -897,6 +849,7 @@ pub fn process_chromosome(
                     skip_out_of_scope,
                     check_ref,
                     &fields_owned,
+                    track_missing,
                 )?;
                 let mut chunk_id = 0;
                 rss_mark(&chr, "reader_ready");
@@ -918,7 +871,144 @@ pub fn process_chromosome(
                 ))
             }
         })
-        .expect("spawn reader");
+        .expect("spawn reader")
+}
+
+//The rust pipeline (Per chromosome conversion from Dense to Sparse)
+#[allow(clippy::too_many_arguments)]
+pub fn process_chromosome(
+    source: SourceSpec,
+    fasta_path: Option<&str>,
+    chrom: &str,
+    base_out_dir: &str,
+    samples: &[&str],
+    chunk_size: usize,
+    ploidy: usize,
+    long_allele_capacity: usize,
+    skip_out_of_scope: bool,
+    check_ref: crate::normalize::CheckRef,
+    processing_threads: usize,
+    tuning: crate::tuning::ResolvedTuning,
+    signatures: bool,
+    fields: &[crate::field::FieldSpec],
+    sink: &crate::logging::EventSink,
+) -> Result<u64, ConversionError> {
+    let contig_started = std::time::Instant::now();
+    sink.contig_start(chrom, None); // streaming: total unknown
+    rss_mark(chrom, "contig_enter");
+
+    // Directory Formatting: svar2/{contig}/var_key/{snp,indel}
+    let paths = crate::layout::ContigPaths::new(base_out_dir, chrom);
+
+    // Stream dirs keyed by tag, built up front (no side effects — StreamMap::from_fn
+    // can't propagate a Result out of its closure). Adding a new stream means
+    // extending `streams::REGISTRY` only — nothing here needs to change.
+    let stream_dirs: StreamMap<std::path::PathBuf> = StreamMap::from_fn(|tag| {
+        let spec = &REGISTRY[tag.index()];
+        std::path::Path::new(base_out_dir)
+            .join(chrom)
+            .join(spec.subdir)
+    });
+    // Actually create the directories in a separate loop, where `?` is available.
+    for (_, dir) in stream_dirs.iter() {
+        fs::create_dir_all(dir).map_err(|e| ConversionError::Io {
+            context: format!("create_dir_all {:?}", dir),
+            source: e,
+        })?;
+    }
+    // Shared per-contig indel LUT dir (long alleles for var_key + dense indels).
+    fs::create_dir_all(paths.shared_indel_dir()).map_err(|e| ConversionError::Io {
+        context: format!("create_dir_all {:?}", paths.shared_indel_dir()),
+        source: e,
+    })?;
+
+    // Dense per-class dirs, built up front the same way as `stream_dirs`.
+    let dense_dirs: crate::dense::DenseMap<std::path::PathBuf> =
+        crate::dense::DenseMap::from_fn(|c| {
+            let spec = &crate::dense::DENSE_REGISTRY[c.index()];
+            std::path::Path::new(base_out_dir)
+                .join(chrom)
+                .join(spec.subdir)
+        });
+    for spec in &crate::dense::DENSE_REGISTRY {
+        let dir = dense_dirs.get(spec.class);
+        fs::create_dir_all(dir).map_err(|e| ConversionError::Io {
+            context: format!("create_dir_all {:?}", dir),
+            source: e,
+        })?;
+    }
+
+    // Channel capacities tuned for cohort-scale workloads.
+    // - tx_dense=VCF_LIST_DENSE_CHANNEL_CAP: smooths HTSlib BGZF block-boundary
+    //   jitter so the executor never starves on `rx_dense.recv()`. Each DenseChunk
+    //   is ~chunk_size × S × P / 8 bytes. Exported to Python -- see the constant's
+    //   doc comment above for why.
+    // - tx_sparse=8: a SparseChunk IN FLIGHT is small -- its calls, plus one
+    //   `sample_lengths` row per stream, so `2 x columns x 4 B` of the total.
+    //   That is ~8.6 MB at 535,662 diploid samples, not the "hundreds of KB"
+    //   this comment used to claim; a queue of 8 is still cheap, but the
+    //   reassurance was about the wrong object. What did NOT survive cohort
+    //   width was RETAINING those rows for the whole contig (#183) -- the
+    //   writer now spills them to each stream's ledger.bin instead.
+    // - tx_long=2: each buffer is up to long_allele_capacity bytes — keep small.
+    let (tx_dense, rx_dense) = bounded::<crate::types::DenseChunk>(tuning.dense_cap);
+    let (tx_sparse, rx_sparse) = bounded::<crate::types::SparseChunk>(8);
+    let (tx_long, rx_long) = bounded::<Vec<u8>>(2);
+
+    // Registry of `shard-worker-*` OS TIDs for THIS contig, populated by
+    // `shard_exec::run` (sharded VCF/PGEN branches only) and read by the
+    // monitor sampler below to de-lie its `read=0%` column -- see
+    // `shard_exec::run`'s `worker_tids` doc comment for why a shared registry
+    // is required instead of matching threads by `comm` name.
+    let shard_worker_tids: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Reorder-backlog high-water for THIS contig: written by
+    // `shard_exec::run`'s collector, read by the sampler below. Stays zero on
+    // the single-reader fallback path (nothing inserts into a `pending` map
+    // there).
+    let pending_gauge: Arc<crate::monitor::PendingGauge> =
+        Arc::new(crate::monitor::PendingGauge::default());
+
+    // Executor-pool TID registry; see `monitor::TidRegistry`.
+    let exec_worker_tids: crate::monitor::TidRegistry = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    // Periodic monitoring sampler. Owns Sender clones for read-only len()/capacity()
+    // introspection. The clones drop when the sampler joins, allowing the executor's
+    // rx_dense.recv() to see channel-close once the reader's Sender also drops.
+    let stop_sampler = Arc::new(AtomicBool::new(false));
+    let sampler_thread = monitor::spawn_sampler(
+        chrom.to_string(),
+        tx_dense.clone(),
+        tx_sparse.clone(),
+        tx_long.clone(),
+        stop_sampler.clone(),
+        monitor::PipelineProbes {
+            shard_worker_tids: Arc::clone(&shard_worker_tids),
+            exec_worker_tids: Arc::clone(&exec_worker_tids),
+            pending_gauge: Arc::clone(&pending_gauge),
+        },
+        tuning.sample_interval as u64,
+    );
+
+    // Step 1 -> The Producer
+    let reader_thread = spawn_reader(
+        source,
+        ReaderCtx {
+            fasta: fasta_path.map(|s| s.to_string()),
+            chrom: chrom.to_string(),
+            samples: samples.iter().map(|&s| s.to_string()).collect(),
+            chunk_size,
+            ploidy,
+            skip_out_of_scope,
+            check_ref,
+            processing_threads,
+            fields: fields.to_vec(),
+            shard_worker_tids: Arc::clone(&shard_worker_tids),
+            pending_gauge: Arc::clone(&pending_gauge),
+            track_missing: false,
+        },
+        tx_dense,
+    );
 
     // Step 2 -> The Executor
     let fields_exec: Vec<crate::field::FieldSpec> = fields.to_vec();

@@ -6,7 +6,10 @@
 
 use crate::error::ConversionError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serialized as `as_str()` (`"info"` / `"format"`), the SVAR2 `meta.json`
+/// spelling, so the SVAR3 `Meta3` schema can derive serde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FieldCategory {
     Info,
     Format,
@@ -19,7 +22,9 @@ pub enum HtslibType {
     Flag,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serialized as `as_str()` (`"f32"`, `"u8"`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum StorageDtype {
     Auto,
     Bool,
@@ -110,6 +115,16 @@ pub struct FieldSpec {
 impl FieldSpec {
     pub fn stage_is_float(&self) -> bool {
         self.htype == HtslibType::Float
+    }
+
+    /// `v` as this field's staged 4-byte element (i32 or f32 bits), the
+    /// value a `StagedColumn` of this field would hold after `push_f64(v)`.
+    pub fn staged_bits(&self, v: f64) -> u32 {
+        if self.stage_is_float() {
+            (v as f32).to_bits()
+        } else {
+            v as i32 as u32
+        }
     }
 
     /// The sentinel a resolved field value falls back to when htslib reports

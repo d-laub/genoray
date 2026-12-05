@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 87d742159c67f6b9df3f8329d0acc68cab228d83e2836246a151f08be62b4f55 # shrinks to (tile, block, n_samples, recs, marks, picks, allele_picks) = (8, 2, 7, [OwnedRecord { pos: 21, ref_allele: [65, 71, 67, 65, 84, 84, 84, 65, 67, 65, 71, 67, 65, 84, 67], alt: [65], gt: [0, 0, 1, -1, 0, 0, 0, 1, 0, 0, -1, 1, 1, 1] }], [26, 33, 82, 279, 207, 247, 58, 218, 154, 262, 50, 237, 229, 8, 325, 125, 388, 390, 196, 321, 139, 47, 330, 69], [470, 406, 279, 310, 898, 351], Some([1, 0, 3, 3, 0, 1, 1, 1, 3, 0, 0, 1, 2, 2, 1, 0, 1, 1, 0, 2, 1, 2, 1, 0, 1, 0, 1, 0, 2, 3, 0, 0, 1, 1, 3, 3, 3, 0, 3, 0, 1, 3, 1, 2, 1, 2, 0, 2, 0, 1, 0, 0, 0, 1, 0, 3, 3, 0, 1, 2]))

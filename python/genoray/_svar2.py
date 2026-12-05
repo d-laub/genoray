@@ -284,6 +284,39 @@ _FD_PER_INPUT_FILE = 2
 _FD_SAFETY_MARGIN = 64
 
 
+def _probe_vcf_list(paths: list[Path]) -> tuple[list[str], list[tuple[Path, set[str]]]]:
+    """Index each single-sample input and probe it for `from_vcf_list`.
+
+    Returns `(samples, per_file_contigs)`: each file's one sample, and the
+    contigs it has records on (parallel to `paths`). Raises if a file is not
+    single-sample, contig naming schemes differ, or sample names repeat.
+    Shared by `SparseVar2.from_vcf_list` and `SparseVar3.from_vcf_list`.
+    """
+    from cyvcf2 import VCF as _CyVCF
+
+    samples: list[str] = []
+    per_file_contigs: list[tuple[Path, set[str]]] = []
+    for path in paths:
+        _ensure_bgzipped(path)
+        _ensure_index(path)
+        v = _CyVCF(str(path))
+        if len(v.samples) != 1:
+            raise ValueError(
+                f"{path} is not single-sample (has {len(v.samples)} samples)"
+            )
+        samples.append(v.samples[0])
+        file_contigs = {c for c in v.seqnames if next(v(c), None) is not None}
+        per_file_contigs.append((path, file_contigs))
+
+    _check_consistent_contig_naming(per_file_contigs)
+
+    sample_counts = Counter(samples)
+    dupes = sorted(s for s, n in sample_counts.items() if n > 1)
+    if dupes:
+        raise ValueError(f"duplicate sample names across inputs: {dupes}")
+    return samples, per_file_contigs
+
+
 def _check_fd_budget(n_files: int) -> None:
     """Guard against FD exhaustion before opening `n_files` inputs concurrently.
 
@@ -349,6 +382,11 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
     ) -> None:
         self.path = Path(path)
         meta = json.loads((self.path / "meta.json").read_text())
+        if meta.get("format_version") == 3:
+            raise ValueError(
+                f"{self.path} is an SVAR3 store; open it with genoray.SparseVar3, "
+                "not SparseVar2."
+            )
         self.format_version: int = meta["format_version"]
         self.available_samples: list[str] = list(meta["samples"])
         self.contigs: list[str] = list(meta["contigs"])
@@ -1169,8 +1207,6 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
         raising.
         """
         from genoray._pgen import _read_psam
-        from genoray._sample_select import _normalize_samples
-        from genoray._svar2_fields import _dosage_field_to_tuple
 
         tuning = resolve_tuning(tuning, "pgen")
 
@@ -1210,36 +1246,11 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
         if n_samples == 0:
             raise ValueError(f"No samples found in {psam}.")
 
-        # `sample_perm[out]` = the position, within the sorted subset pgenlib
-        # returns after `change_sample_subset`, that output column `out`
-        # (caller order) should read from. Identity when no subsetting is
-        # requested, so the Rust gather is byte-identical to a plain copy.
-        subset_idx: "NDArray[np.uint32] | None" = None
-        if samples is None:
-            selected_samples = all_psam_samples
-            sample_perm = list(range(n_samples))
-        else:
-            selected_samples = _normalize_samples(samples, all_psam_samples)
-            if not selected_samples:
-                raise ValueError("from_pgen requires at least one sample")
-            psam_index = {s: i for i, s in enumerate(all_psam_samples)}
-            sel_idx = [psam_index[s] for s in selected_samples]
-            sorted_idx = sorted(set(sel_idx))
-            pos_in_sorted = {orig: k for k, orig in enumerate(sorted_idx)}
-            sample_perm = [pos_in_sorted[i] for i in sel_idx]
-            subset_idx = np.asarray(sorted_idx, dtype=np.uint32)
+        selected_samples, sample_perm, subset_idx = _pgen_sample_selection(
+            samples, all_psam_samples
+        )
 
-        dosage_specs = list(dosages) if dosages is not None else []
-        # Reject duplicate / reserved names up front, before any reader is
-        # opened -- mirrors the from_vcf/from_vcf_list field-spec guards.
-        seen_names: set[str] = set()
-        for df in dosage_specs:
-            if df.name == "mutcat":
-                raise ValueError("dosage field name 'mutcat' is reserved")
-            if df.name in seen_names:
-                raise ValueError(f"duplicate dosage field name {df.name!r}")
-            seen_names.add(df.name)
-        dosage_field_tuples = [_dosage_field_to_tuple(df) for df in dosage_specs]
+        dosage_specs, dosage_field_tuples = _pgen_dosage_specs(dosages)
 
         contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
         if not contigs:
@@ -1268,119 +1279,14 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
                 len(selected_samples), 2, n_format_fields=len(dosage_specs)
             )
 
-        import pgenlib
-
-        # A pool of P readers per contig: readers seek independently, so
-        # concurrent shards (and concurrent contigs) must not share one. The
-        # Rust side caps the actual shard count at
-        # `min(processing_threads, len(pool))`, so `len(pool)` also bounds
-        # intra-contig sharding. `allele_idx_offsets` is required (not just
-        # used) once any variant in the file is multiallelic -- it is a
-        # file-wide array, so every reader is constructed with the same one.
-        # Readers are ALWAYS constructed with the full `.psam` sample count
-        # (`n_samples`) -- the file's raw on-disk cohort size, independent of any
-        # `samples=` subset, which is applied afterwards via change_sample_subset.
-        #
-        # P == 1 => PGEN sub-contig sharding is DISABLED (single reader per
-        # contig, byte-identical to the serial path). Rationale, from a
-        # reproducible sweep on carter-cn-02 over chr21c (~1M variants x 3202
-        # samples): single-reader conversion is already fast (~33s) and is
-        # bound by the shared executor/writer + reference I/O, NOT by pgenlib
-        # decode. So sub-contig sharding cannot beat that floor -- measured
-        # threads=24 sharding is NET SLOWER (44.9s vs 32.6s, 0.73x) because
-        # concurrent readers add coordination overhead and, on `pgenlib`<0.92,
-        # serialize on the CPython GIL (verified: 0 `nogil`/`prange` in
-        # 0.91.0's .pyx). Nor does bumping to a GIL-releasing pgenlib help:
-        # 0.94.1 parallelizes `read_alleles_range` decode via `prange`
-        # (nogil=True), yet the same conversion is unchanged at ~33s across
-        # OMP_NUM_THREADS 1..32 -- decode isn't the bottleneck, so the internal
-        # parallelism buys nothing here. (An earlier 273s/340s serial/sharded
-        # pair was a cluster-contention artifact and does not reproduce; the
-        # slower-when-sharded conclusion holds at both scales.) The intra-contig
-        # sharding machinery (plan_pgen_units, per-ordinal readers) is retained
-        # and validated byte-identical at 1M-variant scale for re-enablement
-        # only if a future reader/executor change shifts the bottleneck onto
-        # decode. See docs/roadmap/svar2-conversion-decision-2026-07-15.md and
-        # memory `pgenlib-holds-gil-sharded-reads`.
-        P = 1
-        readers = [
-            [
-                pgenlib.PgenReader(
-                    bytes(source), n_samples, allele_idx_offsets=allele_idx_offsets
-                )
-                for _ in range(P)
-            ]
-            for _ in contigs
-        ]
-        if subset_idx is not None:
-            # `readers` is nested (a per-shard pool per contig, P readers each),
-            # so subset every reader in every pool.
-            for pool in readers:
-                for r in pool:
-                    r.change_sample_subset(subset_idx)
-
-        # Resolve each dosage field's (dpath, d_offsets) ONCE, up front -- this
-        # depends only on `df`, not on contig/shard, so doing it inside the
-        # contig/shard loop below would re-validate the `.psam` and re-parse
-        # the entire separate-file `.pvar` once per contig for no reason.
-        # Running this pre-pass unconditionally (even if `contigs` is empty)
-        # is a slight improvement: validation now always fires.
-        dosage_dpath_offsets: list[tuple[Path, object]] = []
-        for df in dosage_specs:
-            if df.source == "self":
-                dpath = source
-                d_offsets = allele_idx_offsets
-            else:
-                dpath = Path(df.source)
-                if dpath.suffix != ".pgen":
-                    raise ValueError(
-                        f"dosage source for {df.name!r} must be a .pgen, got {dpath}"
-                    )
-                if not dpath.exists():
-                    raise FileNotFoundError(dpath)
-                # Separate dosage file: samples must match `source`'s
-                # .psam exactly, and variant count must align 1:1 with
-                # `source`'s .pvar.
-                dose_psam = dpath.with_suffix(".psam")
-                if not dose_psam.exists():
-                    raise FileNotFoundError(dose_psam)
-                dose_samples = _read_psam(dose_psam).tolist()
-                if dose_samples != all_psam_samples:
-                    raise ValueError(
-                        f"dosage file {dpath} samples do not match {source} .psam"
-                    )
-                _dc, _dr, d_offsets = _pvar_contig_ranges(_find_pvar(dpath))
-                # 1:1 variant alignment: offset arrays are length
-                # n_variants + 1.
-                if len(d_offsets) != len(allele_idx_offsets):
-                    raise ValueError(
-                        f"dosage file {dpath} has "
-                        f"{len(d_offsets) - 1} variants; {source} has "
-                        f"{len(allele_idx_offsets) - 1} variants -- "
-                        ".pvar must align 1:1"
-                    )
-                # (position/allele identity beyond count is a caller
-                # precondition, not checked here.)
-            dosage_dpath_offsets.append((dpath, d_offsets))
-
-        # One dosage reader per (contig, shard, dosage_field), parallel to
-        # `readers` ([contig][shard]) with an extra per-field dimension:
-        # `dosage_readers[i][s]` supplies exactly one reader per `dosage_specs`
-        # entry, in spec order.
-        dosage_readers: list[list[list[object]]] = []
-        for _contig in contigs:
-            per_contig: list[list[object]] = []
-            for _shard in range(P):
-                per_shard: list[object] = []
-                for dpath, d_offsets in dosage_dpath_offsets:
-                    r = pgenlib.PgenReader(
-                        bytes(dpath), n_samples, allele_idx_offsets=d_offsets
-                    )
-                    if subset_idx is not None:
-                        r.change_sample_subset(subset_idx)
-                    per_shard.append(r)
-                per_contig.append(per_shard)
-            dosage_readers.append(per_contig)
+        readers, dosage_readers = _open_pgen_readers(
+            source,
+            contigs,
+            all_psam_samples,
+            allele_idx_offsets,
+            subset_idx,
+            dosage_specs,
+        )
 
         _validate_check_ref(check_ref)
 
@@ -1693,8 +1599,6 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
         stderr silent; an unparseable directive silences stderr rather than
         raising.
         """
-        from cyvcf2 import VCF as _CyVCF
-
         tuning = resolve_tuning(tuning, "vcf_list")
 
         if regions_overlap not in {"pos", "record", "variant"}:
@@ -1721,28 +1625,8 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
         _check_fd_budget(len(paths))
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        samples: list[str] = []
-        per_file_contigs: list[tuple[Path, set[str]]] = []
-        contig_set: set[str] = set()
-        for path in paths:
-            _ensure_bgzipped(path)
-            _ensure_index(path)
-            v = _CyVCF(str(path))
-            if len(v.samples) != 1:
-                raise ValueError(
-                    f"{path} is not single-sample (has {len(v.samples)} samples)"
-                )
-            samples.append(v.samples[0])
-            file_contigs = {c for c in v.seqnames if next(v(c), None) is not None}
-            per_file_contigs.append((path, file_contigs))
-            contig_set.update(file_contigs)
-
-        _check_consistent_contig_naming(per_file_contigs)
-
-        sample_counts = Counter(samples)
-        dupes = sorted(s for s, n in sample_counts.items() if n > 1)
-        if dupes:
-            raise ValueError(f"duplicate sample names across inputs: {dupes}")
+        samples, per_file_contigs = _probe_vcf_list(paths)
+        contig_set = {c for _p, cs in per_file_contigs for c in cs}
 
         contigs = natsorted(contig_set)
         if not contigs:
@@ -2170,6 +2054,192 @@ def _stamp_converted_store(path: str | PathLike[str]) -> None:
     path = Path(path)
     contigs = json.loads((path / "meta.json").read_text())["contigs"]
     _stamp_mutcat_meta(path, contigs, strand=False)
+
+
+def _pgen_sample_selection(
+    samples: "str | Sequence[str] | PathLike | None", all_psam_samples: list[str]
+) -> "tuple[list[str], list[int], NDArray[np.uint32] | None]":
+    """`(selected_samples, sample_perm, subset_idx)` for a PGEN `samples=`.
+
+    Shared by `SparseVar2.from_pgen` and `SparseVar3.from_pgen`.
+    """
+    from genoray._sample_select import _normalize_samples
+
+    n_samples = len(all_psam_samples)
+    # `sample_perm[out]` = the position, within the sorted subset pgenlib
+    # returns after `change_sample_subset`, that output column `out`
+    # (caller order) should read from. Identity when no subsetting is
+    # requested, so the Rust gather is byte-identical to a plain copy.
+    subset_idx: "NDArray[np.uint32] | None" = None
+    if samples is None:
+        selected_samples = all_psam_samples
+        sample_perm = list(range(n_samples))
+    else:
+        selected_samples = _normalize_samples(samples, all_psam_samples)
+        if not selected_samples:
+            raise ValueError("from_pgen requires at least one sample")
+        psam_index = {s: i for i, s in enumerate(all_psam_samples)}
+        sel_idx = [psam_index[s] for s in selected_samples]
+        sorted_idx = sorted(set(sel_idx))
+        pos_in_sorted = {orig: k for k, orig in enumerate(sorted_idx)}
+        sample_perm = [pos_in_sorted[i] for i in sel_idx]
+        subset_idx = np.asarray(sorted_idx, dtype=np.uint32)
+    return selected_samples, sample_perm, subset_idx
+
+
+def _pgen_dosage_specs(
+    dosages: "Sequence[DosageField] | None",
+) -> "tuple[list[DosageField], list[tuple[str, str, str, str, float | None]]]":
+    """Validate dosage field names; return the specs and their field tuples."""
+    from genoray._svar2_fields import _dosage_field_to_tuple
+
+    dosage_specs = list(dosages) if dosages is not None else []
+    # Reject duplicate / reserved names up front, before any reader is
+    # opened -- mirrors the from_vcf/from_vcf_list field-spec guards.
+    seen_names: set[str] = set()
+    for df in dosage_specs:
+        if df.name == "mutcat":
+            raise ValueError("dosage field name 'mutcat' is reserved")
+        if df.name in seen_names:
+            raise ValueError(f"duplicate dosage field name {df.name!r}")
+        seen_names.add(df.name)
+    dosage_field_tuples = [_dosage_field_to_tuple(df) for df in dosage_specs]
+    return dosage_specs, dosage_field_tuples
+
+
+def _open_pgen_readers(
+    source: Path,
+    contigs: list[str],
+    all_psam_samples: list[str],
+    allele_idx_offsets: object,
+    subset_idx: "NDArray[np.uint32] | None",
+    dosage_specs: "list[DosageField]",
+) -> tuple[list[list[object]], list[list[list[object]]]]:
+    """Open the hardcall and dosage `pgenlib.PgenReader`s for `contigs`.
+
+    One hardcall reader per contig (P=1) and, per contig, one dosage reader per
+    dosage field. Validates separate dosage files.
+
+    Shared by `SparseVar2.from_pgen` and `SparseVar3.from_pgen`.
+    """
+    import pgenlib
+
+    from genoray._pgen import _read_psam
+
+    n_samples = len(all_psam_samples)
+
+    # A pool of P readers per contig: readers seek independently, so
+    # concurrent shards (and concurrent contigs) must not share one. The
+    # Rust side caps the actual shard count at
+    # `min(processing_threads, len(pool))`, so `len(pool)` also bounds
+    # intra-contig sharding. `allele_idx_offsets` is required (not just
+    # used) once any variant in the file is multiallelic -- it is a
+    # file-wide array, so every reader is constructed with the same one.
+    # Readers are ALWAYS constructed with the full `.psam` sample count
+    # (`n_samples`) -- the file's raw on-disk cohort size, independent of any
+    # `samples=` subset, which is applied afterwards via change_sample_subset.
+    #
+    # P == 1 => PGEN sub-contig sharding is DISABLED (single reader per
+    # contig, byte-identical to the serial path). Rationale, from a
+    # reproducible sweep on carter-cn-02 over chr21c (~1M variants x 3202
+    # samples): single-reader conversion is already fast (~33s) and is
+    # bound by the shared executor/writer + reference I/O, NOT by pgenlib
+    # decode. So sub-contig sharding cannot beat that floor -- measured
+    # threads=24 sharding is NET SLOWER (44.9s vs 32.6s, 0.73x) because
+    # concurrent readers add coordination overhead and, on `pgenlib`<0.92,
+    # serialize on the CPython GIL (verified: 0 `nogil`/`prange` in
+    # 0.91.0's .pyx). Nor does bumping to a GIL-releasing pgenlib help:
+    # 0.94.1 parallelizes `read_alleles_range` decode via `prange`
+    # (nogil=True), yet the same conversion is unchanged at ~33s across
+    # OMP_NUM_THREADS 1..32 -- decode isn't the bottleneck, so the internal
+    # parallelism buys nothing here. (An earlier 273s/340s serial/sharded
+    # pair was a cluster-contention artifact and does not reproduce; the
+    # slower-when-sharded conclusion holds at both scales.) The intra-contig
+    # sharding machinery (plan_pgen_units, per-ordinal readers) is retained
+    # and validated byte-identical at 1M-variant scale for re-enablement
+    # only if a future reader/executor change shifts the bottleneck onto
+    # decode. See docs/roadmap/svar2-conversion-decision-2026-07-15.md and
+    # memory `pgenlib-holds-gil-sharded-reads`.
+    P = 1
+    readers = [
+        [
+            pgenlib.PgenReader(
+                bytes(source), n_samples, allele_idx_offsets=allele_idx_offsets
+            )
+            for _ in range(P)
+        ]
+        for _ in contigs
+    ]
+    if subset_idx is not None:
+        # `readers` is nested (a per-shard pool per contig, P readers each),
+        # so subset every reader in every pool.
+        for pool in readers:
+            for r in pool:
+                r.change_sample_subset(subset_idx)
+
+    # Resolve each dosage field's (dpath, d_offsets) ONCE, up front -- this
+    # depends only on `df`, not on contig/shard, so doing it inside the
+    # contig/shard loop below would re-validate the `.psam` and re-parse
+    # the entire separate-file `.pvar` once per contig for no reason.
+    # Running this pre-pass unconditionally (even if `contigs` is empty)
+    # is a slight improvement: validation now always fires.
+    dosage_dpath_offsets: list[tuple[Path, object]] = []
+    for df in dosage_specs:
+        if df.source == "self":
+            dpath = source
+            d_offsets = allele_idx_offsets
+        else:
+            dpath = Path(df.source)
+            if dpath.suffix != ".pgen":
+                raise ValueError(
+                    f"dosage source for {df.name!r} must be a .pgen, got {dpath}"
+                )
+            if not dpath.exists():
+                raise FileNotFoundError(dpath)
+            # Separate dosage file: samples must match `source`'s
+            # .psam exactly, and variant count must align 1:1 with
+            # `source`'s .pvar.
+            dose_psam = dpath.with_suffix(".psam")
+            if not dose_psam.exists():
+                raise FileNotFoundError(dose_psam)
+            dose_samples = _read_psam(dose_psam).tolist()
+            if dose_samples != all_psam_samples:
+                raise ValueError(
+                    f"dosage file {dpath} samples do not match {source} .psam"
+                )
+            _dc, _dr, d_offsets = _pvar_contig_ranges(_find_pvar(dpath))
+            # 1:1 variant alignment: offset arrays are length
+            # n_variants + 1.
+            if len(d_offsets) != len(allele_idx_offsets):
+                raise ValueError(
+                    f"dosage file {dpath} has "
+                    f"{len(d_offsets) - 1} variants; {source} has "
+                    f"{len(allele_idx_offsets) - 1} variants -- "
+                    ".pvar must align 1:1"
+                )
+            # (position/allele identity beyond count is a caller
+            # precondition, not checked here.)
+        dosage_dpath_offsets.append((dpath, d_offsets))
+
+    # One dosage reader per (contig, shard, dosage_field), parallel to
+    # `readers` ([contig][shard]) with an extra per-field dimension:
+    # `dosage_readers[i][s]` supplies exactly one reader per `dosage_specs`
+    # entry, in spec order.
+    dosage_readers: list[list[list[object]]] = []
+    for _contig in contigs:
+        per_contig: list[list[object]] = []
+        for _shard in range(P):
+            per_shard: list[object] = []
+            for dpath, d_offsets in dosage_dpath_offsets:
+                r = pgenlib.PgenReader(
+                    bytes(dpath), n_samples, allele_idx_offsets=d_offsets
+                )
+                if subset_idx is not None:
+                    r.change_sample_subset(subset_idx)
+                per_shard.append(r)
+            per_contig.append(per_shard)
+        dosage_readers.append(per_contig)
+    return readers, dosage_readers
 
 
 def _find_pvar(pgen: Path) -> Path:

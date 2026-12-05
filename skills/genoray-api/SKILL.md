@@ -18,6 +18,9 @@ description: Use when writing or modifying Python code that imports `genoray` to
 - `genoray.Filter` — VCF filter value object bundling a cyvcf2 record predicate (`record`) with its matching `.gvi` polars expression (`expr`)
 - `genoray.SparseVar` — sparse `.svar` reader/writer
 - `genoray.SparseVar2` — next-gen sparse variant store (VCF/BCF → SVAR2 conversion via `from_vcf` (supports `regions=`/`samples=`/`merge_overlapping=`/`regions_overlap=`), PLINK2 PGEN → SVAR2 conversion via `from_pgen`, N single-sample VCFs/BCFs → one SVAR2 store via a native k-way merge in `from_vcf_list` (`reference`/`no_reference` supported like `from_vcf`, absent sites fill hom-ref; supports `regions=`/`merge_overlapping=`/`regions_overlap=` but **no `samples=`** — the cohort is the file set), SVAR1 (`SparseVar`) → SVAR2 native migration via `from_svar1` (reads no VCF/htslib; biallelic SVAR1 only; supports `regions=`/`samples=`/`merge_overlapping=`/`regions_overlap=` like `from_vcf`/`from_pgen`); range queries via `decode`/`region_counts`/`read_ranges`; mutational-signature support (SBS96/DBS78/ID83) via `annotate_mutations`/`mutation_matrix`/`assign_signatures`, or classify during the write with `from_vcf(signatures=True)`/`from_pgen(signatures=True)`/`from_svar1(signatures=True)`; scalar-numeric INFO/FORMAT field extraction during the write via `from_vcf(info_fields=, format_fields=)`/`from_vcf_list(info_fields=, format_fields=)` (`from_vcf_list` merges INFO first-carrier-wins, FORMAT per-sample); `from_pgen` instead stores per-sample **dosage** tracks as FORMAT fields via `dosages=Sequence[DosageField]` (from the hardcall `.pgen` itself via `source="self"`, or a separate `.pgen`) — it still has no `info_fields=`/`format_fields=` (PGEN has no VCF INFO/FORMAT); `from_svar1` carries SVAR1's existing fields through selectively via `fields=` (`None` default = all, `[]` = none, or a name subset) — read back opt-in via `fields=`/`with_fields`/`available_fields` and attached to `decode`'s result)
+- `genoray.SparseVar3` — tiled, appendable, missingness-aware sparse variant store (`.svar3`); VCF/BCF → SVAR3 via `from_vcf`, N single-sample VCF/BCFs → one SVAR3 callset via `from_vcf_list` (absent sites are hom-ref), PLINK2 PGEN → SVAR3 via `from_pgen` (`dosages=` stored as FORMAT), SVAR2 → SVAR3 via `from_svar2` and biallelic SVAR1 → SVAR3 via `from_svar1` (both write `missingness="unknown"`); range queries via `decode`/`region_counts`, with haplotype-level selection (`haplotypes=`, shape `(R, H, ...)`) and `regions_overlap="variant"|"pos"`; per-(region, haplotype) length change without decoding alleles via `region_ilen` (GVL's clipping rule); dense `uint8` marker x haplotype slab (LAI alphabet REF/ALT/MISSING/UNKNOWN/GAP, constants `SparseVar3.SLAB_*`) via `dense_slab`; optional per-(tile, haplotype) indel-length prefix via `from_*(..., ilen_prefix=True)` + `ilen_prefix(contig, tiles, samples=None, *, haplotypes=None)`; `decode(missing=True)` also returns the no-calls; `call_rate` gives per-site call rate without scanning haplotypes (`regions_overlap="pos"` counts each site once over abutting windows); `append` adds new samples as a new callset (always warns `SparseVar3AppendWarning`). See "SparseVar3 (`.svar3`) — quick reference"
+- `genoray.SparseVar3AppendWarning` — `UserWarning` always emitted by `SparseVar3.append` (sites called in only one callset read as unknown for the other callsets' samples; re-converting jointly called data is better)
+- `genoray.MissingnessUnknownError` — `ValueError` subclass raised when no-calls are requested (`decode(missing=True)`, call rate) from a `SparseVar3` store whose `missingness` is `"unknown"`
 - `genoray.InfoField` / `genoray.FormatField` — frozen dataclasses (`name`, `dtype=None`, `default=None`) configuring a single INFO/FORMAT field for `SparseVar2.from_vcf`; a bare `str` name uses inferred defaults instead
 - `genoray.CallFilter` — frozen dataclass (`field`, `op`, `threshold`, `samples=None`, `keep_missing=True`) passed as `SparseVar2.write_view(call_filter=)`: a call-level predicate over one stored FORMAT field (see "Call-level filtering in `write_view`" below)
 - `genoray.DosageField` — frozen dataclass (`name="dosage"`, `source="self"|Path`, `dtype="f16"|"f32"="f32"`, `default=None`) configuring a PGEN dosage FORMAT field for `SparseVar2.from_pgen`
@@ -43,6 +46,7 @@ Prefer reading these over guessing:
 - `genoray/_svar.py` — `SparseVar`: `__init__`, `from_vcf`, `from_pgen`, `read_ranges`, `read_ranges_with_length(contig, starts=0, ends=POS_MAX, samples=None)` (length-guaranteed range read; returns the same type as `read_ranges` — a `Ragged` or fields-augmented record), `with_fields`, `annotate_mutations`, `mutation_matrix`, `assign_signatures`, `annotate_with_gtf(gtf, level_filter=1, write_back=True, *, strand_encoding=None, codon_null_token=None)` (GTF CDS annotation entry point, returns `pl.DataFrame` with `varID`/`gene_id`/`strand`/`codon_pos`), `cache_afs()` (computes and persists an `AF` column to the `.gvi` index; returns `None`)
 - `genoray/_svar2.py` — `SparseVar2`: `__init__(path, *, fields=None)`, `with_fields(fields)` (new reader over the same store with those fields selected), `available_fields` (`dict[str, StoredField]`, set in `__init__`), `from_vcf` (VCF/BCF → SVAR2 conversion entry point, `signatures=` classifies during the write, `info_fields=`/`format_fields=` extract scalar-numeric fields during the write; supports `regions=`/`samples=`/`merge_overlapping=`/`regions_overlap=`), `from_pgen` (PLINK2 PGEN → SVAR2 conversion entry point; diploid-only, no `ploidy=`/`info_fields=`/`format_fields=`; `dosages=Sequence[DosageField]` stores per-sample dosage tracks as FORMAT fields, read from the hardcall `.pgen` itself (`source="self"`) or a separate `.pgen`; supports `regions=`/`samples=`/`merge_overlapping=`/`regions_overlap=` like `from_vcf`), `from_vcf_list` (N single-sample VCFs/BCFs → one SVAR2 store via a native k-way merge; `sources` accepts a `Sequence`/directory/manifest, resolved by module-level `_resolve_vcf_sources`; `reference`/`no_reference` supported (no_reference skips left-alignment, so cross-file joins require pre-normalized inputs); `info_fields=`/`format_fields=` supported — INFO merges first-carrier-wins, FORMAT stays per-sample; supports `regions=`/`merge_overlapping=`/`regions_overlap=` like `from_vcf`, but **no `samples=`** — the cohort is the file set), `from_svar1` (SVAR1 (`SparseVar`) → SVAR2 native migration entry point; reads no VCF/htslib, `ploidy` from SVAR1 metadata, biallelic SVAR1 only, no `info_fields=`/`format_fields=` (those are VCF-specific) — instead `fields=Sequence[str] | None` selects which SVAR1 fields carry through (`None` default = all, `[]` = none, a subset carries only those names, unknown name raises `ValueError`); `mutcat` is never selectable this way and is always dropped; supports `regions=`/`samples=`/`merge_overlapping=`/`regions_overlap=` like `from_vcf`/`from_pgen`, though regions filter per-record rather than narrowing a covering range up front); `n_samples`/`available_samples`/`contigs`/`ploidy` metadata. Read/query methods live in the mixins: `genoray/_svar2_decode.py` (`decode` — attaches one `Ragged` per selected field, `region_counts`), `genoray/_svar2_batch.py` (public `read_ranges`; internal gvl-only `_overlap_batch`/`_find_ranges`/`_gather_ranges`), and `genoray/_svar2_mutcat.py` (`annotate_mutations`, `mutation_matrix`, `assign_signatures` — COSMIC mutational-signature workflow, mirroring `SparseVar`'s but backed by a per-contig Rust sidecar instead of a `.gvi`-attached field)
 - `genoray/_svar2_fields.py` — `InfoField`/`FormatField`/`DosageField` dataclasses + `FieldDtype` and the header/dtype validation used by `from_vcf(info_fields=, format_fields=)`; `_parse_cli_field_specs` (internal — parses bcftools-style `INFO/x`/`FORMAT/x`/`FMT/x` CLI field strings, used by the `genoray write vcf --fields` CLI); `StoredField` (frozen dataclass: `name`, `category`, `dtype`, `default`, `key`) is the read-side manifest entry type returned by `SparseVar2.available_fields` — not exported at top-level `genoray`, only reached via that dict
+- `genoray/_svar3.py` — `SparseVar3`: `__init__(path, *, fields=None)`, `available_fields`, `with_fields(fields)`, `from_vcf(..., info_fields=None, format_fields=None)`, `from_vcf_list(out, sources, reference=None, ...)`, `from_pgen(out, source, reference=None, *, samples=None, dosages=None, ...)`, `from_svar2(out, source, *, regions=None, samples=None, fields=None, ...)`, `from_svar1(out, source, reference=None, *, regions=None, samples=None, fields=None, ...)`, `decode(contig, regions, *, samples=None, haplotypes=None, missing=False, regions_overlap="variant")`, `region_counts(contig, regions, *, samples=None, haplotypes=None, regions_overlap="variant")`, `region_ilen(contig, regions, *, samples=None, haplotypes=None)`, `dense_slab(contig, positions, *, alleles=None, haplotypes=None, samples=None, layout="site", out=None)`, class constants `SLAB_REF`/`SLAB_ALT`/`SLAB_MISSING`/`SLAB_UNKNOWN`/`SLAB_GAP` (0-4), `call_rate(contig, regions, *, regions_overlap="variant")`, `ilen_prefix(contig, tiles, samples=None, *, haplotypes=None)`, `append(source, reference=None, *, source_type="vcf", **kwargs) -> int`, properties `contigs`/`available_samples`/`n_samples`/`ploidy`/`tile_size`/`block_size`/`missingness`; `_decode_pairs` is internal (gvl). `genoray/_errors.py` — `MissingnessUnknownError`, `SparseVar3AppendWarning`
 - `genoray/_cli/__main__.py` — the `genoray` CLI (`index`, `write vcf`/`write pgen`/`write svar1` (all → SVAR2), top-level `write-svar1` (legacy VCF/PGEN → SVAR1), `view` / `view svar1`, `concat`, `split`)
 - `genoray/_signatures/` — `cosmic_signatures`, `fit_signatures`, `Forward`, `Spa`, `Strategy`, `Metric`, `ActivityScale`, `SPA_CONNECTED_GROUPS`. `fit_signatures(..., strategy=Forward()|Spa())` selects the refit algorithm; `Forward` is genoray's own greedy forward selection (the default), `Spa` reimplements SigProfilerAssignment's `cosmic_fit` (backward elimination from the saturated signature set, then add-remove refinement)
 - `genoray/_reference.py` — `Reference`: `from_path`, `fetch`, `contig_array`
@@ -1271,6 +1275,280 @@ genoray raises standard Python builtins, by category:
 - `OSError` — a corrupt/truncated store sidecar or an underlying disk I/O failure.
 - `RuntimeError` — an internal genoray bug (a worker thread panicked); please
   report it.
+
+## SparseVar3 (`.svar3`) — quick reference
+
+`SparseVar3` is the tiled successor to SVAR2: calls are stored per genomic
+tile and haplotype block (`tile_size` bp x `block_size` haplotypes), and
+no-calls (`./.`, `./1`) are recorded separately from calls. Coordinates are
+0-based half-open; shapes follow SVAR2's `(regions, samples, ploidy, ~variants)`.
+
+```python
+from genoray import SparseVar3
+
+SparseVar3.from_vcf("out.svar3", "file.vcf.gz", "ref.fa",
+                    tile_size=1_000_000, block_size=1024)
+sv = SparseVar3("out.svar3")
+sv.contigs, sv.available_samples, sv.ploidy
+sv.tile_size, sv.block_size   # storage geometry; does not change query results
+sv.missingness                # "recorded" (from_vcf/from_vcf_list/from_pgen) or "unknown" (from_svar2/from_svar1)
+
+calls = sv.decode("chr1", [(81_000, 82_000)])                 # Ragged record
+calls, missing = sv.decode("chr1", [(81_000, 82_000)], missing=True)
+calls = sv.decode("chr1", regions, samples=["s2", "s1"])      # select + reorder
+calls = sv.decode("chr1", regions, haplotypes=[("s2", 1), 0])  # (R, H, None): hap-level selection
+sv.region_counts("chr1", regions)                              # (R, S, P) call counts
+sv.region_ilen("chr1", regions)                                # (R, S, P) int32 length change, no alleles
+sv.dense_slab("chr1", markers, alleles="ACG...")              # (n_sites, H) uint8 codes, SLAB_*
+sv.call_rate("chr1", regions)                                  # polars DataFrame, one row per site
+sv.call_rate("chr1", windows, regions_overlap="pos")           # each site in exactly one window
+sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32; needs ilen_prefix=True
+```
+
+- `decode` returns a record `Ragged` with fields `pos` (i32), `ilen` (i32) and
+  `allele` (ALT bytes; pure deletions have an empty ALT), shape `(R, S, P, None)`,
+  the same layout as `SparseVar2.decode`. `samples=` takes names (or indices) and
+  reorders; `S` is then `len(samples)`.
+- `haplotypes=` (on `decode`, `region_counts`, `region_ilen`, `ilen_prefix`)
+  selects and reorders single haplotypes instead of whole samples; mutually
+  exclusive with `samples=` (`ValueError`). Entries are flat hap indices
+  `sample_index * ploidy + ploid` and/or `(sample, ploid)` pairs (sample a
+  name or index); an `(H, 2)` integer array is read as pairs. Pass several
+  entries as a list or array; a bare top-level tuple such as `(3, 1)` raises
+  `TypeError` (ambiguous: use `[3, 1]` for flat indices or `[(3, 1)]` for a
+  pair). The
+  `(S, P)` axes become one `H` axis: `decode` → `(R, H, None)`,
+  `region_counts`/`region_ilen` → `(R, H)`, `ilen_prefix` → `(T, H)`. Only the
+  selected haplotypes' runs are read; the I/O saving is proportional for
+  haplotypes stored close together (e.g. contiguous indices), while a
+  scattered subset still touches most hap-data pages (chunk site tables are
+  still read per tile). An out-of-range
+  index or ploid raises `ValueError`. `_decode_pairs` (internal, gvl) keeps
+  `samples` only.
+- `regions_overlap=` (on `decode`, `region_counts`, `call_rate`; names as
+  SVAR2's write-time `regions_overlap`): `"variant"` (default) selects every
+  site whose reference span overlaps the region, so a deletion (anchored at
+  `pos`, removing ref `[pos + 1, pos + 1 - ilen)`) appears in every region
+  holding its anchor or a removed base. `"pos"` selects only sites whose `pos`
+  is in `[start, end)`: abutting windows tiling a contig list each site exactly
+  once (an empty region selects nothing). `"record"` is not offered; any other
+  value raises `ValueError`.
+- `region_ilen(contig, regions, *, samples=None, haplotypes=None)` →
+  `int32` `(R, S, P)` (or `(R, H)`): per haplotype, the length change over the
+  region, so the haplotype spans `end - start + out` bases there. Computed
+  from the `"variant"`-overlap calls without decoding alleles, with
+  GenVarLoader's `hap_diffs_svar2` rule: calls walked in `decode` order; a
+  deletion counts only its removed bases inside `[start, end)` (`ilen +
+  max(start - pos - 1, 0) + max(pos + 1 - ilen - end, 0)`); a call starting at
+  or after `start` inside the ref span of an earlier counted call (e.g. a
+  deletion at the same base as a SNP) is skipped; no-calls count nothing.
+  Works on any region (unlike `ilen_prefix`, tile boundaries only) and needs no
+  sidecar.
+- `dense_slab(contig, positions, *, alleles=None, haplotypes=None,
+  samples=None, layout="site", out=None)` → C-contiguous `uint8` slab,
+  `(n_sites, H)` for `layout="site"` or `(H, n_sites)` for `"hap"` (`H` = the
+  selected haplotypes, default all, in selection order; `haplotypes=` /
+  `samples=` as on `decode`). Built in Rust with the GIL released. Needs
+  `missingness == "recorded"` (else `MissingnessUnknownError`); a corrupt
+  store raises `OSError`. `positions`: 1-D integers, 0-based, strictly
+  increasing (else `ValueError`); they need not be sites (nothing there →
+  REF). `alleles`: optional one ACGT base per position (`str`/`bytes`, list,
+  or `S1`/`uint8` array; any case). Codes (class constants), from the calls and
+  no-calls whose reference span `[pos, pos + 1 - min(ilen, 0))` holds the
+  marker `P`: `SLAB_REF`=0 none; `SLAB_ALT`=1 a SNP call at `P` with base
+  `alleles[i]` (any SNP when `alleles=None`); `SLAB_MISSING`=2 a no-call of a
+  record whose span holds `P`; `SLAB_UNKNOWN`=3 a SNP call at `P` with another
+  base; `SLAB_GAP`=4 a deletion call removing `P` (a deletion's `pos` is its
+  anchor base, which it keeps; the removed bases may lie in later tiles). An
+  insertion/deletion called *at* `P` leaves it REF. Precedence when several
+  apply: GAP > UNKNOWN > ALT > MISSING > REF. After `append` (several
+  callsets), a site another callset lists but the haplotype's callset does
+  not is unknown for it and reads `SLAB_MISSING` over the site's span
+  (matched by position + allele: a different site of its own callset at `P`
+  still counts, and its call outranks MISSING); `decode` reports neither a
+  call nor a no-call there. Positions no callset lists stay REF. `out=`: a preallocated
+  C-contiguous writeable `uint8` array of exactly that shape, overwritten and
+  returned (`ValueError` otherwise).
+- **`missing=False` (default) omits no-calls, so a no-call haplotype reads as
+  reference** at that site. Nothing is imputed. Pass `missing=True` to get a
+  `(calls, missing)` tuple of two `Ragged`s with identical shape and fields;
+  `missing` lists the atoms each haplotype is a no-call at. A `./.` on a
+  multi-allelic record lists every atom of that record for both ploids; a
+  half-call `./1` lists the atoms for the `.` ploid only.
+- A site can appear in both `calls` and `missing` for one haplotype when
+  distinct records atomize to the same atom (e.g. `GAT>A` also yields a `G>A`
+  SNP atom).
+- `missingness` is `"recorded"` for stores written by `from_vcf`,
+  `from_vcf_list` and `from_pgen`, and `"unknown"` for stores converted from
+  SVAR2/SVAR1 (`from_svar2`/`from_svar1`: those formats keep no no-calls). On
+  an `"unknown"` store no-calls cannot be listed: `decode(missing=True)` and
+  `call_rate` raise `genoray.MissingnessUnknownError` (a `ValueError`), and
+  `append` raises `ValueError`. `decode(missing=False)` works as usual.
+- Regions: negative bounds clamp to 0, `end < start` raises `ValueError`, a
+  region past the last variant is empty, and an empty region `[p, p)` returns
+  deletions strictly spanning `p` (as SVAR2). A contig is resolved through
+  `ContigNormalizer` (`1` == `chr1`); unknown contigs raise
+  `ValueError("... not found in store ...")`.
+- `call_rate(contig, regions, *, regions_overlap="variant")` returns a
+  `pl.DataFrame` with one row per site in each region (same
+  `regions_overlap` rule as `decode`; with the default a deletion spanning
+  several windows is a row in each, so use `"pos"` when summing over
+  abutting windows), ordered by region then
+  position: `region` (u32, index into `regions`), `pos` (i32, 0-based), `ilen`
+  (i32), `allele` (binary), `n_listed` (i64), `n_missing` (i64) and
+  `call_rate` (f64) = `(n_listed - n_missing) / n_listed`. Counts come from the
+  stored per-chunk counts and the per-callset site lists; no haplotype is read.
+  `n_listed` counts only haplotypes whose callset lists the site: a haplotype of
+  a callset that never saw the site is unknown and excluded from both numerator
+  and denominator. An atom with no carrier in a callset is dropped at write time
+  and does not appear, even if some haplotypes are no-call there. Raises
+  `MissingnessUnknownError` on an `"unknown"` store.
+- INFO/FORMAT fields: write with `from_vcf(..., info_fields=[...],
+  format_fields=[...])`, using the same declarations as `SparseVar2.from_vcf`
+  (a bare name or an `InfoField`/`FormatField` with `dtype`/`default`; scalar
+  Integer/Float, plus Flag for INFO). INFO is stored once per callset site.
+  FORMAT is stored per carrier call; no-calls carry no values. Auto dtypes
+  narrow from the values actually stored. `sv.available_fields` maps each key
+  to a `StoredField`, exactly as in SVAR2. Keys are the bare name, or
+  `INFO/<name>` / `FORMAT/<name>` when a name is in both categories. Fields are
+  opt-in: `SparseVar3(path, fields=["DP", "AF"])` or
+  `sv.with_fields(["DP"])`. An unknown key raises
+  `ValueError("... not in this store ...")`. `decode` then adds one record
+  field per selected key, parallel to `pos`, in the stored dtype. The INFO
+  value is the site's value; the FORMAT value is that sample's. Missing values
+  are the dtype's sentinel (`iinfo.max` for unsigned, `iinfo.min` for signed,
+  NaN for float) unless the field has a `default`. The `missing` Ragged of
+  `decode(missing=True)` carries no field values.
+  ```python
+  sv = SparseVar3("out.svar3", fields=["DP", "AF"])
+  calls = sv.decode("chr1", [(81_000, 82_000)])
+  calls["DP"], calls["AF"]   # Ragged, same shape/offsets as calls["pos"]
+  ```
+- `from_vcf(out, source, reference=None, *, regions=, merge_overlapping=False,
+  samples=, ploidy=2, tile_size=1_000_000, block_size=1024, ilen_prefix=False, check_ref="e",
+  overwrite=False, info_fields=None, format_fields=None, ...)`
+  returns the count of dropped out-of-scope (symbolic/breakend) ALTs; this is
+  currently always 0 (`skip_out_of_scope` is not exposed).
+  `block_size` must be a positive multiple of `ploidy`.
+- `ilen_prefix=True` (every `from_*` writer, including `from_svar2`/
+  `from_svar1`) also writes the optional `ilen_prefix.bin` sidecar, 4 bytes
+  per (tile, haplotype). Read it with `sv.ilen_prefix(contig, tiles,
+  samples=None, *, haplotypes=None) -> np.ndarray` of shape
+  `(len(tiles), S, P)` (or `(len(tiles), H)`), `int32`: entry
+  `[i, s, p]` is the sum of the full `ilen` (as `decode` reports it: INS > 0,
+  DEL < 0, SNP 0) of every call of haplotype `(s, p)` whose `pos` is
+  `< tiles[i] * tile_size`. A deletion starting in an earlier tile counts in
+  full even if it reaches into this tile, and each indel counts once.
+  No-calls contribute nothing. Any tile `>= 0` is accepted; tiles past the
+  last one with data return the haplotype's total. `samples=` selects and
+  reorders as in `decode` (unknown name: `ValueError`); a negative tile raises
+  `ValueError`. A store written without it raises
+  `FileNotFoundError` (message names `ilen_prefix=True`). The sidecar is a
+  store-wide choice fixed at creation: `append` writes rows for the new
+  samples iff the store has it, and does not accept `ilen_prefix=`.
+- `from_vcf_list(out, sources, reference=None, *, regions=None,
+  merge_overlapping=False, ploidy=2,
+  tile_size=1_000_000, block_size=1024, ilen_prefix=False, threads=None,
+  overwrite=False, check_ref="e", progress=False, log_level="info",
+  max_mem=None, info_fields=None, format_fields=None) -> int` merges N
+  single-sample VCF/BCFs (a list, a directory, one file, or a manifest, as
+  `SparseVar2.from_vcf_list`) into **one callset**: one store sample per file,
+  in `sources` order, named from each header (duplicates raise). A site absent
+  from a sample's file is **hom-ref** for that sample (not missing, not
+  unknown); an in-file `./.` is recorded as missing. No `samples=`. INFO is
+  first-carrier-wins across files; FORMAT is each sample's own value. Within
+  one file, two records yielding the same atom (`GAT>A` and `G>A` both give the
+  `G>A` SNP) collapse to one call, last record wins, as SVAR2's list merge
+  does, so such a file can differ from `from_vcf` on the merged VCF.
+- `from_pgen(out, source, reference=None, *, regions=None,
+  merge_overlapping=False, samples=None, dosages=None, tile_size=1_000_000, block_size=1024, ilen_prefix=False,
+  threads=None, overwrite=False, check_ref="e", progress=False,
+  log_level="info", max_mem=None) -> int` converts a `.pgen` (+ `.pvar`/
+  `.pvar.zst` + `.psam`) through pgenlib, as `SparseVar2.from_pgen`. Diploid
+  only (no `ploidy`); pgenlib missing genotypes are recorded as missing.
+  `samples=` selects and reorders `.psam` samples; an atom with no carrier
+  among the selected samples is dropped, with its no-calls. `dosages=` takes
+  `DosageField`s and stores each as a FORMAT field, per carrier call
+  (`SparseVar3(path, fields=["dosage"])`).
+- `from_svar2(out, source, *, regions=None, merge_overlapping=False,
+  samples=None, fields=None,
+  tile_size=1_000_000, block_size=1024, ilen_prefix=False, threads=None,
+  overwrite=False,
+  progress=False, log_level="info") -> int` converts a finished SVAR2 store.
+  No reference: atoms are copied as stored. `decode(missing=False)` returns
+  the same calls as `SparseVar2.decode` (within a cell, a SNP and an indel at
+  one position may come back in the other order). `regions=` keeps a call
+  iff its position is in a region; `samples=` selects and reorders by name.
+  `fields=` names SVAR2 field keys to carry over (`None` = all, `[]` = none,
+  unknown raises `ValueError`); each keeps its SVAR2 dtype and default, so
+  `meta.json` `fields` match the source's. `missingness` is `"unknown"`.
+  Returns 0.
+- `from_svar1(out, source, reference=None, *, regions=None,
+  merge_overlapping=False, samples=None, fields=None, tile_size=1_000_000, block_size=1024, ilen_prefix=False,
+  threads=None, overwrite=False, check_ref="e", progress=False,
+  log_level="info") -> int` converts a **biallelic** SVAR1 (`SparseVar`) store directly (no SVAR2
+  step), as `SparseVar2.from_svar1`: `reference=None` trusts the store to be
+  normalized; `fields=` selects SVAR1 FORMAT fields (`None` = all except
+  `mutcat`, `[]` = none). `missingness` is `"unknown"`. Returns 0.
+- All SVAR3 writers validate every input before deleting an existing `out`
+  under `overwrite=True`. `out` that is a symlink (even a dangling one) counts
+  as existing.
+- Every SVAR3 writer (`from_*` and `append`) takes `merge_overlapping=False`:
+  overlapping regions raise `ValueError` unless `merge_overlapping=True`,
+  which coalesces overlapping and abutting regions (as SVAR2).
+- **Single writer.** A store takes one writer at a time: every write
+  (`from_*` creating or overwriting a store, and `append`) holds an exclusive
+  `flock` on `<store>/.lock` until it commits. A second writer does not wait:
+  it raises `OSError` ("store is being written by another process") and
+  changes nothing; `overwrite=True` on a store being written raises the same
+  without deleting it. `append` also refuses (`ValueError`, nothing written)
+  if another writer committed after `sv` was opened; reopen and retry.
+  Readers never lock; they see the last committed `meta.json`. The lock is
+  advisory and local-host only (`flock` semantics, so do not rely on it over
+  NFS).
+- A corrupt store (a chunk or index that fails to parse) makes `decode`,
+  `region_counts`, `call_rate` and `ilen_prefix` raise
+  `OSError("store is corrupt: SVAR3 chunk row N is corrupt: ...")`. A
+  `meta.json` that parses as JSON but is not a valid SVAR3 manifest raises
+  `OSError("cannot read meta.json: ...")`, and a corrupt or inconsistent chunk
+  index raises `OSError('cannot open contig "<name>": ...')`, both when the
+  contig is first read (a `meta.json` that is not JSON at all fails earlier,
+  at `SparseVar3(...)`, with a `ValueError` from the JSON parser).
+  Per-haplotype data is validated
+  lazily, when that haplotype is read: a corrupt haplotype raises `OSError`
+  only from calls that read it (`decode`/`region_counts` of its sample, or
+  of all samples), while other samples of the same chunk still decode.
+  `call_rate` reads site tables only, so it can succeed on such a store.
+  There is no checksum: corruption that keeps every haplotype's own index
+  entries valid (e.g. a coordinated edit of neighbouring entries) is not
+  detected and reads wrong calls silently.
+- `SparseVar2(<svar3 store>)` raises `ValueError` pointing to `SparseVar3`.
+- `sv.append(source, reference=None, *, source_type="vcf", **kwargs) -> int`
+  adds **new samples** as a new **callset** (new haplotype blocks) to an
+  existing store. `source_type` is `"vcf"`, `"vcf_list"` or `"pgen"`; kwargs
+  are that writer's (`from_vcf`/`from_vcf_list`/`from_pgen`) minus
+  `tile_size`, `block_size`, `ploidy`, `ilen_prefix`, `overwrite` (fixed by
+  the store; passing one raises `TypeError`). It **always** warns
+  `genoray.SparseVar3AppendWarning`: a site called in only one callset reads
+  as **unknown** for the other callsets' samples (absent from `decode`, not
+  missing, excluded from `call_rate`'s `n_listed`). If the samples were called
+  jointly, re-convert them together instead; frequent appends are not a
+  supported pattern. Raises `ValueError` before writing anything if a sample
+  is already in the store, the ploidy differs, the store's `missingness` is
+  `"unknown"`, a contig is spelled differently (`1` vs `chr1`), or the
+  INFO/FORMAT field set differs from the store's. **Field dtypes never
+  change**: the new values are written in the store's existing dtypes, and if
+  they do not fit (e.g. `DP=70000` into a `u8` field) `ValueError` is raised
+  and nothing is committed. Auto dtypes narrow to the first callset's values,
+  so if later callsets may hold larger values, **pass an explicit wider
+  `dtype`** (`InfoField`/`FormatField`/`DosageField(dtype=...)`) at the
+  initial `from_*` conversion. Fields may be listed in any order (matched by
+  name and category). Existing bytes are never rewritten: new chunks,
+  index rows and long alleles go after the committed lengths, the store may
+  grow new contigs and more tiles, and `meta.json` is replaced atomically;
+  leftovers of an interrupted append are discarded on the next append. `sv` is
+  reloaded (keeping its `fields` selection). Returns the dropped-ALT count
+  (0), as `from_*`.
 
 ## CLI
 

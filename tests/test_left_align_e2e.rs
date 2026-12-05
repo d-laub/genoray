@@ -45,6 +45,7 @@ fn drain(bcf: &Path, fasta: &Path, chrom: &str, samples: &[&str]) -> Vec<(u32, i
         false,
         genoray_core::normalize::CheckRef::Error,
         &[],
+        false,
     )
     .unwrap();
     let mut out = Vec::new();
@@ -266,6 +267,7 @@ fn left_shifts_stay_sorted_across_chunk_boundaries() {
         false,
         genoray_core::normalize::CheckRef::Error,
         &[],
+        false,
     )
     .unwrap();
     let mut positions = Vec::new();
@@ -344,6 +346,7 @@ proptest! {
             false,
             genoray_core::normalize::CheckRef::Error,
             &[],
+            false,
         )
         .unwrap();
         let mut positions = Vec::new();

@@ -162,6 +162,11 @@ pub struct DenseChunk {
     // Dense Genotype Tensor - Shape (Variants, Samples, Ploidy), bit-packed
     pub genos: BitGrid3, // (V, S, P)
 
+    // Per-record missing (no-call) bits, same (V, S, P) shape and flat index as
+    // `genos`. `BitGrid3::zeros(0, 0, 0)` unless the assembler tracks missingness
+    // (SVAR3 only). Every atom of a multi-allelic record shares the same row.
+    pub missing: BitGrid3,
+
     // Staged INFO/FORMAT field columns, one per requested `FieldSpec`, in the
     // same relative order as they appear (filtered by category) in the
     // `fields` slice passed to `VcfChunkReader::new`. Empty when no fields
@@ -233,9 +238,10 @@ pub(crate) const FORMAT_BYTES_PER_SAMPLE_PER_VARIANT: usize = 12;
 impl DenseChunk {
     /// Approximate heap bytes held by this chunk.
     ///
-    /// Used only by the benchmark gauge, so it counts the dominant allocations
-    /// (the packed grid, the variant metadata vectors, and staged field
-    /// columns) and ignores per-Vec overhead.
+    /// Counts the dominant allocations (the packed grids, the variant
+    /// metadata vectors, and staged field columns) and ignores per-Vec
+    /// overhead. `missing` is an empty grid (0 bytes) unless the assembler
+    /// ran with `track_missing`, in which case it costs as much as `genos`.
     pub fn approx_bytes(&self) -> u64 {
         let meta = (self.pos.len() * 4
             + self.global_idx.len() * 4
@@ -248,7 +254,7 @@ impl DenseChunk {
             .chain(self.format_staged.iter())
             .map(|c| c.approx_bytes())
             .sum();
-        meta + self.genos.approx_bytes() + staged
+        meta + self.genos.approx_bytes() + self.missing.approx_bytes() + staged
     }
 }
 
@@ -356,6 +362,34 @@ mod tests {
             super::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT,
             std::mem::size_of::<f64>() + STAGED
         );
+    }
+
+    fn dense_chunk(n_variants: usize, missing: BitGrid3) -> DenseChunk {
+        DenseChunk {
+            chunk_id: 0,
+            pos: vec![0; n_variants],
+            global_idx: vec![0; n_variants],
+            ilens: vec![0; n_variants],
+            alt: Vec::new(),
+            alt_offsets: vec![0; n_variants + 1],
+            genos: BitGrid3::zeros(n_variants, 100, 2),
+            missing,
+            info_staged: Vec::new(),
+            format_staged: Vec::new(),
+            carriers: None,
+            format_by_carrier: None,
+        }
+    }
+
+    #[test]
+    fn approx_bytes_counts_tracked_missing_grid() {
+        let untracked = dense_chunk(64, BitGrid3::zeros(0, 0, 0));
+        let tracked = dense_chunk(64, BitGrid3::zeros(64, 100, 2));
+        assert_eq!(
+            tracked.approx_bytes() - untracked.approx_bytes(),
+            tracked.genos.approx_bytes()
+        );
+        assert!(tracked.missing.approx_bytes() > 0);
     }
 
     // Manual flat-index helper to validate against BitGrid3's internal math.

@@ -15,26 +15,29 @@ __version__ = version("genoray")
 
 __all__ = [
     "PGEN",
-    "Reference",
+    "SPA_CONNECTED_GROUPS",
     "VCF",
+    "ActivityScale",
+    "CallFilter",
+    "Criterion",
+    "DosageField",
     "Filter",
+    "FormatField",
+    "Forward",
+    "InfoField",
+    "Metric",
+    "MissingnessUnknownError",
+    "Reference",
+    "Spa",
     "SparseVar",
     "SparseVar2",
-    "InfoField",
-    "FormatField",
-    "CallFilter",
-    "DosageField",
+    "SparseVar3",
+    "SparseVar3AppendWarning",
+    "Strategy",
     "Tuning",
+    "cosmic_signatures",
     "exprs",
     "fit_signatures",
-    "cosmic_signatures",
-    "Criterion",
-    "Forward",
-    "Spa",
-    "Strategy",
-    "SPA_CONNECTED_GROUPS",
-    "Metric",
-    "ActivityScale",
 ]
 
 # Public name -> (module path, attribute name | None for the module itself).
@@ -45,6 +48,9 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "Filter": ("genoray._vcf", "Filter"),
     "SparseVar": ("genoray._svar", "SparseVar"),
     "SparseVar2": ("genoray._svar2", "SparseVar2"),
+    "SparseVar3": ("genoray._svar3", "SparseVar3"),
+    "MissingnessUnknownError": ("genoray._errors", "MissingnessUnknownError"),
+    "SparseVar3AppendWarning": ("genoray._errors", "SparseVar3AppendWarning"),
     "InfoField": ("genoray._svar2_fields", "InfoField"),
     "FormatField": ("genoray._svar2_fields", "FormatField"),
     "CallFilter": ("genoray._svar2_fields", "CallFilter"),
@@ -75,6 +81,8 @@ def __getattr__(name: str):
 
 if TYPE_CHECKING:  # pragma: no cover
     from . import exprs as exprs
+    from ._errors import MissingnessUnknownError as MissingnessUnknownError
+    from ._errors import SparseVar3AppendWarning as SparseVar3AppendWarning
     from ._pgen import PGEN as PGEN
     from ._reference import Reference as Reference
     from ._signatures import SPA_CONNECTED_GROUPS as SPA_CONNECTED_GROUPS
@@ -92,6 +100,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ._svar2_fields import DosageField as DosageField
     from ._svar2_fields import FormatField as FormatField
     from ._svar2_fields import InfoField as InfoField
+    from ._svar3 import SparseVar3 as SparseVar3
     from ._tuning import Tuning as Tuning
-    from ._vcf import Filter as Filter
     from ._vcf import VCF as VCF
+    from ._vcf import Filter as Filter
