@@ -189,13 +189,13 @@ def decode_keys(
     return ilen, out, str_off
 
 
-def svar2_rows(
-    g: dict, rows: np.ndarray, regions_of_rows: np.ndarray, sort: bool = True
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """`(pos, key, row_off)` of hap rows of a `_gather_ranges` dict: the sparse
-    `vk_off` span plus the dense positions whose `dense_present` bit is set.
-    With `sort`, merged and position-sorted per row (sparse first on ties, as
-    GVL `merge_hap`); without, sparse then dense per row, unordered."""
+def svar2_pos_rows(
+    g: dict, rows: np.ndarray, regions_of_rows: np.ndarray, keys: bool = True
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, int]:
+    """`(pos, key, row, n_sparse)` of every call of hap `rows` of a
+    `_gather_ranges` dict, unordered: the sparse `vk_off` spans (the first
+    `n_sparse` calls) then the dense positions whose `dense_present` bit is
+    set. `row` indexes into `rows`. `key` is `None` unless `keys`."""
     rows = np.asarray(rows, np.int64)
     n = rows.shape[0]
     vk_off = np.asarray(g["vk_off"], np.int64)
@@ -208,13 +208,14 @@ def svar2_rows(
     dp = np.asarray(g["dense_present"])
     w0 = int(width[0]) if n else 0
     if n and (width == w0).all() and (dpo == dpo[0] + w0 * np.arange(n)).all():
-        # one region, rows back to back: unpack the bit block once
+        # equal widths, rows back to back: unpack the bit block once (each
+        # row's columns start at its own region's dense_range)
         b0 = int(dpo[0])
         lo8, hi8 = b0 >> 3, (b0 + n * w0 + 7) >> 3
         bits = np.unpackbits(dp[lo8:hi8], bitorder="little")
         bits = bits[b0 - 8 * lo8 : b0 - 8 * lo8 + n * w0].reshape(n, w0)
         d_row, col = np.nonzero(bits)
-        d_col = dr[0, 0] + col
+        d_col = dr[d_row, 0] + col
     else:
         bit = ragged_arange(dpo, width)
         on = ((dp[bit >> 3] >> (bit & 7).astype(np.uint8)) & 1).astype(bool)
@@ -223,17 +224,33 @@ def svar2_rows(
     pos = np.concatenate(
         [np.asarray(g["vk_pos"])[s_idx], np.asarray(g["dense_pos"])[d_col]]
     )
-    key = np.concatenate(
-        [np.asarray(g["vk_key"])[s_idx], np.asarray(g["dense_key"])[d_col]]
+    key = (
+        np.concatenate(
+            [np.asarray(g["vk_key"])[s_idx], np.asarray(g["dense_key"])[d_col]]
+        )
+        if keys
+        else None
     )
     row = np.concatenate([s_row, d_row])
+    return pos, key, row, int(s_idx.shape[0])
+
+
+def svar2_rows(
+    g: dict, rows: np.ndarray, regions_of_rows: np.ndarray, sort: bool = True
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`(pos, key, row_off)` of hap rows of a `_gather_ranges` dict: the sparse
+    `vk_off` span plus the dense positions whose `dense_present` bit is set.
+    With `sort`, merged and position-sorted per row (sparse first on ties, as
+    GVL `merge_hap`); without, sparse then dense per row, unordered."""
+    n = np.asarray(rows).shape[0]
+    pos, key, row, n_sparse = svar2_pos_rows(g, rows, regions_of_rows)
+    assert key is not None
     row_off = np.zeros(n + 1, np.int64)
     np.cumsum(np.bincount(row, minlength=n), out=row_off[1:])
     if not sort:
         return pos, key, row_off
-    src = np.concatenate(
-        [np.zeros(s_idx.shape[0], np.int8), np.ones(d_col.shape[0], np.int8)]
-    )
+    src = np.ones(pos.shape[0], np.int8)
+    src[:n_sparse] = 0
     o = np.lexsort((src, pos, row))
     return pos[o], key[o], row_off
 
