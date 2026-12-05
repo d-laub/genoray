@@ -959,6 +959,119 @@ SparseVar3.dense_slab(
   markers), the spec's plan of compiling markers into a dense store remains
   the right call. SVAR3 is the better source for hap-chunked target reads.
 
+#### Native `dense_slab` (measured)
+
+`SparseVar3.dense_slab(contig, positions, *, alleles=None, haplotypes=None,
+samples=None, layout="site", out=None)` now exists. It differs from the
+proposed signature above in three ways:
+
+- `missing_code` is gone. The codes are fixed (cuevo's LAI alphabet):
+  REF=0, ALT=1, MISSING=2, UNKNOWN=3, GAP=4.
+- The "one atom per position" rule is gone too. A SNP call whose base is
+  not `alleles[i]` reads UNKNOWN.
+- A deletion that removes the marker reads GAP, even when the deletion is
+  anchored in an earlier tile. A deletion's `pos` is its anchor base, which
+  it keeps.
+
+When several codes apply to a cell, precedence is GAP > UNKNOWN > ALT >
+MISSING > REF.
+
+The slab is built in Rust and written straight into the output. The GIL is
+released, and the work runs in parallel over (block, tile) and hap chunks.
+For each hap, a sorted list of candidate sites is checked against the hap's
+run: a galloping search on the sparse list, or a rank lookup on the dense
+row.
+
+How it was measured:
+
+- Bench arm `dense_slab` in `lai_ingest_bench`.
+- One call for the whole slab, with the markers' ALT bases passed as
+  `alleles=`.
+- Interleaved with the existing forms: 16 pinned CPUs; 5 rounds on kgp and
+  3 rounds on bb.
+
+**Equivalence.** On every slab, `dense_slab` equals `svar3_points` wherever
+`dense_slab` is REF or ALT. Elsewhere it only refines that slab: there were
+0 mismatches.
+
+On the kgp panel:
+
+- 113,200 cells are GAP (0.3%). In the `regions_overlap="pos"` slab these
+  read REF or ALT, because a deletion anchored before the marker removes the
+  marker's base.
+- 250 cells are a MISSING that only `dense_slab` reports: a no-call deletion
+  over the marker.
+- No cells are UNKNOWN, as expected, because each marker holds one atom.
+
+bb has no no-calls at its markers and no GAP cells.
+
+**Time** is the median. "× points" is the speedup of `dense_slab` over the
+best existing SVAR3 form (`svar3_points` on every row except bb's 50-hap
+chunks, where `svar3_span` is best).
+
+| Corpus | Shape | `dense_slab` | Best SVAR3 form | PGEN | × points | × PGEN |
+|---|---|---|---|---|---|---|
+| kgp | panel (6,404 × 5,682) | 36.5 ms (1.0 G cells/s) | 1.51 s | 438 ms | **41×** | **12×** |
+| kgp | 50 contiguous | 1.8 ms | 22.4 ms | 84 ms | **12×** | **46×** |
+| kgp | 50 random | 3.7 ms | 25.7 ms | 97 ms | **7.0×** | **27×** |
+| kgp | 1,024 contiguous | 9.9 ms | 276 ms | 173 ms | **28×** | **17×** |
+| kgp | 1,024 random | 9.2 ms | 292 ms | 219 ms | **32×** | **24×** |
+| bb | panel (400k × 1,000) | 205 ms (1.95 G cells/s) | 13.7 s | 2.00 s | **67×** | **9.8×** |
+| bb | 50 contiguous | 1.2 ms | 3.2 ms | 51 ms | **2.6×** | **41×** |
+| bb | 50 random | 2.5 ms | 3.9 ms | 61 ms | **1.6×** | **25×** |
+| bb | 1,024 contiguous | 2.6 ms | 31.6 ms | 66 ms | **12×** | **25×** |
+| bb | 1,024 random | 7.2 ms | 47.3 ms | 97 ms | **6.6×** | **14×** |
+
+**Cold pages** are the same as `svar3_points`. For example, the kgp panel
+reads 22,091 pages and the bb panel 128,792. Random chunks still touch
+nearly every page.
+
+**Memory.** Two measures:
+
+- `tracemalloc` peak: one untimed run, Python and numpy allocations only.
+- Peak-RSS rise: the rise of the process's peak RSS (`VmHWM`) over each
+  timed call, maximum over the rounds.
+
+Peak-RSS rise has two limits:
+
+- It is a lower bound for heap use, because the allocator reuses freed
+  pages that are already resident.
+- It also counts mmapped store pages that the call touches. For example,
+  `dense_slab` shows 91 MiB on bb 50 random.
+
+| Corpus | Shape | `dense_slab` tracemalloc / RSS rise | `svar3_points` | `svar3_span` | PGEN |
+|---|---|---|---|---|---|
+| kgp | panel | 34.7 MiB (= the output) / ~0 | 370 MiB / 4 MiB | 1,273 / 1,230 MiB | 115 / 103 MiB |
+| kgp | 1,024 random | 5.6 MiB / 0.1 MiB | 126 / 0 MiB | 621 / 7 MiB | 94 / 40 MiB |
+| bb | panel | 381.5 MiB (= the output) / 387 MiB | 673 / 796 MiB | 1,174 / 1,125 MiB | 458 / 385 MiB |
+| bb | 1,024 random | 1.0 MiB / 4.4 MiB | 29 / 2 MiB | 60 / 25 MiB | 25 / 0.1 MiB |
+
+The `svar3_points` figures already include the per-call cap of 2^23 cells.
+Without that cap, its offsets alone come to 16 B per cell. `dense_slab`
+needs no cap: its extra memory over the 1 B/cell output is the per-task
+site lists. For the panel, that means the peak is the output.
+
+**What this changes in the recommendation above.**
+
+The speed gain is far larger than the 1.3–2× estimated:
+
+- 41–67× on panels and 2–32× on target chunks.
+- It now beats PGEN on every shape: 9.8–12× on all-hap panels and 13–46× on
+  chunks.
+
+Why the estimate was wrong:
+
+- It assumed per-cell lookups that cost as much as a decode.
+- The native path instead tests only the sites that can touch a marker,
+  once per hap per tile, against a run that is already in cache.
+- It writes no Ragged and no offsets, and it uses every core. The Python
+  forms parallelize only inside `decode_batch`.
+
+So SVAR3, through `dense_slab`, is now the faster ingest source for both
+panel and target slabs on these corpora. The case for compiling markers
+into a separate dense store now rests on device-side layout, not on read
+speed.
+
 ### Reproduce
 
 ```bash
