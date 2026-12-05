@@ -1176,6 +1176,70 @@ impl<'a> ChunkView<'a> {
         self.run_calls_impl::<false>(run, range, kind, |i, _| f(i))
     }
 
+    /// Where site `idx`'s `kind` calls are stored: `Some(rank)`, the bit of
+    /// every hap's dense row, if the site is dense-routed for `kind`; `None`
+    /// if they are in the haps' sparse lists. Hap-independent, so a caller
+    /// probing many haps at one site computes it once ([`Self::run_has`]).
+    /// Panics if `idx` is out of range.
+    pub fn dense_slot(&self, kind: CallKind, idx: u32) -> Option<u32> {
+        assert!(idx < self.n_total(), "site {idx} out of range");
+        let k = kind as usize;
+        bit_at(self.st.flags[k], idx as usize).then(|| self.st.dense_rank(k, idx))
+    }
+
+    /// Does `run`'s hap have a `kind` call at site `idx`? `slot` is
+    /// [`Self::dense_slot`]`(kind, idx)`. `cursor` is the hap's position in
+    /// its `kind` sparse list: start it at 0 and probe sites in ascending
+    /// order, so the list is walked forward once (galloping).
+    ///
+    /// Validates the sparse entry it lands on (below `n_sites`, above its
+    /// predecessor): `Err` for a list that is not ascending there. A dense
+    /// probe reads one bit of the run's row (in range by construction).
+    #[inline]
+    pub fn run_has(
+        &self,
+        run: &HapRun<'a>,
+        kind: CallKind,
+        idx: u32,
+        slot: Option<u32>,
+        cursor: &mut u32,
+    ) -> Result<bool, ChunkError> {
+        let k = kind as usize;
+        if let Some(r) = slot {
+            return Ok(run.rows[k].get(r as usize));
+        }
+        let sp = run.sparse[k];
+        let n = sp.len;
+        let mut lo = (*cursor).min(n);
+        // Gallop: grow `hi` until `sp[hi] >= idx` (or the end), keeping every
+        // entry before `lo` below `idx`.
+        let mut step = 1u32;
+        let mut hi = lo;
+        while hi < n && sp.get(hi) < idx {
+            lo = hi + 1;
+            hi = lo.saturating_add(step);
+            step = step.saturating_mul(2);
+        }
+        let mut hi = hi.min(n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if sp.get(mid) < idx {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        *cursor = lo;
+        if lo >= n {
+            return Ok(false);
+        }
+        let v = sp.get(lo);
+        if v >= self.n_total() || (lo > 0 && sp.get(lo - 1) >= v) {
+            return Err(ChunkError::Corrupt("hap_runs"));
+        }
+        Ok(v == idx)
+    }
+
     /// `LOC = false` passes `CallLoc::Dense(0)` for every dense call.
     #[inline]
     fn run_calls_impl<const LOC: bool>(
@@ -1668,6 +1732,32 @@ mod tests {
 
     /// `run_calls` (no [`CallLoc`]; skips the dense-rank popcount) yields
     /// exactly the sites `run_calls_at` does.
+    #[test]
+    fn run_has_matches_membership() {
+        // Probing an ascending random subset of sites (both routes, both
+        // kinds) with one forward cursor gives exact membership.
+        for seed in 0..24u64 {
+            let c = gen_chunk(seed, 41, 120, 90);
+            let bytes = encode_chunk(&c);
+            let v = ChunkView::parse(&bytes).unwrap();
+            let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+            let mut r = Rng(seed ^ 7);
+            for hap in 0..c.n_haps {
+                let run = v.hap_run(hap).unwrap();
+                for kind in [CallKind::Carrier, CallKind::Missing] {
+                    let want = expected_calls(&c, hap, 0..n, kind);
+                    let keep = 1 + r.below(4);
+                    let mut cur = 0u32;
+                    for idx in (0..n).filter(|_| r.below(keep) == 0) {
+                        let slot = v.dense_slot(kind, idx);
+                        let got = v.run_has(&run, kind, idx, slot, &mut cur).unwrap();
+                        assert_eq!(got, want.contains(&idx), "seed {seed} hap {hap} site {idx}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn run_calls_matches_run_calls_at() {
         for seed in 0..16u64 {

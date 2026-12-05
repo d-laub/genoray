@@ -70,6 +70,35 @@
 //! is false it has `n_cells + 1` zero offsets and no calls. Offsets are
 //! `i64` so they view as numpy `int64` (the `Ragged` offsets dtype).
 //!
+//! # Dense marker slab ([`ContigReader3::dense_slab`])
+//!
+//! A dense `u8` grid of selected marker positions × selected haps, written
+//! straight into the caller's buffer (no per-call offsets). Each cell gets
+//! one code (the LAI alphabet), from the hap's calls and no-calls whose
+//! reference span `[pos, pos + 1 + del_len)` holds the marker position `P`
+//! (the decision 9 overlap of `[P, P + 1)`):
+//!
+//! | code | name    | when                                                       |
+//! |------|---------|------------------------------------------------------------|
+//! | 0    | REF     | none of the below                                          |
+//! | 1    | ALT     | a SNP call at `P` whose base is the marker's allele (any SNP when no alleles are given) |
+//! | 2    | MISSING | a no-call for any record whose span holds `P` (a SNP or indel anchored at `P`, or a deletion removing `P`) |
+//! | 3    | UNKNOWN | a SNP call at `P` with another base                         |
+//! | 4    | GAP     | a deletion call anchored before `P` that removes `P` (from any earlier tile: continuation rows) |
+//!
+//! An insertion or deletion *called* at `P` itself keeps its anchor base
+//! (records are atomized, the anchor is the REF base), so it alone leaves
+//! the cell REF. When several apply, the highest [`slab_rank`] wins: GAP >
+//! UNKNOWN > ALT > MISSING > REF (a removed base beats any call on it; a
+//! called base beats a no-call on another record over it).
+//!
+//! Work is per (block, tile) with markers: the tile's relevant sites
+//! (SNPs at a marker, indels whose span holds one) are found once from the
+//! site table, then each selected hap of the block is probed site by site
+//! ([`ChunkView::run_has`]: one bit for a dense-routed site, a forward
+//! gallop through the hap's sparse list otherwise). Only selected haps'
+//! runs are read and validated.
+//!
 //! # Errors
 //!
 //! `open` returns `io::Error` for a missing contig, unreadable files, a
@@ -89,6 +118,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1427,4 +1457,329 @@ impl ContigReader3 {
             missing: CallsCsr::concat(&missing, cells.len()),
         })
     }
+}
+
+// ------------------------------------------------------------ dense slab
+
+/// Slab code: no call affecting the marker on this hap (module doc).
+pub const SLAB_REF: u8 = 0;
+/// Slab code: a SNP call at the marker with the marker's allele.
+pub const SLAB_ALT: u8 = 1;
+/// Slab code: a no-call for a record whose span holds the marker.
+pub const SLAB_MISSING: u8 = 2;
+/// Slab code: a SNP call at the marker with another base.
+pub const SLAB_UNKNOWN: u8 = 3;
+/// Slab code: the marker base is removed by a deletion anchored before it.
+pub const SLAB_GAP: u8 = 4;
+
+/// Precedence of slab codes, by code: when several apply to one cell the
+/// highest rank is written (GAP > UNKNOWN > ALT > MISSING > REF).
+const SLAB_RANKS: [u8; 5] = [0, 2, 1, 3, 4];
+
+/// Precedence rank of slab code `code` (module doc). Panics on a code
+/// above [`SLAB_GAP`].
+#[inline]
+pub fn slab_rank(code: u8) -> u8 {
+    SLAB_RANKS[code as usize]
+}
+
+/// Memory layout of a [`ContigReader3::dense_slab`] output, C order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlabLayout {
+    /// `(n_sites, n_haps)`: cell `(i, j)` at `i * n_haps + j`.
+    Site,
+    /// `(n_haps, n_sites)`: cell `(i, j)` at `j * n_sites + i`.
+    Hap,
+}
+
+/// Selected haps of one block above which a tile's haps are split across
+/// rayon tasks of this many.
+const SLAB_HAP_CHUNK: usize = 128;
+
+/// One site of a tile that can set slab cells, and what it sets.
+#[derive(Debug, Clone)]
+struct SlabSite {
+    idx: u32,
+    /// Code a carrier call writes over markers `c_lo..c_hi` (empty: the
+    /// carrier list is not probed).
+    c_code: u8,
+    c_lo: u32,
+    c_hi: u32,
+    /// Markers a no-call sets MISSING (empty: not probed).
+    m_lo: u32,
+    m_hi: u32,
+    c_slot: Option<u32>,
+    m_slot: Option<u32>,
+}
+
+/// The output buffer, shared by tasks that write disjoint cells.
+#[derive(Clone, Copy)]
+struct SlabOut {
+    ptr: *mut u8,
+    len: usize,
+    n_sites: usize,
+    n_haps: usize,
+    layout: SlabLayout,
+}
+
+// SAFETY: tasks write disjoint cells only: a (block, tile) task owns the
+// rectangle of its tile's markers × its block's selection columns (columns
+// are unique per selection entry, blocks partition them, tiles partition
+// the markers), and hap sub-tasks split those columns. The buffer outlives
+// every task (`dense_slab` holds `&mut` to it until they join).
+unsafe impl Send for SlabOut {}
+unsafe impl Sync for SlabOut {}
+
+impl SlabOut {
+    /// Write `code` to markers `lo..hi` of column `col` where it outranks
+    /// the cell. Only the task owning those cells may call this.
+    #[inline]
+    fn put(&self, col: usize, lo: u32, hi: u32, code: u8) {
+        let rank = slab_rank(code);
+        for i in lo as usize..hi as usize {
+            let at = match self.layout {
+                SlabLayout::Site => i * self.n_haps + col,
+                SlabLayout::Hap => col * self.n_sites + i,
+            };
+            assert!(at < self.len, "slab cell out of range");
+            // SAFETY: in bounds (checked), and the cell belongs to the
+            // calling task (see `unsafe impl Sync`).
+            unsafe {
+                let p = self.ptr.add(at);
+                if rank > slab_rank(*p) {
+                    *p = code;
+                }
+            }
+        }
+    }
+}
+
+impl ContigReader3 {
+    /// Fill `out` with the dense slab of markers `positions` × haps `haps`
+    /// (module doc: codes, precedence). `positions` are 0-based marker POS,
+    /// strictly increasing; they need not be sites of the store. `alleles`,
+    /// if given, holds one ALT base per marker (ASCII; a SNP call matches
+    /// when its base is equal); `None` counts every SNP call as ALT. `haps`
+    /// are global haps in output column order (repeats allowed). `out` has
+    /// `positions.len() * haps.len()` bytes in `layout`; every cell is
+    /// overwritten. Runs in parallel over (block, tile) and hap chunks.
+    ///
+    /// Panics on unsorted positions, a hap out of range, or a wrong-sized
+    /// `alleles` / `out` (caller bugs); corrupt store bytes give
+    /// [`ReadError::Corrupt`] (`out` is then partly written).
+    pub fn dense_slab(
+        &self,
+        positions: &[u32],
+        alleles: Option<&[u8]>,
+        haps: &[u32],
+        layout: SlabLayout,
+        out: &mut [u8],
+    ) -> Result<(), ReadError> {
+        let (n, h) = (positions.len(), haps.len());
+        assert_eq!(
+            Some(out.len()),
+            n.checked_mul(h),
+            "slab buffer has the wrong size"
+        );
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "positions must be strictly increasing"
+        );
+        if let Some(a) = alleles {
+            assert_eq!(a.len(), n, "one allele per position");
+        }
+        out.par_chunks_mut(1 << 20).for_each(|c| c.fill(SLAB_REF));
+        if n == 0 || h == 0 {
+            return Ok(());
+        }
+        // Selection columns per block: (output column, block-local hap).
+        let mut by_block: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.block_ntiles.len()];
+        for (col, &hap) in haps.iter().enumerate() {
+            let (b, local) = self.locate(hap);
+            by_block[b].push((col as u32, local));
+        }
+        // (tile, marker range) of every tile holding markers.
+        let t_size = self.tile_size as u64;
+        let mut tiles: Vec<(u32, u32, u32)> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let t = positions[i] as u64 / t_size;
+            let end = (t + 1) * t_size;
+            let j = i + positions[i..].partition_point(|&p| (p as u64) < end);
+            tiles.push((t as u32, i as u32, j as u32));
+            i = j;
+        }
+        let mut tasks: Vec<(usize, (u32, u32, u32))> = Vec::new();
+        for (b, sel) in by_block.iter().enumerate() {
+            if sel.is_empty() {
+                continue;
+            }
+            // Tiles past the block's last are empty: their cells stay REF.
+            let nt = self.block_ntiles[b];
+            tasks.extend(
+                tiles
+                    .iter()
+                    .take_while(|tile| tile.0 < nt)
+                    .map(|&tile| (b, tile)),
+            );
+        }
+        let slab = SlabOut {
+            ptr: out.as_mut_ptr(),
+            len: out.len(),
+            n_sites: n,
+            n_haps: h,
+            layout,
+        };
+        tasks.par_iter().try_for_each(|&(b, (t, lo, hi))| {
+            self.slab_tile(b, t, lo..hi, positions, alleles, &by_block[b], slab)
+        })
+    }
+
+    /// One (block, tile) of [`Self::dense_slab`]: markers `marks` (all in
+    /// tile `t`) × the block's selection `sel`.
+    #[allow(clippy::too_many_arguments)]
+    fn slab_tile(
+        &self,
+        b: usize,
+        t: u32,
+        marks: Range<u32>,
+        positions: &[u32],
+        alleles: Option<&[u8]>,
+        sel: &[(u32, u32)],
+        out: SlabOut,
+    ) -> Result<(), ReadError> {
+        let row = self.block_row_start[b] + t as u64;
+        let Some(view) = self.chunk(row)? else {
+            return Ok(());
+        };
+        let sites = slab_sites(
+            &view,
+            t as u64 * self.tile_size as u64,
+            marks,
+            positions,
+            alleles,
+        );
+        if sites.is_empty() {
+            return Ok(());
+        }
+        let n_local = view.n_haps();
+        let run_haps = |part: &[(u32, u32)]| -> Result<(), ReadError> {
+            for &(col, local) in part {
+                if local >= n_local {
+                    return Err(ReadError::Corrupt(format!(
+                        "SVAR3 chunk row {row} has {n_local} haps, block {b} needs {}",
+                        local + 1
+                    )));
+                }
+                // Validated per hap, and only for selected haps (lazy).
+                let run = view.hap_run(local).map_err(|e| ReadError::chunk(row, e))?;
+                let mut cur = [0u32; 2];
+                for s in &sites {
+                    if s.c_lo < s.c_hi
+                        && view
+                            .run_has(&run, CallKind::Carrier, s.idx, s.c_slot, &mut cur[0])
+                            .map_err(|e| ReadError::chunk(row, e))?
+                    {
+                        out.put(col as usize, s.c_lo, s.c_hi, s.c_code);
+                    }
+                    if s.m_lo < s.m_hi
+                        && view
+                            .run_has(&run, CallKind::Missing, s.idx, s.m_slot, &mut cur[1])
+                            .map_err(|e| ReadError::chunk(row, e))?
+                    {
+                        out.put(col as usize, s.m_lo, s.m_hi, SLAB_MISSING);
+                    }
+                }
+            }
+            Ok(())
+        };
+        if sel.len() > SLAB_HAP_CHUNK {
+            sel.par_chunks(SLAB_HAP_CHUNK).try_for_each(run_haps)
+        } else {
+            run_haps(sel)
+        }
+    }
+}
+
+/// The sites of chunk `view` (tile starting at `ts`) that can set a cell of
+/// markers `marks`, ascending by site index (so a hap's sparse lists are
+/// walked forward once): per marker, the SNP rows at it; then every indel
+/// row (original or continuation) whose span `[pos, pos + 1 + del_len)`
+/// holds a marker.
+fn slab_sites(
+    view: &ChunkView<'_>,
+    ts: u64,
+    marks: Range<u32>,
+    positions: &[u32],
+    alleles: Option<&[u8]>,
+) -> Vec<SlabSite> {
+    let m0 = marks.start;
+    let tile_pos = &positions[marks.start as usize..marks.end as usize];
+    let off = |p: u32| (p as u64 - ts) as u32;
+    let mut out = Vec::new();
+    let mut push = |idx: u32, s: &SiteOut, c_code: u8, c: Range<u32>, m: Range<u32>| {
+        // Original rows carry counts: skip a probe no hap can satisfy.
+        // Continuation rows carry none, so they are always probed.
+        let orig = s.cont_start.is_none();
+        let c = if orig && s.n_carrier == 0 { 0..0 } else { c };
+        let m = if orig && s.n_missing == 0 { 0..0 } else { m };
+        if c.is_empty() && m.is_empty() {
+            return;
+        }
+        out.push(SlabSite {
+            idx,
+            c_code,
+            c_lo: c.start,
+            c_hi: c.end,
+            m_lo: m.start,
+            m_hi: m.end,
+            c_slot: if c.is_empty() {
+                None
+            } else {
+                view.dense_slot(CallKind::Carrier, idx)
+            },
+            m_slot: if m.is_empty() {
+                None
+            } else {
+                view.dense_slot(CallKind::Missing, idx)
+            },
+        });
+    };
+    for (k, &p) in tile_pos.iter().enumerate() {
+        let i = m0 + k as u32;
+        let o = off(p);
+        // SNP rows have no continuation rows and del_len 0: exactly those
+        // at `o`.
+        for idx in view.candidate_range(Class::Snp, o, o + 1) {
+            let s = view.site(idx);
+            if s.pos_off != o {
+                continue;
+            }
+            let code = match alleles {
+                Some(a) if a[i as usize] != decode_snp_2bit(s.key as u8) => SLAB_UNKNOWN,
+                _ => SLAB_ALT,
+            };
+            push(idx, &s, code, i..i + 1, i..i + 1);
+        }
+    }
+    let (first, last) = (off(tile_pos[0]), off(tile_pos[tile_pos.len() - 1]));
+    for idx in view.candidate_range(Class::Indel, first, last + 1) {
+        let s = view.site(idx);
+        let pos = ts as i64 + s.cont_start.map_or(s.pos_off as i64, |c| c as i64);
+        let end = pos + 1 + s.del_len as i64;
+        // Markers in the span [pos, end); a carrier removes [pos + 1, end)
+        // (the anchor is kept).
+        let lo = tile_pos.partition_point(|&p| (p as i64) < pos) as u32;
+        let hi = tile_pos.partition_point(|&p| (p as i64) < end) as u32;
+        if lo >= hi {
+            continue;
+        }
+        let c_lo = if tile_pos[lo as usize] as i64 == pos {
+            lo + 1
+        } else {
+            lo
+        };
+        push(idx, &s, SLAB_GAP, m0 + c_lo..m0 + hi, m0 + lo..m0 + hi);
+    }
+    out
 }

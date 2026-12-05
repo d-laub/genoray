@@ -86,6 +86,13 @@ class SparseVar3:
             reads none. An unknown key raises `ValueError`.
     """
 
+    #: `dense_slab` codes (cuevo's LAI alphabet); see `dense_slab`.
+    SLAB_REF: int = 0
+    SLAB_ALT: int = 1
+    SLAB_MISSING: int = 2
+    SLAB_UNKNOWN: int = 3
+    SLAB_GAP: int = 4
+
     def __init__(self, path: str | Path, *, fields: Sequence[str] | None = None):
         self.path = Path(path)
         meta_path = self.path / "meta.json"
@@ -539,6 +546,101 @@ class SparseVar3:
         haps, cell = self._select(samples, haplotypes)
         flat = self._reader(contig).ilen_prefix(t.tolist(), haps)
         return np.asarray(flat, dtype=np.int32).reshape(len(t), *cell)
+
+    def dense_slab(
+        self,
+        contig: str,
+        positions: Any,
+        *,
+        alleles: Any = None,
+        haplotypes: Haplotypes | None = None,
+        samples: str | int | Sequence[str | int] | None = None,
+        layout: Literal["site", "hap"] = "site",
+        out: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Dense `uint8` slab of marker positions x haplotypes.
+
+        Built in Rust straight into the output (no per-call offsets), with the
+        GIL released, in parallel over tiles and haplotypes. Each cell holds
+        one code (class constants `SLAB_*`), from the haplotype's calls and
+        no-calls whose reference span `[pos, pos + 1 - min(ilen, 0))` holds
+        the marker position `P` (the calls and no-calls that `decode(...,
+        missing=True)` returns for the 1-bp region `[P, P + 1)`):
+
+        - `SLAB_REF` (0): none of the below.
+        - `SLAB_ALT` (1): a SNP call at `P` whose base is `alleles[i]` (any
+          SNP call when `alleles` is `None`).
+        - `SLAB_MISSING` (2): a no-call for any record whose span holds `P`:
+          a SNP or indel at `P`, or a deletion whose removed bases include
+          `P`.
+        - `SLAB_UNKNOWN` (3): a SNP call at `P` with another base. (Records
+          are atomized, so multi-base substitutions are SNPs here.)
+        - `SLAB_GAP` (4): a deletion call removing `P`. A deletion's `pos` is
+          its anchor base, which it keeps: it removes `[pos + 1, pos + 1 -
+          ilen)`, including bases in later tiles.
+
+        An insertion or deletion called *at* `P` keeps the anchor base, so on
+        its own it leaves the cell `SLAB_REF`. When several codes apply, the
+        highest precedence wins: GAP > UNKNOWN > ALT > MISSING > REF (a
+        removed base beats any call on it; a called base beats a no-call on
+        another record over it).
+
+        Args:
+            contig: Contig name; `chr1`/`1` spellings are interchangeable.
+            positions: 1-D integers, 0-based marker positions, strictly
+                increasing. They need not be sites of the store (a position
+                with nothing on it is `SLAB_REF`).
+            alleles: Optional ALT base per position (`A`/`C`/`G`/`T`, any
+                case): a `str` or `bytes` of length `len(positions)`, a list
+                of one-character strings/bytes, or a 1-D `S1`/`uint8` array.
+                `None` counts every SNP call as ALT.
+            haplotypes: As `decode` (flat indices or `(sample, ploid)` pairs,
+                mutually exclusive with `samples`). Column order is the
+                selection order; repeats are allowed. Only the selected
+                haplotypes' runs are read.
+            samples: As `decode`: every ploid of each sample, in the given
+                order. Default (both `None`): every haplotype in store order.
+            layout: `"site"` for shape `(n_sites, H)`, `"hap"` for
+                `(H, n_sites)`. C-contiguous either way.
+            out: Optional preallocated C-contiguous, writeable `uint8` array
+                of exactly that shape, overwritten in place and returned.
+
+        Returns:
+            `out`, or a new `uint8` array.
+
+        Raises:
+            MissingnessUnknownError: if the store's `missingness` is
+                `"unknown"`.
+            ValueError: on positions that are not 1-D integers in `[0,
+                2**32)` strictly increasing, bad `alleles`, `layout` or `out`,
+                or an unknown contig / sample / haplotype.
+            OSError: if the store is corrupt.
+        """
+        self._require_recorded("dense_slab")
+        if layout not in ("site", "hap"):
+            raise ValueError(f"layout must be 'site' or 'hap'; got {layout!r}")
+        pos = _slab_positions(positions)
+        n = len(pos)
+        al = None if alleles is None else _slab_alleles(alleles, n)
+        haps, _ = self._select(samples, haplotypes)
+        reader = self._reader(contig)
+        H = self.n_samples * self.ploidy if haps is None else len(haps)
+        shape = (n, H) if layout == "site" else (H, n)
+        if out is None:
+            out = np.empty(shape, np.uint8)
+        else:
+            if not isinstance(out, np.ndarray):
+                raise ValueError("out must be a numpy array")
+            if out.dtype != np.uint8:
+                raise ValueError(f"out must have dtype uint8; got {out.dtype}")
+            if out.shape != shape:
+                raise ValueError(f"out has shape {out.shape}, expected {shape}")
+            if not out.flags.c_contiguous:
+                raise ValueError("out must be C-contiguous")
+            if not out.flags.writeable:
+                raise ValueError("out must be writeable")
+        reader.dense_slab(pos, out, haps, al, layout)
+        return out
 
     def _decode_pairs(
         self,
@@ -1327,6 +1429,49 @@ def _max_mem_bytes(max_mem: int | str | None) -> int | None:
             stacklevel=3,
         )
         return None
+
+
+def _slab_positions(positions: Any) -> np.ndarray:
+    """`dense_slab` positions as a C-contiguous `uint32` array, validated."""
+    pos = np.asarray(positions)
+    if pos.ndim != 1:
+        raise ValueError(f"positions must be 1-D; got shape {pos.shape}")
+    if pos.size == 0:
+        return np.empty(0, np.uint32)
+    if not np.issubdtype(pos.dtype, np.integer):
+        raise ValueError(f"positions must be integers; got dtype {pos.dtype}")
+    if pos.min() < 0 or pos.max() > _U32_MAX:
+        raise ValueError(f"positions must be in [0, {_U32_MAX}]")
+    if (np.diff(pos) <= 0).any():
+        raise ValueError("positions must be strictly increasing")
+    return np.ascontiguousarray(pos, dtype=np.uint32)
+
+
+def _slab_alleles(alleles: Any, n: int) -> np.ndarray:
+    """`dense_slab` alleles as `n` uppercase ASCII bases (`uint8`)."""
+    if isinstance(alleles, str):
+        alleles = alleles.encode()
+    if isinstance(alleles, (bytes, bytearray, memoryview)):
+        a = np.frombuffer(bytes(alleles), np.uint8)
+    else:
+        arr = np.asarray(alleles)
+        if arr.ndim != 1:
+            raise ValueError(f"alleles must be 1-D; got shape {arr.shape}")
+        if arr.dtype == np.uint8:
+            a = arr
+        elif arr.dtype.kind in "SU" or arr.dtype == object:
+            items = [x.encode() if isinstance(x, str) else bytes(x) for x in arr]
+            if any(len(x) != 1 for x in items):
+                raise ValueError("alleles must be one base each")
+            a = np.frombuffer(b"".join(items), np.uint8)
+        else:
+            raise ValueError(f"alleles must be bases; got dtype {arr.dtype}")
+    if len(a) != n:
+        raise ValueError(f"need one allele per position ({n}); got {len(a)}")
+    a = np.where((a >= ord("a")) & (a <= ord("z")), a - 32, a).astype(np.uint8)
+    if not np.isin(a, np.frombuffer(b"ACGT", np.uint8)).all():
+        raise ValueError("alleles must be A, C, G or T")
+    return np.ascontiguousarray(a)
 
 
 def _check_overlap(regions_overlap: str) -> None:

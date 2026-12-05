@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use numpy::PyArray1;
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -22,7 +22,7 @@ use crate::logging::EventSink;
 use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
-use crate::svar3::reader::{CallsCsr, ContigReader3, Overlap, ReadError};
+use crate::svar3::reader::{CallsCsr, ContigReader3, Overlap, ReadError, SlabLayout};
 use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
@@ -1228,6 +1228,68 @@ impl PyContigReader3 {
         d.set_item("allele", PyArray1::from_vec(py, alleles))?;
         d.set_item("str_off", PyArray1::from_vec(py, str_off))?;
         Ok(d)
+    }
+
+    /// Dense marker slab (`ContigReader3::dense_slab`) into `out`, a
+    /// C-contiguous `uint8` array of shape `(len(positions), H)` for
+    /// `layout="site"` or `(H, len(positions))` for `"hap"`, `H` = the
+    /// number of `haps` (default: every hap). `positions` strictly
+    /// increasing; `alleles` one ASCII base per position. Releases the GIL.
+    #[pyo3(signature = (positions, out, haps=None, alleles=None, layout="site"))]
+    fn dense_slab(
+        &self,
+        py: Python<'_>,
+        positions: PyReadonlyArray1<'_, u32>,
+        out: &Bound<'_, PyArray2<u8>>,
+        haps: Option<Vec<u32>>,
+        alleles: Option<PyReadonlyArray1<'_, u8>>,
+        layout: &str,
+    ) -> PyResult<()> {
+        let layout = match layout {
+            "site" => SlabLayout::Site,
+            "hap" => SlabLayout::Hap,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "layout must be 'site' or 'hap'; got {layout:?}"
+                )));
+            }
+        };
+        if self.missingness != Missingness::Recorded {
+            return Err(PyValueError::new_err(
+                "dense_slab needs a store whose missingness is 'recorded'; this \
+                 store's is 'unknown' (no-calls were never stored)",
+            ));
+        }
+        let haps = haps.unwrap_or_else(|| (0..self.inner.n_haps()).collect());
+        for &h in &haps {
+            self.check_hap(h)?;
+        }
+        let pos = positions.as_slice()?;
+        if pos.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(PyValueError::new_err(
+                "positions must be strictly increasing",
+            ));
+        }
+        let alleles = alleles.as_ref().map(|a| a.as_slice()).transpose()?;
+        if alleles.is_some_and(|a| a.len() != pos.len()) {
+            return Err(PyValueError::new_err("need one allele per position"));
+        }
+        let want = match layout {
+            SlabLayout::Site => [pos.len(), haps.len()],
+            SlabLayout::Hap => [haps.len(), pos.len()],
+        };
+        let mut rw = out.readwrite();
+        if rw.shape() != want {
+            return Err(PyValueError::new_err(format!(
+                "out has shape {:?}, expected {want:?}",
+                rw.shape()
+            )));
+        }
+        let buf = rw
+            .as_slice_mut()
+            .map_err(|_| PyValueError::new_err("out must be a C-contiguous uint8 array"))?;
+        py.detach(|| guard(|| self.inner.dense_slab(pos, alleles, &haps, layout, buf)))?
+            .map_err(read_err)
     }
 
     /// One `(region i, sample samples[i])` pair per row; cells are
