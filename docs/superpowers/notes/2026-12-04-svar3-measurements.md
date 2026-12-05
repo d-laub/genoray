@@ -787,6 +787,178 @@ two windows. That form also counts 10 extra no-calls (439,730 against
 439,720). With `"pos"`, the summed no-calls equal the decoded no-calls with
 no filtering. `call_rate` takes 0.25 s either way. Cold pages are unchanged.
 
+### LAI ingest pattern (cuevo PR 508 design)
+
+The window-scan scenario above has the wrong shape for local ancestry. cuevo
+PR 508 (GPU LAI) ships no genoray reader. Its design spec
+(`docs/superpowers/specs/2026-11-30-local-ancestry-design.md`, "The
+production ingest path", ~L568–830) makes genoray the ingest layer. This
+scenario mirrors that design:
+
+- **Sites.** One shared marker set of common biallelic SNPs, used for both
+  the panel and the targets (spec ~L330). Here that means MAF ≥ 5% among
+  called haps, at a position holding exactly one atom, with a one-base ALT.
+  A random 10% of qualifying sites is taken and sorted.
+- **Output.** A dense `uint8` slab coded REF=0, ALT=1, MISSING=2. Missing
+  never reads as hom-ref (spec L174–179).
+- **Panel shape.** Site-major `(n_sites, H)`, built in 4,096-site blocks. The
+  panel counts are per-site reductions over haps.
+- **Target shape.** Hap-major `(H_chunk, n_sites)`, one row per target hap,
+  as the device kernel walks it. Chunks are 50 and 1,024 haps, either
+  contiguous or random, over the whole contig.
+
+The script is `scripts/bench_svar3/lai_ingest_bench.py`, and its smoke test is
+`tests/bench/test_bench_lai_ingest.py`.
+
+| Corpus | Qualifying SNPs | Markers | Mean spacing |
+|---|---|---|---|
+| kgp | 56,824 of 435,353 biallelic SNPs | 5,682 | 3.8 kb |
+| bb | 10,000 of 10,000 | 1,000 | 46 kb |
+
+The kgp density, about 1 marker per 3.8 kb, is the spec's 1e6-markers-per-genome
+tier. bb has only 10k variants, all of them common.
+
+**Forms.** One store call covers at most 2^23 marker × hap cells.
+
+- **`svar3_points`:** `decode(haplotypes=…, missing=True,
+  regions_overlap="pos")` over one 1-bp region per marker. The slab is
+  `diff(offsets) > 0` for the calls and the no-calls, so no position matching
+  is needed. `region_counts` is the same `decode_batch` reduced to offsets, so
+  this form is the region_counts approach with the no-calls included.
+- **`svar3_span`:** one region spanning the call's markers, then a
+  searchsorted scatter of the calls that land on markers.
+- **`svar2_points` / `svar2_span`:** the same two shapes through
+  `_find_ranges` + `_gather_ranges`, unpacked to `(pos, row)` with no key
+  decode. SVAR2 stores no missingness, so it is timed genotype-only and does
+  strictly less work.
+- **`pgen`:** genoray `PGEN.read_ranges` over the 1-bp ranges, with a column
+  mask fixed at setup, then `-1 → 2`. The PGEN was made with
+  `plink2 --vcf … --vcf-half-call m --make-pgen`.
+
+**Equivalence.** Every slab of every round was checked outside the timed
+region:
+
+- The two SVAR3 forms are identical.
+- SVAR2 equals SVAR3 on every non-MISSING cell, and is REF where SVAR3 is
+  MISSING.
+- PGEN equals SVAR3 on cells that are non-missing in both. The missing sets
+  are also identical: 0 cells differ on either side.
+- kgp has 4,998 MISSING cells in the panel. bb has no no-calls.
+
+**Run settings.** 16 CPUs pinned, load about 35–60. Medians over 5 rounds
+(kgp) or 3 rounds (bb), with a fresh chunk each round and the form order
+alternating.
+
+The table below is warm throughput, in marker × hap cells per second. PGEN
+speedups come from an interleaved `svar3_points` vs `pgen` rerun with correct
+eviction.
+
+| Corpus | Shape | SVAR3 best | SVAR2 best | PGEN | vs SVAR2 | vs PGEN |
+|---|---|---|---|---|---|---|
+| kgp | panel (6,404 haps) | points 1.85 s (19.7 M/s) | points 8.35 s | 0.41 s | **4.5×** | **0.28×** |
+| kgp | 50 contiguous | points 21 ms | points 52 ms | 81 ms | **2.5×** | **3.5×** |
+| kgp | 50 random | points 26 ms | points 79 ms | 99 ms | **3.1×** | **3.5×** |
+| kgp | 1,024 contiguous | points 293 ms | points 1.23 s | 182 ms | **4.2×** | **0.67×** |
+| kgp | 1,024 random | points 303 ms | points 1.80 s | 213 ms | **6.0×** | **0.75×** |
+| bb | panel (400k haps) | points 13.0 s (30.7 M/s) | span 58.0 s | 2.05 s | **4.5×** | **0.14×** |
+| bb | 50 contiguous | points 6 ms | span 7 ms | 51 ms | **1.2×** | **12×** |
+| bb | 50 random | span 3 ms | points 12 ms | 58 ms | **3.6×** | **6.8×** |
+| bb | 1,024 contiguous | points 35 ms | span 135 ms | 65 ms | **3.9×** | **2.0×** |
+| bb | 1,024 random | points 50 ms | points 289 ms | 96 ms | **5.8×** | **2.0×** |
+
+The bb 50-hap rows are single-digit milliseconds and noisy.
+
+**Store vs scatter.** For `svar3_points`, the numpy scatter is 6–17% of the
+time and the store is 83–94%:
+
+| Shape | Store | Scatter |
+|---|---|---|
+| kgp panel | 1.63 s | 0.18 s |
+| bb panel | 10.8 s | 2.25 s |
+| kgp 1,024-hap chunk | 0.25 s | 0.04 s |
+
+For the span forms, the scatter dominates (56–65% for SVAR3, up to 74% for
+SVAR2). Those forms decode every site in the span: 145M calls on the kgp
+panel to fill 36M cells. That makes `points` the best form, 2–5× faster than
+`span` except on bb's 50-hap chunks.
+
+A kgp panel probe split the points store time further:
+
+| Step | Time |
+|---|---|
+| raw `decode_batch`, calls + no-calls | 1.17 s (32 ns/cell) |
+| raw `decode_batch`, calls only | 0.95 s |
+| public `decode` (adds the Ragged wrap) | 1.30 s |
+| raw span decode of all 145M calls in the same spans | 1.37 s |
+
+So the per-cell point lookup costs about as much as decoding everything.
+
+**Cold pages, round 0's chunk, default readahead.**
+
+| Shape | SVAR3 | SVAR2 | PGEN |
+|---|---|---|---|
+| kgp panel | 22,091 | 24,213 | 16,067 |
+| bb panel | 128,792 | 122,082 | 52,515 |
+| kgp 50 contiguous | 4,196 | 765 | 16,067 |
+| kgp 50 random | 21,698 | 8,155 | 16,067 |
+| bb 50 random | 63,562 | 3,076 | 52,515 |
+| bb 1,024 random | 128,727 | 48,391 | 52,515 |
+
+- Contiguous chunks read proportionally less on SVAR3.
+- Random chunks touch nearly every SVAR3 page, as in the caps notes.
+- PGEN's cold page count does not change with chunk size, because pgenlib
+  reads whole variant records.
+- The first full run measured PGEN with no eviction: the PGEN path was a file,
+  not a directory. The PGEN columns above come from the corrected rerun.
+
+**Findings.**
+
+1. **SVAR3 beats SVAR2 on every shape**: 4.5× on the panels and 1.2–6.0× on
+   target chunks, while SVAR3 also decodes no-calls that SVAR2 cannot represent.
+2. **PGEN wins for all-hap and wide site-major reads**: 3.6× faster on the kgp
+   panel and 7× on the bb panel, and also ahead on kgp 1,024-hap chunks. That
+   is expected for common markers stored dense. It is the spec's own argument
+   (L688: dense beats sparse above about 2.9% hap occupancy).
+3. **SVAR3 wins for target-sized hap chunks**: 3.5–12× faster than PGEN at 50
+   haps and 2× at 1,024 on bb. PGEN pays per variant for the whole cohort
+   whatever the sample subset; SVAR3 pays per selected hap.
+
+**Recommendation on a native dense-slab API.** Worth having, but not for
+speed: the expected speed gain is modest.
+
+The proposed signature:
+
+```python
+SparseVar3.dense_slab(
+    contig: str,
+    positions: ArrayLike,          # sorted int, 0-based; one atom per position
+    *,
+    haplotypes: Haplotypes | None = None,
+    samples: ... | None = None,
+    alleles: ArrayLike | None = None,   # optional ALT per position for multi-atom sites
+    layout: Literal["site", "hap"] = "site",   # (n_sites, H) or (H, n_sites), C-contiguous
+    missing_code: int = 2,          # REF=0, ALT=1
+    out: np.ndarray | None = None,  # uint8, reused across blocks
+) -> np.ndarray
+```
+
+- **Speed: only modest gains expected.** About 1.3–2× on panels. The numpy
+  scatter is only 6–17% of the points form. The store time sits near the
+  cost of decoding the whole span (1.17 s against 1.37 s), so a per-hap
+  merge-walk over runs against the sorted markers can at best drop the Ragged
+  and offset materialization (about 0.14 s) plus part of the per-cell
+  search. It would still be about 2× slower than PGEN on all-hap reads.
+- **Memory is the real gain.** The points form materializes two int64
+  offset arrays per cell, 16 B per cell, against 1 B per cell of output:
+  134 MB per 2^23-cell call, and 580 MB for the whole kgp panel in one call.
+  That is why calls must be capped at 2^23 cells. A native slab writes 1 B per cell directly into
+  `out`, which matches the spec's "peak memory is one tile".
+- **Also simpler and safer.** It removes the "one atom per position"
+  invariant that consumers would otherwise have to verify themselves.
+- **Panel ingest stays on dense formats.** For panel ingest (all haps ×
+  markers), the spec's plan of compiling markers into a dense store remains
+  the right call. SVAR3 is the better source for hap-chunked target reads.
+
 ### Reproduce
 
 ```bash
@@ -796,6 +968,8 @@ pixi run bench-svar3-usecase gvl-vars --svar2 S2 --svar3 S3 --cpus 16 [--fields 
 pixi run bench-svar3-usecase lai --svar2 S2 --svar3 S3 --cpus 16 --rounds 3 [--window-variants 1000] [--svar2-decode]
 pixi run bench-svar3-usecase hap-stream --svar2 S2 --svar3 S3 --cpus 16 --rounds 5
 pixi run bench-svar3-usecase cross --svar2 S2 --svar3 S3 --cpus 16 --region-lens 1000 10000 100000 --rounds 3
+plink2 --vcf CORPUS.vcf.gz --vcf-half-call m --make-pgen --out PGDIR/corpus  # LAI ingest PGEN
+pixi run python -m scripts.bench_svar3.lai_ingest_bench --svar3 S3 --svar2 S2 --pgen PGDIR/corpus.pgen --cpus 16 --rounds 5
 ```
 
 The SVAR3 store needs `ilen_prefix=True` for the `hap-stream` check, and
