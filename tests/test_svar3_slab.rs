@@ -369,15 +369,19 @@ fn corrupt_hap_run_is_err() {
     let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let pos = [5u32, 6, 7, 8];
     let mut got = vec![0u8; 4];
-    for hap in [0u32, 1] {
-        let e = reader
-            .dense_slab(&pos, None, &[hap], SlabLayout::Site, &mut got)
-            .expect_err(&format!("hap {hap}"));
-        assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+    // Twice: a failed validation must not mark the hap validated (the
+    // per-(row, hap) memo), and a memoized clean hap must still read.
+    for round in 0..2 {
+        for hap in [0u32, 1] {
+            let e = reader
+                .dense_slab(&pos, None, &[hap], SlabLayout::Site, &mut got)
+                .expect_err(&format!("round {round} hap {hap}"));
+            assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
+        }
+        reader
+            .dense_slab(&pos, None, &[2, 3], SlabLayout::Hap, &mut vec![0u8; 8])
+            .unwrap();
     }
-    reader
-        .dense_slab(&pos, None, &[2, 3], SlabLayout::Hap, &mut vec![0u8; 8])
-        .unwrap();
 }
 
 /// Multi-callset store (`append`): a site in one callset's site list but
@@ -399,6 +403,7 @@ fn appended_callset_unknown_is_missing() {
         let b_recs = vec![
             rec(50, b"A", b"T", vec![0, 1]),
             rec(70, b"A", b"G", vec![1, 0]),
+            rec(80, b"GTTT", b"G", vec![0, 1]),
             rec(90, b"G", b"A", vec![1, 0]),
         ];
         let (store, mut meta) =
@@ -450,5 +455,25 @@ fn appended_callset_unknown_is_missing() {
             .dense_slab(&pos, None, &[5], SlabLayout::Site, &mut one)
             .unwrap();
         assert_eq!(&one, &want[5], "tile {tile} hap 5 alone");
+        // Markers starting inside another callset's deletion (A's at 30,
+        // B's at 80, both anchored before positions[0]): the max_del
+        // look-back still finds them.
+        for (pos, w) in [
+            (
+                [33u32, 34],
+                [[r, r], [g, r], [r, r], [r, r], [m, r], [m, r]],
+            ),
+            (
+                [83u32, 84],
+                [[m, r], [m, r], [m, r], [m, r], [r, r], [g, r]],
+            ),
+        ] {
+            let mut got = vec![9u8; 2 * haps.len()];
+            reader
+                .dense_slab(&pos, None, &haps, SlabLayout::Hap, &mut got)
+                .unwrap();
+            let want: Vec<u8> = w.iter().flatten().copied().collect();
+            assert_eq!(got, want, "tile {tile} markers {pos:?}");
+        }
     }
 }

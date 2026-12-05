@@ -95,10 +95,12 @@
 //! Work is per (block, tile) with markers: the tile's relevant sites
 //! (SNPs at a marker, indels whose span holds one) are found once from the
 //! site table, then each selected hap of the block is probed site by site
-//! ([`ChunkView::run_has`]: one bit for a dense-routed site, a forward
-//! walk through the hap's sparse list otherwise, validating every entry;
-//! [`ChunkView::run_has_finish`] validates the rest). Only selected haps'
-//! runs are read and validated.
+//! (one bit for a dense-routed site, a galloping search through the hap's
+//! sparse list otherwise: [`ChunkView::run_has_trusted`]). Each selected
+//! hap's sparse lists are validated in full ([`ChunkView::run_has_finish`])
+//! the first time a slab probes it in a chunk row, and the reader memoizes
+//! that per (row, hap), so repeated slabs skip the O(list) pass. Only
+//! selected haps' runs are read and validated.
 //!
 //! Multi-callset stores (`append`): a site that some callset's site list
 //! holds and a block's callset's list does not is *unknown* for that
@@ -107,8 +109,8 @@
 //! key)`, so a different site at the same `P` in the block's own callset
 //! counts separately (its call, if any, outranks the MISSING). Positions no
 //! callset lists stay REF. Found from the callset site lists alone (one
-//! lower bound per marker for SNPs, one sweep of the markers' extent for
-//! indels), once per call; skipped for single-callset stores.
+//! lower bound per marker for SNPs, a merge-join of markers and indel rows
+//! for indels), once per call; skipped for single-callset stores.
 //!
 //! # Errors
 //!
@@ -132,7 +134,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -524,22 +526,10 @@ impl CallsetSites {
         *self.max_del.get_or_init(|| {
             let k = self.key[Class::Indel as usize].get();
             (0..self.n_rows(Class::Indel))
-                .map(|i| key_del_len(rd_u32(k, i)))
+                .map(|i| svar2_codec::deletion_len(rd_u32(k, i)))
                 .max()
                 .unwrap_or(0)
         })
-    }
-}
-
-/// `del_len` of an indel key: bases a pure deletion removes (key lane
-/// bit 31, `ilen = key >> 1` as i32), else 0. Atomized records make every
-/// deletion a pure DEL; LUT and inline keys are insertions.
-#[inline]
-fn key_del_len(key: u32) -> u32 {
-    if key & 1 == 0 && (key as i32) < 0 {
-        ((key as i32) >> 1).unsigned_abs()
-    } else {
-        0
     }
 }
 
@@ -577,6 +567,12 @@ pub struct ContigReader3 {
     /// reader stays `Sync` across rayon workers without a lock; two threads
     /// racing on a row both validate it, which is harmless.
     validated: Vec<AtomicBool>,
+    /// Per chunk row, allocated on first use: one bit per local hap, set once
+    /// [`ContigReader3::slab_tile`] has validated that hap's sparse lists in
+    /// full (`ChunkView::run_has_finish`), so later probes of it gallop
+    /// (`ChunkView::run_has_trusted`). Memory is one pointer per row plus
+    /// `n_haps / 8` bytes per row a slab has touched.
+    hap_validated: Vec<OnceLock<Box<[AtomicU64]>>>,
 }
 
 /// One selected field, resolved for a query.
@@ -778,6 +774,7 @@ impl ContigReader3 {
             ilen_prefix,
             ilen_prefix_start,
             validated: (0..rows).map(|_| AtomicBool::new(false)).collect(),
+            hap_validated: (0..rows).map(|_| OnceLock::new()).collect(),
         })
     }
 
@@ -1713,11 +1710,9 @@ impl ContigReader3 {
     /// (spec §5.2 "unknown"): every `(pos, class, key)` in any callset's
     /// site list whose span `[pos, pos + 1 + del_len)` holds a marker. Reads
     /// only the callset site lists: SNPs by one lower-bound per marker,
-    /// indels over the markers' extent (looked back by the callset's
-    /// largest deletion).
+    /// indels by a merge-join with the markers (each marker looks back by
+    /// the callset's largest deletion), so each row is read at most once.
     fn slab_unknown(&self, positions: &[u32]) -> Vec<Vec<(u32, u32)>> {
-        let n = positions.len();
-        let (first, last) = (positions[0], positions[n - 1]);
         let mut hits: Vec<(u32, u8, u32, u32, u32)> = Vec::new();
         for cs in &self.callsets {
             let (sp, sk) = (cs.pos[0].get(), cs.key[0].get());
@@ -1730,18 +1725,26 @@ impl ContigReader3 {
                     j += 1;
                 }
             }
+            // Merge-join with the markers: per marker `p`, the indel rows
+            // anchored in `[p - max_del, p]` not yet visited (a row's marker
+            // range is found whole on its first visit), so sparse markers
+            // skip the indels between them.
             let (ip, ik) = (cs.pos[1].get(), cs.key[1].get());
-            let from = first.saturating_sub(cs.max_del());
-            let mut j = cs.lower_bound(Class::Indel, 0, from);
-            while j < cs.n_rows(Class::Indel) && rd_u32(ip, j) <= last {
-                let (pos, key) = (rd_u32(ip, j), rd_u32(ik, j));
-                let end = pos as u64 + 1 + key_del_len(key) as u64;
-                let lo = positions.partition_point(|&p| p < pos);
-                let hi = positions.partition_point(|&p| (p as u64) < end);
-                if lo < hi {
-                    hits.push((pos, Class::Indel as u8, key, lo as u32, hi as u32));
+            let (n_ind, max_del) = (cs.n_rows(Class::Indel), cs.max_del());
+            let mut done = 0;
+            for &p in positions {
+                let mut j = cs.lower_bound(Class::Indel, done, p.saturating_sub(max_del));
+                while j < n_ind && rd_u32(ip, j) <= p {
+                    let (pos, key) = (rd_u32(ip, j), rd_u32(ik, j));
+                    let end = pos as u64 + 1 + svar2_codec::deletion_len(key) as u64;
+                    let lo = positions.partition_point(|&q| q < pos);
+                    let hi = positions.partition_point(|&q| (q as u64) < end);
+                    if lo < hi {
+                        hits.push((pos, Class::Indel as u8, key, lo as u32, hi as u32));
+                    }
+                    j += 1;
                 }
-                j += 1;
+                done = j;
             }
         }
         hits.sort_unstable();
@@ -1792,6 +1795,11 @@ impl ContigReader3 {
             return Ok(());
         }
         let n_local = view.n_haps();
+        let memo = self.hap_validated[row as usize].get_or_init(|| {
+            (0..(n_local as usize).div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect()
+        });
         let run_haps = |part: &[(u32, u32)]| -> Result<(), ReadError> {
             for &(col, local) in part {
                 if local >= n_local {
@@ -1802,28 +1810,41 @@ impl ContigReader3 {
                 }
                 // Validated per hap, and only for selected haps (lazy).
                 let run = view.hap_run(local).map_err(|e| ReadError::chunk(row, e))?;
+                // Both sparse lists validated in full once per (row, hap), so
+                // a corrupt entry is an `Err`, never a silent REF; then the
+                // probes gallop. Racing threads both validate: harmless.
+                let (w, bit) = ((local / 64) as usize, 1u64 << (local % 64));
+                if memo[w].load(Ordering::Relaxed) & bit == 0 {
+                    for kind in [CallKind::Carrier, CallKind::Missing] {
+                        view.run_has_finish(&run, kind, 0)
+                            .map_err(|e| ReadError::chunk(row, e))?;
+                    }
+                    memo[w].fetch_or(bit, Ordering::Relaxed);
+                }
                 let mut cur = [0u32; 2];
                 for s in &sites {
                     if s.c_lo < s.c_hi
-                        && view
-                            .run_has(&run, CallKind::Carrier, s.idx, s.c_slot, &mut cur[0])
-                            .map_err(|e| ReadError::chunk(row, e))?
+                        && view.run_has_trusted(
+                            &run,
+                            CallKind::Carrier,
+                            s.idx,
+                            s.c_slot,
+                            &mut cur[0],
+                        )
                     {
                         out.put(col as usize, s.c_lo, s.c_hi, s.c_code);
                     }
                     if s.m_lo < s.m_hi
-                        && view
-                            .run_has(&run, CallKind::Missing, s.idx, s.m_slot, &mut cur[1])
-                            .map_err(|e| ReadError::chunk(row, e))?
+                        && view.run_has_trusted(
+                            &run,
+                            CallKind::Missing,
+                            s.idx,
+                            s.m_slot,
+                            &mut cur[1],
+                        )
                     {
                         out.put(col as usize, s.m_lo, s.m_hi, SLAB_MISSING);
                     }
-                }
-                // Validate the rest of both sparse lists: a corrupt entry the
-                // probes skipped is an `Err`, not a silent REF.
-                for (kind, c) in [(CallKind::Carrier, cur[0]), (CallKind::Missing, cur[1])] {
-                    view.run_has_finish(&run, kind, c)
-                        .map_err(|e| ReadError::chunk(row, e))?;
                 }
             }
             Ok(())

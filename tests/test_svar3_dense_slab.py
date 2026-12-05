@@ -419,3 +419,7 @@ def test_appended_callset_unknown_is_missing(tmp_path: Path, tile: int, block: i
     al = "GAAAAAGAA"
     got = sv.dense_slab("chr1", APP_POS, alleles=al, haplotypes=[0, 4], layout="hap")
     assert got[:, 6].tolist() == [U, A]
+    # Markers starting inside A's deletion (anchored at 30, before
+    # positions[0]): B's haps still read it MISSING.
+    got = sv.dense_slab("chr1", [33, 34], layout="hap")
+    np.testing.assert_array_equal(got, APP_WANT[:, [3, 4]])

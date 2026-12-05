@@ -1256,6 +1256,47 @@ impl<'a> ChunkView<'a> {
             .map(|_| ())
     }
 
+    /// [`Self::run_has`] for a run whose `kind` sparse list was already
+    /// validated in full ([`Self::run_has_finish`] from cursor 0): a
+    /// galloping search from `cursor`, no checks. Same cursor contract.
+    #[inline]
+    pub fn run_has_trusted(
+        &self,
+        run: &HapRun<'a>,
+        kind: CallKind,
+        idx: u32,
+        slot: Option<u32>,
+        cursor: &mut u32,
+    ) -> bool {
+        let k = kind as usize;
+        if let Some(r) = slot {
+            return run.rows[k].get(r as usize);
+        }
+        let sp = run.sparse[k];
+        let n = sp.len;
+        let mut lo = (*cursor).min(n);
+        // Gallop: grow `hi` until `sp[hi] >= idx` (or the end), keeping every
+        // entry before `lo` below `idx`.
+        let mut step = 1u32;
+        let mut hi = lo;
+        while hi < n && sp.get(hi) < idx {
+            lo = hi + 1;
+            hi = lo.saturating_add(step);
+            step = step.saturating_mul(2);
+        }
+        let mut hi = hi.min(n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if sp.get(mid) < idx {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        *cursor = lo;
+        lo < n && sp.get(lo) == idx
+    }
+
     /// `LOC = false` passes `CallLoc::Dense(0)` for every dense call.
     #[inline]
     fn run_calls_impl<const LOC: bool>(
