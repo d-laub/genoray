@@ -557,6 +557,26 @@ class SparseVar3:
             return calls
         return calls, self._to_ragged(d, "m_", shape)
 
+    def _region_ilen_pairs(
+        self, contig: str, starts: Any, ends: Any, samples: Any
+    ) -> np.ndarray:
+        """`region_ilen` of one `(region i, sample i)` pair per row; shape `(N, P)`.
+
+        Row `i` equals `region_ilen(contig, [(starts[i], ends[i])], samples=
+        [samples[i]])[0, 0]`, as `_decode_pairs` does for `decode` (the
+        GenVarLoader batch shape). `samples` are names or indices.
+        """
+        s = np.atleast_1d(np.asarray(starts)).tolist()
+        e = np.atleast_1d(np.asarray(ends)).tolist()
+        reg = _validate_regions(zip(s, e))
+        idx = self._sample_indices(np.atleast_1d(np.asarray(samples)).tolist())
+        if len(idx) != len(reg):
+            raise ValueError("starts, ends and samples must have the same length")
+        out = self._reader(contig).region_ilen_pairs(
+            [r[0] for r in reg], [r[1] for r in reg], idx
+        )
+        return np.asarray(out).reshape(len(reg), self.ploidy)
+
     @classmethod
     def from_vcf(
         cls,

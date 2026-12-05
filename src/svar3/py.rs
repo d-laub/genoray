@@ -1036,6 +1036,35 @@ impl PyContigReader3 {
         Ok(cells)
     }
 
+    /// Cells and regions of `(region i, sample i)` pairs: every ploid of
+    /// sample i against region i, each hap checked.
+    #[allow(clippy::type_complexity)]
+    fn pair_cells(
+        &self,
+        starts: Vec<u32>,
+        ends: Vec<u32>,
+        samples: Vec<u32>,
+    ) -> PyResult<(Vec<(u32, u32)>, Vec<(u32, u32)>)> {
+        if starts.len() != ends.len() || starts.len() != samples.len() {
+            return Err(PyValueError::new_err(
+                "starts, ends and samples must have the same length",
+            ));
+        }
+        let ploidy = self.ploidy;
+        let mut cells = Vec::with_capacity(samples.len() * ploidy as usize);
+        for (i, &s) in samples.iter().enumerate() {
+            for p in 0..ploidy {
+                let h = s
+                    .checked_mul(ploidy)
+                    .and_then(|x| x.checked_add(p))
+                    .ok_or_else(|| PyValueError::new_err(format!("sample index {s} overflows")))?;
+                self.check_hap(h)?;
+                cells.push((i as u32, h));
+            }
+        }
+        Ok((cells, starts.into_iter().zip(ends).collect()))
+    }
+
     fn check_hap(&self, h: u32) -> PyResult<()> {
         if h >= self.inner.n_haps() {
             return Err(PyValueError::new_err(format!(
@@ -1214,25 +1243,25 @@ impl PyContigReader3 {
         missing: bool,
         fields: Vec<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if starts.len() != ends.len() || starts.len() != samples.len() {
-            return Err(PyValueError::new_err(
-                "starts, ends and samples must have the same length",
-            ));
-        }
-        let ploidy = self.ploidy;
-        let mut cells = Vec::with_capacity(samples.len() * ploidy as usize);
-        for (i, &s) in samples.iter().enumerate() {
-            for p in 0..ploidy {
-                let h = s
-                    .checked_mul(ploidy)
-                    .and_then(|x| x.checked_add(p))
-                    .ok_or_else(|| PyValueError::new_err(format!("sample index {s} overflows")))?;
-                self.check_hap(h)?;
-                cells.push((i as u32, h));
-            }
-        }
-        let regions: Vec<(u32, u32)> = starts.into_iter().zip(ends).collect();
+        let (cells, regions) = self.pair_cells(starts, ends, samples)?;
         self.run(py, cells, regions, missing, fields, Overlap::Variant)
+    }
+
+    /// `region_ilen_batch` over `(region i, sample i)` pairs, as
+    /// `decode_pairs`: a flat i32 vector of `len(samples) * ploidy` entries,
+    /// pair-major. Reads no allele bytes; releases the GIL while querying.
+    fn region_ilen_pairs<'py>(
+        &self,
+        py: Python<'py>,
+        starts: Vec<u32>,
+        ends: Vec<u32>,
+        samples: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        let (cells, regions) = self.pair_cells(starts, ends, samples)?;
+        let out = py
+            .detach(|| guard(|| self.inner.region_ilen_batch(&cells, &regions)))?
+            .map_err(read_err)?;
+        Ok(PyArray1::from_vec(py, out))
     }
 }
 

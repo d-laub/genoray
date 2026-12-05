@@ -182,6 +182,26 @@ def test_region_ilen_matches_decode_walk(sv: SparseVar3):
         np.testing.assert_array_equal(got.reshape(-1), want, contig)
 
 
+def test_region_ilen_pairs_matches_cross(sv: SparseVar3):
+    """`_region_ilen_pairs` row i equals `region_ilen` of (region i, sample
+    i), as `_decode_pairs` does for `decode`."""
+    rng = np.random.default_rng(0)
+    e = np.array(EDGES)
+    st = rng.choice(e, 40)
+    en = st + rng.integers(0, 60, 40)
+    smp = rng.integers(0, sv.n_samples, 40)
+    got = sv._region_ilen_pairs("chr1", st, en, smp)
+    assert got.dtype == np.int32
+    assert got.shape == (40, sv.ploidy)
+    for i in range(40):
+        want = sv.region_ilen("chr1", [(st[i], en[i])], samples=[int(smp[i])])
+        np.testing.assert_array_equal(got[i], want[0, 0])
+    names = [sv.available_samples[i] for i in smp]
+    np.testing.assert_array_equal(sv._region_ilen_pairs("chr1", st, en, names), got)
+    with pytest.raises(ValueError, match="same length"):
+        sv._region_ilen_pairs("chr1", st, en, smp[:3])
+
+
 def test_region_ilen_hand_values(sv: SparseVar3):
     """s0 hap 0 carries INS +3 at 9 and DEL -39 at 29 (removes [30, 69));
     s0 hap 1 carries DEL -9 at 13 (removes [14, 23)) and long INS +21 at 39."""
