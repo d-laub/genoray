@@ -979,8 +979,10 @@ MISSING > REF.
 The slab is built in Rust and written straight into the output. The GIL is
 released, and the work runs in parallel over (block, tile) and hap chunks.
 For each hap, a sorted list of candidate sites is checked against the hap's
-run: a galloping search on the sparse list, or a rank lookup on the dense
-row.
+run: a forward walk on the sparse list that validates every entry (the
+rest of the list is validated after the last probe), or a rank lookup on
+the dense row. (The table below was measured with an unvalidated galloping
+search; see "After validation" for the re-run.)
 
 How it was measured:
 
@@ -1021,6 +1023,30 @@ chunks, where `svar3_span` is best).
 | bb | 50 random | 2.5 ms | 3.9 ms | 61 ms | **1.6×** | **25×** |
 | bb | 1,024 contiguous | 2.6 ms | 31.6 ms | 66 ms | **12×** | **25×** |
 | bb | 1,024 random | 7.2 ms | 47.3 ms | 97 ms | **6.6×** | **14×** |
+
+**After validation** (8889e02: the walk validates each probed hap's sparse
+lists in full; multi-callset unknown sites read MISSING, a phase skipped for
+these single-callset stores). Re-run of the `dense_slab` arm alone, same
+flags; bb's chunk rows repeated twice more with 7 rounds:
+
+| Corpus | Shape | Before | After |
+|---|---|---|---|
+| kgp | panel | 36.5 ms | 32.7 ms |
+| kgp | 50 contiguous | 1.8 ms | 2.0 ms |
+| kgp | 50 random | 3.7 ms | 2.0 ms |
+| kgp | 1,024 contiguous | 9.9 ms | 7.5 ms |
+| kgp | 1,024 random | 9.2 ms | 8.8 ms |
+| bb | panel | 205 ms | 166 ms |
+| bb | 50 contiguous | 1.2 ms | 1.1 / 1.2 / 1.1 ms |
+| bb | 50 random | 2.5 ms | 5.4 / 6.5 / 3.6 ms |
+| bb | 1,024 contiguous | 2.6 ms | 2.0 / 2.1 / 2.1 ms |
+| bb | 1,024 random | 7.2 ms | 6.1 / 7.1 / 6.6 ms |
+
+The full-list validation is within noise everywhere except bb 50 random,
+which is noisy (cold mmapped pages, 90 MiB RSS rise) and now 1.4-2.6× slower:
+each of 50 scattered haps walks its whole sparse list in every touched
+chunk. There it is now level with `svar3_span` (3.9 ms) and about 10× faster
+than PGEN (61 ms).
 
 **Cold pages** are the same as `svar3_points`. For example, the kgp panel
 reads 22,091 pages and the bb panel 128,792. Random chunks still touch
