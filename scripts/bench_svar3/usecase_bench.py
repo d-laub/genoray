@@ -6,12 +6,15 @@ The consumers this models are haplotype-major, not random single pairs:
 - `gvl-haps`: GenVarLoader (GVL) haplotype batches. A batch is `--batch`
   random `(region, sample)` rows (GVL's `Dataset[idx]` shape, `idx` drawn
   from `regions x samples`), each row giving `ploidy` haplotypes. Per batch:
-  decode calls (pos, ilen, ALT bytes), compute per-hap length deltas
-  (`hap_diffs`, mirroring GVL `svar2::hap_diffs_svar2`), then rebuild the
-  haplotype bytes against a synthetic reference (`reconstruct`, a vectorized
-  numpy stand-in for GVL `reconstruct::reconstruct_haplotype_core`: no
-  jitter shift, no padding, overlapping calls skipped by a running max of
-  ref ends). The three stages are timed separately; the last two are
+  decode calls (pos, ilen, ALT bytes), compute per-hap length deltas, then
+  rebuild the haplotype bytes against a synthetic reference (`reconstruct`, a
+  vectorized numpy stand-in for GVL `reconstruct::reconstruct_haplotype_core`:
+  no jitter shift, no padding, overlapping calls skipped by a running max of
+  ref ends). The three stages are timed separately. SVAR3's lengths come from
+  the store (`_region_ilen_pairs`, no allele decode); SVAR2 has no such query,
+  so its lengths are `hap_diffs` (numpy, mirroring GVL
+  `svar2::hap_diffs_svar2`) over its decoded calls, which is also timed on
+  SVAR3's calls (`lengths_numpy_s`) as the A/B. Reconstruction is
   store-independent numpy run on each store's own decoded calls.
 - `gvl-vars`: the same batches returning the variants only (pos, ilen, ALT
   bytes and, with `--fields`, FORMAT values), mirroring GVL
@@ -20,9 +23,12 @@ The consumers this models are haplotype-major, not random single pairs:
   cuevo's reader-campaign chunk, `max(64, 2**30 // (2 * n_samples))`), over all
   haps and random sample subsets, reduced per site to an ALT-call count and a
   no-call count (cuevo `readers.py`'s reduction). SVAR3 uses
-  `decode(missing=True)` and times `call_rate` separately. SVAR2 stores no
-  missingness, so it is timed on calls only.
-- `hap-stream`: one hap and small sample subsets, every tile in contig order,
+  `decode(missing=True, regions_overlap="pos")` (each site in exactly one
+  window) and times `call_rate(regions_overlap="pos")` separately; the
+  `"variant"` forms run interleaved as the A/B. SVAR2 stores no missingness,
+  so it is timed on calls only.
+- `hap-stream`: one hap (`decode(haplotypes=...)`) and small sample subsets,
+  every tile in contig order,
   one call per tile, plus one batched call over all tiles and SVAR3's
   `ilen_prefix` over all tiles.
 - `cross`: the equal-work cross product (`--batch` regions x `--batch`
@@ -473,6 +479,12 @@ def sv3_pairs(c: Ctx, sv3, b, keys=()) -> Flat:
     return flat_from_ragged(sv3._decode_pairs(c.contig, s, e, m), keys)
 
 
+def sv3_lengths(c: Ctx, b) -> np.ndarray:
+    """Per (row, ploid), flat: the store's GVL-clipped length change."""
+    s, e, m = b
+    return c.sv3._region_ilen_pairs(c.contig, s, e, m).ravel().astype(np.int64)
+
+
 def sv2_gather_cross(c: Ctx, b, decode: bool = True):
     """One find+gather over the batch's regions x samples; diagonal rows."""
     s, e, m = b
@@ -578,9 +590,11 @@ def scen_gvl(c: Ctx, haps: bool) -> dict:
         if haps:
             q0, q1 = qse(0)
             h3, o3 = reconstruct(f3, q0, q1, ref)
+            l3 = sv3_lengths(c, timed_b[0])
             d3 = hap_diffs(f3, q0, q1)
             f2 = forms["svar2_gather"](timed_b[0])
             h2, o2 = reconstruct(f2, q0, q1, ref)
+            d2 = hap_diffs(f2, q0, q1)
             same = hap_rows_equal(h3, o3, h2, o2)
             hap_check = {
                 "haps_compared": int(f3.n_rows),
@@ -590,7 +604,14 @@ def scen_gvl(c: Ctx, haps: bool) -> dict:
                 # first and skips the rest)
                 "haps_differing": int((~same).sum()),
                 "length_vs_reconstruct_mismatch_rows": int(
-                    np.count_nonzero((q1 - q0) + d3 != np.diff(o3))
+                    np.count_nonzero((q1 - q0) + l3 != np.diff(o3))
+                ),
+                # the store's lengths against the numpy walk over the same
+                # decoded calls (must be 0), and over SVAR2's calls (can
+                # differ only where the haplotype bytes do)
+                "region_ilen_vs_numpy_mismatch_rows": int(np.count_nonzero(l3 != d3)),
+                "region_ilen_vs_svar2_numpy_mismatch_rows": int(
+                    np.count_nonzero(l3 != d2)
                 ),
             }
 
@@ -623,9 +644,15 @@ def scen_gvl(c: Ctx, haps: bool) -> dict:
                     tot += dt
                     if haps:
                         q0, q1 = qse(i)
-                        t_l, _ = timed(lambda: hap_diffs(f, q0, q1))
-                        t_r, _ = timed(lambda: reconstruct(f, q0, q1, ref))
                         st = stage.setdefault(name, {})
+                        if name == "svar3":
+                            t_l, _ = timed(lambda b=b: sv3_lengths(c, b))
+                            # A/B: the numpy walk over the decoded calls
+                            t_n, _ = timed(lambda: hap_diffs(f, q0, q1))
+                            st.setdefault("lengths_numpy_s", []).append(t_n)
+                        else:
+                            t_l, _ = timed(lambda: hap_diffs(f, q0, q1))
+                        t_r, _ = timed(lambda: reconstruct(f, q0, q1, ref))
                         st.setdefault("lengths_s", []).append(t_l)
                         st.setdefault("reconstruct_s", []).append(t_r)
                         tot += t_l + t_r
@@ -722,16 +749,23 @@ def scen_lai(c: Ctx) -> dict:
         names = c.names2 if smp is None else [c.names2[i] for i in smp]
         rows_all = None if smp is None else ((smp[:, None] * P) + np.arange(P)).ravel()
 
-        def v3(win, smp=smp):
+        def v3(win, smp=smp, ov="pos"):
+            # "pos": each site in exactly one window, so count_by_pos keeps
+            # every call; "variant" (the A/B) also returns deletions anchored
+            # before the window, which count_by_pos drops
             sel = None if smp is None else smp.tolist()
+            kw = {"samples": sel, "regions_overlap": ov}
             if not recorded:
-                calls = c.sv3.decode(c.contig, [win], samples=sel)
+                calls = c.sv3.decode(c.contig, [win], **kw)
                 return count_by_pos(np.asarray(calls["pos"].data), *win), None
-            calls, miss = c.sv3.decode(c.contig, [win], samples=sel, missing=True)
+            calls, miss = c.sv3.decode(c.contig, [win], missing=True, **kw)
             return (
                 count_by_pos(np.asarray(calls["pos"].data), *win),
                 count_by_pos(np.asarray(miss["pos"].data), *win),
             )
+
+        def v3_variant(win, smp=smp):
+            return v3(win, smp, "variant")
 
         def v2_gather(win, names=names):
             g = c.sv2._gather_ranges(
@@ -749,14 +783,21 @@ def scen_lai(c: Ctx) -> dict:
                 f = take_rows(f, rows)
             return count_by_pos(f.pos, *win), None
 
-        forms = {"svar3": v3, "svar2_gather": v2_gather}
+        forms = {"svar3": v3, "svar3_variant": v3_variant, "svar2_gather": v2_gather}
         if a.svar2_decode:
             forms["svar2_decode"] = v2_decode
-        # equivalence: per-site ALT-call counts, first window
+        # equivalence: per-site ALT-call counts, first window; the pos and
+        # variant forms also agree on the no-calls
         ref3 = v3(wins[0])
         for k, fn in forms.items():
-            if k != "svar3" and not np.array_equal(ref3[0], fn(wins[0])[0]):
+            if k == "svar3":
+                continue
+            got = fn(wins[0])
+            if not np.array_equal(ref3[0], got[0]):
                 raise EquivalenceError(f"lai {k} frac={frac}: per-site counts differ")
+            if k == "svar3_variant" and ref3[1] is not None:
+                if not np.array_equal(ref3[1], got[1]):
+                    raise EquivalenceError(f"lai {k} frac={frac}: no-calls differ")
         out_calls = {"n": 0, "missing": 0}
 
         def scan(fn, tag):
@@ -779,6 +820,9 @@ def scen_lai(c: Ctx) -> dict:
         out["calls_counted"] = out_calls["n"]
         out["nocalls_counted"] = out_calls["missing"]
         out["calls_per_s_svar3"] = out_calls["n"] / out["svar3"]["median_s"]
+        out["pos_vs_variant_speedup"] = (
+            out["svar3_variant"]["median_s"] / out["svar3"]["median_s"]
+        )
         out["cold"] = {
             "svar3": cold_run(scan(v3, "x"), a.svar3),
             "svar2_gather": cold_run(scan(v2_gather, "x"), a.svar2),
@@ -786,28 +830,42 @@ def scen_lai(c: Ctx) -> dict:
         res[f"frac_{frac}"] = out
     if not recorded:
         return res
-    # call_rate: per-site rates for every window, no hap scan (SVAR3 only)
-    t_cr = [timed(lambda: c.sv3.call_rate(c.contig, wins))[0] for _ in range(a.rounds)]
-    cr = c.sv3.call_rate(c.contig, wins)
-    # call_rate reports every site *overlapping* a window, so a deletion
-    # anchored just before a window is listed in it too; the scan counts a
-    # call only in the window holding its position
+    # call_rate: per-site rates for every window, no hap scan (SVAR3 only).
+    # "pos" lists each site in exactly one window; "variant" (the A/B) also
+    # lists a deletion anchored just before a window in that window
+    t_cr = interleave(
+        {
+            ov: (lambda ov=ov: timed(
+                lambda: c.sv3.call_rate(c.contig, wins, regions_overlap=ov)
+            )[0])
+            for ov in ("pos", "variant")
+        },
+        a.rounds,
+    )  # fmt: skip
+    cr = c.sv3.call_rate(c.contig, wins, regions_overlap="pos")
+    crv = c.sv3.call_rate(c.contig, wins)
     ws = np.array([w[0] for w in wins], np.int64)
     we = np.array([w[1] for w in wins], np.int64)
-    rg = cr["region"].to_numpy().astype(np.int64)
-    cpos = cr["pos"].to_numpy().astype(np.int64)
-    inside = (cpos >= ws[rg]) & (cpos < we[rg])
+
+    def inside(df):
+        rg = df["region"].to_numpy().astype(np.int64)
+        p = df["pos"].to_numpy().astype(np.int64)
+        return (p >= ws[rg]) & (p < we[rg])
+
     res["call_rate"] = {
-        "median_s": med(t_cr),
+        "median_s": med(t_cr["pos"]),
+        "variant_median_s": med(t_cr["variant"]),
         "rows": cr.height,
-        "rows_anchored_before_window": int((~inside).sum()),
+        "rows_outside_window": int((~inside(cr)).sum()),
+        "variant_rows": crv.height,
+        "variant_rows_anchored_before_window": int((~inside(crv)).sum()),
         "n_missing_total": int(cr["n_missing"].sum()),
-        "n_missing_in_window": int(cr["n_missing"].to_numpy()[inside].sum()),
+        "variant_n_missing_total": int(crv["n_missing"].sum()),
     }
     full = res.get("frac_1.0")
     if full is not None:
         res["call_rate"]["matches_decode_nocalls"] = (
-            res["call_rate"]["n_missing_in_window"] == full["nocalls_counted"]
+            res["call_rate"]["n_missing_total"] == full["nocalls_counted"]
         )
     return res
 
@@ -832,30 +890,19 @@ def scen_stream(c: Ctx) -> dict:
             else [int(s) * P + p for s in smp for p in range(P)]
         )
         names = [c.names2[i] for i in smp]
-        rdr = c.sv3._reader(c.contig)
+        # one hap: hap-level selection; else whole samples
+        sel = {"haplotypes": haps} if ns == 0 else {"samples": smp.tolist()}
         n_rows = len(haps) if ns == 0 else len(names) * P
         rows2 = np.array([0]) if ns == 0 else np.arange(n_rows)
 
         def v3_tile():
-            out = []
-            for r in regs:
-                if ns == 0:  # one hap: no public hap-level selection
-                    d = rdr.decode_batch([r], haps, False)
-                    out.append(d["ilen"])
-                else:
-                    out.append(
-                        np.asarray(
-                            c.sv3.decode(c.contig, [r], samples=smp.tolist())[
-                                "ilen"
-                            ].data
-                        )
-                    )
-            return out
+            return [
+                np.asarray(c.sv3.decode(c.contig, [r], **sel)["ilen"].data)
+                for r in regs
+            ]
 
         def v3_batched():
-            if ns == 0:
-                return rdr.decode_batch(regs, haps, False)
-            return c.sv3.decode(c.contig, regs, samples=smp.tolist())
+            return c.sv3.decode(c.contig, regs, **sel)
 
         def v2_tile():
             out = []
@@ -880,14 +927,7 @@ def scen_stream(c: Ctx) -> dict:
         # equivalence: per tile, per hap calls (first 8 tiles with data)
         checked = 0
         for r in regs[:8]:
-            if ns == 0:
-                d = rdr.decode_batch([r], haps, False)
-                f3 = Flat(
-                    pos=d["pos"], ilen=d["ilen"], allele=d["allele"],
-                    str_off=d["str_off"], row_off=d["off"],
-                )  # fmt: skip
-            else:
-                f3 = flat_from_ragged(c.sv3.decode(c.contig, [r], samples=smp.tolist()))
+            f3 = flat_from_ragged(c.sv3.decode(c.contig, [r], **sel))
             g = c.sv2._gather_ranges(
                 c.contig, c.sv2._find_ranges(c.contig, [r[0]], [r[1]], names)
             )

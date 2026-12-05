@@ -46,7 +46,8 @@ def test_gvl_haps(stores, tmp_path):
     assert r["speedup"] > 0 and r["svar2_best"].startswith("svar2")
     assert r["equivalence"]["hap_bytes_equal"]
     assert r["equivalence"]["length_vs_reconstruct_mismatch_rows"] == 0
-    assert {"lengths_s", "reconstruct_s", "decode_s"} <= set(
+    assert r["equivalence"]["region_ilen_vs_numpy_mismatch_rows"] == 0
+    assert {"lengths_s", "lengths_numpy_s", "reconstruct_s", "decode_s"} <= set(
         r["svar3"]["stage_median_per_batch_s"]
     )
     assert r["cold"]["svar3"]["pages"] >= 0
@@ -60,6 +61,10 @@ def test_gvl_vars_lai_stream_cross(stores, tmp_path):
         stores, tmp_path, "lai", "--window-variants", "2", "--fractions", "0.5", "1.0"
     )
     assert r["frac_1.0"]["haps"] == 4 and r["frac_1.0"]["speedup"] > 0
+    assert r["frac_1.0"]["pos_vs_variant_speedup"] > 0
+    if "call_rate" in r:  # missingness recorded
+        assert r["call_rate"]["rows_outside_window"] == 0
+        assert r["call_rate"]["matches_decode_nocalls"]
     r = run(stores, tmp_path, "hap-stream", "--stream-samples", "0", "1")
     assert r["one_hap"]["haps"] == 1 and r["samples_1"]["haps"] == 2
     assert r["samples_1"]["ilen_prefix"]["matches_decode"]
