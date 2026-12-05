@@ -322,3 +322,40 @@ def test_fields_ride_along_with_haplotypes(tmp_path: Path):
                 a, b = off[r * n + j], off[r * n + j + 1]
                 c, d = ref_off[r * n + h], ref_off[r * n + h + 1]
                 np.testing.assert_array_equal(ds[a:b], ref_ds[c:d])
+
+
+def test_haplotypes_bare_tuple_rejected(sv: SparseVar3):
+    reg = [(0, 100)]
+    for bad in ((3, 1), ("s1", 1), (0,)):
+        with pytest.raises(TypeError, match="bare tuple"):
+            sv.decode("chr1", reg, haplotypes=bad)
+    with pytest.raises(TypeError, match="bare tuple"):
+        sv.region_ilen("chr1", reg, haplotypes=(3, 1))
+    # The fixes named in the message work.
+    flat = sv.decode("chr1", reg, haplotypes=[3, 1])
+    pair = sv.decode("chr1", reg, haplotypes=[("s1", 1)])
+    assert flat.shape == (1, 2, None)
+    assert _cell(pair, 0, 0) == _cell(flat, 0, 0)
+
+
+def test_snp_before_overlapping_deletion_same_pos(tmp_path: Path):
+    """A SNP and a deletion at one POS on one hap: SVAR3 orders the SNP first
+    (R24), so `region_ilen` applies the SNP and skips the overlapped deletion."""
+    recs = [
+        ("chr1", 10, "A", "G", ["1|0"]),  # SNP at 0-based 9
+        ("chr1", 10, "ACGT", "A", ["1|0"]),  # DEL -3 at 0-based 9
+    ]
+    out = tmp_path / "o.svar3"
+    SparseVar3.from_vcf(out, _write(tmp_path, "o", ["s0"], recs), tile_size=TILE)
+    sv = SparseVar3(out)
+    got = sv.decode("chr1", [(0, 50)], haplotypes=[0])
+    assert [(p, i) for p, i, _ in _cell(got, 0, 0)] == [(9, 0), (9, -3)]
+    assert sv.region_ilen("chr1", [(0, 50)], haplotypes=[0]).tolist() == [[0]]
+    assert _gvl_ilen([(9, 0), (9, -3)], 0, 50) == 0
+    # The deletion alone (hap 1 carries neither) is not skipped when alone.
+    only = [("chr1", 10, "ACGT", "A", ["1|0"])]
+    out2 = tmp_path / "o2.svar3"
+    SparseVar3.from_vcf(out2, _write(tmp_path, "o2", ["s0"], only), tile_size=TILE)
+    assert SparseVar3(out2).region_ilen("chr1", [(0, 50)], haplotypes=[0]).tolist() == [
+        [-3]
+    ]

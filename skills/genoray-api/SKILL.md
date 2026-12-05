@@ -1312,11 +1312,16 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   selects and reorders single haplotypes instead of whole samples; mutually
   exclusive with `samples=` (`ValueError`). Entries are flat hap indices
   `sample_index * ploidy + ploid` and/or `(sample, ploid)` pairs (sample a
-  name or index); an `(H, 2)` integer array is read as pairs. The
+  name or index); an `(H, 2)` integer array is read as pairs. Pass several
+  entries as a list or array; a bare top-level tuple such as `(3, 1)` raises
+  `TypeError` (ambiguous: use `[3, 1]` for flat indices or `[(3, 1)]` for a
+  pair). The
   `(S, P)` axes become one `H` axis: `decode` → `(R, H, None)`,
   `region_counts`/`region_ilen` → `(R, H)`, `ilen_prefix` → `(T, H)`. Only the
-  selected haplotypes' runs are read, so a small subset reads proportionally
-  less hap data (chunk site tables are still read per tile). An out-of-range
+  selected haplotypes' runs are read; the I/O saving is proportional for
+  haplotypes stored close together (e.g. contiguous indices), while a
+  scattered subset still touches most hap-data pages (chunk site tables are
+  still read per tile). An out-of-range
   index or ploid raises `ValueError`. `_decode_pairs` (internal, gvl) keeps
   `samples` only.
 - `regions_overlap=` (on `decode`, `region_counts`, `call_rate`; names as

@@ -63,7 +63,8 @@ _LONG_ALLELE_CAPACITY = 8 * 1024 * 1024
 _U32_MAX = 2**32 - 1
 
 #: `haplotypes=`: flat hap indices (`sample_index * ploidy + ploid`) and/or
-#: `(sample, ploid)` pairs, or an `(H, 2)` integer array of pairs.
+#: `(sample, ploid)` pairs, or an `(H, 2)` integer array of pairs. Give several
+#: entries as a list or array, never a bare tuple (`(3, 1)` is ambiguous).
 Haplotypes = Any
 
 
@@ -200,8 +201,18 @@ class SparseVar3:
     def _hap_indices(self, haplotypes: Any) -> list[int]:
         """Flat hap indices (`sample_index * ploidy + ploid`) of `haplotypes=`.
 
-        Entries are flat hap indices and/or `(sample, ploid)` pairs.
+        Entries are flat hap indices and/or `(sample, ploid)` pairs, given as
+        a list, a 1-D array, an `(H, 2)` array of pairs, or one int. A bare
+        top-level tuple is rejected: `(3, 1)` could be two flat haps or one
+        pair.
         """
+        if isinstance(haplotypes, tuple):
+            raise TypeError(
+                f"haplotypes={haplotypes!r} is a bare tuple, which is ambiguous "
+                "(two flat hap indices or one (sample, ploid) pair?). Use a list "
+                "of flat indices, e.g. [3, 1], or a list of pairs, e.g. "
+                "[(sample, ploid)]."
+            )
         P = self.ploidy
         n = self.n_samples * P
         if isinstance(haplotypes, np.ndarray):
@@ -318,9 +329,13 @@ class SparseVar3:
                 samples (mutually exclusive with `samples`): flat hap indices
                 `sample_index * ploidy + ploid`, `(sample, ploid)` pairs
                 (sample a name or index), or an `(H, 2)` integer array of
-                pairs. The shape is then `(R, H, None)`. Only the selected
-                haplotypes' data is read, so a small subset reads
-                proportionally less.
+                pairs. Pass several entries as a list or array, not a bare
+                tuple (`TypeError`: `(3, 1)` is ambiguous; use `[3, 1]` or
+                `[(3, 1)]`). The shape is then `(R, H, None)`. Only the
+                selected haplotypes' runs are read; the I/O saving is
+                proportional for haplotypes stored close together (e.g.
+                contiguous indices), while a scattered subset still touches
+                most hap-data pages.
             missing: If `False` (default), no-calls are omitted, so a
                 haplotype that is no-call at a site reads as reference there
                 (spec anti-goal 1: nothing is imputed). If `True`, returns
