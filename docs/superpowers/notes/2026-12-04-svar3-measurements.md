@@ -1048,6 +1048,49 @@ each of 50 scattered haps walks its whole sparse list in every touched
 chunk. There it is now level with `svar3_span` (3.9 ms) and about 10× faster
 than PGEN (61 ms).
 
+**Validation memo** (cc12c8c). The reader now memoizes "sparse lists
+validated" per (chunk row, hap) in a lazily allocated per-row bitset. A
+hap's first probe in a row validates both lists in full; after that, and on
+every later slab, the probes gallop without checks. A failed validation
+leaves the bit unset, so corruption is still always an `Err`.
+
+The full interleaved bench was re-run (all forms, same flags). At the time
+the pod's load average was 40–60 from other sessions' unpinned jobs, so its
+bb chunk rows were dominated by contention:
+
+- bb 1,024 contiguous measured 9.7 ms; a dense-only re-run of the same row
+  measured 2.2 ms.
+- kgp was unaffected: panel 34 ms, 50 contiguous 1.6 ms, 1,024 contiguous
+  8.1 ms, 1,024 random 10.0 ms.
+- Equivalence: 0 mismatches on every slab.
+
+To get a trustworthy before/after, I ran an A/B instead:
+
+- Old build: 33fd6fa, which gallops with no validation, i.e. before the
+  regression.
+- New build: cc12c8c.
+- The two ran in alternating processes on bb with the LAI markers, 6 seeds
+  each, hap-major.
+- "Fresh" means new haps drawn on every call (the bench's pattern). "Repeat"
+  means the same haps called again, so the memo hits.
+
+Median over the 6 runs:
+
+| Shape | old fresh | new fresh | old repeat | new repeat |
+|---|---|---|---|---|
+| 50 random | 0.78 ms | 0.85 ms | 0.64 ms | 0.66 ms |
+| 50 contiguous | 0.27 ms | 0.26 ms | 0.24 ms | 0.21 ms |
+| 1,024 random | 5.32 ms | 5.24 ms | 4.54 ms | 3.94 ms |
+| 1,024 contiguous | 1.16 ms | 1.20 ms | 1.09 ms | 1.09 ms |
+
+With the memo, the build is back to the unvalidated build's speed: within
+10% on fresh haps, and level or faster on repeats. The 2.5 → 3.6–6.5 ms bb
+50-random regression recorded above was mostly load on the pod.
+
+Decode (`run_calls_impl`) validates each entry as it streams through a
+range, so the memo would only let it skip those per-entry checks. That is
+left unchanged.
+
 **Cold pages** are the same as `svar3_points`. For example, the kgp panel
 reads 22,091 pages and the bb panel 128,792. Random chunks still touch
 nearly every page.
