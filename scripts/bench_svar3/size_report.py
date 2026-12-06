@@ -16,10 +16,11 @@ Reports, summed over contigs:
   hap's run). `flag_bytes` is the dense-flag part of `subidx_bytes` (not an
   extra category).
 - `cont_row_bytes`: continuation rows (spec §5.6): their site-table bits (one
-  indel record at the chunk's widths, plus two flag bits) plus their calls (a copy of the original row's carriers and
-  missing calls, priced at the chunk's routing: `n_haps` bits if dense, else
-  `count * b_idx`). The original row is found by `cs_row` in an earlier tile
-  of the same block. An estimate to word padding. NOT an extra category: these
+  indel record at the chunk's widths, its `cont_start` entry, plus a flag bit
+  per present flag kind) plus their calls (a copy of the original row's
+  carriers and missing calls, priced at the chunk's routing: `n_haps` bits if
+  dense, else `count * b_idx`). The original row is found by (pos, key) in an
+  earlier tile of the same block. An estimate to word padding. NOT an extra category: these
   bytes are already inside `site_table_bytes` and `hap_run_bytes`, so do not
   add it to the other categories.
 - `callset_bytes`: `callsets/` (per-callset site lists and INFO) plus the
@@ -79,25 +80,29 @@ def _unpack(buf: memoryview, col: tuple[int, int, int, int, int]) -> np.ndarray:
     return ((lo | hi) & mask).astype(np.int64) + base
 
 
-# Site record fields, in record (bit) order; `cont` has no FOR base.
-REC_FIELDS = ("pos", "cont", "key", "cs_row", "del_len", "n_carrier", "n_missing")
+# Site record fields, in record (bit) order. `pos` is sub-block-relative.
+REC_FIELDS = ("pos", "key", "del_len", "n_carrier", "n_missing")
 CLASS_HEAD = 32
+SUBBLOCK_SHIFT = 14
 # Header slots (= physical section order).
 SEC_SUB, SEC_ST, SEC_HI, SEC_HR, SEC_FIELDS = range(5)
 
 
 def _class_recs(buf: memoryview, at: int, n: int) -> tuple[dict, int]:
     """One class sub-table of `n` records at byte `at`: its widths, FOR
-    bases, field bit offsets, record stride (bits) and record word offset;
-    and the offset of the next sub-table."""
+    bases, field bit offsets, record stride (bits), record word offset and
+    leading continuation rows (`n_cont`, their `cont_start` column); and the
+    offset of the next sub-table."""
     h = np.frombuffer(buf, np.uint8, CLASS_HEAD, at)
-    width = [int(x) for x in h[:7]]
-    b6 = [int(x) for x in h[8:32].view(np.uint32)]
-    base = [b6[0], 0, *b6[1:]]
+    width = [int(x) for x in h[:5]]
+    cw = int(h[5])
+    n_cont = int(h[8:12].view(np.uint32)[0])
+    base = [int(x) for x in h[12:32].view(np.uint32)]
     off = np.concatenate([[0], np.cumsum(width)[:-1]]).astype(int).tolist()
     stride = sum(width)
     start = at + CLASS_HEAD
     end = start + ((n * stride + 63) // 64) * 8
+    cont_end = end + ((n_cont * cw + 63) // 64) * 8
     return {
         "n": n,
         "width": width,
@@ -106,7 +111,9 @@ def _class_recs(buf: memoryview, at: int, n: int) -> tuple[dict, int]:
         "stride": stride,
         "start": start,
         "end": end,
-    }, end
+        "n_cont": n_cont,
+        "cont": (0, cw, n_cont, end, cont_end),
+    }, cont_end
 
 
 def _rec_field(buf: memoryview, r: dict, name: str) -> np.ndarray:
@@ -127,10 +134,21 @@ def _rec_field(buf: memoryview, r: dict, name: str) -> np.ndarray:
     return ((lo | hi) & mask).astype(np.int64) + r["base"][f]
 
 
-def _class_pos(buf: memoryview, r: dict) -> np.ndarray:
-    """`pos_off` of every record (0 on continuation rows)."""
-    pos = _rec_field(buf, r, "pos")
-    return np.where(_rec_field(buf, r, "cont") != 0, 0, pos)
+def _class_pos(buf: memoryview, r: dict, first: np.ndarray, start: int) -> np.ndarray:
+    """`pos_off` of every record of a class whose global indices start at
+    `start` (0 on continuation rows): sub-block from the sub-index `first`
+    column, plus the record's relative `pos`."""
+    rel = _rec_field(buf, r, "pos") & ((1 << SUBBLOCK_SHIFT) - 1)
+    g = np.arange(r["n"]) + start
+    sb = np.maximum(np.searchsorted(first[:-1], g, side="right") - 1, 0)
+    pos = (sb << SUBBLOCK_SHIFT) | rel
+    pos[: r["n_cont"]] = 0
+    return pos
+
+
+def _cont_start(buf: memoryview, r: dict) -> np.ndarray:
+    """`cont_start` (negative) of the class's leading continuation rows."""
+    return -_unpack(buf, r["cont"])
 
 
 def _site_recs(
@@ -141,19 +159,45 @@ def _site_recs(
     return s, i
 
 
-def _flags_at(buf: memoryview, sub_at: int) -> int:
-    """Byte offset of the dense flags: after the 6 sub-index columns."""
+def _subidx(buf: memoryview, sub_at: int, n_dense: tuple[int, int]):
+    """`first` column of each class and the byte offset of the dense flags:
+    per class a `first` column, then a rank column per present flag kind."""
     at = sub_at
-    for _ in range(6):
-        at = _column(buf, at)[4]
-    return at
+    firsts = []
+    for _ in range(2):
+        col = _column(buf, at)
+        firsts.append(_unpack(buf, col))
+        at = col[4]
+        for d in n_dense:
+            if d > 0:
+                at = _column(buf, at)[4]
+    return firsts, at
+
+
+def _dense_flags(
+    buf: memoryview, at: int, n: int, n_dense: tuple[int, int]
+) -> list[np.ndarray]:
+    """Per kind, the dense flag of every site (all False for an absent kind)."""
+    present = [k for k in range(2) if n_dense[k] > 0]
+    n_words = (n + 63) // 64
+    out = [np.zeros(n, bool), np.zeros(n, bool)]
+    if not present:
+        return out
+    fl = np.frombuffer(buf, np.uint64, len(present) * n_words, at).reshape(
+        -1, len(present)
+    )
+    for j, k in enumerate(present):
+        out[k] = np.unpackbits(
+            np.ascontiguousarray(fl[:, j]).view(np.uint8), bitorder="little"
+        )[:n].astype(bool)
+    return out
 
 
 def _site_index_width(n: int) -> int:
     return 1 if n <= 2 else int(n - 1).bit_length()
 
 
-def _contig_report(cdir: Path) -> dict:
+def _contig_report(cdir: Path, tile_size: int) -> dict:
     offs = np.fromfile(cdir / "chunk_offset.bin", np.uint64)
     lens = np.fromfile(cdir / "chunk_len.bin", np.uint32)
     ntiles = np.fromfile(cdir / "block_ntiles.bin", np.uint32)
@@ -178,10 +222,10 @@ def _contig_report(cdir: Path) -> dict:
     )
     row = 0
     for b, nt in enumerate(ntiles.tolist()):
-        # cs_row -> (n_carrier, n_missing) of non-continuation indel rows
+        # (pos, key) -> (n_carrier, n_missing) of non-continuation indel rows
         # seen so far in this block (originals of later continuation rows).
-        originals: dict[int, tuple[int, int]] = {}
-        for _t in range(nt):
+        originals: dict[tuple[int, int], tuple[int, int]] = {}
+        for t in range(nt):
             off, ln = int(offs[row]), int(lens[row])
             row += 1
             if ln == 0:
@@ -198,43 +242,37 @@ def _contig_report(cdir: Path) -> dict:
             r["subidx_bytes"] += int(sec[SEC_SUB, 1])
             r["fields_bytes"] += int(sec[SEC_FIELDS, 1])
             n = n_snp + n_indel
-            n_flag_words = (n + 63) // 64
-            r["flag_bytes"] += 2 * n_flag_words * 8
+            n_dense = (int(h[8]), int(h[9]))
+            n_kinds = sum(d > 0 for d in n_dense)
+            r["flag_bytes"] += n_kinds * ((n + 63) // 64) * 8
             r["n_sites"] += n
             if n_indel == 0:
                 continue
             _, irecs = _site_recs(buf, off + int(sec[SEC_ST, 0]), n_snp, n_indel)
-            fl = np.frombuffer(
-                buf,
-                np.uint64,
-                2 * n_flag_words,
-                _flags_at(buf, off + int(sec[SEC_SUB, 0])),
-            ).reshape(-1, 2)
-            dense = [
-                np.unpackbits(
-                    np.ascontiguousarray(fl[:, k]).view(np.uint8), bitorder="little"
-                )[:n].astype(bool)
-                for k in range(2)
-            ]
-            cs_row = _rec_field(buf, irecs, "cs_row")
+            firsts, flags_at = _subidx(buf, off + int(sec[SEC_SUB, 0]), n_dense)
+            dense = _dense_flags(buf, flags_at, n, n_dense)
+            tile_start = t * tile_size
+            pos = _class_pos(buf, irecs, firsts[1], n_snp) + tile_start
+            key = _rec_field(buf, irecs, "key")
             nc = _rec_field(buf, irecs, "n_carrier")
             nm = _rec_field(buf, irecs, "n_missing")
-            is_cont = _rec_field(buf, irecs, "cont") != 0
-            cont_idx = np.flatnonzero(is_cont)
-            for i in np.flatnonzero(~is_cont).tolist():
-                originals[int(cs_row[i])] = (int(nc[i]), int(nm[i]))
-            if cont_idx.size == 0:
+            n_cont = irecs["n_cont"]
+            for i in range(n_cont, n_indel):
+                originals[(int(pos[i]), int(key[i]))] = (int(nc[i]), int(nm[i]))
+            if n_cont == 0:
                 continue
-            row_bits = irecs["stride"] + 2
+            cs = _cont_start(buf, irecs)
+            row_bits = irecs["stride"] + irecs["cont"][1] + n_kinds
             b_idx = _site_index_width(n)
             call_bits = 0
-            for i in cont_idx.tolist():
-                c, m = originals.get(int(cs_row[i]), (0, 0))
+            for i in range(n_cont):
+                o = (int(tile_start + cs[i]), int(key[i]))
+                c, m = originals.get(o, (0, 0))
                 g = n_snp + i
                 call_bits += n_haps if dense[0][g] else c * b_idx
                 call_bits += n_haps if dense[1][g] else m * b_idx
-            r["n_cont_rows"] += int(cont_idx.size)
-            r["cont_row_bytes"] += (row_bits * cont_idx.size + call_bits) // 8
+            r["n_cont_rows"] += n_cont
+            r["cont_row_bytes"] += (row_bits * n_cont + call_bits) // 8
     del buf, data
     return r
 
@@ -247,7 +285,7 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
     callset = index = ilen = 0
     for c in meta["contigs"]:
         cdir = store / c
-        r = _contig_report(cdir)
+        r = _contig_report(cdir, meta["tile_size"])
         per_contig[c] = r
         for k, v in r.items():
             tot[k] = tot.get(k, 0) + v
