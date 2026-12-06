@@ -290,6 +290,30 @@ impl<'a> ClassRecs<'a> {
         self.base[f].wrapping_add((v & low_mask(w)) as u32)
     }
 
+    /// Every field of record `i`, from one 128-bit window when the record
+    /// fits (`stride <= 64`, or `<= 128` minus the bit offset), else field
+    /// by field. Same values as [`Self::field`].
+    #[inline]
+    fn record(&self, i: u32) -> [u32; N_FIELDS] {
+        let bit = i as usize * self.stride;
+        let (wi, off) = (bit >> 6, bit & 63);
+        if off + self.stride > 128 {
+            return std::array::from_fn(|f| self.field(i, f));
+        }
+        let lo = word_at(self.words, wi) as u128;
+        let hi = if off + self.stride > 64 {
+            word_at(self.words, wi + 1) as u128
+        } else {
+            0
+        };
+        let win = (lo | (hi << 64)) >> off;
+        std::array::from_fn(|f| {
+            let w = self.width[f] as u32;
+            let v = (win >> self.at[f]) as u64 & low_mask(w as usize);
+            self.base[f].wrapping_add(v as u32)
+        })
+    }
+
     #[inline]
     fn is_cont(&self, i: u32) -> bool {
         self.width[F_CONT] != 0 && self.field(i, F_CONT) != 0
@@ -466,18 +490,19 @@ impl<'a> SiteTable<'a> {
     /// Row `idx`; `idx` must be `< n_snp + n_indel`.
     pub fn row(&self, idx: u32) -> SiteOut {
         let (class, local) = self.locate(idx);
-        let r = &self.recs[class as usize];
-        let pos = r.field(local, F_POS);
-        let cont = r.is_cont(local);
+        let r = self.recs[class as usize].record(local);
+        let pos = r[F_POS];
+        // `cont` has no base and width <= 1: nonzero only on a cont row.
+        let cont = r[F_CONT] != 0;
         SiteOut {
             pos_off: if cont { 0 } else { pos },
-            key: r.field(local, F_KEY),
-            cs_row: r.field(local, F_CS),
+            key: r[F_KEY],
+            cs_row: r[F_CS],
             cont_start: cont.then(|| (pos as i32).wrapping_neg()),
-            del_len: r.field(local, F_DEL),
+            del_len: r[F_DEL],
             class,
-            n_carrier: r.field(local, F_NC),
-            n_missing: r.field(local, F_NM),
+            n_carrier: r[F_NC],
+            n_missing: r[F_NM],
         }
     }
 
