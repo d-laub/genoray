@@ -1156,3 +1156,367 @@ pixi run python -m scripts.bench_svar3.lai_ingest_bench --svar3 S3 --svar2 S2 --
 
 The SVAR3 store needs `ilen_prefix=True` for the `hap-stream` check, and
 missingness recorded for the LAI no-call counts.
+
+## Real-data benchmarks (2026-12-06)
+
+**This section is real data.** The note's opening line ("All numbers in this note
+are synthetic") covers the sections above it only. Biobank width is still
+synthetic: no real biobank genotypes exist on this pod, so every "bb" number
+below comes from the synthetic 200k-sample corpus.
+
+Build: worktree `feat/svar3` at 2b19fbe, `pixi run maturin develop --release`.
+Every timed process ran under `taskset -c 0-31` with `RAYON_NUM_THREADS=28` and
+`POLARS_MAX_THREADS=28`. The cgroup cpuset leaves 28 usable CPUs (1-28) in that
+range. Conversions and other untimed preparation ran on CPUs 32-63. Another
+agent used CPUs 64-127 throughout, so the 1-minute load average was 25-70.
+Timings carry roughly ±20% noise. Read numbers are medians over 3 seeds.
+
+**The synthetic columns were re-run today** on the same build and pinning:
+`read_bench`, `page_model`, size, and the `cross`, `gvl-vars`, `gvl-haps` and
+`hap-stream` scenarios. The 2026-12-04 synthetic numbers above ran at 16 CPUs
+on older builds, so they are not comparable with the real ones. The LAI-window
+and LAI-ingest synthetic columns were not re-run; they are quoted from the
+sections above (16 CPUs).
+
+### Data provenance
+
+| Dataset | Source | Records | Samples | Notes |
+|---|---|---|---|---|
+| 1kGP chr22 (`kgp22`) | `http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr22.filtered.SNV_INDEL_SV_phased_panel.vcf.gz` (md5 `a2653cc7a1c8d03a96ca4f14d0fabdd2`) | 1,066,557 raw; 1,065,095 after dropping 1,462 symbolic `<…>` ALTs | 3,202 | Phased, biallelic, **no no-calls**. 140,827 non-SNP records. |
+| 1kGP chr1 (`kgp1`) | Same directory, `…chr1.filtered.SNV_INDEL_SV_phased_panel.vcf.gz` (md5 `589762a43c412a34ff2dd76b009f06c6`) | 5,759,060 raw; 5,751,396 after dropping 7,664 symbolic ALTs | 3,202 | As chr22. |
+| GDC somatic (`gdc_chr22`, `gdc_chr1`) | `/workspace/aster-scratch/aster_v1/svar2/gdc_wgs_DR45.svar2`, read only; benches used a local copy | 3,459,728 (chr22), 26,140,307 (chr1) | 16,007 | Somatic, very sparse. Converted with `SparseVar3.from_svar2(..., fields=[], ilen_prefix=True)`: genotype only. The VAF field and mutcat were dropped. |
+
+How the 1kGP data was prepared:
+
+- Symbolic ALTs were removed with `bcftools view -e 'ALT~"<"'`.
+- SVAR2, SVAR3 and PGEN were each built from the same filtered VCF.
+- PGEN was made with `plink2 --vcf … --vcf-half-call m --make-pgen`.
+
+**Missingness is not exercised on real data.**
+
+- The 1kGP panel has zero no-calls.
+- GDC missingness is "unknown", because `from_svar2` cannot recover it. The
+  missing-aware scenarios (LAI no-call counts, `dense_slab` MISSING) were
+  skipped on GDC.
+
+Equivalence checks stayed on before timing. Every scenario on every real
+store reported 0 mismatches:
+
+- `read_bench` count and position checks;
+- `gvl-vars` and `gvl-haps` call and hap-byte checks;
+- LAI-ingest cell checks against SVAR2 and PGEN.
+
+### Conversion
+
+| Store | Wall | CPU | Peak RSS |
+|---|---|---|---|
+| kgp22 SVAR2 | 16.6 s | 106 s | 1.30 GB |
+| kgp22 SVAR3 (T1M/B1024, `ilen_prefix`) | 15.8 s | 107 s | 1.37 GB |
+| kgp22 SVAR3, 8 other grid points | 16–25 s | 105–135 s | 1.28–1.74 GB |
+| kgp22 PGEN (plink2) | 12 s | — | — |
+| kgp1 SVAR2 | 235 s | 561 s | 2.48 GB |
+| kgp1 SVAR3 | 234 s | 570 s | 3.03 GB |
+| kgp1 PGEN (plink2) | 61 s | — | — |
+| gdc chr22 SVAR3 (`from_svar2`) | 11.7 s | — | 1.33 GB |
+| gdc chr1 SVAR3 (`from_svar2`) | 75.3 s | — | 1.75 GB |
+
+All conversions used 32 threads.
+
+### Size
+
+SVAR2 bytes are genotype-only: the `fields/` and `mutcat/` directories are
+excluded. The size gate in the Verdict is ≤1.25×.
+
+| Store | SVAR3 | SVAR3 without `ilen_prefix` | SVAR2 | Ratio | Ratio without `ilen_prefix` | PGEN `.pgen` |
+|---|---|---|---|---|---|---|
+| synthetic kgp (today) | 95.2 MB | 94.6 MB | 101.0 MB | 0.943 | 0.937 | — |
+| synthetic bb (today) | 605.8 MB | 530.6 MB | 508.0 MB | 1.192 | 1.044 | — |
+| **real kgp22** | 180.1 MB | 178.8 MB | 212.0 MB | **0.850** | 0.844 | 132.4 MB (SVAR3 1.36×) |
+| **real kgp1** | 960.6 MB | 954.2 MB | 1,124.6 MB | **0.854** | 0.849 | 708.4 MB (SVAR3 1.36×) |
+| **real GDC chr22** | 81.0 MB | 74.3 MB | 31.4 MB | **2.58** | 2.37 | — |
+| **real GDC chr1** | 573.2 MB | 541.2 MB | 219.7 MB | **2.61** | 2.46 | — |
+
+Bytes by section, in MB:
+
+| Store | site_table | hap_runs | callset (pos+key) | fixed overhead (per chunk) | `ilen_prefix` | subidx | sites | chunks |
+|---|---|---|---|---|---|---|---|---|
+| synthetic kgp | 16.6 | 73.2 | 4.1 | 0.5 (3,383 B) | 0.6 | 0.07 | 2.33 M | 154 |
+| synthetic bb | 22.6 | 500.0 | 0.1 | 2.1 (186 B) | 75.2 | 2.6 | 3.91 M | 11,339 |
+| real kgp22 | 26.2 | 143.1 | 8.7 | 0.6 (2,058 B) | 1.3 | 0.13 | 3.81 M | 273 |
+| real kgp1 | 140.6 | 762.6 | 46.8 | 3.3 (2,034 B) | 6.4 | 0.76 | 20.5 M | 1,624 |
+| real GDC chr22 | 33.8 | 9.1 | 28.2 | 2.1 (1,670 B) | 6.7 | 0.34 | 5.19 M | 1,248 |
+| real GDC chr1 | 245.0 | 68.1 | 212.6 | 12.7 (1,707 B) | 32.0 | 2.05 | 38.4 M | 7,424 |
+
+**Contradiction: GDC is 2.6× SVAR2 and fails the size gate.**
+
+- In the 1kGP stores the hap runs are the payload: 79% of the bytes.
+- In GDC the hap runs are 11%. The per-site metadata is the payload:
+  - the site table, 42%;
+  - the callset `pos`/`key` columns, 35%;
+  - `ilen_prefix`, 8%.
+- On GDC chr22, 3.46 M records become 5.19 M site-table rows. A record is
+  repeated in every block that carries it.
+- SVAR2's genotype bytes come to about 9 B per site, which suggests one or
+  two carriers per site, and SVAR2 has no per-block site rows.
+
+1kGP compresses better on real data than on synthetic (0.85× vs 0.94×). That
+is the only size result real data improves.
+
+### Cold pages per occupied tile, by section (R8 metric)
+
+These are `page_model` means per occupied (region, hap) tile, from 256 random
+queries at T=1M and B=1024. Max is given in brackets.
+
+- `as_built` is the store as written.
+- `row_major` is the same queries if the site table were row-major (R8).
+- The section columns split `as_built`:
+  `as_built ≈ site_table + subidx + hap_index + hap_runs`.
+
+| Store | L | as_built | row_major | site_table | subidx | hap_index | hap_runs |
+|---|---|---|---|---|---|---|---|
+| synthetic kgp | 1 kb | 13.87 (16) | 4.66 (6) | 10.23 | 1.06 | 1.44 | 1.12 |
+| synthetic kgp | 10 kb | 14.28 (17) | 4.92 (7) | 10.67 | 1.07 | 1.44 | 1.12 |
+| synthetic kgp | 100 kb | 16.13 (20) | 6.98 (9) | 12.64 | 1.06 | 1.44 | 1.12 |
+| **real kgp22** | 1 kb | **12.48** (18) | **4.56** (7) | **8.94** | 1.12 | 1.24 | 1.16 |
+| **real kgp22** | 10 kb | **13.46** (18) | **4.86** (8) | **9.97** | 1.13 | 1.24 | 1.16 |
+| **real kgp22** | 100 kb | **15.45** (21) | **6.86** (11) | **11.96** | 1.17 | 1.25 | 1.17 |
+| **real kgp1** | 1 kb | **12.33** (16) | **4.50** (6) | **8.81** | 1.08 | 1.26 | 1.14 |
+| **real kgp1** | 10 kb | **13.35** (17) | **4.73** (7) | **9.86** | 1.13 | 1.28 | 1.11 |
+| **real kgp1** | 100 kb | **14.77** (19) | **6.50** (10) | **11.40** | 1.12 | 1.26 | 1.11 |
+| synthetic bb | 1 kb | 3.46 (5) | 3.46 (5) | 1.11 | 1.03 | 1.02 | 1.02 |
+| synthetic bb | 100 kb | 3.45 (5) | 3.45 (5) | 1.34 | 1.02 | 1.01 | 1.02 |
+| **real GDC chr22** | 1 kb | **7.68** (11) | **3.80** (6) | **5.08** | 1.12 | 1.22 | 0.83 |
+| **real GDC chr22** | 10 kb | **8.27** (12) | **3.83** (6) | **5.72** | 1.12 | 1.21 | 0.83 |
+| **real GDC chr22** | 100 kb | **8.68** (12) | **4.37** (7) | **6.26** | 1.08 | 1.17 | 0.82 |
+| **real GDC chr1** | 1 kb | **8.30** (12) | **3.85** (6) | **5.62** | 1.08 | 1.24 | 0.89 |
+| **real GDC chr1** | 100 kb | **9.36** (14) | **4.64** (7) | **6.79** | 1.08 | 1.25 | 0.88 |
+
+**Real data confirms the synthetic R8 picture.**
+
+- The column-major site table is 70–73% of the cold pages per occupied tile on
+  1kGP, and 66–72% on GDC.
+- Everything else (subidx, hap_index, hap_runs) costs about 1 page each.
+- Row-major would cut 1kGP from 12.3–15.5 to 4.5–6.9 pages, about 2.3–2.7×.
+  It would cut GDC from 7.7–9.4 to 3.8–4.6, about 2×.
+- Real 1kGP sits about 10% below synthetic kgp on every column. Real tiles hold
+  fewer site-table rows per tile-block than the synthetic corpus does.
+
+No real store meets the ≤3-page target as built. Row-major would bring GDC
+within about 1 page of it.
+
+#### Tile/block grid on real kgp22 (L = 1 kb)
+
+Each cell gives the size ratio vs SVAR2 (excluding `ilen_prefix`), then the
+cold pages per occupied tile as built and with a row-major site table, then the
+site-table pages as built.
+
+| T \ B | 256 | 1024 | 4096 |
+|---|---|---|---|
+| 256 k | 0.919, 6.3 / 4.0, 3.8 | 0.809, 8.2 / 4.3, 5.2 | 0.775, 10.1 / 4.9, 6.3 |
+| 1 M | 0.959, 10.7 / 4.3, 7.5 | 0.843, 12.5 / 4.6, 8.9 | 0.808, 14.4 / 5.1, 10.2 |
+| 4 M | 1.003, 13.9 / 5.0, 9.5 | 0.877, 15.5 / 5.2, 10.8 | 0.842, 17.0 / 5.9, 11.8 |
+
+The site table dominates at every grid point. With a row-major site table, the
+pages barely depend on T and B (4.0–5.9). That makes the layout change worth
+more than any retuning. Shrinking T to 256 k alone gives 8.2 pages at B=1024
+and makes the store smaller (0.81×).
+
+### Read throughput (`read_bench`, random (region, sample) pairs)
+
+Each row is a median over 3 seeds, with 0 mismatches.
+
+| Store | L | calls/query | SVAR3 q/s (warm) | SVAR2 q/s, cross / pairs | Speedup median (min) | Cold pages/query, SVAR3 / SVAR2 | Pages/occupied tile |
+|---|---|---|---|---|---|---|---|
+| synthetic kgp | 1 kb | 2.13 | 818 k | 2,167 / 455 | 396× (329) | 18.2 / 34.8 | 15.7 |
+| synthetic kgp | 10 kb | 21.3 | 537 k | 997 / 426 | 539× (456) | 19.3 / 136 | 16.9 |
+| synthetic kgp | 100 kb | 212 | 156 k | 171 / 439 | 345× (311) | 23.3 / 27.1 | 18.7 |
+| **real kgp22** | 1 kb | 2.14 | 634 k | 2,022 / 185 | **329×** (312) | 15.7 / 269 | 14.2 |
+| **real kgp22** | 10 kb | 21.4 | 576 k | 1,133 / 172 | **497×** (452) | 17.1 / 270 | 15.1 |
+| **real kgp22** | 100 kb | 214 | 229 k | 275 / 177 | **834×** (750) | 21.2 / 271 | 16.8 |
+| **real kgp1** | 1 kb | 2.00 | 198 k | 1,599 / 27 | **117×** (115) | 15.6 / 1,339 | 13.9 |
+| **real kgp1** | 10 kb | 19.9 | 203 k | 1,058 / 29 | **188×** (178) | 16.6 / 1,341 | 15.0 |
+| **real kgp1** | 100 kb | 200 | 160 k | 263 / 33 | **621×** (452) | 19.3 / 1,342 | 16.4 |
+| synthetic bb | 1 kb | 0.073 | 138 k | 2,283 / 7,122 | 19.3× (18.2) | 3.4 / 11.2 | 2.8 |
+| synthetic bb | 100 kb | 7.0 | 140 k | 1,467 / 6,987 | 20.1× (18.5) | 4.1 / 11.7 | 3.4 |
+| **real GDC chr22** | 1 kb | 0.009 | 1.01 M | 3,654 / 14,515 | **69×** (69) | 9.5 / 115 | 7.8 |
+| **real GDC chr22** | 10 kb | 0.087 | 948 k | 3,446 / 14,413 | **66×** (59) | 9.8 / 115 | 7.7 |
+| **real GDC chr22** | 100 kb | 0.87 | 827 k | 2,799 / 14,789 | **56×** (53) | 11.1 / 116 | 7.7 |
+| **real GDC chr1** | 1 kb | 0.010 | 371 k | 3,738 / 1,839 | **98×** (67) | 10.0 / 690 | 8.2 |
+| **real GDC chr1** | 100 kb | 1.05 | 371 k | 3,162 / 1,805 | **117×** (115) | 11.0 / 690 | 8.4 |
+
+Notes on the read table:
+
+- The speedup is SVAR3 against SVAR2's better mode. All SVAR3 queries clear
+  the ≥5× target on every real store.
+- SVAR2's cold pages per query on real data are inflated by whole-file reads:
+  - 1kGP: `dense/snp/positions` and the indel `alleles` / `positions` /
+    `long_alleles` arrays, read whole per query.
+  - GDC: `long_alleles`.
+- **The first kgp22 run had an outlier**: max 594 pages per occupied tile, at
+  L=100 kb seed 3. That run overlapped a `page_model` pass over the same store.
+  It did not reproduce when the same probes were replayed one at a time, with
+  or without a prior pair decode. The table shows the clean re-run.
+- **Warm SVAR3 q/s appears to fall with contig size**: 634 k on chr22
+  against 198 k on chr1, and 1.0 M against 371 k on GDC. The warmup A/B below
+  shows this is a measurement artifact, not a cost of SVAR3.
+
+#### Warmup A/B: chr1's lower q/s is store pages not yet resident
+
+`read_bench` defaults to one warmup batch (`--warmup 1`). Its cold probes
+evict store pages with `fadvise`. On a large contig, one batch of 1,024 random
+pairs does not bring back the pages the timed batches touch, so the "warm"
+timing still takes page faults.
+
+The A/B used L = 1 kb and seed 1, interleaved, 2 repeats, load 30–58:
+
+| Store | `--warmup 1` | `--warmup 48` |
+|---|---|---|
+| kgp1 | 755 k, 236 k q/s | 855 k, 854 k q/s |
+| kgp22 | 708 k, 664 k q/s | 906 k, 762 k q/s |
+
+With 48 warmup batches, chr1 matches chr22. So SVAR3's per-query CPU cost
+does not depend on contig size. The chr1 and GDC chr1 rows in the read table
+understate SVAR3 throughput, and so understate the speedups. Future runs on
+real contigs should use `--warmup` of 16 or more.
+
+### Use-case scenarios (`usecase_bench`)
+
+The real 1kGP rows use the default T1M/B1024 store with `ilen_prefix`. Every
+synthetic row except LAI is today's re-run. The speedup is SVAR3 against
+SVAR2's best path. For `gvl-haps` and `gvl-vars`, L means the region lengths
+1 k / 16 k / 128 k.
+
+| Scenario | synthetic kgp | real kgp22 | real kgp1 | real GDC chr22 / chr1 |
+|---|---|---|---|---|
+| `cross` 1 k / 10 k / 100 k | 5.40 / 2.26 / **1.27×** | 4.49 / 1.63 / **0.88×** | 6.70 / 2.49 / **0.91×** | — |
+| `gvl-haps` 1 k / 16 k / 128 k | 2.25 / 1.62 / 1.37× | 1.70 / 1.67 / 1.54× | 2.10 / 1.92 / 1.51× | — |
+| `gvl-vars` 1 k / 16 k / 128 k | 18.5 / 31.9 / 59.2× | 30.4 / 28.9 / 49.8× | **168 / 105 / 120×** | 5.9 / 6.9 / 6.6× ; 11.8 / 12.2 / 12.0× |
+| `hap-stream` one hap / 1 / 8 / 64 samples | 8.4 / 9.3 / 18.2 / 12.5× | 7.8 / 9.9 / 15.2 / 14.2× | 22.2 / 22.1 / 9.7 / 19.0× | — |
+| LAI, cuevo window (167,667 bp), 1% / 10% / all haps | 1.3 / 1.8 / 2.4× (12-04) | 1.39 / 2.43 / 2.99× | not run | — |
+| LAI, 1,000-variant windows, 1% / all | 6.3 / 9.1× (12-04) | 12.4 / 17.4× | not run | — |
+
+Cold pages for the same scenarios (fadvise; "no-RA" = `MADV_RANDOM`):
+
+| Scenario | real kgp22, SVAR3 / SVAR2 | real kgp1, SVAR3 / SVAR2 |
+|---|---|---|
+| `cross` (any L) | 41.5 k / 50 k | 217–221 k / 213–217 k |
+| `gvl-vars` / `gvl-haps`, 1 k | 9.2 k / 14.1 k (no-RA 811 / 1,629) | 10.8 k / 28.1 k (no-RA 889 / 6,703) |
+| `hap-stream`, one hap | **8.0 k / 642** (no-RA 1,237 / 288) | **46.0 k / 1.9 k** (no-RA 6.6 k / 1.4 k) |
+| LAI 1% haps | **39 k / 9.1 k** | — |
+| GDC `gvl-vars` 1 k | chr22: 3.2 k / 5.3 k; chr1: 4.1 k / 12.2 k | |
+
+What the use-case results show:
+
+- **Contradiction: `cross` at 100 kb is slower than SVAR2 on real 1kGP**
+  (0.88× chr22, 0.91× chr1; synthetic 1.27×).
+  - The rounds are consistent: per-round median 0.92×.
+  - SVAR3 is still faster at 1 kb and 10 kb.
+  - Likely cause, not verified: real 1kGP has many more common variants than
+    the synthetic corpus. SVAR2's dense SNP bitmap serves those well once a
+    query scans every sample.
+- **`gvl-vars` gains are much larger on chr1 (105–168×)** than on chr22
+  (29–50×). SVAR2's gather takes 358–577 ms per batch on chr1 against
+  73–230 ms on chr22. SVAR3 stays at 2.5–4.8 ms.
+- **`gvl-haps` stays bounded by `reconstruct`.** It is the same code for both
+  formats, so the end-to-end speedup is 1.5–2.1×. The decode stage alone is
+  about 100× faster on chr1.
+- **`hap-stream` cold I/O gets worse with contig size.**
+  - One hap of chr1 touches 46 k pages with readahead, 24× SVAR2. Without
+    readahead it is 6.6 k, 4.6× SVAR2.
+  - Hap-major access pulls one site-table slice per tile. That costs
+    site-table pages that SVAR2's per-sample layout never reads.
+  - Warm, SVAR3 is still 10–22× faster.
+- **LAI at 1% of haps reads 4.3× SVAR2's pages cold** (39 k vs 9.1 k) for the
+  same reason, and is only 1.39× faster warm.
+
+### LAI ingest (`lai_ingest_bench`, cuevo PR 508 pattern)
+
+Markers were chosen from the real data:
+
+- every biallelic SNP with MAF ≥ 5%, thinned to 10%;
+- kgp22: 98,789 qualify out of 894,444 biallelic SNPs, giving 9,879 markers
+  over 10.5–50.8 Mb (mean spacing 4.1 kb);
+- kgp1: 526,526 qualify out of 4,854,195 biallelic SNPs, giving 52,653
+  markers over the whole contig (mean spacing 4.7 kb). Selection took 155 s.
+
+The equivalence check covered every form: 0 mismatching cells against both
+SVAR2 and PGEN. There were no MISSING cells. On kgp22 the panel has 350,350
+GAP cells: markers inside a multi-base deletion.
+
+| Shape | synthetic kgp `dense_slab` / PGEN (12-04, 16 CPUs) | real kgp22: `dense_slab` / `svar3_points` / `svar2_points` / PGEN | real kgp22 `dense_slab` vs PGEN | real kgp1: `dense_slab` / `svar3_points` / `svar2_points` / PGEN (`dense_slab` vs PGEN) |
+|---|---|---|---|---|
+| panel (6,404 haps × all markers) | 36.5 ms / 438 ms (12×) | 27.1 ms / 1.84 s / 9.80 s / 909 ms | **33.5×** | 131 ms / 9.25 s / 60.7 s / 16.5 s (**126×**) |
+| 50 contiguous haps | 1.8 / 84 ms (46×) | 1.4 / 20.9 / 89.8 / 220 ms | **160×** | 4.3 / 173 / 883 / 3,938 ms (**910×**) |
+| 50 random haps | 3.7 / 97 ms (27×) | 2.3 / 21.7 / 130 / 221 ms | **98×** | 9.3 / 180 / 1,134 / 4,094 ms (**440×**) |
+| 1,024 contiguous | 9.9 / 173 ms (17×) | 5.5 / 324 / 1,569 / 354 ms | **65×** | 22.8 / 1,848 / 9,377 / 4,880 ms (**214×**) |
+| 1,024 random | 9.2 / 219 ms (24×) | 6.4 / 334 / 2,432 / 442 ms | **69×** | 28.6 / 2,013 / 13,874 / 5,064 ms (**177×**) |
+
+What LAI ingest shows:
+
+- `dense_slab` beats PGEN by more on real data than on synthetic.
+  - Part of the gap is CPU count: 28 CPUs today against 16 on 12-04.
+  - Part is PGEN: on real data PGEN is about 2× slower. A likely cause, not
+    verified, is that real chr22 has 1.07 M variants for `pgenlib` to seek
+    through.
+- The Python `svar3_points` form is slower than PGEN on the kgp22 panel
+  (0.49×). On kgp1 it is faster (1.78×), because PGEN cost grows with the
+  marker count (52,653) whatever the hap subset: 3.9 s for 50 haps.
+- On kgp1, `dense_slab` builds the full 6,404 × 52,653 panel in 131 ms
+  (2.6 G cells/s). It is 126–910× faster than PGEN, and 1,076,400 of the
+  panel cells are GAP.
+- Memory (tracemalloc) on the kgp22 panel: `dense_slab` 60 MB, `svar3_points`
+  399 MB, PGEN 142 MB.
+- Cold pages for 50 random haps: on kgp22, SVAR3 40 k, SVAR2 11 k, PGEN 32 k;
+  on kgp1, SVAR3 215 k, SVAR2 20 k, PGEN 169 k. This is the same hap-major
+  site-table cost seen in `hap-stream`.
+
+### What real data changes
+
+1. **R8: the case for a row-major site table holds.**
+   - The site table is about 70% of cold pages per occupied tile on both real
+     cohorts.
+   - Row-major would cut pages per tile 2.3–2.7× on 1kGP and about 2× on GDC.
+   - Hap-major scenarios (`hap-stream`, LAI at low hap fractions, `dense_slab`
+     on few haps) pay the most site-table pages. Real chr1 makes it worse:
+     46 k cold pages for one hap.
+2. **Size on somatic data: SVAR3 is 2.6× SVAR2 and fails the size gate.**
+   Synthetic corpora never tested this regime: very few carriers per site
+   (about 9 B of SVAR2 genotype data per site) across 16 k samples.
+   - The per-site metadata dominates: site table, callset `pos`/`key`, and
+     `ilen_prefix`.
+   - Row-major R8 does not change byte counts.
+   - Any fix would have to share site rows across blocks or drop per-site
+     columns.
+3. **The equal-work cross product at 100 kb is a regression on real 1kGP**
+   (0.88–0.91×). The synthetic run showed a gain (1.27×).
+4. **Point-read and `gvl-vars` speedups are as large as synthetic, or larger.**
+   On chr1 they reach 117–621× for reads and 105–168× for `gvl-vars`, because
+   SVAR2 slows down sharply on a large contig. Compared with the 12-04 table
+   above, most of the jump comes from the build and CPU count, not the data.
+   Today's synthetic re-run gives similar numbers. The chr1 read speedups are
+   lower bounds (see the warmup A/B).
+5. **`dense_slab` is the fastest LAI ingest path on real data.** It beats PGEN
+   by 33–160× on kgp22 and by 126–910× on kgp1, with 0 mismatching cells. The
+   synthetic margins were 12–46×.
+
+### Reproduce
+
+The runner scripts live outside the repo (ephemeral):
+`/root/.claude/jobs/be57b728/tmp/real/run_*.sh`. The stores stay under
+`/root/.claude/jobs/be57b728/tmp/real/stores/` for the R8 follow-up. The
+commands are the `scripts/bench_svar3` CLIs:
+
+```bash
+bcftools view -e 'ALT~"<"' -Oz -o kgp_chr22.vcf.gz 1kGP_high_coverage_Illumina.chr22.filtered.SNV_INDEL_SV_phased_panel.vcf.gz
+python -m scripts.bench_svar3.convert --vcf kgp_chr22.vcf.gz --out kgp22.svar2 --format svar2 --threads 32
+python -m scripts.bench_svar3.convert --vcf kgp_chr22.vcf.gz --out kgp22.svar3 --format svar3 --ilen-prefix --threads 32
+plink2 --vcf kgp_chr22.vcf.gz --vcf-half-call m --make-pgen --threads 32 --out pgen/kgp22
+python -c "from genoray import SparseVar3; SparseVar3.from_svar2('gdc_chr22.svar3', 'gdc_wgs_DR45.svar2', regions=('chr22', 0, END), fields=[], ilen_prefix=True, threads=32)"
+python -m scripts.bench_svar3.page_model kgp22.svar3 --region-len 1000 --n 256
+python -m scripts.bench_svar3.read_bench --svar2 kgp22.svar2 --svar3 kgp22.svar3 --contig chr22 --region-len 1000 \
+  --batch 1024 --n-batches 16 --svar2-n-batches 4 --svar2-max-pairs 512 --page-samples 32 --cold-method fadvise --seed 1 --cpus 32
+python -m scripts.bench_svar3.usecase_bench {cross,gvl-haps,gvl-vars,hap-stream,lai} --svar2 kgp22.svar2 --svar3 kgp22.svar3 --contig chr22 --cpus 32 ...
+python -m scripts.bench_svar3.lai_ingest_bench --svar3 kgp22.svar3 --svar2 kgp22.svar2 --pgen pgen/kgp22.pgen --contig chr22 --rounds 5 --cpus 32
+```
+
+Prefix each command with `taskset -c 0-31 pixi run`.
