@@ -64,7 +64,8 @@ def index(source: Path):
 
 
 write = App(
-    name="write", help="Convert a VCF/PGEN to a SparseVar file (SVAR2 by default)."
+    name="write",
+    help="Convert a VCF/PGEN to a SparseVar file (SVAR2 by default; SVAR3 via `write svar3`).",
 )
 app.command(write)
 
@@ -698,7 +699,7 @@ def write_svar1(
 
 view = App(
     name="view",
-    help="Write a region/sample subset of an SVAR2 store (SVAR1 via `view svar1`).",
+    help="Write a region/sample subset of an SVAR2 store (SVAR1 via `view svar1`, SVAR3 via `view svar3`).",
 )
 app.command(view)
 
@@ -983,6 +984,13 @@ def view_svar1(
     )
 
 
+from . import _svar3 as _svar3_cli  # noqa: E402
+
+write.command(_svar3_cli.svar3_write)
+view.command(_svar3_cli.view_svar3, name="svar3")
+app.command(_svar3_cli.append, name="append")
+
+
 @app.command
 def concat(
     out: Path,
@@ -991,7 +999,16 @@ def concat(
     mode: Mode = "copy",
     overwrite: bool = False,
 ) -> None:
-    """Concatenate disjoint-contig SVAR2 stores into one."""
+    """Concatenate disjoint-contig SVAR2 (or SVAR3) stores into one.
+
+    The format is detected from the first source; SVAR3 stores must share
+    samples, ploidy, tile/block size, missingness, fields and callsets.
+    """
+    if sources and _svar3_cli.is_svar3(sources[0]):
+        from genoray import SparseVar3
+
+        SparseVar3.concat(out, sources, mode=mode, overwrite=overwrite)
+        return
     from genoray import SparseVar2
 
     SparseVar2.concat(out, sources, mode=mode, overwrite=overwrite)
@@ -1006,14 +1023,14 @@ def split(
     mode: Mode = "copy",
     overwrite: bool = False,
 ) -> None:
-    """Split an SVAR2 store by contig.
+    """Split an SVAR2 (or SVAR3) store by contig.
 
     With --contigs: subset into one store at OUT. Without: explode into
-    OUT/{contig}.svar2.
+    OUT/{contig}.svar2 (OUT/{contig}.svar3 for an SVAR3 store).
     """
-    from genoray import SparseVar2
+    from genoray import SparseVar2, SparseVar3
 
-    sv = SparseVar2(source)
+    sv = SparseVar3(source) if _svar3_cli.is_svar3(source) else SparseVar2(source)
     if contigs is not None:
         sv.subset_contigs(
             out,

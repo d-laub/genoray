@@ -1,0 +1,530 @@
+"""SVAR3 store operations: `subset_contigs`, `concat`, `split_by_contig` and
+`write_view`.
+
+`write_view` is checked by equivalence: every query on the view (decode with
+missing calls and fields, region_counts, call_rate) equals the same query on
+the source restricted to the view's samples and regions.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import shutil
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pytest
+from genoray import CallFilter, SparseVar2, SparseVar3, SparseVar3AppendWarning
+from vcfixture import Number, Seq, Type, VcfBuilder
+
+TILE = 100
+BLOCK = 4
+CONTIGS = ["chr1", "chr2", "chr10"]
+SAMPLES = [f"s{i}" for i in range(7)]
+GTS = ["0|0"] * 6 + ["0|1", "1|0", "1|1", "./.", "1|.", "0/1"]
+LONG = "GATTACAGATTACAGATTACA"
+
+
+def _random_vcf(path: Path, samples: list[str], seed: int, n: int = 160) -> Path:
+    rng = random.Random(seed)
+    bld = (
+        VcfBuilder(samples=samples, contigs=[(c, None) for c in CONTIGS])
+        .fmt("GT")
+        .info("AC", Number.A, Type.INTEGER)
+        .info("AF", Number.A, Type.FLOAT)
+        .fmt("DP", Number.ONE, Type.INTEGER)
+        .fmt("GQ", Number.ONE, Type.FLOAT)
+    )
+    recs = []
+    for contig in CONTIGS:
+        for pos in sorted(rng.sample(range(2, 1500), n // len(CONTIGS))):
+            kind = rng.random()
+            if kind < 0.55:
+                ref, alt = "A", rng.choice("CGT")
+            elif kind < 0.7:
+                ref, alt = "C", "C" + rng.choice(["T", "TT", LONG])
+            elif kind < 0.9:
+                d = rng.choice([1, 2, 5, 40, 130])
+                ref, alt = "G" + "A" * d, "G"
+            else:
+                ref, alt = "TAC", "T"
+            recs.append((contig, pos, ref, alt))
+    for contig, pos, ref, alt in recs:
+        gt = [rng.choice(GTS) for _ in samples]
+        dp = [rng.choice([".", 3, 10, 25, 60]) for _ in samples]
+        gq = [rng.choice([".", 5.5, 20.25, 40.0, 99.0]) for _ in samples]
+        bld.record(
+            contig,
+            pos,
+            ref=ref,
+            alt=[Seq(alt)],
+            gt=gt,
+            info={"AC": [rng.randint(0, 9)], "AF": [round(rng.random(), 3)]},
+            DP=dp,
+            GQ=gq,
+        )
+    return bld.write(path, bgzip=True, index=True)
+
+
+FIELDS = ["AC", "AF", "DP", "GQ"]
+
+
+@pytest.fixture(scope="module")
+def vcfs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    tmp = tmp_path_factory.mktemp("svar3_ops_vcf")
+    return {
+        "joint": _random_vcf(tmp / "joint.vcf.gz", SAMPLES, seed=1),
+        "a": _random_vcf(tmp / "a.vcf.gz", SAMPLES[:4], seed=2),
+        "b": _random_vcf(tmp / "b.vcf.gz", ["t0", "t1", "t2"], seed=3),
+    }
+
+
+def _write3(out: Path, vcf: Path, **kw) -> SparseVar3:
+    SparseVar3.from_vcf(
+        out,
+        vcf,
+        tile_size=TILE,
+        block_size=BLOCK,
+        info_fields=["AC", "AF"],
+        format_fields=["DP", "GQ"],
+        **kw,
+    )
+    return SparseVar3(out, fields=FIELDS)
+
+
+@pytest.fixture(scope="module")
+def single(tmp_path_factory: pytest.TempPathFactory, vcfs) -> SparseVar3:
+    tmp = tmp_path_factory.mktemp("svar3_ops_single")
+    return _write3(tmp / "s.svar3", vcfs["joint"], ilen_prefix=True)
+
+
+@pytest.fixture(scope="module")
+def appended(tmp_path_factory: pytest.TempPathFactory, vcfs) -> SparseVar3:
+    tmp = tmp_path_factory.mktemp("svar3_ops_app")
+    sv = _write3(tmp / "app.svar3", vcfs["a"])
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(vcfs["b"], info_fields=["AC", "AF"], format_fields=["DP", "GQ"])
+    return SparseVar3(sv.path, fields=FIELDS)
+
+
+@pytest.fixture(scope="module")
+def unknown(tmp_path_factory: pytest.TempPathFactory, vcfs) -> SparseVar3:
+    tmp = tmp_path_factory.mktemp("svar3_ops_unknown")
+    SparseVar2.from_vcf(
+        tmp / "s.svar2",
+        vcfs["joint"],
+        no_reference=True,
+        info_fields=["AC", "AF"],
+        format_fields=["DP", "GQ"],
+    )
+    SparseVar3.from_svar2(tmp / "u.svar3", tmp / "s.svar2", tile_size=TILE, block_size=BLOCK)
+    sv = SparseVar3(tmp / "u.svar3")
+    assert sv.missingness == "unknown"
+    return SparseVar3(sv.path, fields=list(sv.available_fields))
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _norm(x):
+    x = x.item() if hasattr(x, "item") else x
+    return "nan" if isinstance(x, float) and math.isnan(x) else x
+
+
+def _cells(rag, fields: list[str]) -> list[list[tuple]]:
+    pos = np.asarray(rag["pos"].data)
+    ilen = np.asarray(rag["ilen"].data)
+    off = np.asarray(rag["pos"].offsets)
+    off = off if off.ndim == 1 else off[0]
+    alleles = [a for cell in rag["allele"].to_ak().to_list() for a in cell]
+    cols = [np.asarray(rag[f].data) for f in fields]
+    return [
+        sorted(
+            (int(pos[j]), int(ilen[j]), bytes(alleles[j]))
+            + tuple(_norm(c[j]) for c in cols)
+            for j in range(int(off[i]), int(off[i + 1]))
+        )
+        for i in range(len(off) - 1)
+    ]
+
+
+def _decode(sv: SparseVar3, contig, regs, overlap, samples=None, fields=()):
+    sv = sv.with_fields(list(fields))
+    missing = sv.missingness == "recorded"
+    got = sv.decode(contig, regs, samples=samples, missing=missing, regions_overlap=overlap)
+    if missing:
+        calls, miss = got
+        return _cells(calls, list(fields)), _cells(miss, [])
+    return _cells(got, list(fields)), None
+
+
+def _sites(df) -> dict:
+    return {
+        (r["region"], r["pos"], r["ilen"], r["allele"]): (r["n_listed"], r["n_missing"])
+        for r in df.iter_rows(named=True)
+    }
+
+
+def _assert_view_equal(
+    src: SparseVar3,
+    view: SparseVar3,
+    regions: dict[str, list[tuple[int, int]]],
+    overlap: str,
+    fields: list[str],
+    listing: dict[str, set] | None = None,
+):
+    """Every query on `view` equals the source restricted to its samples."""
+    samples = view.available_samples
+    assert view.contigs == [c for c in src.contigs if c in regions]
+    assert view.missingness == src.missingness
+    assert view.tile_size == src.tile_size and view.block_size == src.block_size
+    assert sorted(view.available_fields) == sorted(fields)
+    for contig, regs in regions.items():
+        # Query the regions themselves and windows inside them.
+        queries = [regs] + [[(s, s + (e - s) // 2)] for s, e in regs if e - s > 1]
+        for q in queries:
+            assert _decode(view, contig, q, overlap, fields=fields) == _decode(
+                src, contig, q, overlap, samples=samples, fields=fields
+            )
+            got = view.region_counts(contig, q, regions_overlap=overlap)
+            want = src.region_counts(contig, q, samples=samples, regions_overlap=overlap)
+            assert np.array_equal(np.asarray(got), np.asarray(want))
+        if src.missingness != "recorded":
+            continue
+        got = _sites(view.call_rate(contig, regs, regions_overlap=overlap))
+        full = src.call_rate(contig, regs, regions_overlap=overlap)
+        _, miss = src.decode(
+            contig, regs, samples=samples, missing=True, regions_overlap=overlap
+        )
+        # Missing calls per (region, site) among the view's samples.
+        n_miss: Counter = Counter()
+        for i, cell in enumerate(_cells(miss, [])):
+            for p, il, a in cell:
+                n_miss[(p, il, a)] += 1
+        kept = set(samples)
+        want = {}
+        for r in full.iter_rows(named=True):
+            site = (r["pos"], r["ilen"], r["allele"])
+            if listing is None:
+                n_listed = len(samples) * src.ploidy
+            else:
+                n_listed = sum(
+                    len(kept & set(cs)) * src.ploidy
+                    for cs, sites in listing[contig].items()
+                    if site in sites
+                )
+            if n_listed:
+                want[(r["region"], *site)] = (n_listed, 0)
+        # Each region counts its own missing calls (decode reports them
+        # once per region the site overlaps; rebuild per region).
+        for (reg_i, p, il, a), (nl, _) in list(want.items()):
+            _, m = src.decode(
+                contig,
+                [regs[reg_i]],
+                samples=samples,
+                missing=True,
+                regions_overlap=overlap,
+            )
+            cnt = sum(1 for cell in _cells(m, []) for x in cell if x == (p, il, a))
+            want[(reg_i, p, il, a)] = (nl, cnt)
+        assert got == want
+
+
+# ---------------------------------------------------------------- write_view
+
+
+REGIONS = {"chr1": [(0, 180), (420, 1100)], "chr10": [(250, 900)]}
+
+
+def _bed(regions: dict[str, list[tuple[int, int]]]) -> list[tuple[str, int, int]]:
+    return [(c, s, e) for c, rs in regions.items() for s, e in rs]
+
+
+@pytest.mark.parametrize("overlap", ["pos", "variant"])
+@pytest.mark.parametrize("samples", [["s5", "s1", "s3"], SAMPLES, ["s6"]])
+def test_view_single_equivalent(tmp_path, single, overlap, samples):
+    out = tmp_path / "v.svar3"
+    single.write_view(
+        _bed(REGIONS), samples, out, fields=FIELDS, regions_overlap=overlap
+    )
+    view = SparseVar3(out, fields=FIELDS)
+    assert view.available_samples == samples
+    assert json.loads((out / "meta.json").read_text())["ilen_prefix"] is True
+    _assert_view_equal(single, view, REGIONS, overlap, FIELDS)
+
+
+def test_view_keeps_zero_carrier_sites(tmp_path, single):
+    """A site with no carrier among the kept samples stays listed."""
+    out = tmp_path / "v.svar3"
+    single.write_view(_bed(REGIONS), ["s6"], out)
+    view = SparseVar3(out)
+    df = view.call_rate("chr1", REGIONS["chr1"], regions_overlap="pos")
+    calls, _ = view.decode("chr1", REGIONS["chr1"], missing=True, regions_overlap="pos")
+    carried = {
+        (p, il, a) for cell in _cells(calls, []) for p, il, a in cell
+    }
+    listed = {(r["pos"], r["ilen"], r["allele"]) for r in df.iter_rows(named=True)}
+    assert listed - carried, "expected listed sites with no carrier in the view"
+    assert (df["n_listed"] == 2).all()
+
+
+def test_view_subset_fields(tmp_path, single):
+    out = tmp_path / "v.svar3"
+    single.write_view(_bed(REGIONS), ["s2", "s0"], out, fields=["GQ", "AC"])
+    view = SparseVar3(out, fields=["AC", "GQ"])
+    meta = json.loads((out / "meta.json").read_text())
+    src_meta = json.loads((single.path / "meta.json").read_text())
+    want = [f for f in src_meta["fields"] if f["name"] in ("AC", "GQ")]
+    assert meta["fields"] == want
+    _assert_view_equal(single, view, REGIONS, "pos", ["AC", "GQ"])
+    # Default: genotypes only.
+    single.write_view(_bed(REGIONS), ["s2"], tmp_path / "g.svar3")
+    assert SparseVar3(tmp_path / "g.svar3").available_fields == {}
+
+
+@pytest.mark.parametrize("overlap", ["pos", "variant"])
+@pytest.mark.parametrize(
+    "samples", [["t2", "s1", "t0"], ["s3", "s0"], ["t1"], SAMPLES[:4] + ["t0", "t1", "t2"]]
+)
+def test_view_appended_equivalent(tmp_path, vcfs, appended, overlap, samples):
+    out = tmp_path / "v.svar3"
+    appended.write_view(_bed(REGIONS), samples, out, fields=FIELDS, regions_overlap=overlap)
+    view = SparseVar3(out, fields=FIELDS)
+    # Grouped by callset (store order), caller order within one.
+    a = [s for s in samples if s.startswith("s")]
+    b = [s for s in samples if s.startswith("t")]
+    assert view.available_samples == a + b
+    meta = json.loads((out / "meta.json").read_text())
+    assert len(meta["callsets"]) == bool(a) + bool(b)
+    # Which sites each callset lists, from the callsets written alone.
+    listing: dict[str, dict] = {}
+    for name, vcf, cs in (("a", vcfs["a"], SAMPLES[:4]), ("b", vcfs["b"], ["t0", "t1", "t2"])):
+        alone = _write3(tmp_path / f"{name}.svar3", vcf)
+        for contig, regs in REGIONS.items():
+            df = alone.call_rate(contig, regs, regions_overlap=overlap)
+            listing.setdefault(contig, {})[tuple(cs)] = {
+                (r["pos"], r["ilen"], r["allele"]) for r in df.iter_rows(named=True)
+            }
+    _assert_view_equal(appended, view, REGIONS, overlap, FIELDS, listing)
+
+
+@pytest.mark.parametrize("samples", [["s4", "s2"], SAMPLES])
+def test_view_unknown_equivalent(tmp_path, unknown, samples):
+    out = tmp_path / "v.svar3"
+    fields = list(unknown.available_fields)
+    unknown.write_view(_bed(REGIONS), samples, out, fields=fields)
+    view = SparseVar3(out, fields=fields)
+    assert view.missingness == "unknown"
+    _assert_view_equal(unknown, view, REGIONS, "pos", fields)
+
+
+def test_view_whole_store_round_trip(tmp_path, single):
+    """All samples and whole contigs: identical queries everywhere."""
+    out = tmp_path / "v.svar3"
+    whole = [(c, 0, 2**31 - 1) for c in single.contigs]
+    single.write_view(whole, SAMPLES, out, fields=FIELDS, regions_overlap="pos")
+    view = SparseVar3(out, fields=FIELDS)
+    regions = {c: [(0, 10_000)] for c in single.contigs}
+    _assert_view_equal(single, view, regions, "pos", FIELDS)
+    for c in single.contigs:
+        assert view.call_rate(c, [(0, 10_000)]).equals(single.call_rate(c, [(0, 10_000)]))
+        tiles = list(range(16))
+        assert np.array_equal(view.ilen_prefix(c, tiles), single.ilen_prefix(c, tiles))
+
+
+@pytest.mark.parametrize("keep_missing", [True, False])
+def test_view_call_filter(tmp_path, single, keep_missing):
+    samples = ["s0", "s1", "s2", "s5"]
+    cf = CallFilter("GQ", ">=", 20.25, samples=["s0", "s1", "s5"], keep_missing=keep_missing)
+    out = tmp_path / "v.svar3"
+    single.write_view(_bed(REGIONS), samples, out, fields=["GQ"], call_filter=cf)
+    view = SparseVar3(out, fields=["GQ"])
+    src = single.with_fields(["GQ"])
+    for contig, regs in REGIONS.items():
+        calls, miss = src.decode(contig, regs, samples=samples, missing=True, regions_overlap="pos")
+        vcalls, vmiss = view.decode(contig, regs, missing=True, regions_overlap="pos")
+        want_calls, want_miss = [], []
+        for i, (cell, mcell) in enumerate(zip(_cells(calls, ["GQ"]), _cells(miss, []))):
+            # Cells are (region, sample, ploid), ploidy 2.
+            in_scope = samples[(i // 2) % len(samples)] in cf.samples
+            keep, drop = [], []
+            for row in cell:
+                gq = row[3]
+                ok = (gq == "nan" and keep_missing) or (gq != "nan" and gq >= 20.25)
+                (keep if ok or not in_scope else drop).append(row)
+            want_calls.append(keep)
+            want_miss.append(sorted(mcell + [r[:3] for r in drop]))
+        assert _cells(vcalls, ["GQ"]) == want_calls
+        assert _cells(vmiss, []) == want_miss
+
+
+def test_view_errors(tmp_path, single):
+    out = tmp_path / "v.svar3"
+    with pytest.raises(ValueError, match="at least one sample"):
+        single.write_view(_bed(REGIONS), [], out)
+    with pytest.raises(ValueError):
+        single.write_view(_bed(REGIONS), ["nope"], out)
+    with pytest.raises(ValueError, match="Fields not found"):
+        single.write_view(_bed(REGIONS), ["s0"], out, fields=["XX"])
+    with pytest.raises(ValueError, match="FORMAT"):
+        single.write_view(_bed(REGIONS), ["s0"], out, call_filter=CallFilter("AC", ">", 1))
+    with pytest.raises(ValueError, match="regions_overlap"):
+        single.write_view(_bed(REGIONS), ["s0"], out, regions_overlap="record")
+    with pytest.raises(ValueError, match="in place"):
+        single.write_view(_bed(REGIONS), ["s0"], single.path, overwrite=True)
+    single.write_view(_bed(REGIONS), ["s0"], out)
+    with pytest.raises(FileExistsError):
+        single.write_view(_bed(REGIONS), ["s0"], out)
+    single.write_view(_bed(REGIONS), ["s1"], out, overwrite=True)
+    assert SparseVar3(out).available_samples == ["s1"]
+
+
+def test_view_corrupt_source(tmp_path, single):
+    src = tmp_path / "src.svar3"
+    shutil.copytree(single.path, src)
+    chunks = src / "chr1" / "chunks.bin"
+    data = bytearray(chunks.read_bytes())
+    data[len(data) // 2 : len(data) // 2 + 64] = b"\xff" * 64
+    chunks.write_bytes(bytes(data))
+    with pytest.raises((ValueError, OSError)):
+        SparseVar3(src).write_view([("chr1", 0, 10_000)], SAMPLES, tmp_path / "v.svar3")
+    # Truncated below the committed length.
+    with open(chunks, "r+b") as f:
+        f.truncate(10)
+    with pytest.raises((ValueError, OSError)):
+        SparseVar3(src).write_view([("chr1", 0, 10_000)], SAMPLES, tmp_path / "w.svar3")
+
+
+# ---------------------------------------------------------------- subset/concat/split
+
+
+def _same_queries(a: SparseVar3, b: SparseVar3, contig: str):
+    reg = [(0, 10_000)]
+    assert _decode(a, contig, reg, "variant", fields=FIELDS) == _decode(
+        b, contig, reg, "variant", fields=FIELDS
+    )
+    if a.missingness == "recorded":
+        assert a.call_rate(contig, reg).equals(b.call_rate(contig, reg))
+
+
+@pytest.mark.parametrize("mode", ["copy", "hardlink", "symlink"])
+def test_subset_contigs(tmp_path, single, mode):
+    out = tmp_path / "sub.svar3"
+    single.subset_contigs(out, ["10", "chr1"], mode=mode)
+    sub = SparseVar3(out, fields=FIELDS)
+    assert sub.contigs == ["chr1", "chr10"]
+    assert sub.available_samples == single.available_samples
+    for c in sub.contigs:
+        _same_queries(sub, single, c)
+    with pytest.raises(ValueError, match="not found"):
+        single.subset_contigs(tmp_path / "x.svar3", ["chrZ"])
+    with pytest.raises(FileExistsError):
+        single.subset_contigs(out, ["chr1"])
+    if mode != "copy":
+        with pytest.raises(ValueError, match="linked"), pytest.warns(SparseVar3AppendWarning):
+            sub.append(tmp_path / "never-read.vcf.gz")
+
+
+def test_split_concat_round_trip(tmp_path, appended):
+    parts = appended.split_by_contig(tmp_path / "parts")
+    assert [p.name for p in parts] == [f"{c}.svar3" for c in appended.contigs]
+    out = tmp_path / "cat.svar3"
+    SparseVar3.concat(out, list(reversed(parts)))
+    cat = SparseVar3(out, fields=FIELDS)
+    assert cat.contigs == ["chr1", "chr2", "chr10"]
+    src_meta = json.loads((appended.path / "meta.json").read_text())
+    cat_meta = json.loads((out / "meta.json").read_text())
+    assert cat_meta == src_meta
+    for c in cat.contigs:
+        _same_queries(cat, appended, c)
+
+
+def test_concat_errors(tmp_path, single, appended, vcfs):
+    parts = single.split_by_contig(tmp_path / "parts")
+    with pytest.raises(ValueError, match="disjoint"):
+        SparseVar3.concat(tmp_path / "x.svar3", [parts[0], single.path])
+    with pytest.raises(ValueError, match="at least one"):
+        SparseVar3.concat(tmp_path / "x.svar3", [])
+    app_parts = appended.split_by_contig(tmp_path / "app_parts")
+    with pytest.raises(ValueError, match="samples"):
+        SparseVar3.concat(tmp_path / "x.svar3", [parts[0], app_parts[1]])
+    other = tmp_path / "t.svar3"
+    SparseVar3.from_vcf(
+        other,
+        vcfs["joint"],
+        tile_size=TILE * 2,
+        block_size=BLOCK,
+        info_fields=["AC", "AF"],
+        format_fields=["DP", "GQ"],
+    )
+    SparseVar3(other).subset_contigs(tmp_path / "t2.svar3", ["chr2"])
+    with pytest.raises(ValueError, match="tile_size"):
+        SparseVar3.concat(tmp_path / "x.svar3", [parts[0], tmp_path / "t2.svar3"])
+    nofields = tmp_path / "nf.svar3"
+    SparseVar3.from_vcf(nofields, vcfs["joint"], tile_size=TILE, block_size=BLOCK)
+    SparseVar3(nofields).subset_contigs(tmp_path / "nf2.svar3", ["chr2"])
+    with pytest.raises(ValueError, match="fields"):
+        SparseVar3.concat(tmp_path / "x.svar3", [parts[0], tmp_path / "nf2.svar3"])
+    assert not (tmp_path / "x.svar3").exists()
+
+
+def _strip_checksums(store: Path) -> None:
+    """Make `store` look like a pre-checksum (format_minor 0) store."""
+    p = store / "meta.json"
+    m = json.loads(p.read_text())
+    del m["format_minor"]
+    del m["features"]
+    for c, lens in m["committed"].items():
+        del lens["chunk_crc32.bin"]
+        (store / c / "chunk_crc32.bin").unlink()
+    p.write_text(json.dumps(m))
+
+
+def test_ops_checksums_and_features(tmp_path, single):
+    """Copies keep checksums as they are; views recompute them; concat needs
+    equal features; unknown features are refused."""
+    parts = single.split_by_contig(tmp_path / "parts")
+    for p in parts:
+        sv = SparseVar3(p)
+        assert sv.has_checksums
+        sv.verify()
+    cat = tmp_path / "cat.svar3"
+    SparseVar3.concat(cat, parts)
+    assert SparseVar3(cat).has_checksums
+    SparseVar3(cat).verify()
+
+    # A source without checksums: copies stay without, the view gains them.
+    old = tmp_path / "old.svar3"
+    shutil.copytree(single.path, old)
+    _strip_checksums(old)
+    sv_old = SparseVar3(old, fields=FIELDS)
+    assert not sv_old.has_checksums
+    sv_old.subset_contigs(tmp_path / "old_sub.svar3", ["chr2"])
+    assert not SparseVar3(tmp_path / "old_sub.svar3").has_checksums
+    assert not (tmp_path / "old_sub.svar3" / "chr2" / "chunk_crc32.bin").exists()
+    view = tmp_path / "old_view.svar3"
+    sv_old.write_view(_bed(REGIONS), SAMPLES[:3], view, fields=FIELDS)
+    v = SparseVar3(view, fields=FIELDS)
+    assert v.has_checksums
+    v.verify()
+    vm = json.loads((view / "meta.json").read_text())
+    for lens in vm["committed"].values():
+        assert lens["chunk_crc32.bin"] == lens["chunk_len.bin"]
+
+    with pytest.raises(ValueError, match="features"):
+        SparseVar3.concat(tmp_path / "x.svar3", [parts[0], tmp_path / "old_sub.svar3"])
+    assert not (tmp_path / "x.svar3").exists()
+
+    # Unknown feature: refused before anything is written.
+    unk = tmp_path / "unk.svar3"
+    shutil.copytree(parts[0], unk)
+    m = json.loads((unk / "meta.json").read_text())
+    m["features"]["optional"].append("from_the_future")
+    (unk / "meta.json").write_text(json.dumps(m))
+    sv_unk = SparseVar3(unk)
+    with pytest.raises(OSError, match="from_the_future"):
+        sv_unk.subset_contigs(tmp_path / "u2.svar3", sv_unk.contigs)
+    assert not (tmp_path / "u2.svar3").exists()

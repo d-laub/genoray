@@ -23,6 +23,7 @@ from natsort import natsorted
 from genoray import _core
 from genoray._errors import MissingnessUnknownError, SparseVar3AppendWarning
 from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
+from genoray._svar2_ops import Mode, _copy_contig_dir
 from genoray._svar2 import (
     _DENSE_CHUNK_TARGET_BYTES,
     _VCF_LIST_CONCURRENT_JOBS,
@@ -43,6 +44,7 @@ from genoray._svar2 import (
     _validate_check_ref,
 )
 from genoray._svar2_fields import (
+    CallFilter,
     StoredField,
     _load_field_manifest,
     _resolve_fields,
@@ -1355,7 +1357,9 @@ class SparseVar3:
                 store's `missingness` is `"unknown"`, the INFO/FORMAT field
                 set differs from the store's (or an explicit dtype/default
                 differs), or a source contig is spelled differently from the
-                store's (`1` vs `chr1`). Also (after writing, before the
+                store's (`1` vs `chr1`), or a contig directory is shared with
+                another store (`subset_contigs`/`concat`/`split_by_contig`
+                with `mode="hardlink"`/`"symlink"`). Also (after writing, before the
                 commit; nothing is committed) if the new values of a field do
                 not fit the store's dtype.
             TypeError: on `tile_size`, `block_size`, `ploidy`, `ilen_prefix`,
@@ -1388,6 +1392,14 @@ class SparseVar3:
                 f"cannot append to {self.path}: its missingness is "
                 f"{self.missingness!r} (unknown); appending recorded missingness "
                 "to data without it is refused."
+            )
+        shared = _shared_contig_dirs(self.path, self.contigs)
+        if shared:
+            raise ValueError(
+                f"cannot append to {self.path}: contig directories {shared} are "
+                "symlinked or hardlinked to another store (subset_contigs/concat/"
+                "split_by_contig with mode='symlink'/'hardlink'), and an append "
+                "would modify both stores. Copy the store with mode='copy' first."
             )
         job = builders[source_type](source, reference, **kwargs)
         self._check_append(job)
@@ -1435,6 +1447,260 @@ class SparseVar3:
                     "it to match before appending."
                 )
 
+    # ------------------------------------------------------------------
+    # Store operations (SVAR2 parity)
+    # ------------------------------------------------------------------
+
+    def subset_contigs(
+        self,
+        output: str | Path,
+        contigs: str | Sequence[str],
+        *,
+        mode: Mode = "copy",
+        overwrite: bool = False,
+    ) -> None:
+        """Write a new SVAR3 store holding only `contigs` of this one.
+
+        A file-level operation, as `SparseVar2.subset_contigs`: each kept
+        contig's directory (chunks, chunk index, site lists, INFO columns,
+        long-allele table, `ilen_prefix` sidecar) is copied or linked as is,
+        then a new `meta.json` (same samples, fields, callsets; only the
+        kept contigs) is committed last. Contigs keep this store's order.
+
+        Args:
+            output: The new store's directory.
+            contigs: Contig names (either `chr1` or `1` spelling).
+            mode: `"copy"` (default), `"hardlink"`, `"symlink"` or `"move"`
+                (moves the directories out of this store, which can no longer
+                read them). A store sharing contig directories with another
+                (`"hardlink"`/`"symlink"`) refuses `append`.
+            overwrite: Replace an existing `output`.
+
+        Raises:
+            ValueError: an unknown contig, or `output` is this store.
+            FileExistsError: `output` exists and `overwrite=False`.
+        """
+        wanted = [contigs] if isinstance(contigs, str) else list(contigs)
+        resolved = {self._resolve_contig(c) for c in wanted}
+        out = Path(output)
+        if out.exists() and out.resolve() == self.path.resolve():
+            raise ValueError("cannot write a subset in place (output == source)")
+        kept = [c for c in self.contigs if c in resolved]
+        _compose_store(out, [(self.path, kept)], mode, overwrite)
+
+    def split_by_contig(
+        self, out_dir: str | Path, *, mode: Mode = "copy", overwrite: bool = False
+    ) -> list[Path]:
+        """One single-contig store per contig, at `out_dir/{contig}.svar3`.
+
+        As `subset_contigs` per contig (same `mode` and `overwrite`); returns
+        the new stores' paths in this store's contig order.
+        """
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        paths: list[Path] = []
+        for c in self.contigs:
+            p = out_dir / f"{c}.svar3"
+            self.subset_contigs(p, [c], mode=mode, overwrite=overwrite)
+            paths.append(p)
+        return paths
+
+    @classmethod
+    def concat(
+        cls,
+        output: str | Path,
+        sources: Sequence[str | Path | SparseVar3],
+        *,
+        mode: Mode = "copy",
+        overwrite: bool = False,
+    ) -> None:
+        """Concatenate SVAR3 stores with disjoint contigs into one store.
+
+        Every source must have the same structure: identical `meta.json`
+        except for its contigs and each callset's `sources` list -- the same
+        samples in the same order, ploidy, `tile_size`, `block_size`,
+        `missingness`, `ilen_prefix`, fields (names, categories, defaults
+        and resolved dtypes) and callset/block layout (so appended stores
+        concat only with stores appended alike). Every per-contig file,
+        including each contig's long-allele table and site lists, is
+        per-contig, so contig directories are copied (or linked) as is. The
+        output's contigs are natsorted; each callset's `sources` is the
+        union of the sources'.
+
+        Raises:
+            ValueError: no sources, a contig in more than one source, a
+                structural mismatch (the message names the differing
+                `meta.json` keys; for field dtypes, write the sources with
+                explicit dtypes), or `output` is one of the sources.
+            FileExistsError: `output` exists and `overwrite=False`.
+        """
+        paths = [Path(s.path if isinstance(s, SparseVar3) else s) for s in sources]
+        if not paths:
+            raise ValueError("concat requires at least one source")
+        out = Path(output)
+        if out.exists() and any(out.resolve() == p.resolve() for p in paths):
+            raise ValueError(
+                "cannot write concat output in place (output == one of the sources)"
+            )
+        owner: dict[str, Path] = {}
+        for p in paths:
+            for c in cls(p).contigs:
+                if c in owner:
+                    raise ValueError(
+                        f"contig {c!r} appears in multiple sources; concat requires "
+                        "disjoint contigs"
+                    )
+                owner[c] = p
+        parts = [(owner[c], [c]) for c in natsorted(owner)]
+        _compose_store(out, parts, mode, overwrite)
+
+    def write_view(
+        self,
+        regions: str | tuple[str, int, int] | Path | object,
+        samples: str | Sequence[str] | Path,
+        output: str | Path,
+        fields: Sequence[str] | None = None,
+        *,
+        merge_overlapping: bool = False,
+        regions_overlap: Literal["pos", "variant"] = "pos",
+        call_filter: CallFilter | None = None,
+        overwrite: bool = False,
+        threads: int | None = None,
+        progress: bool = False,
+        log_level: str | int = "info",
+    ) -> None:
+        """Write the sites of `regions` for `samples` as a new SVAR3 store.
+
+        Decodes this store's chunks for the kept haplotypes and re-tiles and
+        re-blocks them through the SVAR3 writer, contig by contig (memory is
+        bounded by one tile of the kept haplotypes). The view keeps this
+        store's `tile_size`, `block_size`, `missingness`, `ilen_prefix`
+        sidecar and field dtypes, and its callset structure: kept samples
+        stay grouped by their callset (a callset with no kept sample is
+        dropped), so a site listed by a callset stays listed for that
+        callset's kept samples and `call_rate`, hom-ref and unknown reads are
+        those of this store restricted to the view. **A site with no carrier
+        left among the kept samples stays listed** (it reads as hom-ref or
+        missing for them, not as unknown); `decode`, `region_counts`,
+        `call_rate` and the fields of the view equal the same queries on this
+        store restricted to the view's samples and regions.
+
+        Args:
+            regions: Region string, `(chrom, start, end)` tuple, BED path or a
+                list of those (as `SparseVar2.write_view`). Contigs absent
+                from `regions` are not in the view.
+            samples: Sample names, or a path to a sample list. Samples are
+                ordered by callset (store order), then as given within one.
+            output: The new store's directory.
+            fields: Stored fields (`available_fields` keys) to carry; `None`
+                (default) carries none.
+            merge_overlapping: Merge overlapping regions instead of raising.
+            regions_overlap: `"pos"` (default; a site is kept iff its
+                position is in a region) or `"variant"` (iff its span
+                overlaps one, as `decode`).
+            call_filter: A :class:`~genoray.CallFilter` over a stored FORMAT
+                field (need not be in `fields`). An in-scope carrier
+                haplotype whose value fails the test is no longer a carrier:
+                on a `"recorded"` store it becomes a **missing** call (a
+                filtered genotype is a no-call), on an `"unknown"` store it
+                reads as reference. Per haplotype; the site stays listed.
+            overwrite: Replace an existing `output`.
+            threads: Threads that read source blocks (default: all CPUs).
+            progress: Render per-contig progress.
+            log_level: As `from_vcf`.
+
+        Raises:
+            ValueError: unknown samples/fields/contigs, no sample, no region
+                on any contig, a non-FORMAT `call_filter` field, `output` is
+                this store, or a corrupt source chunk.
+            FileExistsError: `output` exists and `overwrite=False`.
+        """
+        from genoray._sample_select import _normalize_samples
+
+        out = _check_out(output, overwrite)
+        if out.exists() and out.resolve() == self.path.resolve():
+            raise ValueError(
+                "output resolves to the same path as the source; cannot write a "
+                "view in place"
+            )
+        _check_overlap(regions_overlap)
+        if regions is None:
+            raise ValueError("write_view requires regions")
+        ranges = _normalize_svar2_regions(
+            regions, self.contigs, merge_overlapping=merge_overlapping
+        )
+        by_contig: dict[str, list[tuple[int, int]]] = {}
+        for chrom, start, end in ranges:
+            by_contig.setdefault(self._resolve_contig(chrom), []).append((start, end))
+        contigs = [c for c in self.contigs if c in by_contig]
+        if not contigs:
+            raise ValueError("No requested regions match the store's contigs.")
+        regs = [sorted(_validate_regions(by_contig[c])) for c in contigs]
+        names = _normalize_samples(samples, self.available_samples)
+        if not names:
+            raise ValueError("write_view requires at least one sample")
+        sample_idx = self._sample_indices(names)
+        keys = [] if fields is None else list(dict.fromkeys(fields))
+        unknown = [k for k in keys if k not in self.available_fields]
+        if unknown:
+            raise ValueError(
+                f"Fields not found in store: {unknown}; available fields: "
+                f"{sorted(self.available_fields)}"
+            )
+        order = {(e["name"], e["category"]): i for i, e in enumerate(self._meta["fields"])}
+        field_idx = sorted(
+            order[(self.available_fields[k].name, self.available_fields[k].category)]
+            for k in keys
+        )
+        cf = None
+        if call_filter is not None:
+            sf = self.available_fields.get(call_filter.field)
+            if sf is None:
+                raise ValueError(
+                    f"call_filter field {call_filter.field!r} is not in this store; "
+                    f"available fields: {sorted(self.available_fields)}"
+                )
+            if sf.category != "format":
+                raise ValueError(
+                    f"call_filter field {call_filter.field!r} is a {sf.category} "
+                    "field; only FORMAT (per-sample) fields can filter calls"
+                )
+            scope = None
+            if call_filter.samples is not None:
+                missing = [
+                    s for s in call_filter.samples if s not in self._sample_idx
+                ]
+                if missing:
+                    raise ValueError(
+                        f"call_filter.samples names {len(missing)} sample(s) not in "
+                        f"this store, e.g. {missing[:3]!r}"
+                    )
+                scope = sorted({self._sample_idx[s] for s in call_filter.samples})
+            cf = (
+                order[(sf.name, sf.category)],
+                call_filter.op,
+                float(call_filter.threshold),
+                bool(call_filter.keep_missing),
+                scope,
+            )
+        _clear_out(out)
+        from genoray._logging import write_reporting
+
+        with write_reporting(progress, log_level) as (rx, level):
+            _core.run_svar3_view(
+                source_dir=str(self.path),
+                output_dir=str(out),
+                contigs=contigs,
+                regions=regs,
+                regions_overlap=regions_overlap,
+                samples=sample_idx,
+                fields=field_idx,
+                call_filter=cf,
+                threads=threads,
+                log_level=level,
+                receiver=rx,
+            )
+
 
 _SVAR2_HTYPE = {"f16": "float", "f32": "float", "bool": "flag"}
 
@@ -1467,6 +1733,39 @@ def _check_layout(
             f"got {block_size}"
         )
     _validate_check_ref(check_ref)
+
+
+def _shared_contig_dirs(store: Path, contigs: Sequence[str]) -> list[str]:
+    """Contigs whose directory is a symlink or holds a hardlinked file."""
+    shared = []
+    for c in contigs:
+        d = store / c
+        if d.is_symlink() or any(
+            f.stat().st_nlink > 1 for f in d.rglob("*") if f.is_file()
+        ):
+            shared.append(c)
+    return shared
+
+
+def _compose_store(
+    out: Path, parts: list[tuple[Path, list[str]]], mode: Mode, overwrite: bool
+) -> None:
+    """Write a store made of `parts` (`(store, contigs)`): validate, copy or
+    link each contig directory as is, then commit the combined `meta.json`
+    (built and validated in Rust from the sources' `meta.json`)."""
+    if mode not in ("copy", "hardlink", "symlink", "move"):
+        raise ValueError(f"unknown mode {mode!r}")
+    if not any(cs for _, cs in parts):
+        raise ValueError("no contigs to write")
+    spec = [(str(p), list(cs)) for p, cs in parts]
+    _core.svar3_compose_meta(spec)  # raises ValueError before any write
+    out = _check_out(out, overwrite)
+    _clear_out(out)
+    out.mkdir(parents=True)
+    for store, cs in parts:
+        for c in cs:
+            _copy_contig_dir(Path(store) / c, out / c, mode)
+    _core.svar3_compose_meta(spec, str(out))
 
 
 def _check_out(out: str | Path, overwrite: bool) -> Path:
