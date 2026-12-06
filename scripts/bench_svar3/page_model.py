@@ -1,22 +1,25 @@
-"""Analytic page model for one SVAR3 (region, hap) read (spec goal 3, Task 15).
+"""Analytic page model for one SVAR3 (region, hap) read (spec goal 3).
 
-The measured cold page count (`read_bench`) is dominated by
-`ChunkView::parse`, which validates EVERY hap run of the block before any
-decode (`src/svar3/chunk.rs`), so a cold (region, hap) read faults in nearly
-the whole chunk. This script separates the layout's own cost from that
-validation by computing, from the bytes on disk, which 4 KB pages of
-`chunks.bin` a decode would touch per overlapped tile if parse validated only
-what it reads:
+Computes, from the bytes on disk, which 4 KB pages of `chunks.bin` one
+(region, hap) read touches per overlapped non-empty tile, by section
+(`src/svar3/chunk.rs` documents the layout):
 
-- `as_built`: today's columnar site table (ruling R8). Header; the region's
-  slice of every site-table column (8 per class) and of both flag bitsets;
-  the region's `site_subidx` entries (6 columns); the `hap_index` head
-  (16 B: totals and widths) and the hap's two adjacent records (`h`, and
-  `h + 1` unless `h` is the last hap, whose end is the head's total); the
-  hap's whole run (a bit range of the `hap_runs` bitstream).
-- `row_major`: the same, but with the region's site rows stored contiguously
-  (spec §5.3's row-major 16 kb sub-blocks): one span of
-  `rows * sum(column widths)` bits in place of the per-column slices.
+- `header`: the 80-byte chunk header.
+- `subidx`: the region's `site_subidx` entries (6 packed columns, column
+  headers included) and the region's slice of the word-interleaved dense
+  flags (both kinds), which follow the columns.
+- `site_table`: per class, the region's site records (one contiguous span
+  of `rows * stride` bits; ruling R8's row-major table) and the class head.
+- `hap_index`: the 16-byte head (totals and widths) and the hap's two
+  adjacent records (`h`, and `h + 1` unless `h` is the last hap, whose end
+  is the head's total).
+- `hap_run`: the hap's whole run (a bit range of the `hap_runs` bitstream).
+
+`as_built` is their union: what a decode reads after the chunk was
+validated once. `cold` adds what the first (fully validating) parse of a
+chunk reads on top: the whole `site_subidx` section (the rank checks
+popcount every flag word) and the last record of each class (the
+`n_subblocks` check). `read_bench.py` measures the cold case.
 
 Spec goal 3 counts header + site sub-block + hap run (3 pages); the
 `hap_index` entries are a fourth page whenever they do not share one.
@@ -33,10 +36,16 @@ from pathlib import Path
 import numpy as np
 
 from scripts.bench_svar3.size_report import (
+    CLASS_HEAD,
     HEADER_LEN,
-    _class_cols,
+    SEC_HI,
+    SEC_HR,
+    SEC_ST,
+    SEC_SUB,
+    _class_pos,
+    _column,
     _site_index_width,
-    _unpack,
+    _site_recs,
 )
 
 PAGE = 4096
@@ -52,10 +61,28 @@ def _pages(ranges: list[tuple[int, int]]) -> set[int]:
 
 
 def _bits(start: int, a: int, b: int, width: int) -> tuple[int, int]:
-    """Byte range of entries `[a, b)` of a packed column whose words start at `start`."""
+    """Byte range of entries `[a, b)` of `width`-bit entries starting at `start`."""
     if b <= a or width == 0:
         return (start, start)
     return (start + (a * width) // 8, start + (b * width + 7) // 8)
+
+
+def _bsearch_probes(pos: np.ndarray, p: int) -> list[int]:
+    """Records `ChunkView`'s `first_ge(p)` reads: a binary search of `pos`
+    over the sub-block of `p` (`[first[sb], first[sb + 1])`)."""
+    sb = p >> SUBBLOCK_SHIFT
+    blk = pos >> SUBBLOCK_SHIFT
+    a = int(np.searchsorted(blk, sb, "left"))
+    b = int(np.searchsorted(blk, sb + 1, "left"))
+    out = []
+    while a < b:
+        mid = a + (b - a) // 2
+        out.append(mid)
+        if pos[mid] < p:
+            a = mid + 1
+        else:
+            b = mid
+    return out
 
 
 def _hap_index_head(buf, at: int) -> tuple[list[int], list[int], int]:
@@ -100,8 +127,12 @@ class Store:
         h = np.frombuffer(self.buf, np.uint32, HEADER_LEN // 4, off)
         n_snp, n_indel, max_del = int(h[3]), int(h[4]), int(h[5])
         sec = h[10:20].reshape(5, 2).astype(np.int64) + np.array([off, 0])
-        scols, at = _class_cols(self.buf, int(sec[0, 0]))
-        icols, at = _class_cols(self.buf, at)
+        recs = _site_recs(self.buf, int(sec[SEC_ST, 0]), n_snp, n_indel)
+        sub, at = [], int(sec[SEC_SUB, 0])
+        for _ in range(6):
+            col = _column(self.buf, at)  # (base, width, len, words_at, next)
+            sub.append(col)
+            at = col[4]
         n = n_snp + n_indel
         c = {
             "off": off,
@@ -110,10 +141,10 @@ class Store:
             "max_del": max_del,
             "n_dense": (int(h[8]), int(h[9])),
             "sec": sec,
-            "cols": (scols, icols),
-            "pos": (_unpack(self.buf, scols[0]), _unpack(self.buf, icols[0])),
+            "recs": recs,
+            "pos": tuple(_class_pos(self.buf, r) for r in recs),
+            "sub": sub,
             "flags_at": at,
-            "flag_words": (n + 63) // 64,
             "b_idx": _site_index_width(n),
         }
         if len(self._cache) > 4096:
@@ -122,7 +153,7 @@ class Store:
         return c
 
     def pages(self, qs: int, qe: int, hap: int) -> list[dict]:
-        """Per overlapped non-empty tile: page counts under both models."""
+        """Per overlapped non-empty tile: page counts by section."""
         b = int(np.searchsorted(self.hap_end, hap, side="right"))
         lh = hap - (int(self.hap_end[b - 1]) if b else 0)
         out = []
@@ -134,26 +165,30 @@ class Store:
                 continue
             lo_off = max(qs - t * self.T, 0)
             hi_off = min(qe - t * self.T, self.T)
-            common = [(c["off"], c["off"] + HEADER_LEN)]
-            col_ranges, span_bits, rows = [], 0, 0
+            header = [(c["off"], c["off"] + HEADER_LEN)]
+            site, flags, rows = [], [], 0
             sb_lo, sb_hi = None, None
             base = 0
             for k in range(2):
-                cols, pos = c["cols"][k], c["pos"][k]
+                r, pos = c["recs"][k], c["pos"][k]
                 lb = lo_off - (c["max_del"] if k == 1 else 0)
                 a = int(np.searchsorted(pos, max(lb, 0), "left"))
                 if k == 1 and lb <= 0:
                     a = 0  # continuation rows (pos_off 0) are always candidates
                 z = int(np.searchsorted(pos, hi_off, "left"))
                 rows += z - a
-                for col in cols[:6]:
-                    col_ranges.append(_bits(col[3], a, z, col[1]))
-                    span_bits += (z - a) * col[1]
-                for col in cols[6:]:  # cont_idx / cont_start: whole (tiny)
-                    col_ranges.append((col[3] - 16, col[4]))
-                for f in range(2):
-                    start = c["flags_at"] + f * c["flag_words"] * 8
-                    col_ranges.append(_bits(start, base + a, base + z, 1))
+                site.append((r["start"] - CLASS_HEAD, r["start"]))
+                site.append(_bits(r["start"], a, z, r["stride"]))
+                # `first_ge`'s binary searches inside the sub-block.
+                searches = [hi_off] + ([max(lb, 0)] if not (k == 1 and lb <= 0) else [])
+                for p in searches:
+                    for i in _bsearch_probes(pos, p):
+                        site.append(_bits(r["start"], i, i + 1, r["stride"]))
+                if z > a:
+                    w0, w1 = (base + a) >> 6, (base + z - 1) >> 6
+                    flags.append(
+                        (c["flags_at"] + 16 * w0, c["flags_at"] + 16 * (w1 + 1))
+                    )
                 base += len(pos)
                 s0, s1 = (
                     max(lb, 0) >> SUBBLOCK_SHIFT,
@@ -161,20 +196,15 @@ class Store:
                 )
                 sb_lo = s0 if sb_lo is None else min(sb_lo, s0)
                 sb_hi = s1 if sb_hi is None else max(sb_hi, s1)
-            # site_subidx: 6 packed columns of n_sb + 1 u32-ish entries; read
-            # entries sb_lo..sb_hi+1 of each (column headers are 16 B).
-            sub = []
-            at = int(c["sec"][3, 0])
-            for _ in range(6):
-                hdr = np.frombuffer(self.buf, np.uint8, 16, at)
-                width = int(hdr[4])
-                n_e = int(hdr[8:12].view(np.uint32)[0])
-                sub.append((at, at + 16))
-                sub.append(_bits(at + 16, sb_lo, min(sb_hi + 2, n_e), width))
-                at += 16 + ((n_e * width + 63) // 64) * 8
+            # site_subidx: entries sb_lo..sb_hi+1 of each of the 6 columns
+            # (16-byte column headers), plus the region's flag words.
+            sub = list(flags)
+            for _, width, n_e, words_at, _ in c["sub"]:
+                sub.append((words_at - 16, words_at))
+                sub.append(_bits(words_at, sb_lo, min(sb_hi + 2, n_e), width))
             # hap_index: the head, record lh and (unless lh is the last hap)
             # record lh + 1, adjacent.
-            at = int(c["sec"][1, 0])
+            at = int(c["sec"][SEC_HI, 0])
             tot, width, stride = _hap_index_head(self.buf, at)
             first, end = [], []
             for k in range(2):
@@ -190,22 +220,26 @@ class Store:
             nd = c["n_dense"]
             b0 = sum(first) * c["b_idx"] + lh * (nd[0] + nd[1])
             b1 = b0 + sum(count) * c["b_idx"] + nd[0] + nd[1]
-            hr = int(c["sec"][2, 0])
-            assert 0 <= b0 <= b1 <= int(c["sec"][2, 1]) * 8, "hap_index misread"
+            hr = int(c["sec"][SEC_HR, 0])
+            assert 0 <= b0 <= b1 <= int(c["sec"][SEC_HR, 1]) * 8, "hap_index misread"
             run = [(hr + b0 // 8, hr + (b1 + 7) // 8)]
-            built = _pages(common + col_ranges + sub + hap_off + run)
-            # Row-major: the region's rows as one contiguous span at the
-            # start of the site table, plus the flag bits.
-            st0 = int(c["sec"][0, 0])
-            rm_site = [(st0, st0 + (span_bits + 7) // 8)]
-            row_major = _pages(common + rm_site + sub + hap_off + run)
+            built = _pages(header + site + sub + hap_off + run)
+            # First parse: the whole site_subidx section (rank checks) and
+            # the last record of each class (n_subblocks check).
+            sub_at, sub_len = int(c["sec"][SEC_SUB, 0]), int(c["sec"][SEC_SUB, 1])
+            parse = [(sub_at, sub_at + sub_len)]
+            for r in c["recs"]:
+                if r["n"]:
+                    parse.append(_bits(r["start"], r["n"] - 1, r["n"], r["stride"]))
+            cold = built | _pages(parse)
             out.append(
                 {
                     "tile": t,
                     "rows": rows,
                     "as_built": len(built),
-                    "row_major": len(row_major),
-                    "site_table_pages": len(_pages(col_ranges)),
+                    "cold": len(cold),
+                    "header_pages": len(_pages(header)),
+                    "site_table_pages": len(_pages(site)),
                     "subidx_pages": len(_pages(sub)),
                     "hap_index_pages": len(_pages(hap_off)),
                     "hap_run_pages": len(_pages(run)),
@@ -228,7 +262,8 @@ def run(
         tiles.extend(s.pages(qs, qs + region_len, int(rng.integers(0, n_haps))))
     keys = (
         "as_built",
-        "row_major",
+        "cold",
+        "header_pages",
         "site_table_pages",
         "subidx_pages",
         "hap_index_pages",
