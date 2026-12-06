@@ -21,9 +21,9 @@
 //! - Multi-callset store (written by `append`): ids come from the map below,
 //!   `{contig}/site_ids/{n_callsets}.bin`, written at append time for the
 //!   store's new callset count, mmapped by the reader (nothing is merged at
-//!   open). A later append writes a new file (`n + 1`), so readers of the
-//!   older `meta.json` keep a valid map; ids are stable for a committed
-//!   store, not across appends (a new callset's sites renumber the union).
+//!   open). A later append writes a new file (`n + 1`) rather than
+//!   rewriting this one; ids are stable for a committed store, not across
+//!   appends (a new callset's sites renumber the union).
 //!
 //! # `site_ids/{n}.bin` layout (little-endian, fixed width)
 //!
@@ -41,7 +41,23 @@
 //! [`SiteIdLayout::parse`] checks the header, the row counts against the
 //! site lists and the exact size; each lookup range-checks what it reads,
 //! so corrupt values give `None` (the reader's `ReadError::Corrupt`), never
-//! a panic.
+//! a panic. A forward entry that is in range but wrong is caught by the
+//! reader, which checks that the id's source names the same site.
+//!
+//! [`encode_to`] streams the map (one heap merge, a small buffer per
+//! section), so writing it never holds the map or the site lists in memory.
+//!
+//! Only the committed callset count's map is kept: an append deletes the
+//! older maps after committing (and recovery deletes every other map). A
+//! reader that still has an older map mmapped keeps reading it (on POSIX an
+//! unlinked file lives until its last mapping is gone); a reader opened on
+//! an older `meta.json` after the deletion finds no map, and its id queries
+//! return `Err` (its other queries are unaffected).
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom, Write};
 
 use super::chunk::Class;
 use super::sitelist::SiteList;
@@ -66,33 +82,35 @@ fn rd_u64(b: &[u8], at: usize) -> Option<u64> {
 }
 
 /// One callset's rows in id order: its SNP and indel lists merged by
-/// [`SiteKey`].
+/// [`SiteKey`]. Each row is decoded once.
 pub struct MergedRows<'a> {
     lists: [SiteList<'a>; 2],
     next: [usize; 2],
-    /// Per class: `(pos, key, dup)` of the last row taken.
-    prev: [Option<(u32, u32, u32)>; 2],
+    /// Per class: key of the next row (`None` past the end).
+    heads: [Option<SiteKey>; 2],
 }
 
 impl<'a> MergedRows<'a> {
     pub fn new(snp: SiteList<'a>, indel: SiteList<'a>) -> Self {
-        MergedRows {
+        let mut m = MergedRows {
             lists: [snp, indel],
             next: [0, 0],
-            prev: [None, None],
-        }
+            heads: [None, None],
+        };
+        m.heads = [m.decode(0, None), m.decode(1, None)];
+        m
     }
 
-    /// Key of class `c`'s next row.
-    fn head(&self, c: usize) -> Option<SiteKey> {
+    /// Key of class `c`'s row `self.next[c]`, given the previous row's key.
+    fn decode(&self, c: usize, prev: Option<SiteKey>) -> Option<SiteKey> {
         let r = self.next[c];
         let l = &self.lists[c];
         if r >= l.n_rows() {
             return None;
         }
         let (pos, key) = (l.pos_at(r), l.key_at(r));
-        let dup = match self.prev[c] {
-            Some((p, k, d)) if p == pos && k == key => d + 1,
+        let dup = match prev {
+            Some((p, _, k, d)) if p == pos && k == key => d + 1,
             _ => 0,
         };
         Some((pos, c as u8, key, dup))
@@ -104,84 +122,156 @@ impl Iterator for MergedRows<'_> {
     type Item = (SiteKey, Class, usize);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let c = match (self.head(0), self.head(1)) {
-            (None, None) => return None,
-            (Some(_), None) => 0,
-            (None, Some(_)) => 1,
-            (Some(a), Some(b)) => usize::from(b < a),
+        let c = match self.heads {
+            [None, None] => return None,
+            [Some(_), None] => 0,
+            [None, Some(_)] => 1,
+            [Some(a), Some(b)] => usize::from(b < a),
         };
-        let k = self.head(c).expect("checked above");
+        let k = self.heads[c].expect("checked above");
         let row = self.next[c];
         self.next[c] += 1;
-        self.prev[c] = Some((k.0, k.2, k.3));
+        self.heads[c] = self.decode(c, Some(k));
         let class = if c == 0 { Class::Snp } else { Class::Indel };
         Some((k, class, row))
     }
 }
 
-/// Serialize the site-id map of `lists` (per callset, its `[SNP, indel]`
-/// lists). `Err` if the union has more than 2^32 sites.
-pub fn encode(lists: &[[SiteList<'_>; 2]]) -> Result<Vec<u8>, String> {
+/// Destination of an encoded map: bytes written at absolute offsets.
+pub trait PosWrite {
+    fn write_at(&mut self, at: u64, bytes: &[u8]) -> io::Result<()>;
+}
+
+impl PosWrite for Vec<u8> {
+    fn write_at(&mut self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        let at = at as usize;
+        if self.len() < at + bytes.len() {
+            self.resize(at + bytes.len(), 0);
+        }
+        self[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl PosWrite for File {
+    fn write_at(&mut self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(at))?;
+        self.write_all(bytes)
+    }
+}
+
+/// A sequential section of the output at a fixed start, buffered.
+struct Section {
+    at: u64,
+    buf: Vec<u8>,
+}
+
+const SECTION_BUF: usize = 1 << 16;
+
+impl Section {
+    fn new(at: u64) -> Self {
+        Section {
+            at,
+            buf: Vec::with_capacity(SECTION_BUF),
+        }
+    }
+
+    fn push(&mut self, w: &mut impl PosWrite, bytes: &[u8]) -> io::Result<()> {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() >= SECTION_BUF {
+            self.flush(w)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, w: &mut impl PosWrite) -> io::Result<()> {
+        w.write_at(self.at, &self.buf)?;
+        self.at += self.buf.len() as u64;
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+/// Write the site-id map of `lists` (per callset, its `[SNP, indel]` lists)
+/// to `w` in one k-way merge (a heap over the callsets' merged rows),
+/// holding O(callsets) state and one small buffer per section: never the
+/// map. Every section's start is known from the row counts; the header is
+/// written last (with `n_ids`). Returns the map's size in bytes. `Err` if
+/// the union has more than 2^32 sites.
+pub fn encode_to(lists: &[[SiteList<'_>; 2]], w: &mut impl PosWrite) -> io::Result<u64> {
     let n = lists.len();
-    let mut fwd: Vec<[Vec<u32>; 2]> = lists
-        .iter()
-        .map(|l| {
-            [
-                Vec::with_capacity(l[0].n_rows()),
-                Vec::with_capacity(l[1].n_rows()),
-            ]
-        })
-        .collect();
-    let mut src: Vec<u64> = Vec::new();
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
+    let n_u32 = u32::try_from(n).map_err(|_| bad("too many callsets"))?;
+    let mut fwd: Vec<[Section; 2]> = Vec::with_capacity(n);
+    let mut at = (HEADER + 16 * n) as u64;
+    for l in lists {
+        let s = Section::new(at);
+        at += 4 * l[0].n_rows() as u64;
+        let i = Section::new(at);
+        at += 4 * l[1].n_rows() as u64;
+        fwd.push([s, i]);
+    }
+    let src_at = at.next_multiple_of(8);
+    // Padding between the forward map and the sources.
+    w.write_at(at, &vec![0u8; (src_at - at) as usize])?;
+    let mut src = Section::new(src_at);
     let mut iters: Vec<MergedRows> = lists.iter().map(|l| MergedRows::new(l[0], l[1])).collect();
-    let mut heads: Vec<Option<(SiteKey, Class, usize)>> =
-        iters.iter_mut().map(|i| i.next()).collect();
-    loop {
-        let Some(min) = heads.iter().flatten().map(|h| h.0).min() else {
-            break;
+    // Min-heap of (key, callset, class, row); a callset holds one entry.
+    let mut heap: BinaryHeap<Reverse<(SiteKey, usize, u8, usize)>> = BinaryHeap::with_capacity(n);
+    for (c, it) in iters.iter_mut().enumerate() {
+        if let Some((k, class, row)) = it.next() {
+            heap.push(Reverse((k, c, class as u8, row)));
+        }
+    }
+    let mut n_ids: u64 = 0;
+    while let Some(Reverse((min, c0, class0, row0))) = heap.pop() {
+        let id = u32::try_from(n_ids).map_err(|_| bad("more than 2^32 sites on a contig"))?;
+        // Callsets with the same key pop in callset order: c0 is the first.
+        let mut take = |c: usize, class: u8, heap: &mut BinaryHeap<_>| -> io::Result<()> {
+            fwd[c][class as usize].push(w, &id.to_le_bytes())?;
+            if let Some((k, cl, r)) = iters[c].next() {
+                heap.push(Reverse((k, c, cl as u8, r)));
+            }
+            Ok(())
         };
-        let id = u32::try_from(src.len()).map_err(|_| "more than 2^32 sites on a contig")?;
-        let mut first = None;
-        for (c, h) in heads.iter_mut().enumerate() {
-            if let Some((k, class, row)) = *h
-                && k == min
-            {
-                debug_assert_eq!(fwd[c][class as usize].len(), row);
-                fwd[c][class as usize].push(id);
-                first.get_or_insert((c, class, row));
-                *h = iters[c].next();
-            }
+        take(c0, class0, &mut heap)?;
+        while let Some(&Reverse((k, c, class, _))) = heap.peek()
+            && k == min
+        {
+            heap.pop();
+            take(c, class, &mut heap)?;
         }
-        let (c, class, row) = first.expect("some head is the min");
-        src.push(row as u64 | (class as u64) << 32 | (c as u64) << 33);
+        src.push(
+            w,
+            &(row0 as u64 | (class0 as u64) << 32 | (c0 as u64) << 33).to_le_bytes(),
+        )?;
+        n_ids += 1;
     }
-    let n_fwd: usize = fwd.iter().map(|f| f[0].len() + f[1].len()).sum();
-    let mut out =
-        Vec::with_capacity(HEADER + 16 * n + (4 * n_fwd).next_multiple_of(8) + 8 * src.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(n)
-            .map_err(|_| "too many callsets")?
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(&(src.len() as u64).to_le_bytes());
-    for f in &fwd {
-        for c in f {
-            out.extend_from_slice(&(c.len() as u64).to_le_bytes());
+    for f in &mut fwd {
+        for s in f {
+            s.flush(w)?;
         }
     }
-    for f in &fwd {
-        for c in f {
-            for &id in c {
-                out.extend_from_slice(&id.to_le_bytes());
-            }
+    src.flush(w)?;
+    let mut head = Vec::with_capacity(HEADER + 16 * n);
+    head.extend_from_slice(MAGIC);
+    head.extend_from_slice(&VERSION.to_le_bytes());
+    head.extend_from_slice(&n_u32.to_le_bytes());
+    head.extend_from_slice(&n_ids.to_le_bytes());
+    for l in lists {
+        for c in l {
+            head.extend_from_slice(&(c.n_rows() as u64).to_le_bytes());
         }
     }
-    out.resize(out.len().next_multiple_of(8), 0);
-    for &s in &src {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
+    w.write_at(0, &head)?;
+    Ok(src_at + 8 * n_ids)
+}
+
+/// [`encode_to`] into memory (tests and small maps).
+pub fn encode(lists: &[[SiteList<'_>; 2]]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let size = encode_to(lists, &mut out).map_err(|e| e.to_string())?;
+    out.resize(size as usize, 0);
     Ok(out)
 }
 
@@ -313,6 +403,58 @@ mod tests {
     fn lists(rows: &[(u32, u32)]) -> Vec<u8> {
         let (p, k): (Vec<u32>, Vec<u32>) = rows.iter().copied().unzip();
         encode_list(&p, &k)
+    }
+
+    /// Sites at the top of the u32 position range get the union order and
+    /// round-trip through the map (streamed into a Vec and parsed back).
+    #[test]
+    fn ids_near_u32_max() {
+        let m = u32::MAX;
+        let b = [
+            [lists(&[(m - 1, 1), (m, 2)]), lists(&[(m, 40)])],
+            [
+                lists(&[(m, 2), (m, 3)]),
+                lists(&[(m - 1, 7), (m, 40), (m, 40)]),
+            ],
+        ];
+        let layouts: Vec<[SiteListLayout; 2]> = b
+            .iter()
+            .map(|c| {
+                [
+                    SiteListLayout::parse(&c[0]).unwrap(),
+                    SiteListLayout::parse(&c[1]).unwrap(),
+                ]
+            })
+            .collect();
+        let views: Vec<[SiteList; 2]> = layouts
+            .iter()
+            .zip(&b)
+            .map(|(l, c)| [l[0].view(&c[0]), l[1].view(&c[1])])
+            .collect();
+        assert_eq!(views[1][1].pos_at(2), m);
+        let bytes = encode(&views).unwrap();
+        let l = SiteIdLayout::parse(&bytes, &[[2, 1], [2, 3]]).unwrap();
+        // Union: (m-1,S,1) (m-1,I,7) (m,S,2) (m,S,3) (m,I,40,0) (m,I,40,1).
+        assert_eq!(l.n_ids(), 6);
+        let ids = |c: usize, class: Class, n: usize| -> Vec<u32> {
+            (0..n)
+                .map(|r| l.id_of(&bytes, c, class, r).unwrap())
+                .collect()
+        };
+        assert_eq!(ids(0, Class::Snp, 2), [0, 2]);
+        assert_eq!(ids(0, Class::Indel, 1), [4]);
+        assert_eq!(ids(1, Class::Snp, 2), [2, 3]);
+        assert_eq!(ids(1, Class::Indel, 3), [1, 4, 5]);
+        for (id, src) in [
+            (0, (0, Class::Snp, 0)),
+            (1, (1, Class::Indel, 0)),
+            (2, (0, Class::Snp, 1)),
+            (3, (1, Class::Snp, 1)),
+            (4, (0, Class::Indel, 0)),
+            (5, (1, Class::Indel, 2)),
+        ] {
+            assert_eq!(l.source(&bytes, id), Some(src), "id {id}");
+        }
     }
 
     #[test]

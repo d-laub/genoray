@@ -38,9 +38,10 @@
 //!
 //! An append that makes a store `n` callsets wide also writes, per contig,
 //! `site_ids/{n}.bin`: the union of every callset's site list as site ids
-//! ([`super::site_ids`]). It is a new file, never a rewrite, so readers of
-//! the previous `meta.json` keep their own map; recovery removes maps for
-//! uncommitted callset counts.
+//! ([`super::site_ids`]), streamed from the mmapped site lists (at most
+//! `concurrent_contigs` contigs at once). It is a new file, never a
+//! rewrite; once the new `meta.json` is committed the older maps are
+//! deleted, and recovery deletes every map but the committed count's.
 //!
 //! # `ilen_prefix.bin` (spec §5.6, `meta.ilen_prefix`)
 //!
@@ -952,21 +953,28 @@ fn lut_known(
 
 /// Write `contig`'s site-id map for callsets `0..n_callsets`
 /// ([`super::site_ids`]) from their committed or just-written site lists.
-/// The file is new (`site_ids/{n_callsets}.bin`): the maps of earlier
-/// callset counts stay for readers of the older `meta.json`.
+/// The site lists are mmapped and the map is streamed to disk
+/// ([`site_ids::encode_to`]): memory is O(callsets), not O(sites). The file
+/// is new (`site_ids/{n_callsets}.bin`); the caller deletes older maps once
+/// the new `meta.json` is committed ([`remove_site_id_maps`]).
 fn write_site_ids(store: &Path, contig: &str, n_callsets: usize) -> Result<(), ConversionError> {
     let paths = Paths3::new(store, contig);
-    let mut bytes = Vec::with_capacity(n_callsets);
+    let mut maps = Vec::with_capacity(n_callsets);
     for j in 0..n_callsets {
         let mut pair = Vec::with_capacity(2);
         for class in [Class::Snp, Class::Indel] {
             let path = paths.callset_sites_bin(j, class);
-            pair.push(fs::read(&path).map_err(io_err(format!("read {}", path.display())))?);
+            let f = File::open(&path).map_err(io_err(format!("open {}", path.display())))?;
+            // SAFETY: committed site lists are never modified in place (the
+            // store lock is held), so the mapping cannot change under us.
+            let m = unsafe { memmap2::Mmap::map(&f) }
+                .map_err(io_err(format!("mmap {}", path.display())))?;
+            pair.push(m);
         }
-        bytes.push(pair);
+        maps.push(pair);
     }
     let mut layouts = Vec::with_capacity(n_callsets);
-    for (j, pair) in bytes.iter().enumerate() {
+    for (j, pair) in maps.iter().enumerate() {
         let mut l = [sitelist::SiteListLayout::default(); 2];
         for (k, b) in pair.iter().enumerate() {
             l[k] = sitelist::SiteListLayout::parse(b).map_err(|e| {
@@ -977,16 +985,64 @@ fn write_site_ids(store: &Path, contig: &str, n_callsets: usize) -> Result<(), C
     }
     let views: Vec<[sitelist::SiteList; 2]> = layouts
         .iter()
-        .zip(&bytes)
+        .zip(&maps)
         .map(|(l, b)| [l[0].view(&b[0]), l[1].view(&b[1])])
         .collect();
-    let map = site_ids::encode(&views)
-        .map_err(|e| ConversionError::Input(format!("site ids of {contig}: {e}")))?;
     let dir = paths.site_ids_dir();
     create_dir(&dir)?;
-    write_synced(&paths.site_ids_bin(n_callsets), &map)?;
+    let path = paths.site_ids_bin(n_callsets);
+    let mut f = File::create(&path).map_err(io_err(format!("create {}", path.display())))?;
+    let size = site_ids::encode_to(&views, &mut f).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => ConversionError::Input(format!("site ids of {contig}: {e}")),
+        _ => ConversionError::Io {
+            context: format!("write {}", path.display()),
+            source: e,
+        },
+    })?;
+    f.set_len(size)
+        .and_then(|_| f.sync_all())
+        .map_err(io_err(format!("write {}", path.display())))?;
     for d in [dir.as_path(), paths.contig_dir()] {
         sync_dir(d).map_err(io_err(format!("fsync dir {}", d.display())))?;
+    }
+    Ok(())
+}
+
+/// Delete every entry of each contig's `site_ids/` except the map for
+/// `keep` callsets (`None`: delete all), including directories and stray
+/// names. Readers only open the committed count's map; on POSIX a reader
+/// that still has an older map mmapped keeps its mapping.
+fn remove_site_id_maps<'a>(
+    store: &Path,
+    contigs: impl IntoIterator<Item = &'a String>,
+    keep: Option<usize>,
+) -> Result<(), ConversionError> {
+    for contig in contigs {
+        let dir = Paths3::new(store, contig).site_ids_dir();
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut removed = false;
+        for e in rd {
+            let e = e.map_err(io_err(format!("read dir {}", dir.display())))?;
+            let path = e.path();
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let kept = !is_dir
+                && keep.is_some_and(|k| e.file_name().to_str() == Some(&format!("{k}.bin")));
+            if kept {
+                continue;
+            }
+            if is_dir {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+            .map_err(io_err(format!("remove {}", path.display())))?;
+            removed = true;
+        }
+        if removed {
+            sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
+        }
     }
     Ok(())
 }
@@ -1252,24 +1308,11 @@ fn recover_uncommitted(
             }
         }
     }
-    // Site-id maps of a callset count `meta` does not have.
-    for contig in meta.committed.keys() {
-        let dir = Paths3::new(store, contig).site_ids_dir();
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name();
-                let known = name
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".bin"))
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .is_some_and(|n| n <= meta.callsets.len());
-                if !known {
-                    let path = e.path();
-                    fs::remove_file(&path).map_err(io_err(format!("remove {}", path.display())))?;
-                }
-            }
-        }
-    }
+    // Site-id maps other than the committed count's: uncommitted ones (a
+    // crashed append) and older ones (an append that crashed after its
+    // commit, before deleting them).
+    let keep = (meta.callsets.len() > 1).then_some(meta.callsets.len());
+    remove_site_id_maps(store, meta.committed.keys(), keep)?;
     for contig in new_contigs {
         let dir = Paths3::new(store, contig).contig_dir().to_path_buf();
         if dir.is_dir() {
@@ -1444,10 +1487,14 @@ pub fn write_callset(
         .collect();
     // A multi-callset store gets a site-id map per contig for its new
     // callset count (svar3::site_ids), from every callset's site list.
+    // At most `concurrent_contigs` at once (each maps every callset's site
+    // lists and keeps a buffer per section).
     if callset >= 1 {
-        all_contigs
-            .par_iter()
-            .try_for_each(|c| write_site_ids(store, c, callset + 1))?;
+        for group in all_contigs.chunks(params.concurrent_contigs.max(1)) {
+            group
+                .par_iter()
+                .try_for_each(|c| write_site_ids(store, c, callset + 1))?;
+        }
     }
     let resolved = finalize_fields3(
         store,
@@ -1534,6 +1581,9 @@ pub fn append_callset(
         super::layout::meta_json(store).display()
     )))?;
     *meta = next;
+    // Older maps are unreachable from the committed meta. Best effort: a
+    // failure leaves them for the next append's recovery to delete.
+    let _ = remove_site_id_maps(store, meta.committed.keys(), Some(meta.callsets.len()));
     Ok(dropped)
 }
 
@@ -2102,6 +2152,121 @@ mod tests {
         assert!(err.to_string().contains("already in the store"), "{err}");
         let after: Vec<Vec<u8>> = files.iter().map(|f| fs::read(f).unwrap()).collect();
         assert_eq!(snapshot, after);
+    }
+
+    /// Entries of `contig`'s `site_ids/`, sorted.
+    fn site_id_entries(store: &Path, contig: &str) -> Vec<String> {
+        let dir = Paths3::new(store, contig).site_ids_dir();
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .map(|rd| {
+                rd.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Appends write a map on every contig, including one the new callset
+    /// does not have; a commit deletes the older maps; recovery deletes
+    /// uncommitted and stray maps (directories too) and keeps the
+    /// committed one.
+    #[test]
+    fn site_id_maps_multi_contig_cleanup_and_recovery() {
+        use crate::svar3::reader::ContigReader3;
+        let tmp = tempfile::tempdir().unwrap();
+        let (b1, b2) = (tmp.path().join("c1.bcf"), tmp.path().join("c2.bcf"));
+        build_bcf(&b1, "chr1", &SAMPLES, &records());
+        build_bcf(
+            &b2,
+            "chr2",
+            &SAMPLES,
+            &[(40, b"A", b"T", vec![1, 0, 0, 1, 0, 0])],
+        );
+        let store = tmp.path().join("store");
+        let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
+        convert(
+            vec![
+                ("chr1".into(), vcf_source(&b1)),
+                ("chr2".into(), vcf_source(&b2)),
+            ],
+            &store,
+            &mut meta,
+            params(&SAMPLES),
+            &EventSink::disabled(),
+        )
+        .unwrap();
+        assert!(site_id_entries(&store, "chr1").is_empty());
+
+        // Callset 1 has chr1 only.
+        let n1 = tmp.path().join("n1.bcf");
+        build_bcf(
+            &n1,
+            "chr1",
+            &["t0"],
+            &[(10, b"A", b"C", vec![0, 1]), (700, b"G", b"A", vec![1, 1])],
+        );
+        append_callset(
+            vec![("chr1".into(), vcf_source(&n1))],
+            &store,
+            &mut meta,
+            params(&["t0"]),
+            &EventSink::disabled(),
+        )
+        .unwrap();
+        for c in ["chr1", "chr2"] {
+            assert_eq!(site_id_entries(&store, c), ["2.bin"], "{c}");
+        }
+        let r2 = ContigReader3::open(&store, "chr2", &meta).unwrap();
+        assert_eq!(r2.n_site_ids().unwrap(), 1);
+        assert_eq!(r2.site_table(0..1).unwrap().pos, vec![40]);
+        let r1 = ContigReader3::open(&store, "chr1", &meta).unwrap();
+        // The 5 sites plus 700 (10 A>C is shared).
+        assert_eq!(r1.n_site_ids().unwrap(), 6);
+
+        // Crashed-append leftovers: an uncommitted map, a stray name, a
+        // directory tree.
+        let d1 = Paths3::new(&store, "chr1").site_ids_dir();
+        fs::write(d1.join("3.bin"), b"partial").unwrap();
+        fs::write(d1.join("tmp"), b"x").unwrap();
+        fs::create_dir_all(d1.join("junk").join("deeper")).unwrap();
+        fs::write(d1.join("junk").join("deeper").join("f"), b"x").unwrap();
+        recover_uncommitted(&store, &meta, &[]).unwrap();
+        assert_eq!(site_id_entries(&store, "chr1"), ["2.bin"]);
+        assert_eq!(
+            ContigReader3::open(&store, "chr1", &meta)
+                .unwrap()
+                .n_site_ids()
+                .unwrap(),
+            6
+        );
+
+        // Callset 2 has chr2 only: append's own recovery removes the
+        // leftovers, then 3.bin replaces 2.bin on both contigs.
+        fs::write(d1.join("junkfile"), b"x").unwrap();
+        fs::create_dir_all(d1.join("junkdir")).unwrap();
+        let n2 = tmp.path().join("n2.bcf");
+        build_bcf(
+            &n2,
+            "chr2",
+            &["u0"],
+            &[(40, b"A", b"T", vec![1, 0]), (90, b"C", b"G", vec![0, 1])],
+        );
+        append_callset(
+            vec![("chr2".into(), vcf_source(&n2))],
+            &store,
+            &mut meta,
+            params(&["u0"]),
+            &EventSink::disabled(),
+        )
+        .unwrap();
+        for c in ["chr1", "chr2"] {
+            assert_eq!(site_id_entries(&store, c), ["3.bin"], "{c}");
+        }
+        let r2 = ContigReader3::open(&store, "chr2", &meta).unwrap();
+        assert_eq!(r2.site_table(0..2).unwrap().pos, vec![40, 90]);
+        let r1 = ContigReader3::open(&store, "chr1", &meta).unwrap();
+        assert_eq!(r1.n_site_ids().unwrap(), 6);
     }
 
     /// A store takes one writer: while another holds `.lock`, an append and a
