@@ -715,14 +715,23 @@ impl<'a> SiteTable<'a> {
 
     /// First global site index of class `c` with `pos_off >= p`.
     pub fn first_ge(&self, c: Class, p: u32) -> u32 {
+        self.first_ge_cur(c, p, &mut SbCursor::default())
+    }
+
+    /// [`Self::first_ge`], also pointing `cur` at the answer's sub-block
+    /// when the answer lies inside the sub-block it searched (left
+    /// unchanged otherwise), so the first row decode or dense rank there
+    /// skips [`Self::sb_of`].
+    pub fn first_ge_cur(&self, c: Class, p: u32, cur: &mut SbCursor) -> u32 {
         let cr = self.class_range(c);
         let sb = p >> SUBBLOCK_SHIFT;
         if sb >= self.n_sb {
             return cr.end;
         }
         let s = &self.sub[c as usize];
-        let lo = s.first.get(sb).clamp(cr.start, cr.end);
-        let hi = s.first.get(sb + 1).clamp(lo, cr.end);
+        let (f0, f1) = (s.first.get(sb), s.first.get(sb + 1));
+        let lo = f0.clamp(cr.start, cr.end);
+        let hi = f1.clamp(lo, cr.end);
         let r = &self.recs[c as usize];
         // Every row in [lo, hi) is in sub-block `sb`: compare relative positions.
         let rel = p & SB_MASK;
@@ -735,18 +744,23 @@ impl<'a> SiteTable<'a> {
                 b = mid;
             }
         }
-        a + cr.start
+        let i = a + cr.start;
+        // `i` in [first[sb], first[sb + 1]) means `sb_of(i) == sb`.
+        if f0 <= i && i < f1 {
+            *cur = SbCursor {
+                col: s.first.addr(),
+                sb,
+                lo: f0,
+                hi: f1,
+            };
+        }
+        i
     }
 
     /// Number of `kind`-dense sites (0 = carrier, 1 = missing) before global
     /// site `i`: sub-index rank + popcount of the flags since the sub-block's
-    /// first site.
-    pub fn dense_rank(&self, kind: usize, i: u32) -> u32 {
-        self.dense_rank_at(kind, i, &mut SbCursor::default())
-    }
-
-    /// [`Self::dense_rank`] through a sub-block cursor (see
-    /// [`Self::row_at`]).
+    /// first site. The sub-block is found through `cur` (see
+    /// [`Self::row_at`]); any cursor gives the same answer.
     #[inline]
     pub fn dense_rank_at(&self, kind: usize, i: u32, cur: &mut SbCursor) -> u32 {
         if i >= self.n_total() {

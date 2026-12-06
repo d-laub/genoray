@@ -1189,7 +1189,7 @@ impl ContigReader3 {
             // per view.
             let mut sbc = SbCursor::default();
             for class in [Class::Snp, Class::Indel] {
-                let range = view.candidate_range(class, qs_off, qe_off);
+                let range = view.candidate_range_cur(class, qs_off, qe_off, &mut sbc);
                 if range.is_empty() {
                     continue;
                 }
@@ -1209,6 +1209,8 @@ impl ContigReader3 {
                     &[CallKind::Carrier]
                 };
                 for &kind in kinds {
+                    // The range's start sub-block, for the walk's dense rank.
+                    let seed = sbc;
                     let is_call = kind == CallKind::Carrier;
                     let (dst, vals) = match kind {
                         CallKind::Carrier => (&mut out.calls, &mut out.field_vals),
@@ -1271,11 +1273,15 @@ impl ContigReader3 {
                     // Only FORMAT values need a call's `CallLoc`; without fields the
                     // loc-free walk skips the dense-rank popcount (`loc` is unused).
                     let walked = if is_call && !sel.is_empty() {
-                        view.run_calls_at(&run, range.clone(), kind, &mut on_call)
+                        view.run_calls_seeded::<true>(&run, range.clone(), kind, seed, &mut on_call)
                     } else {
-                        view.run_calls(&run, range.clone(), kind, |idx| {
-                            on_call(idx, CallLoc::Dense(0))
-                        })
+                        view.run_calls_seeded::<false>(
+                            &run,
+                            range.clone(),
+                            kind,
+                            seed,
+                            &mut on_call,
+                        )
                     };
                     if let Some(e) = err {
                         return Err(e);

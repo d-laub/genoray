@@ -1109,15 +1109,31 @@ impl<'a> ChunkView<'a> {
     /// lookback (SNP rows have `del_len` 0 and no continuation rows, so a
     /// SNP range starts at the first site with `pos_off >= qs_off`).
     pub fn candidate_range(&self, c: Class, qs_off: u32, qe_off: u32) -> Range<u32> {
+        self.candidate_range_cur(c, qs_off, qe_off, &mut SbCursor::default())
+    }
+
+    /// [`Self::candidate_range`], also pointing `cur` at the sub-block of
+    /// the range's first row when that is known for free, so decoding the
+    /// range in order (or [`Self::run_calls_seeded`] from a copy of `cur`)
+    /// starts without a sub-block lookup.
+    pub fn candidate_range_cur(
+        &self,
+        c: Class,
+        qs_off: u32,
+        qe_off: u32,
+        cur: &mut SbCursor,
+    ) -> Range<u32> {
         let cr = self.class_range(c);
         if qe_off <= qs_off {
             return cr.start..cr.start;
         }
         let lo = match c {
-            Class::Snp => self.st.first_ge(c, qs_off),
+            Class::Snp => self.st.first_ge_cur(c, qs_off, cur),
             // Continuation rows (pos_off 0) may reach the query.
             Class::Indel if qs_off < self.cont_reach => cr.start,
-            Class::Indel => self.st.first_ge(c, qs_off.saturating_sub(self.max_del)),
+            Class::Indel => self
+                .st
+                .first_ge_cur(c, qs_off.saturating_sub(self.max_del), cur),
         };
         let hi = self.st.first_ge(c, qe_off).max(lo);
         lo..hi
@@ -1242,7 +1258,22 @@ impl<'a> ChunkView<'a> {
         kind: CallKind,
         f: impl FnMut(u32, CallLoc),
     ) -> Result<(), ChunkError> {
-        self.run_calls_impl::<true>(run, range, kind, f)
+        self.run_calls_impl::<true>(run, range, kind, SbCursor::default(), f)
+    }
+
+    /// [`Self::run_calls_at`] (`LOC = true`) or [`Self::run_calls`]
+    /// (`LOC = false`, every dense call's loc is `CallLoc::Dense(0)`),
+    /// starting its dense-rank lookup from `seed` (a copy of the cursor
+    /// [`Self::candidate_range_cur`] set). Any seed gives the same calls.
+    pub fn run_calls_seeded<const LOC: bool>(
+        &self,
+        run: &HapRun<'a>,
+        range: Range<u32>,
+        kind: CallKind,
+        seed: SbCursor,
+        f: impl FnMut(u32, CallLoc),
+    ) -> Result<(), ChunkError> {
+        self.run_calls_impl::<LOC>(run, range, kind, seed, f)
     }
 
     /// [`ChunkView::run_calls_at`] without the [`CallLoc`]: skips the
@@ -1255,7 +1286,7 @@ impl<'a> ChunkView<'a> {
         kind: CallKind,
         mut f: impl FnMut(u32),
     ) -> Result<(), ChunkError> {
-        self.run_calls_impl::<false>(run, range, kind, |i, _| f(i))
+        self.run_calls_impl::<false>(run, range, kind, SbCursor::default(), |i, _| f(i))
     }
 
     /// Where site `idx`'s `kind` calls are stored: `Some(rank)`, the bit of
@@ -1392,6 +1423,7 @@ impl<'a> ChunkView<'a> {
         run: &HapRun<'a>,
         range: Range<u32>,
         kind: CallKind,
+        mut seed: SbCursor,
         mut f: impl FnMut(u32, CallLoc),
     ) -> Result<(), ChunkError> {
         let n = self.n_total();
@@ -1402,7 +1434,7 @@ impl<'a> ChunkView<'a> {
         let k = kind as usize;
         let (sparse, row) = (run.sparse[k], run.rows[k]);
         let (mut si, se) = (sparse.lower_bound(a), sparse.lower_bound(b));
-        let rank = self.st.dense_rank(k, a);
+        let rank = self.st.dense_rank_at(k, a, &mut seed);
         let mut dense = DenseIter::<LOC>::new(self.st.flags, k, row, a as usize, b as usize, rank);
         let mut d = dense.next();
         // Lowest site index the next sparse entry may hold.
@@ -1738,6 +1770,17 @@ mod tests {
                 );
             }
         }
+        // A cursor seeded by candidate_range_cur decodes its range exactly.
+        for _ in 0..8 {
+            let p = r.below(1 << 21) as u32;
+            let q = p + r.below(1 << 16) as u32 + 1;
+            for class in [Class::Snp, Class::Indel] {
+                let mut cur = SbCursor::default();
+                for i in v.candidate_range_cur(class, p, q, &mut cur) {
+                    assert_eq!(v.site_at(i, &mut cur), v.site(i), "seeded site {i}");
+                }
+            }
+        }
         assert_eq!(v.n_format_fields(), c.format.len() as u32);
         for hap in 0..c.n_haps {
             // FORMAT: every carrier call reads back its own value.
@@ -2008,6 +2051,25 @@ mod tests {
                         v.run_calls(&run, range.clone(), kind, |i| without.push(i))
                             .unwrap();
                         assert_eq!(with, without, "seed {seed} hap {hap} {range:?}");
+                        // Seeded walks: from candidate_range_cur's cursor
+                        // (over a random position window) and from a stale
+                        // cursor of another position give the same calls.
+                        let all: Vec<(u32, CallLoc)> = {
+                            let mut o = vec![];
+                            v.run_calls_at(&run, range.clone(), kind, |i, l| o.push((i, l)))
+                                .unwrap();
+                            o
+                        };
+                        let mut cur = SbCursor::default();
+                        let p = r.below(1 << 20) as u32;
+                        let _ = v.candidate_range_cur(Class::Indel, p, p + 1, &mut cur);
+                        let _ = v.candidate_range_cur(Class::Snp, p / 2, p / 2 + 1, &mut cur);
+                        let mut seeded = vec![];
+                        v.run_calls_seeded::<true>(&run, range.clone(), kind, cur, |i, l| {
+                            seeded.push((i, l))
+                        })
+                        .unwrap();
+                        assert_eq!(seeded, all, "seeded, seed {seed} hap {hap} {range:?}");
                         assert_eq!(with, expected_calls(&c, hap, range, kind));
                     }
                 }
