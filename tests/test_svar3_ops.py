@@ -12,6 +12,7 @@ import json
 import math
 import random
 import shutil
+import warnings
 from collections import Counter
 from pathlib import Path
 
@@ -175,6 +176,7 @@ def _assert_view_equal(
     overlap: str,
     fields: list[str],
     listing: dict[str, set] | None = None,
+    check_call_rate: bool = True,
 ):
     """Every query on `view` equals the source restricted to its samples."""
     samples = view.available_samples
@@ -192,7 +194,7 @@ def _assert_view_equal(
             got = view.region_counts(contig, q, regions_overlap=overlap)
             want = src.region_counts(contig, q, samples=samples, regions_overlap=overlap)
             assert np.array_equal(np.asarray(got), np.asarray(want))
-        if src.missingness != "recorded":
+        if src.missingness != "recorded" or not check_call_rate:
             continue
         got = _sites(view.call_rate(contig, regs, regions_overlap=overlap))
         full = src.call_rate(contig, regs, regions_overlap=overlap)
@@ -398,6 +400,43 @@ def test_view_corrupt_source(tmp_path, single):
         SparseVar3(src).write_view([("chr1", 0, 10_000)], SAMPLES, tmp_path / "w.svar3")
 
 
+@pytest.mark.parametrize("seed", range(8))
+def test_view_corrupt_site_list_raises(tmp_path, single, seed):
+    """Scrambled site-list bytes give ValueError/OSError, never a Rust panic
+    (pyo3's PanicException is a BaseException, so `raises` would miss it)."""
+    src = tmp_path / "src.svar3"
+    shutil.copytree(single.path, src)
+    sites = src / "chr1" / "callsets" / "0" / "snp" / "sites.bin"
+    data = bytearray(sites.read_bytes())
+    rng = random.Random(seed)
+    for _ in range(16):
+        i = rng.randrange(16, len(data))
+        data[i] = rng.randrange(256)
+    sites.write_bytes(bytes(data))
+    try:
+        SparseVar3(src).write_view(
+            [("chr1", 0, 10_000)], SAMPLES, tmp_path / "v.svar3", fields=FIELDS
+        )
+    except (ValueError, OSError):
+        pass
+
+
+def test_view_corrupt_meta_raises(tmp_path, single):
+    for edit, err in [
+        (lambda m: m.update(block_size=0), OSError),
+        (lambda m: m["blocks"][0].update(callset=1), ValueError),
+    ]:
+        src = tmp_path / "src.svar3"
+        shutil.rmtree(src, ignore_errors=True)
+        shutil.copytree(single.path, src)
+        m = json.loads((src / "meta.json").read_text())
+        edit(m)
+        (src / "meta.json").write_text(json.dumps(m))
+        with pytest.raises((ValueError, OSError)) as e:
+            SparseVar3(src).write_view([("chr1", 0, 10_000)], SAMPLES, tmp_path / "v.svar3")
+        assert isinstance(e.value, err), e.value
+
+
 # ---------------------------------------------------------------- subset/concat/split
 
 
@@ -424,8 +463,11 @@ def test_subset_contigs(tmp_path, single, mode):
     with pytest.raises(FileExistsError):
         single.subset_contigs(out, ["chr1"])
     if mode != "copy":
-        with pytest.raises(ValueError, match="linked"), pytest.warns(SparseVar3AppendWarning):
-            sub.append(tmp_path / "never-read.vcf.gz")
+        # Refused before the append warning is emitted.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SparseVar3AppendWarning)
+            with pytest.raises(ValueError, match="linked"):
+                sub.append(tmp_path / "never-read.vcf.gz")
 
 
 def test_split_concat_round_trip(tmp_path, appended):
@@ -535,3 +577,70 @@ def test_ops_checksums_and_features(tmp_path, single):
     # A copy of a minor-0 store stays minor 0.
     old_meta = json.loads((tmp_path / "old_sub.svar3" / "meta.json").read_text())
     assert old_meta.get("format_minor", 0) == 0
+
+
+def test_view_duplicate_atoms(tmp_path):
+    """Repeated records (same site, several rows) and split multi-allelics
+    at one position survive the view's key remap."""
+    rng = random.Random(7)
+    bld = (
+        VcfBuilder(samples=SAMPLES, contigs=[(c, None) for c in CONTIGS])
+        .fmt("GT")
+        .info("AC", Number.A, Type.INTEGER)
+        .info("AF", Number.A, Type.FLOAT)
+        .fmt("DP", Number.ONE, Type.INTEGER)
+        .fmt("GQ", Number.ONE, Type.FLOAT)
+    )
+    for pos in range(10, 1400, 37):
+        snps = [("A", "C")] * 3 if pos % 2 else [("A", "C"), ("A", "G")]
+        # A long insertion (LUT key), twice.
+        for ref, alt in snps + [("A", "A" + LONG)] * 2:
+            bld.record(
+                "chr1",
+                pos,
+                ref=ref,
+                alt=[Seq(alt)],
+                gt=[rng.choice(GTS) for _ in SAMPLES],
+                info={"AC": [rng.randint(0, 9)], "AF": [round(rng.random(), 3)]},
+                DP=[rng.choice([".", 3, 10]) for _ in SAMPLES],
+                GQ=[rng.choice([".", 5.5, 40.0]) for _ in SAMPLES],
+            )
+    vcf = bld.write(tmp_path / "dup.vcf.gz", bgzip=True, index=True)
+    src = _write3(tmp_path / "dup.svar3", vcf, ilen_prefix=True)
+    regions = {"chr1": [(0, 500), (700, 1450)]}
+    samples = ["s6", "s0", "s3"]
+    out = tmp_path / "v.svar3"
+    src.write_view(_bed(regions), samples, out, fields=FIELDS)
+    view = SparseVar3(out, fields=FIELDS)
+    # The call_rate oracle keys sites by (pos, ilen, allele), which merges
+    # duplicate rows; check call_rate on an all-sample view instead.
+    _assert_view_equal(src, view, regions, "pos", FIELDS, check_call_rate=False)
+    src.write_view(_bed(regions), SAMPLES, tmp_path / "all.svar3")
+    full = SparseVar3(tmp_path / "all.svar3")
+    for regs in regions.values():
+        assert full.call_rate("chr1", regs, regions_overlap="pos").equals(
+            src.call_rate("chr1", regs, regions_overlap="pos")
+        )
+    # Duplicates really are there: one site listed on several rows.
+    cr = src.call_rate("chr1", [(0, 1450)], regions_overlap="pos")
+    assert cr.select("pos", "ilen", "allele").is_duplicated().any()
+
+
+def test_view_ilen_prefix_multi_callset(tmp_path, vcfs):
+    """A sample-subset view of an appended store keeps ilen_prefix equal to
+    the source's for the kept samples (whole contigs)."""
+    sv = _write3(tmp_path / "app.svar3", vcfs["a"], ilen_prefix=True)
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(vcfs["b"], info_fields=["AC", "AF"], format_fields=["DP", "GQ"])
+    src = SparseVar3(sv.path, fields=FIELDS)
+    out = tmp_path / "v.svar3"
+    whole = [(c, 0, 2**31 - 1) for c in src.contigs]
+    src.write_view(whole, ["t2", "s1", "t0", "s3"], out, regions_overlap="pos")
+    view = SparseVar3(out)
+    assert view.available_samples == ["s1", "s3", "t2", "t0"]
+    for c in view.contigs:
+        tiles = list(range(16))
+        got = view.ilen_prefix(c, tiles)
+        want = src.ilen_prefix(c, tiles, samples=view.available_samples)
+        assert np.array_equal(got, want)
+        assert np.abs(want).sum() > 0

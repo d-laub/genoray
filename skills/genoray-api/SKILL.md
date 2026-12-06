@@ -1601,16 +1601,24 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     with a format feature this genoray does not know raises `OSError`. Each callset's
     `sources` becomes the union. `subset_contigs` accepts `chr1`/`1`
     spellings and keeps the store's contig order; in place raises
-    `ValueError`. A store sharing contig directories with another
-    (`mode="hardlink"`/`"symlink"`, either side) refuses `append`
-    (`ValueError`): an append would change both.
+    `ValueError`. A store sharing contig directories with another refuses
+    `append` (`ValueError`, raised before the append warning): an append
+    would change both. With `mode="hardlink"` both stores refuse; with
+    `mode="symlink"` only the output (the store holding the symlinks) does,
+    so appending to the source silently changes the linked output too.
+    Sources are validated before anything is written, but with
+    `overwrite=True` the old `output` is deleted first, so a failure while
+    copying leaves **no store** at `output` (no `meta.json`); with
+    `mode="move"` such a failure can leave contigs split between the
+    sources and `output`.
   - `sv.write_view(regions, samples, output, fields=None, *,
     merge_overlapping=False, regions_overlap="pos", call_filter=None,
     overwrite=False, threads=None, progress=False, log_level="info") -> None`
     writes a new store with the sites of `regions` (region string,
     `(chrom, start, end)` tuple, BED path or list, as `SparseVar2.write_view`)
     for `samples`, decoding chunks and re-tiling/re-blocking them in Rust,
-    contig by contig (memory ~ one tile of the kept haplotypes). Keeps
+    contig by contig (memory grows with one contig's selected sites, as
+    conversion, plus one tile of chunks). Keeps
     `tile_size`, `block_size`, `missingness`, the `ilen_prefix` sidecar and
     field dtypes. The output is a new layout written with this genoray's
     format features: it always has chunk checksums (recomputed), even from a
@@ -1626,14 +1634,19 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     missing for the kept samples, never unknown). Hence `decode`
     (with `missing=True`), `region_counts`, `call_rate` and fields of the view
     equal the same queries on the source restricted to the view's samples
-    and regions. `call_filter=CallFilter(field, op, threshold, samples=None,
+    and regions, for the same `regions_overlap` and without `call_filter`. `call_filter=CallFilter(field, op, threshold, samples=None,
     keep_missing=True)` tests a source FORMAT field (need not be carried) per
     carrier haplotype at stored precision: a failing in-scope carrier call
     becomes a **missing** call on a `"recorded"` store (reference on an
     `"unknown"` one); the site stays listed. Raises `ValueError` (unknown
     sample/field/contig, no sample, non-FORMAT filter field, `output` is the
-    source, corrupt source chunk) and `FileExistsError` (`output` exists,
-    `overwrite=False`).
+    source, inconsistent source `meta.json`), `OSError` (unknown format
+    feature, unreadable `meta.json`), `ValueError` or `OSError` for corrupt
+    source data read by the view (chunks of kept haplotypes, site lists;
+    never a Rust panic), and
+    `FileExistsError` (`output` exists, `overwrite=False`). With
+    `overwrite=True` the old `output` is deleted after the inputs validate,
+    so a failure while writing leaves no store there (no `meta.json`).
 
 ## CLI
 

@@ -1372,6 +1372,15 @@ class SparseVar3:
                 genoray does not know: a writer cannot keep data it does not
                 understand consistent (upgrade genoray).
         """
+        # Refused before the warning: nothing about this append applies.
+        shared = _shared_contig_dirs(self.path, self.contigs)
+        if shared:
+            raise ValueError(
+                f"cannot append to {self.path}: contig directories {shared} are "
+                "symlinked or hardlinked to another store (subset_contigs/concat/"
+                "split_by_contig with mode='symlink'/'hardlink'), and an append "
+                "would modify both stores. Copy the store with mode='copy' first."
+            )
         warnings.warn(_APPEND_WARNING, SparseVar3AppendWarning, stacklevel=2)
         builders = {"vcf": _vcf_job, "vcf_list": _vcf_list_job, "pgen": _pgen_job}
         if source_type not in builders:
@@ -1392,14 +1401,6 @@ class SparseVar3:
                 f"cannot append to {self.path}: its missingness is "
                 f"{self.missingness!r} (unknown); appending recorded missingness "
                 "to data without it is refused."
-            )
-        shared = _shared_contig_dirs(self.path, self.contigs)
-        if shared:
-            raise ValueError(
-                f"cannot append to {self.path}: contig directories {shared} are "
-                "symlinked or hardlinked to another store (subset_contigs/concat/"
-                "split_by_contig with mode='symlink'/'hardlink'), and an append "
-                "would modify both stores. Copy the store with mode='copy' first."
             )
         job = builders[source_type](source, reference, **kwargs)
         self._check_append(job)
@@ -1572,10 +1573,10 @@ class SparseVar3:
         """Write the sites of `regions` for `samples` as a new SVAR3 store.
 
         Decodes this store's chunks for the kept haplotypes and re-tiles and
-        re-blocks them through the SVAR3 writer, contig by contig (memory is
-        bounded by one tile of the kept haplotypes). The view keeps this
-        store's `tile_size`, `block_size`, `missingness`, `ilen_prefix`
-        sidecar and field dtypes, and its callset structure: kept samples
+        re-blocks them through the SVAR3 writer, contig by contig. Memory
+        grows with the selected sites of one contig (as conversion), plus one
+        tile of chunks. The view keeps this store's `tile_size`,
+        `block_size`, `missingness`, `ilen_prefix` sidecar and field dtypes, and its callset structure: kept samples
         stay grouped by their callset (a callset with no kept sample is
         dropped), so a site listed by a callset stays listed for that
         callset's kept samples and `call_rate`, hom-ref and unknown reads are

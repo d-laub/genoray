@@ -265,6 +265,15 @@ impl Meta3 {
                 ),
             ));
         }
+        if meta.tile_size == 0 || meta.block_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "meta.json tile_size ({}) and block_size ({}) must be positive",
+                    meta.tile_size, meta.block_size
+                ),
+            ));
+        }
         Ok(meta)
     }
 

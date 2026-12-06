@@ -1,7 +1,8 @@
 //! `SparseVar3.write_view`: a new SVAR3 store holding a region and sample
 //! subset of an existing one.
 //!
-//! Per contig, one at a time (bounded memory): the source LUT is copied
+//! Per contig, one at a time (memory is O(selected sites of the contig),
+//! as conversion, plus one tile of chunks): the source LUT is copied
 //! byte for byte (so every source key stays valid), then for each source
 //! callset that keeps at least one sample, in store order, a callset of the
 //! view is written:
@@ -174,6 +175,19 @@ fn plan_callsets(meta: &Meta3, samples: &[u32]) -> Result<Vec<ViewCallset>, Conv
             n
         )));
     }
+    // Each callset owns blocks first_block..first_block + n_blocks.
+    for (c, cs) in meta.callsets.iter().enumerate() {
+        let (lo, hi) = (cs.first_block as usize, (cs.first_block + cs.n_blocks) as usize);
+        if hi > meta.blocks.len() || meta.blocks[lo..hi].iter().any(|b| b.callset as usize != c)
+        {
+            return Err(input(format!(
+                "meta.json callset {c} (blocks {lo}..{hi}) disagrees with blocks[].callset"
+            )));
+        }
+    }
+    if meta.callsets.iter().map(|c| c.n_blocks as usize).sum::<usize>() != meta.blocks.len() {
+        return Err(input("meta.json callsets do not cover every block exactly once"));
+    }
     let block_of = |hap: u32| ends.partition_point(|&e| e <= hap);
     let mut by_cs: Vec<Vec<u32>> = vec![Vec::new(); meta.callsets.len()];
     for &s in samples {
@@ -194,23 +208,25 @@ fn plan_callsets(meta: &Meta3, samples: &[u32]) -> Result<Vec<ViewCallset>, Conv
             .step_by(bs as usize)
             .map(|lo| (lo, (lo + bs).min(n_haps)))
             .collect();
-        let mut plan: Vec<(usize, BlockHaps)> = Vec::new();
+        // Kept haps per source block, indexed by block.
+        let mut per_block: Vec<BlockHaps> = vec![Vec::new(); meta.blocks.len()];
         for (i, &s) in samples.iter().enumerate() {
             for k in 0..p {
                 let g = s * p + k;
                 let b = block_of(g);
                 let start = if b == 0 { 0 } else { ends[b - 1] };
-                let entry = (g - start, i as u32 * p + k, s);
-                match plan.iter_mut().find(|(pb, _)| *pb == b) {
-                    Some((_, v)) => v.push(entry),
-                    None => plan.push((b, vec![entry])),
-                }
+                per_block[b].push((g - start, i as u32 * p + k, s));
             }
         }
-        plan.sort_by_key(|(b, _)| *b);
-        for (_, v) in &mut plan {
-            v.sort_unstable();
-        }
+        let plan: Vec<(usize, BlockHaps)> = per_block
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(b, mut v)| {
+                v.sort_unstable();
+                (b, v)
+            })
+            .collect();
         out.push(ViewCallset {
             src,
             samples,
@@ -590,6 +606,19 @@ fn view_contig(
                 }
             }
         }
+        // The tiler asserts sorted positions; a corrupt source list must
+        // fail as an error instead.
+        if let Some(w) = atoms.windows(2).find(|w| w[1].pos < w[0].pos) {
+            return Err(io_err(format!("read {contig} callset {} site list", vc.src))(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "store is corrupt: site positions are not sorted ({} after {})",
+                        w[1].pos, w[0].pos
+                    ),
+                ),
+            ));
+        }
         n_sites += atoms.len() as u64;
 
         let (tx, _rx) = crossbeam_channel::unbounded();
@@ -956,7 +985,8 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
             })?;
             if lens.chunk_crc32.is_some() != m.has_chunk_checksum() {
                 return Err(input(format!(
-                    "{}: contig {c:?} chunk checksums do not match the store's features                      (chunk_checksum: {}); the store is damaged",
+                    "{}: contig {c:?} chunk checksums do not match the store's features \
+                     (chunk_checksum: {}); the store is damaged",
                     store.display(),
                     m.has_chunk_checksum()
                 )));

@@ -876,15 +876,19 @@ pub fn svar3_compose_meta(
     output_dir: Option<String>,
 ) -> PyResult<()> {
     py.detach(|| {
-        let parts: Vec<(&Path, Vec<String>)> = parts
-            .iter()
-            .map(|(p, c)| (Path::new(p.as_str()), c.clone()))
-            .collect();
-        match &output_dir {
-            Some(out) => crate::svar3::view::commit_composed(&parts, Path::new(out)).map(|_| ()),
-            None => crate::svar3::view::compose_meta(&parts).map(|_| ()),
-        }
-    })?;
+        guard(|| {
+            let parts: Vec<(&Path, Vec<String>)> = parts
+                .iter()
+                .map(|(p, c)| (Path::new(p.as_str()), c.clone()))
+                .collect();
+            match &output_dir {
+                Some(out) => {
+                    crate::svar3::view::commit_composed(&parts, Path::new(out)).map(|_| ())
+                }
+                None => crate::svar3::view::compose_meta(&parts).map(|_| ()),
+            }
+        })
+    })??;
     Ok(())
 }
 
@@ -944,16 +948,19 @@ pub fn run_svar3_view(
         threads,
     };
     let sink = event_sink(py, &receiver, 1);
+    // A panic on a corrupt source becomes OSError, as for the readers.
     py.detach(|| {
-        crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
-            write_view(
-                Path::new(&source_dir),
-                Path::new(&output_dir),
-                &params,
-                &sink,
-            )
+        guard(|| {
+            crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
+                write_view(
+                    Path::new(&source_dir),
+                    Path::new(&output_dir),
+                    &params,
+                    &sink,
+                )
+            })
         })
-    })?;
+    })??;
     Ok(())
 }
 
