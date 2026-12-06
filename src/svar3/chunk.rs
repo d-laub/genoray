@@ -229,8 +229,8 @@ use std::ops::Range;
 use super::pack::{BitWriter, PackedView, pack_for, write_packed};
 use super::route::{route_dense, site_index_width};
 use super::site_table::{
-    Cursor, Flags, SiteTable, bit_at, low_mask, n_subblocks, popcount_range, push_words, rd_u32,
-    word_at, write_site_table, write_subidx,
+    Cursor, Flags, SbCursor, SiteTable, bit_at, low_mask, n_subblocks, popcount_range, push_words,
+    rd_u32, word_at, write_site_table, write_subidx,
 };
 
 pub const MAGIC: [u8; 4] = *b"SV3C";
@@ -1129,6 +1129,15 @@ impl<'a> ChunkView<'a> {
         self.st.row(idx)
     }
 
+    /// [`Self::site`] through a sub-block cursor: decoding rows in
+    /// ascending order with one `cur` skips most sub-block lookups. Any
+    /// `cur` gives the same answer, only slower if it is from elsewhere.
+    #[inline]
+    pub fn site_at(&self, idx: u32, cur: &mut SbCursor) -> SiteOut {
+        assert!(idx < self.n_total(), "site {idx} out of range");
+        self.st.row_at(idx, cur)
+    }
+
     /// Validate and locate `hap`'s run: its `hap_index` entries are in
     /// order and at most the totals, its sparse counts are at most
     /// `n_sites`, and the run lies inside `hap_runs`. Reads O(1) bytes (its
@@ -1255,12 +1264,19 @@ impl<'a> ChunkView<'a> {
     /// probing many haps at one site computes it once ([`Self::run_has`]).
     /// Panics if `idx` is out of range.
     pub fn dense_slot(&self, kind: CallKind, idx: u32) -> Option<u32> {
+        self.dense_slot_at(kind, idx, &mut SbCursor::default())
+    }
+
+    /// [`Self::dense_slot`] through a sub-block cursor (see
+    /// [`Self::site_at`]).
+    #[inline]
+    pub fn dense_slot_at(&self, kind: CallKind, idx: u32, cur: &mut SbCursor) -> Option<u32> {
         assert!(idx < self.n_total(), "site {idx} out of range");
         let k = kind as usize;
         self.st
             .flags
             .get(k, idx as usize)
-            .then(|| self.st.dense_rank(k, idx))
+            .then(|| self.st.dense_rank_at(k, idx, cur))
     }
 
     /// Does `run`'s hap have a `kind` call at site `idx`? `slot` is
@@ -1704,6 +1720,23 @@ mod tests {
                 n_missing: if cont { 0 } else { s.missing.len() as u32 },
             };
             assert_eq!(v.site(i as u32), want, "site {i}");
+        }
+        // A shared sub-block cursor gives the same rows and dense slots in
+        // ascending, descending and random order.
+        let mut cur = SbCursor::default();
+        let order: Vec<u32> = (0..n)
+            .chain((0..n).rev())
+            .chain((0..n).map(|_| r.below(n as u64) as u32))
+            .collect();
+        for &i in &order {
+            assert_eq!(v.site_at(i, &mut cur), v.site(i), "cursor site {i}");
+            for kind in [CallKind::Carrier, CallKind::Missing] {
+                assert_eq!(
+                    v.dense_slot_at(kind, i, &mut cur),
+                    v.dense_slot(kind, i),
+                    "cursor slot {i}"
+                );
+            }
         }
         assert_eq!(v.n_format_fields(), c.format.len() as u32);
         for hap in 0..c.n_haps {

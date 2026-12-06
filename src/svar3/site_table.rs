@@ -442,6 +442,29 @@ impl SubCols<'_> {
     }
 }
 
+/// The sub-block a [`SiteTable::row_at`] call last found, with its site
+/// range `[lo, hi)`. Keyed by the address of the class's `first` column, so
+/// a cursor carried to another chunk or class just misses. The default
+/// matches nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct SbCursor {
+    col: usize,
+    sb: u32,
+    lo: u32,
+    hi: u32,
+}
+
+impl Default for SbCursor {
+    fn default() -> Self {
+        SbCursor {
+            col: usize::MAX,
+            sb: 0,
+            lo: 0,
+            hi: 0,
+        }
+    }
+}
+
 /// Parsed, validated site table + sub-index of one chunk.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SiteTable<'a> {
@@ -576,10 +599,58 @@ impl<'a> SiteTable<'a> {
 
     /// Sub-block of global site `i` of class `k`: the last `sb < n_sb` with
     /// `first[sb] <= i` (0 if none). Needs `n_sb >= 1`.
+    ///
+    /// Sites are near-uniform along a tile, so the guess
+    /// `(i - first[0]) * n_sb / (first[n_sb] - first[0])` is usually right or
+    /// one off: gallop from it to bracket the answer, then bisect the
+    /// bracket. That is about 2 reads instead of `log2(n_sb)`. On corrupt
+    /// (unchecked) `first` values it still returns some `sb < n_sb`.
     #[inline]
     fn sb_of(&self, k: usize, i: u32) -> u32 {
         let f = &self.sub[k].first;
-        let (mut lo, mut hi) = (0u32, self.n_sb);
+        let n = self.n_sb;
+        if n <= 1 {
+            return 0;
+        }
+        let (cs, ce) = (f.get(0), f.get(n));
+        let span = ce.saturating_sub(cs) as u64;
+        let g = if span == 0 {
+            0
+        } else {
+            ((i.saturating_sub(cs) as u64 * n as u64) / span).min(n as u64 - 1) as u32
+        };
+        // Invariant after galloping: `lo < hi`, `lo == 0 || first[lo] <= i`,
+        // and `hi == n || first[hi] > i`.
+        let (mut lo, mut hi);
+        if f.get(g) <= i {
+            lo = g;
+            hi = n;
+            let mut step = 1u32;
+            while let Some(p) = lo.checked_add(step).filter(|&p| p < n) {
+                if f.get(p) <= i {
+                    lo = p;
+                    step = step.saturating_mul(2);
+                } else {
+                    hi = p;
+                    break;
+                }
+            }
+        } else {
+            hi = g;
+            lo = 0;
+            let mut step = 1u32;
+            while let Some(p) = hi.checked_sub(step) {
+                if f.get(p) <= i {
+                    lo = p;
+                    break;
+                }
+                hi = p;
+                step = step.saturating_mul(2);
+            }
+            if hi == 0 {
+                return 0;
+            }
+        }
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             if f.get(mid) <= i {
@@ -593,6 +664,14 @@ impl<'a> SiteTable<'a> {
 
     /// Row `idx`; `idx` must be `< n_snp + n_indel`.
     pub fn row(&self, idx: u32) -> SiteOut {
+        self.row_at(idx, &mut SbCursor::default())
+    }
+
+    /// [`Self::row`], reusing `cur`'s sub-block when `idx` falls in the one
+    /// it last found. Callers that decode rows in (mostly) ascending order
+    /// keep one cursor per chunk view, so most rows skip [`Self::sb_of`].
+    #[inline]
+    pub fn row_at(&self, idx: u32, cur: &mut SbCursor) -> SiteOut {
         let (class, local) = self.locate(idx);
         let k = class as usize;
         let rc = &self.recs[k];
@@ -602,7 +681,7 @@ impl<'a> SiteTable<'a> {
             Some(_) => 0,
             // `sb < n_sb <= MAX_SB` (checked in parse), so this cannot
             // overflow; the mask only matters for corrupt bases.
-            None => (self.sb_of(k, idx) << SUBBLOCK_SHIFT) | (r[F_POS] & SB_MASK),
+            None => (self.sb_cached(k, idx, cur) << SUBBLOCK_SHIFT) | (r[F_POS] & SB_MASK),
         };
         SiteOut {
             pos_off,
@@ -613,6 +692,25 @@ impl<'a> SiteTable<'a> {
             n_carrier: r[F_NC],
             n_missing: r[F_NM],
         }
+    }
+
+    /// [`Self::sb_of`] through `cur`: the sub-block whose site range
+    /// `[first[sb], first[sb + 1])` holds `idx` is the answer for every
+    /// index in that range (`first` is nondecreasing), so it is cached.
+    #[inline]
+    fn sb_cached(&self, k: usize, idx: u32, cur: &mut SbCursor) -> u32 {
+        let f = &self.sub[k].first;
+        if cur.col == f.addr() && cur.lo <= idx && idx < cur.hi {
+            return cur.sb;
+        }
+        let sb = self.sb_of(k, idx);
+        *cur = SbCursor {
+            col: f.addr(),
+            sb,
+            lo: f.get(sb),
+            hi: f.get(sb + 1),
+        };
+        sb
     }
 
     /// First global site index of class `c` with `pos_off >= p`.
@@ -644,6 +742,13 @@ impl<'a> SiteTable<'a> {
     /// site `i`: sub-index rank + popcount of the flags since the sub-block's
     /// first site.
     pub fn dense_rank(&self, kind: usize, i: u32) -> u32 {
+        self.dense_rank_at(kind, i, &mut SbCursor::default())
+    }
+
+    /// [`Self::dense_rank`] through a sub-block cursor (see
+    /// [`Self::row_at`]).
+    #[inline]
+    pub fn dense_rank_at(&self, kind: usize, i: u32, cur: &mut SbCursor) -> u32 {
         if i >= self.n_total() {
             return self.n_dense[kind];
         }
@@ -651,7 +756,7 @@ impl<'a> SiteTable<'a> {
             return 0;
         }
         let k = self.locate(i).0 as usize;
-        let sb = self.sb_of(k, i);
+        let sb = self.sb_cached(k, i, cur);
         let s = &self.sub[k];
         let first = s.first.get(sb).min(i);
         s.rank(kind, sb) + self.flags.popcount(kind, first as usize, i as usize)

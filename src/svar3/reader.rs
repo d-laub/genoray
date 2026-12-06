@@ -143,6 +143,7 @@ use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::layout::Paths3;
 use super::meta::Meta3;
+use super::site_table::SbCursor;
 use crate::field::FieldCategory;
 use crate::field_finalize::{ResolvedField, encode};
 
@@ -1184,6 +1185,9 @@ impl ContigReader3 {
                 };
                 site_in(overlap, pos, s.del_len, qs, qe).then_some(pos as u32)
             };
+            // Calls arrive in ascending site order: one sub-block cursor
+            // per view.
+            let mut sbc = SbCursor::default();
             for class in [Class::Snp, Class::Indel] {
                 let range = view.candidate_range(class, qs_off, qe_off);
                 if range.is_empty() {
@@ -1215,7 +1219,7 @@ impl ContigReader3 {
                         if err.is_some() {
                             return;
                         }
-                        let s = view.site(idx);
+                        let s = view.site_at(idx, &mut sbc);
                         if let Some(pos) = keep(&s) {
                             let decoded = if alleles {
                                 self.decode(s.class, s.key)
@@ -1385,9 +1389,10 @@ impl ContigReader3 {
                 let ts = t * t_size;
                 let qs_off = (qs as u64).saturating_sub(ts) as u32;
                 let qe_off = (qe_scan - ts).min(u32::MAX as u64) as u32;
+                let mut sbc = SbCursor::default();
                 for class in [Class::Snp, Class::Indel] {
                     for idx in view.candidate_range(class, qs_off, qe_off) {
-                        let s = view.site(idx);
+                        let s = view.site_at(idx, &mut sbc);
                         match s.cont_start {
                             None => {
                                 let pos = ts + s.pos_off as u64;
@@ -1880,6 +1885,9 @@ fn slab_sites(
     let tile_pos = &positions[marks.start as usize..marks.end as usize];
     let off = |p: u32| (p as u64 - ts) as u32;
     let mut out = Vec::new();
+    // Sites are visited in ascending order per class: one sub-block cursor
+    // for the slot lookups and one for the row decodes.
+    let (mut slot_cur, mut site_cur) = (SbCursor::default(), SbCursor::default());
     let mut push = |idx: u32, s: &SiteOut, c_code: u8, c: Range<u32>, m: Range<u32>| {
         // Original rows carry counts: skip a probe no hap can satisfy.
         // Continuation rows carry none, so they are always probed.
@@ -1899,12 +1907,12 @@ fn slab_sites(
             c_slot: if c.is_empty() {
                 None
             } else {
-                view.dense_slot(CallKind::Carrier, idx)
+                view.dense_slot_at(CallKind::Carrier, idx, &mut slot_cur)
             },
             m_slot: if m.is_empty() {
                 None
             } else {
-                view.dense_slot(CallKind::Missing, idx)
+                view.dense_slot_at(CallKind::Missing, idx, &mut slot_cur)
             },
         });
     };
@@ -1914,7 +1922,7 @@ fn slab_sites(
         // SNP rows have no continuation rows and del_len 0: exactly those
         // at `o`.
         for idx in view.candidate_range(Class::Snp, o, o + 1) {
-            let s = view.site(idx);
+            let s = view.site_at(idx, &mut site_cur);
             if s.pos_off != o {
                 continue;
             }
@@ -1927,7 +1935,7 @@ fn slab_sites(
     }
     let (first, last) = (off(tile_pos[0]), off(tile_pos[tile_pos.len() - 1]));
     for idx in view.candidate_range(Class::Indel, first, last + 1) {
-        let s = view.site(idx);
+        let s = view.site_at(idx, &mut site_cur);
         let pos = ts as i64 + s.cont_start.map_or(s.pos_off as i64, |c| c as i64);
         let end = pos + 1 + s.del_len as i64;
         // Markers in the span [pos, end); a carrier removes [pos + 1, end)

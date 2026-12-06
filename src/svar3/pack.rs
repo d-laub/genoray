@@ -77,6 +77,13 @@ pub fn pack_fixed(values: &[u32], base: u32, width: u8) -> Packed {
 }
 
 impl<'a> PackedView<'a> {
+    /// Address of the packed bytes: identifies the column (used as a cache
+    /// key; never dereferenced).
+    #[inline]
+    pub(super) fn addr(&self) -> usize {
+        self.words.as_ptr() as usize
+    }
+
     /// View over raw packed words (no serialized header). Returns `None` if
     /// `width > 32` or `words` is shorter than `len` values need.
     pub fn from_raw(base: u32, width: u8, len: u32, words: &'a [u8]) -> Option<Self> {
