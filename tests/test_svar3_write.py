@@ -54,6 +54,23 @@ def test_meta_fields(store: Path):
     assert len(cs["sources"]) == 1
 
 
+def test_raw_site_list_store_is_refused(store: Path, tmp_path: Path):
+    """A pre-release store with raw `pos.bin`/`key.bin` site lists raises a
+    clear OSError instead of misreading them."""
+    import shutil
+
+    old = tmp_path / "old.svar3"
+    shutil.copytree(store, old)
+    contig = _meta(old)["contigs"][0]
+    for c in ("snp", "indel"):
+        d = old / contig / "callsets" / "0" / c
+        (d / "sites.bin").unlink()
+        (d / "pos.bin").write_bytes(b"")
+        (d / "key.bin").write_bytes(b"")
+    with pytest.raises(OSError, match="re-convert"):
+        SparseVar3(old).decode(contig, [(0, 10)])
+
+
 def test_layout_files_exist(store: Path):
     meta = _meta(store)
     assert set(meta["committed"]) == set(meta["contigs"])
@@ -64,10 +81,8 @@ def test_layout_files_exist(store: Path):
             "chunk_offset.bin",
             "chunk_len.bin",
             "block_ntiles.bin",
-            "callsets/0/snp/pos.bin",
-            "callsets/0/snp/key.bin",
-            "callsets/0/indel/pos.bin",
-            "callsets/0/indel/key.bin",
+            "callsets/0/snp/sites.bin",
+            "callsets/0/indel/sites.bin",
             "indel/long_alleles.bin",
             "indel/long_allele_offsets.bin",
         ):

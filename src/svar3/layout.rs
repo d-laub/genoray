@@ -12,7 +12,7 @@
 //!     ├── chunk_len.bin               # u32 LE, parallel to chunk_offset.bin
 //!     ├── block_ntiles.bin            # u32 LE, one per block: its row count
 //!     ├── ilen_prefix.bin             # optional, i32 LE (decision 2; see below)
-//!     ├── callsets/{i}/{snp,indel}/{pos,key}.bin   # u32 LE (decision 12)
+//!     ├── callsets/{i}/{snp,indel}/sites.bin      # compact (pos, key) list (decision 12; svar3::sitelist)
 //!     ├── callsets/{i}/info/{name}.bin             # INFO: SNP rows then indel rows, resolved dtype
 //!     └── indel/
 //!         ├── long_alleles.bin        # LUT bytes, append-only
@@ -156,14 +156,10 @@ impl Paths3 {
         self.callset_dir(callset).join(sub)
     }
 
-    /// `callsets/{i}/{class}/pos.bin`: u32 LE positions, sorted by (pos, key).
-    pub fn callset_pos_bin(&self, callset: usize, class: crate::svar3::chunk::Class) -> PathBuf {
-        self.callset_class_dir(callset, class).join("pos.bin")
-    }
-
-    /// `callsets/{i}/{class}/key.bin`: u32 LE keys, parallel to `pos.bin`.
-    pub fn callset_key_bin(&self, callset: usize, class: crate::svar3::chunk::Class) -> PathBuf {
-        self.callset_class_dir(callset, class).join("key.bin")
+    /// `callsets/{i}/{class}/sites.bin`: the class's compact site list,
+    /// sorted by `(pos, key)` ([`crate::svar3::sitelist`]).
+    pub fn callset_sites_bin(&self, callset: usize, class: crate::svar3::chunk::Class) -> PathBuf {
+        self.callset_class_dir(callset, class).join("sites.bin")
     }
 
     /// `callsets/{i}/info/{name}.bin`: one INFO value per callset site (SNP
@@ -197,12 +193,12 @@ mod tests {
             Path::new("/s/chr1/indel/long_allele_offsets.bin")
         );
         assert_eq!(
-            p.callset_pos_bin(0, Class::Snp),
-            Path::new("/s/chr1/callsets/0/snp/pos.bin")
+            p.callset_sites_bin(0, Class::Snp),
+            Path::new("/s/chr1/callsets/0/snp/sites.bin")
         );
         assert_eq!(
-            p.callset_key_bin(3, Class::Indel),
-            Path::new("/s/chr1/callsets/3/indel/key.bin")
+            p.callset_sites_bin(3, Class::Indel),
+            Path::new("/s/chr1/callsets/3/indel/sites.bin")
         );
         assert_eq!(
             p.callset_info_bin(0, "AF"),

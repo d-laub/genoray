@@ -148,7 +148,11 @@ def test_info_once_per_callset(tmp_path: Path):
     dtypes = {f["name"]: f["dtype"] for f in meta["fields"]}
     assert dtypes == {"AC": "u16", "AF": "f32"}  # AC max 300 -> u16
     cs = out / "chr1" / "callsets" / "0"
-    n_sites = sum((cs / c / "pos.bin").stat().st_size // 4 for c in ("snp", "indel"))
+    # `sites.bin` header: u32 n_rows at byte 12.
+    n_sites = sum(
+        int.from_bytes((cs / c / "sites.bin").read_bytes()[12:16], "little")
+        for c in ("snp", "indel")
+    )
     assert n_sites == 4
     for name, dt in dtypes.items():
         f = cs / "info" / f"{name}.bin"

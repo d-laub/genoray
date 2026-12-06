@@ -59,6 +59,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+from genoray import _core
 
 PAGE = 4096
 
@@ -204,17 +205,10 @@ def cold_probe(
 
 def contig_span(svar3: Path, contig: str) -> tuple[int, int]:
     """[min, max] variant position of `contig` over every SVAR3 callset."""
-    lo, hi = None, None
-    for cs in sorted((svar3 / contig / "callsets").iterdir()):
-        for cls in ("snp", "indel"):
-            p = cs / cls / "pos.bin"
-            if p.is_file() and p.stat().st_size:
-                pos = np.fromfile(p, np.uint32)
-                lo = int(pos.min()) if lo is None else min(lo, int(pos.min()))
-                hi = int(pos.max()) if hi is None else max(hi, int(pos.max()))
-    if lo is None or hi is None:
+    pos = _core.PyContigReader3(str(svar3), contig).site_positions()
+    if len(pos) == 0:
         raise ValueError(f"{svar3}: contig {contig} has no sites")
-    return lo, hi + 1
+    return int(pos.min()), int(pos.max()) + 1
 
 
 def make_queries(

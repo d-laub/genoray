@@ -69,6 +69,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from genoray import _core
 
 from scripts.bench_svar3.read_bench import (
     _pin,
@@ -716,13 +717,8 @@ def scen_gvl(c: Ctx, haps: bool) -> dict:
 
 
 def site_positions(store: Path, contig: str) -> np.ndarray:
-    ps = []
-    for cs in sorted((store / contig / "callsets").iterdir()):
-        for cls in ("snp", "indel"):
-            p = cs / cls / "pos.bin"
-            if p.is_file() and p.stat().st_size:
-                ps.append(np.fromfile(p, np.uint32))
-    return np.unique(np.concatenate(ps)).astype(np.int64)
+    pos = _core.PyContigReader3(str(store), contig).site_positions()
+    return np.unique(pos).astype(np.int64)
 
 
 def windows_by_sites(

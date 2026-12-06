@@ -144,6 +144,7 @@ use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, 
 use super::layout::Paths3;
 use super::meta::Meta3;
 use super::site_table::SbCursor;
+use super::sitelist::{SiteList, SiteListLayout};
 use crate::field::FieldCategory;
 use crate::field_finalize::{ResolvedField, encode};
 
@@ -248,20 +249,81 @@ pub struct Call<'a> {
 
 /// Where one call's field values live (see [`ContigReader3::push_value`]).
 struct FieldAt {
-    /// The block's callset rows per class `[snp, indel]`.
-    class_rows: [usize; 2],
-    class: Class,
     /// Reported position (a continuation row's original pos) and key: the
     /// site's identity in the callset site list.
     pos: u32,
     key: u32,
-    /// Ordinal among the list's rows with this `(pos, key)` (chunk record
-    /// `dup`).
-    dup: u32,
+    /// The site's row in the callset's INFO files (SNP rows, then indel
+    /// rows), if listed; looked up only when an INFO field is selected.
+    info_row: Option<usize>,
     chunk_row: u64,
     /// Block-local hap.
     hap: u32,
     loc: CallLoc,
+}
+
+/// INFO rows of one chunk's sites, memoized across the haps of its block
+/// read in one task (each site's callset row is looked up once).
+#[derive(Debug, Default)]
+struct InfoMemo {
+    /// Per chunk site: its INFO row + 1 (0 = not looked up yet).
+    rows: Vec<u64>,
+    /// Per class: the callset rows at positions inside the chunk's tile,
+    /// which hold every non-continuation site of the chunk (found on first
+    /// need).
+    tile_rows: Option<[Range<usize>; 2]>,
+}
+
+impl InfoMemo {
+    /// INFO row of chunk site `idx` (`s`, reported at `pos`, in the tile
+    /// `[ts, ts + tile_size)`), if `callset` lists it.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &mut self,
+        callset: &CallsetSites,
+        n_sites: u32,
+        idx: u32,
+        s: &SiteOut,
+        pos: u32,
+        ts: u64,
+        tile_size: u32,
+    ) -> Option<usize> {
+        if self.rows.len() != n_sites as usize {
+            self.rows = vec![0; n_sites as usize];
+        }
+        let slot = self.rows.get_mut(idx as usize)?;
+        if *slot != 0 {
+            return Some((*slot - 1) as usize);
+        }
+        let list = callset.list(s.class);
+        let r = if s.cont_start.is_none() {
+            // Positions in the tile: search only the tile's rows.
+            let tr = self.tile_rows.get_or_insert_with(|| {
+                let lo = u32::try_from(ts).unwrap_or(u32::MAX);
+                let hi = u32::try_from(ts + tile_size as u64).unwrap_or(u32::MAX);
+                [Class::Snp, Class::Indel].map(|c| {
+                    let l = callset.list(c);
+                    let a = l.lower_bound(0, lo);
+                    // The last tile ends past u32: every row from `a` on.
+                    let b = if ts + tile_size as u64 > u32::MAX as u64 {
+                        l.n_rows()
+                    } else {
+                        l.lower_bound(a, hi)
+                    };
+                    a..b
+                })
+            });
+            list.row_of_in(tr[s.class as usize].clone(), pos, s.key, s.dup)
+        } else {
+            list.row_of(pos, s.key, s.dup)
+        }?;
+        let row = match s.class {
+            Class::Snp => r,
+            Class::Indel => callset.n_rows(Class::Snp) + r,
+        };
+        *slot = row as u64 + 1;
+        Some(row)
+    }
 }
 
 /// Small per-task cache of parsed chunks, so the haps of one block read in
@@ -271,8 +333,9 @@ struct FieldAt {
 struct ViewCache<'a> {
     /// Address of the reader the cached views belong to.
     owner: usize,
-    /// Chunk row, view, FORMAT columns (parsed on first need).
-    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>)>,
+    /// Chunk row, view, FORMAT columns (parsed on first need), INFO rows
+    /// found so far.
+    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>, InfoMemo)>,
 }
 
 /// Reusable per-hap output (and scratch): [`ContigReader3::query_hap`] clears
@@ -475,12 +538,13 @@ impl From<FieldReadError> for ReadError {
 }
 
 /// One callset's site list on this contig (spec §5.2): `[Snp, Indel]`
-/// position and key columns, sorted by `(pos, key)`, plus its hap count.
+/// compact lists (`sites.bin`, [`super::sitelist`]) sorted by `(pos, key)`,
+/// plus its hap count.
 #[derive(Debug)]
 struct CallsetSites {
     n_haps: u64,
-    pos: [Bytes; 2],
-    key: [Bytes; 2],
+    sites: [Bytes; 2],
+    layout: [SiteListLayout; 2],
     /// Per `meta.fields` entry: its `info/{name}.bin` (INFO fields only).
     info: Vec<Option<Bytes>>,
     /// Largest `del_len` over the indel list (computed on first use).
@@ -488,57 +552,38 @@ struct CallsetSites {
 }
 
 impl CallsetSites {
+    #[inline]
+    fn list(&self, class: Class) -> SiteList<'_> {
+        self.layout[class as usize].view(self.sites[class as usize].get())
+    }
+
     fn lists(&self, class: Class, pos: u32, key: u32) -> bool {
         self.row_of(class, pos, key, 0).is_some()
     }
 
-    /// Row of the `dup`-th site with `(pos, key)` in `class`'s list (binary
-    /// search for the first, then `dup` rows on), if listed.
+    /// Row of the `dup`-th site with `(pos, key)` in `class`'s list, if
+    /// listed.
     fn row_of(&self, class: Class, pos: u32, key: u32, dup: u32) -> Option<usize> {
-        let (p, k) = (
-            self.pos[class as usize].get(),
-            self.key[class as usize].get(),
-        );
-        let n = p.len() / 4;
-        let (mut lo, mut hi) = (0, n);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if (rd_u32(p, mid), rd_u32(k, mid)) < (pos, key) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let lo = lo.checked_add(dup as usize)?;
-        (lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key).then_some(lo)
+        self.list(class).row_of(pos, key, dup)
     }
 
     /// Rows of `class`'s list.
     fn n_rows(&self, class: Class) -> usize {
-        self.pos[class as usize].len / 4
+        self.layout[class as usize].n_rows()
     }
 
     /// First row of `class`'s list at or after `from` whose POS is `>= pos`.
     fn lower_bound(&self, class: Class, from: usize, pos: u32) -> usize {
-        let p = self.pos[class as usize].get();
-        let (mut lo, mut hi) = (from, self.n_rows(class));
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if rd_u32(p, mid) < pos {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
+        self.list(class).lower_bound(from, pos)
     }
 
-    /// Largest deletion length among the indel sites.
+    /// Largest deletion length among the indel sites (over the distinct
+    /// keys).
     fn max_del(&self) -> u32 {
         *self.max_del.get_or_init(|| {
-            let k = self.key[Class::Indel as usize].get();
-            (0..self.n_rows(Class::Indel))
-                .map(|i| svar2_codec::deletion_len(rd_u32(k, i)))
+            self.list(Class::Indel)
+                .dict()
+                .map(svar2_codec::deletion_len)
                 .max()
                 .unwrap_or(0)
         })
@@ -733,18 +778,25 @@ impl ContigReader3 {
             let cols = |f: &dyn Fn(Class) -> std::path::PathBuf| -> io::Result<[Bytes; 2]> {
                 Ok([open_col(f(Class::Snp))?, open_col(f(Class::Indel))?])
             };
-            let (pos, key) = (
-                cols(&|c| p.callset_pos_bin(i, c))?,
-                cols(&|c| p.callset_key_bin(i, c))?,
-            );
-            for c in 0..2 {
-                if pos[c].len != key[c].len || pos[c].len % 4 != 0 {
+            let sites = match cols(&|c| p.callset_sites_bin(i, c)) {
+                Ok(s) => s,
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && p.callset_class_dir(i, Class::Snp).join("pos.bin").exists() =>
+                {
                     return Err(invalid(format!(
-                        "callset {i} site list of {contig} has mismatched pos/key files"
+                        "callset {i} of {contig} uses the pre-release raw site list \
+                         (pos.bin/key.bin); re-convert this SVAR3 store"
                     )));
                 }
+                Err(e) => return Err(e),
+            };
+            let mut layout = [SiteListLayout::default(); 2];
+            for c in 0..2 {
+                layout[c] = SiteListLayout::parse(sites[c].get())
+                    .map_err(|e| invalid(format!("callset {i} site list of {contig}: {e}")))?;
             }
-            let n_rows = (pos[0].len + pos[1].len) / 4;
+            let n_rows = layout[0].n_rows() + layout[1].n_rows();
             let mut info = Vec::with_capacity(meta.fields.len());
             for (f, &(w, fmt)) in meta.fields.iter().zip(&field_layout) {
                 if fmt.is_some() {
@@ -762,8 +814,8 @@ impl ContigReader3 {
             }
             callsets.push(CallsetSites {
                 n_haps: blocks.iter().map(|b| b.n_haps as u64).sum(),
-                pos,
-                key,
+                sites,
+                layout,
                 info,
                 max_del: OnceLock::new(),
             });
@@ -835,6 +887,18 @@ impl ContigReader3 {
                 }
             })
             .collect()
+    }
+
+    /// Every callset's listed site positions on this contig, SNP rows then
+    /// indel rows per callset, in callset order (each class sorted).
+    pub fn site_positions(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for cs in &self.callsets {
+            for c in [Class::Snp, Class::Indel] {
+                out.extend(cs.list(c).decode_all().0);
+            }
+        }
+        out
     }
 
     /// Total haplotypes over all blocks.
@@ -1127,7 +1191,7 @@ impl ContigReader3 {
             return Ok(());
         }
         let callset = &self.callsets[self.block_callset[b] as usize];
-        let class_rows = [callset.pos[0].len / 4, callset.pos[1].len / 4];
+        let want_info = sel.iter().any(|s| s.fmt.is_none());
         let n_fmt_want = sel.iter().filter_map(|s| s.fmt).max().map_or(0, |f| f + 1);
         // An empty region `[qs, qs)` still matches deletions strictly
         // covering `qs` under the decision 9 rule (as in SVAR2's
@@ -1139,23 +1203,24 @@ impl ContigReader3 {
         let t_hi = (((qe_scan - 1) / t_size as u64) as u32).min(nt - 1);
         for t in t_lo..=t_hi {
             let row = self.block_row_start[b] + t as u64;
-            let at = match out.views.views.iter().position(|(r, _, _)| *r == row) {
+            let at = match out.views.views.iter().position(|(r, ..)| *r == row) {
                 Some(i) => i,
                 None => {
                     let Some(v) = self.chunk(row)? else { continue };
                     if out.views.views.len() == VIEW_CACHE_CAP {
                         out.views.views.clear();
                     }
-                    out.views.views.push((row, v, None));
+                    out.views.views.push((row, v, None, InfoMemo::default()));
                     out.views.views.len() - 1
                 }
             };
-            let entry = &mut out.views.views[at];
-            let view = entry.1;
-            if want_fmt && entry.2.is_none() {
-                entry.2 = view.format_cols().map_err(|e| ReadError::chunk(row, e))?;
+            let (_, view, fmt_cols, memo) = &mut out.views.views[at];
+            let view = *view;
+            let n_sites = view.n_sites(Class::Snp) + view.n_sites(Class::Indel);
+            if want_fmt && fmt_cols.is_none() {
+                *fmt_cols = view.format_cols().map_err(|e| ReadError::chunk(row, e))?;
             }
-            let cols = if want_fmt { entry.2.as_ref() } else { None };
+            let cols = if want_fmt { fmt_cols.as_ref() } else { None };
             let have = cols.map_or(0, |c| c.n_fields());
             if have < n_fmt_want {
                 return Err(FieldReadError::FormatFields {
@@ -1243,12 +1308,15 @@ impl ContigReader3 {
                             };
                             let fidx = if is_call && !sel.is_empty() {
                                 let fidx = dst.len() as u32;
+                                let info_row = if want_info {
+                                    memo.row(callset, n_sites, idx, &s, pos, ts, t_size)
+                                } else {
+                                    None
+                                };
                                 let at = FieldAt {
-                                    class_rows,
-                                    class: s.class,
                                     pos,
                                     key: s.key,
-                                    dup: s.dup,
+                                    info_row,
                                     chunk_row: row,
                                     hap: local,
                                     loc,
@@ -1317,17 +1385,13 @@ impl ContigReader3 {
         match sel.fmt {
             None => {
                 // Rows are the callset's SNP rows, then its indel rows.
-                // The chunk stores no callset row: find the site by
-                // (pos, key) in its class's sorted list.
-                let k = at.class as usize;
-                let r = callset
-                    .row_of(at.class, at.pos, at.key, at.dup)
-                    .ok_or_else(|| FieldReadError::InfoRow {
-                        field: sel.field.name.clone(),
-                        pos: at.pos,
-                        key: at.key,
-                    })?;
-                let row = at.class_rows[..k].iter().sum::<usize>() + r;
+                // The chunk stores no callset row: the caller found the
+                // site by (pos, key, dup) in its class's sorted list.
+                let row = at.info_row.ok_or_else(|| FieldReadError::InfoRow {
+                    field: sel.field.name.clone(),
+                    pos: at.pos,
+                    key: at.key,
+                })?;
                 let b = callset.info[sel.meta_idx]
                     .as_ref()
                     .expect("INFO file opened for every INFO field")
@@ -1739,13 +1803,13 @@ impl ContigReader3 {
     fn slab_unknown(&self, positions: &[u32]) -> Vec<Vec<(u32, u32)>> {
         let mut hits: Vec<(u32, u8, u32, u32, u32)> = Vec::new();
         for cs in &self.callsets {
-            let (sp, sk) = (cs.pos[0].get(), cs.key[0].get());
+            let (sl, il) = (cs.list(Class::Snp), cs.list(Class::Indel));
             let mut r = 0;
             for (i, &p) in positions.iter().enumerate() {
                 r = cs.lower_bound(Class::Snp, r, p);
                 let mut j = r;
-                while j < cs.n_rows(Class::Snp) && rd_u32(sp, j) == p {
-                    hits.push((p, Class::Snp as u8, rd_u32(sk, j), i as u32, i as u32 + 1));
+                while j < cs.n_rows(Class::Snp) && sl.pos_at(j) == p {
+                    hits.push((p, Class::Snp as u8, sl.key_at(j), i as u32, i as u32 + 1));
                     j += 1;
                 }
             }
@@ -1753,13 +1817,12 @@ impl ContigReader3 {
             // anchored in `[p - max_del, p]` not yet visited (a row's marker
             // range is found whole on its first visit), so sparse markers
             // skip the indels between them.
-            let (ip, ik) = (cs.pos[1].get(), cs.key[1].get());
             let (n_ind, max_del) = (cs.n_rows(Class::Indel), cs.max_del());
             let mut done = 0;
             for &p in positions {
                 let mut j = cs.lower_bound(Class::Indel, done, p.saturating_sub(max_del));
-                while j < n_ind && rd_u32(ip, j) <= p {
-                    let (pos, key) = (rd_u32(ip, j), rd_u32(ik, j));
+                while j < n_ind && il.pos_at(j) <= p {
+                    let (pos, key) = (il.pos_at(j), il.key_at(j));
                     let end = pos as u64 + 1 + svar2_codec::deletion_len(key) as u64;
                     let lo = positions.partition_point(|&q| q < pos);
                     let hi = positions.partition_point(|&q| (q as u64) < end);

@@ -257,8 +257,8 @@ def test_append_crash_recovery(tmp_path: Path):
             fh.write(b"\xde\xad\xbe\xef" * 7)
     orphans = [
         out / "chr1" / "callsets" / "1" / "info" / "X.bin",
-        out / "chr1" / "callsets" / "2" / "snp" / "pos.bin",
-        out / "chr2" / "callsets" / "2" / "indel" / "key.bin",
+        out / "chr1" / "callsets" / "2" / "snp" / "sites.bin",
+        out / "chr2" / "callsets" / "2" / "indel" / "sites.bin",
     ]
     for o in orphans:
         o.parent.mkdir(parents=True, exist_ok=True)

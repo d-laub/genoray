@@ -7,6 +7,7 @@ pub mod py;
 pub mod reader;
 pub mod route;
 mod site_table;
+pub mod sitelist;
 #[cfg(feature = "conversion")]
 pub mod tile;
 #[cfg(feature = "conversion")]

@@ -1113,6 +1113,14 @@ impl PyContigReader3 {
         self.inner.n_haps()
     }
 
+    /// Every callset's listed site positions (u32, 0-based) on this contig:
+    /// per callset its SNP rows then its indel rows, each sorted. For tools
+    /// and benches; the store's site lists are compact (`sites.bin`).
+    fn site_positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        let v = py.detach(|| guard(|| self.inner.site_positions()))?;
+        Ok(PyArray1::from_vec(py, v))
+    }
+
     /// Calls (and, if `missing`, no-call atoms) of every requested hap in
     /// every region, cells region-major: `cell = r * len(haps) + j`. `haps`
     /// defaults to all haps of the store. `fields` (indices into

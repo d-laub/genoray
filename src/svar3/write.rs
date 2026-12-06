@@ -64,6 +64,7 @@ use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
 use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, encode_chunk};
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, sync_dir};
+use super::sitelist;
 use super::tile::{CallsetSites, LutKnown, Tile, Tiler};
 
 /// Knobs for one [`write_callset`] call. Store-wide settings (`tile_size`,
@@ -230,12 +231,6 @@ fn read_prefix(path: &Path, len: u64) -> Result<Vec<u8>, ConversionError> {
     }
     b.truncate(len as usize);
     Ok(b)
-}
-
-fn le_u32s(b: &[u8]) -> Vec<u32> {
-    b.chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
 }
 
 /// Encode block `[lo, hi)` of `tile`: every row with at least one carrier or
@@ -814,20 +809,12 @@ fn write_contig(
         sync_dir(&info_dir).map_err(io_err(format!("fsync dir {}", info_dir.display())))?;
     }
     write_synced(
-        &paths.callset_pos_bin(cx.callset, Class::Snp),
-        &u32s_le(&snp_pos),
+        &paths.callset_sites_bin(cx.callset, Class::Snp),
+        &sitelist::encode(&snp_pos, &snp_key),
     )?;
     write_synced(
-        &paths.callset_key_bin(cx.callset, Class::Snp),
-        &u32s_le(&snp_key),
-    )?;
-    write_synced(
-        &paths.callset_pos_bin(cx.callset, Class::Indel),
-        &u32s_le(&indel_pos),
-    )?;
-    write_synced(
-        &paths.callset_key_bin(cx.callset, Class::Indel),
-        &u32s_le(&indel_key),
+        &paths.callset_sites_bin(cx.callset, Class::Indel),
+        &sitelist::encode(&indel_pos, &indel_key),
     )?;
     for dir in [
         paths.callset_class_dir(cx.callset, Class::Snp),
@@ -904,14 +891,13 @@ fn lut_known(
         .chunks_exact(8)
         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    let read_u32s = |path: std::path::PathBuf| -> Result<Vec<u32>, ConversionError> {
-        Ok(le_u32s(
-            &fs::read(&path).map_err(io_err(format!("read {}", path.display())))?,
-        ))
-    };
     for j in 0..n_callsets {
-        let pos = read_u32s(paths.callset_pos_bin(j, Class::Indel))?;
-        let key = read_u32s(paths.callset_key_bin(j, Class::Indel))?;
+        let path = paths.callset_sites_bin(j, Class::Indel);
+        let bytes = fs::read(&path).map_err(io_err(format!("read {}", path.display())))?;
+        let (pos, key) = sitelist::SiteListLayout::parse(&bytes)
+            .map_err(|e| ConversionError::Input(format!("{}: {e}", path.display())))?
+            .view(&bytes)
+            .decode_all();
         for (&p, &k) in pos.iter().zip(&key) {
             let svar2_codec::DecodedKey::Lookup { row } = svar2_codec::decode_key(k) else {
                 continue;
@@ -947,8 +933,10 @@ fn write_empty_site_list(
     for class in [Class::Snp, Class::Indel] {
         let dir = paths.callset_class_dir(callset, class);
         create_dir(&dir)?;
-        write_synced(&paths.callset_pos_bin(callset, class), &[])?;
-        write_synced(&paths.callset_key_bin(callset, class), &[])?;
+        write_synced(
+            &paths.callset_sites_bin(callset, class),
+            &sitelist::encode(&[], &[]),
+        )?;
         sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
     let info: Vec<&FieldSpec> = fields
@@ -1648,6 +1636,15 @@ mod tests {
         (store, meta)
     }
 
+    /// A callset class's `sites.bin` as `(pos, key)` columns.
+    fn read_sites(p: &Path) -> (Vec<u32>, Vec<u32>) {
+        let b = fs::read(p).unwrap();
+        sitelist::SiteListLayout::parse(&b)
+            .unwrap()
+            .view(&b)
+            .decode_all()
+    }
+
     fn read_u32s(p: &Path) -> Vec<u32> {
         fs::read(p)
             .unwrap()
@@ -1748,11 +1745,12 @@ mod tests {
 
         // Callset site list.
         assert_eq!(
-            read_u32s(&p.callset_pos_bin(0, Class::Snp)),
+            read_sites(&p.callset_sites_bin(0, Class::Snp)).0,
             vec![10, 15, 260, 530]
         );
-        assert_eq!(read_u32s(&p.callset_pos_bin(0, Class::Indel)), vec![250]);
-        assert_eq!(read_u32s(&p.callset_key_bin(0, Class::Indel)).len(), 1);
+        let (ip, ik) = read_sites(&p.callset_sites_bin(0, Class::Indel));
+        assert_eq!(ip, vec![250]);
+        assert_eq!(ik.len(), 1);
     }
 
     #[test]
@@ -1817,7 +1815,7 @@ mod tests {
         let c = &meta.committed["chr1"];
         assert_eq!((c.chunks, c.chunk_offset, c.chunk_len), (0, 0, 0));
         assert_eq!(c.block_ntiles, 12);
-        assert!(read_u32s(&p.callset_pos_bin(0, Class::Snp)).is_empty());
+        assert!(read_sites(&p.callset_sites_bin(0, Class::Snp)).0.is_empty());
     }
 
     /// Ruling R2: `meta.json` is the commit; a failed commit leaves none.
@@ -1963,7 +1961,7 @@ mod tests {
             .unwrap();
         f.write_all(&[0xAB; 13]).unwrap();
         fs::create_dir_all(p.callset_dir(1).join("snp")).unwrap();
-        fs::write(p.callset_pos_bin(1, Class::Snp), b"junk").unwrap();
+        fs::write(p.callset_sites_bin(1, Class::Snp), b"junk").unwrap();
 
         let bcf = tmp.path().join("new.bcf");
         build_bcf(
@@ -1988,7 +1986,7 @@ mod tests {
             assert_eq!(&fs::read(f).unwrap()[..old.len()], &old[..], "{f:?}");
         }
         assert_eq!(read_u32s(&p.block_ntiles_bin()), vec![6, 6, 6, 10]);
-        assert_eq!(read_u32s(&p.callset_pos_bin(1, Class::Snp)), vec![950]);
+        assert_eq!(read_sites(&p.callset_sites_bin(1, Class::Snp)).0, vec![950]);
         // Uncommitted bytes were dropped: the new chunk starts where the old
         // committed chunks.bin ended.
         let offs = read_u64s(&p.chunk_offset_bin());
