@@ -1869,15 +1869,28 @@ site ids per `(region, hap)` cell instead of allele copies, for GenVarLoader.
   rows ordered before it (one bounded lower bound per chunk site, memoized
   per view).
 - Multi-callset: `{contig}/site_ids/{n_callsets}.bin`, written by the
-  append that makes the store `n` callsets wide. It is a new file per
-  callset count, never rewritten, and recovery removes uncommitted counts.
+  append that makes the store `n` callsets wide (on every contig, including
+  ones the new callset lacks). The writer mmaps the site lists and streams
+  the map (one heap merge, a 64 KiB buffer per section, header last), at
+  most `concurrent_contigs` contigs at once. It is a new file per callset
+  count, never rewritten. Once the new `meta.json` is committed the older
+  maps are deleted (best effort), and recovery keeps only the committed
+  count's map, removing uncommitted maps, stray files and directories. A
+  reader with an older map mmapped keeps reading it (on POSIX an unlinked
+  file lives until its last mapping goes); a reader opened from an older
+  `meta.json` after the deletion fails `open`.
   Format (LE): magic `SV3SIDS\0`, u32 version 1, u32 `n_callsets`, u64
   `n_ids`, u64 × 2n row counts, a u32 forward map per (callset, class, row)
   padded to 8, then u64 source per id (`row | class << 32 | callset << 33`).
   `open` mmaps and validates the header, the row counts against the site
   lists and the exact size, so a bad map fails `open`. Lookups range-check
-  and verify the source round-trips; corrupt entries give `Err`, never a
-  panic.
+  and verify the source round-trips; each mapped id's source must also be
+  the same site (same row in the same callset, else same class, pos and
+  key), so a wrong but in-range forward entry is `Err`, never a silently
+  wrong id or a panic.
+- Peak RSS of map writing (kgp chr22 site lists, 22 contigs): 417 MiB
+  before streaming, 2 MiB after (2 callsets); 1171 MiB before, 12 MiB
+  after (8 callsets), at `concurrent_contigs = 1`.
 - Ids are stable for a committed store, not across appends.
 
 ### Speed and output bytes (`usecase_bench gvl-vars`, `ids_ab`)
