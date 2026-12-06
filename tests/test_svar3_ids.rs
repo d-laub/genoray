@@ -491,6 +491,27 @@ fn duplicate_atoms_get_distinct_ids() {
     assert_eq!(cell(&out.cell_offsets, &out.call_site, 2), &[0, 2]);
     assert_eq!(cell(&out.cell_offsets, &out.call_site, 3), &[1]);
     check_table(&r, &store, &meta);
+
+    // Callset 1's forward entries for its two (3, C) atoms (after the
+    // header and callset 0's 2 SNP + 2 indel rows) pointed at the other
+    // duplicate's id: same (pos, key), other dup, so Err.
+    let path = Paths3::new(&store, CHROM).site_ids_bin(2);
+    let good = fs::read(&path).unwrap();
+    let at = 24 + 16 * 2 + 4 * 4;
+    let id =
+        |b: &[u8], k: usize| u32::from_le_bytes(b[at + 4 * k..at + 4 * k + 4].try_into().unwrap());
+    assert_eq!((id(&good, 0), id(&good, 1)), (0, 1));
+    for (k, v) in [(0usize, 1u32), (1, 0)] {
+        let mut c = good.clone();
+        c[at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        fs::write(&path, &c).unwrap();
+        let r = ContigReader3::open(&store, CHROM, &meta).unwrap();
+        assert!(
+            r.query_batch_ids(&cells, &regions, q).is_err(),
+            "entry {k} -> {v}"
+        );
+    }
+    fs::write(&path, &good).unwrap();
 }
 
 /// A corrupt or mismatched site-id map fails `open`; byte flips never

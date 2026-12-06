@@ -42,6 +42,8 @@
 //! `concurrent_contigs` contigs at once). It is a new file, never a
 //! rewrite; once the new `meta.json` is committed the older maps are
 //! deleted, and recovery deletes every map but the committed count's.
+//! A reader opened before an append (on the older `meta.json`) must reopen
+//! to query ids once its map is deleted; its other queries are unaffected.
 //!
 //! # `ilen_prefix.bin` (spec §5.6, `meta.ilen_prefix`)
 //!
@@ -1010,8 +1012,11 @@ fn write_site_ids(store: &Path, contig: &str, n_callsets: usize) -> Result<(), C
 
 /// Delete every entry of each contig's `site_ids/` except the map for
 /// `keep` callsets (`None`: delete all), including directories and stray
-/// names. Readers only open the committed count's map; on POSIX a reader
-/// that still has an older map mmapped keeps its mapping.
+/// names. Symlinks (an entry, or `site_ids` itself) are unlinked, never
+/// followed. Readers only open the committed count's map; on POSIX a
+/// reader that still has an older map mmapped keeps its mapping. A reader
+/// opened before an append (on the older `meta.json`) must reopen to query
+/// ids: once its map is deleted it has none.
 fn remove_site_id_maps<'a>(
     store: &Path,
     contigs: impl IntoIterator<Item = &'a String>,
@@ -1019,6 +1024,17 @@ fn remove_site_id_maps<'a>(
 ) -> Result<(), ConversionError> {
     for contig in contigs {
         let dir = Paths3::new(store, contig).site_ids_dir();
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            // A symlink (or a stray file) named `site_ids`: remove the
+            // link itself, never what it points to.
+            fs::remove_file(&dir).map_err(io_err(format!("remove {}", dir.display())))?;
+            let parent = Paths3::new(store, contig).contig_dir().to_path_buf();
+            sync_dir(&parent).map_err(io_err(format!("fsync dir {}", parent.display())))?;
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1026,8 +1042,10 @@ fn remove_site_id_maps<'a>(
         for e in rd {
             let e = e.map_err(io_err(format!("read dir {}", dir.display())))?;
             let path = e.path();
-            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let kept = !is_dir
+            // `file_type` does not follow symlinks: a link is unlinked.
+            let ft = e.file_type().ok();
+            let is_dir = ft.is_some_and(|t| t.is_dir());
+            let kept = ft.is_some_and(|t| t.is_file())
                 && keep.is_some_and(|k| e.file_name().to_str() == Some(&format!("{k}.bin")));
             if kept {
                 continue;
@@ -2267,6 +2285,35 @@ mod tests {
         assert_eq!(r2.site_table(0..2).unwrap().pos, vec![40, 90]);
         let r1 = ContigReader3::open(&store, "chr1", &meta).unwrap();
         assert_eq!(r1.n_site_ids().unwrap(), 6);
+    }
+
+    /// Recovery unlinks symlinks under (or as) `site_ids/` and never
+    /// deletes what they point to.
+    #[test]
+    fn site_id_cleanup_does_not_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, meta) = write_store(tmp.path());
+        let p = Paths3::new(&store, "chr1");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("2.bin"), b"keep").unwrap();
+        fs::write(outside.join("sub").join("f"), b"keep").unwrap();
+
+        // `site_ids` itself is a link.
+        std::os::unix::fs::symlink(&outside, p.site_ids_dir()).unwrap();
+        recover_uncommitted(&store, &meta, &[]).unwrap();
+        assert!(fs::symlink_metadata(p.site_ids_dir()).is_err());
+        assert_eq!(fs::read(outside.join("2.bin")).unwrap(), b"keep");
+        assert_eq!(fs::read(outside.join("sub").join("f")).unwrap(), b"keep");
+
+        // Links inside a real `site_ids/`, to a directory and to a file.
+        fs::create_dir(p.site_ids_dir()).unwrap();
+        std::os::unix::fs::symlink(outside.join("sub"), p.site_ids_dir().join("d")).unwrap();
+        std::os::unix::fs::symlink(outside.join("2.bin"), p.site_ids_dir().join("2.bin")).unwrap();
+        remove_site_id_maps(&store, meta.committed.keys(), Some(2)).unwrap();
+        assert_eq!(fs::read_dir(p.site_ids_dir()).unwrap().count(), 0);
+        assert_eq!(fs::read(outside.join("2.bin")).unwrap(), b"keep");
+        assert_eq!(fs::read(outside.join("sub").join("f")).unwrap(), b"keep");
     }
 
     /// A store takes one writer: while another holds `.lock`, an append and a

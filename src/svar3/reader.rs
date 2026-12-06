@@ -1067,9 +1067,11 @@ impl ContigReader3 {
         }
         let site_ids = if callsets.len() > 1 {
             let path = p.site_ids_bin(callsets.len());
-            match std::fs::metadata(&path) {
-                Ok(m) => {
-                    let b = Bytes::open(&path, m.len())?;
+            // NotFound from either call is an absent map (only id queries
+            // fail): an append may delete this count's map between them
+            // once it commits a wider meta.json.
+            match std::fs::metadata(&path).and_then(|m| Bytes::open(&path, m.len())) {
+                Ok(b) => {
                     let want: Vec<[usize; 2]> = callsets
                         .iter()
                         .map(|c| [c.n_rows(Class::Snp), c.n_rows(Class::Indel)])
@@ -1988,6 +1990,16 @@ pub struct BatchIds {
     pub subset: Option<SiteSubset>,
 }
 
+/// Ordinal of `row` among the equal `(pos, key)` rows before it in `l`
+/// (duplicate atoms; almost always 0, so the walk is short).
+fn dup_of(l: SiteList<'_>, row: usize) -> usize {
+    let (pos, key) = (l.pos_at(row), l.key_at(row));
+    (0..row)
+        .rev()
+        .take_while(|&r| l.pos_at(r) == pos && l.key_at(r) == key)
+        .count()
+}
+
 /// Zero-copy view of a contig's long-allele LUT: allele `i` is
 /// `alleles[offset(i)..offset(i + 1)]` (indel keys with bit 0 set name row
 /// `key >> 1`). From [`ContigReader3::long_allele_lut`], which checks that
@@ -2147,7 +2159,8 @@ impl ContigReader3 {
     /// A map's id is checked against its source row: the source must be a
     /// row of the same class at the same `(pos, key)` (the same row when it
     /// is in `cs`), so an in-range but wrong forward entry is an error, not
-    /// a silently wrong id.
+    /// a silently wrong id. Across callsets the duplicate ordinal must
+    /// match too, so a sibling duplicate atom's id is caught.
     #[allow(clippy::too_many_arguments)]
     fn id_of_row(
         &self,
@@ -2173,7 +2186,10 @@ impl ContigReader3 {
                 } else {
                     let src = self.callsets.get(c0).map(|c| c.list(class));
                     src.is_some_and(|li| {
-                        row0 < li.n_rows() && li.pos_at(row0) == pos && li.key_at(row0) == key
+                        row0 < li.n_rows()
+                            && li.pos_at(row0) == pos
+                            && li.key_at(row0) == key
+                            && dup_of(li, row0) == dup_of(self.callsets[cs].list(class), row)
                     })
                 };
             if !same {

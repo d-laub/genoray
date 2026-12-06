@@ -1877,8 +1877,11 @@ site ids per `(region, hap)` cell instead of allele copies, for GenVarLoader.
   maps are deleted (best effort), and recovery keeps only the committed
   count's map, removing uncommitted maps, stray files and directories. A
   reader with an older map mmapped keeps reading it (on POSIX an unlinked
-  file lives until its last mapping goes); a reader opened from an older
-  `meta.json` after the deletion fails `open`.
+  file lives until its last mapping goes). A reader opened from an older
+  `meta.json` after the deletion opens with no map (`NotFound`, even
+  mid-open, counts as absent): its id queries return `Err` and its other
+  queries work, so a reader opened before an append must reopen to query
+  ids. Cleanup unlinks symlinks and never follows them.
   Format (LE): magic `SV3SIDS\0`, u32 version 1, u32 `n_callsets`, u64
   `n_ids`, u64 × 2n row counts, a u32 forward map per (callset, class, row)
   padded to 8, then u64 source per id (`row | class << 32 | callset << 33`).
@@ -1886,8 +1889,9 @@ site ids per `(region, hap)` cell instead of allele copies, for GenVarLoader.
   lists and the exact size, so a bad map fails `open`. Lookups range-check
   and verify the source round-trips; each mapped id's source must also be
   the same site (same row in the same callset, else same class, pos and
-  key), so a wrong but in-range forward entry is `Err`, never a silently
-  wrong id or a panic.
+  key and duplicate ordinal), so a wrong but in-range forward entry, even
+  one naming a sibling duplicate atom, is `Err`, never a silently wrong id
+  or a panic.
 - Peak RSS of map writing (kgp chr22 site lists, 22 contigs): 417 MiB
   before streaming, 2 MiB after (2 callsets); 1171 MiB before, 12 MiB
   after (8 callsets), at `concurrent_contigs = 1`.
