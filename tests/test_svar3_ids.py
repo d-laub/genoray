@@ -4,6 +4,8 @@ sites from every callset of an appended store, and round-trip via subset."""
 
 from __future__ import annotations
 
+import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -147,3 +149,98 @@ def test_corrupt_lut_offsets_raise(tmp_path: Path):
     path.write_bytes(bytes(o))
     with pytest.raises(OSError, match="LUT"):
         SparseVar3(tmp_path / "one.svar3")._reader("chr1").long_allele_lut()
+
+
+# --- `site_ids_map` feature -----------------------------------------------------
+
+
+def _meta(store: Path) -> dict:
+    return json.loads((store / "meta.json").read_text())
+
+
+def _edit_meta(store: Path, f) -> None:
+    m = _meta(store)
+    f(m)
+    (store / "meta.json").write_text(json.dumps(m))
+
+
+def _calls_pos(sv: SparseVar3, st, en, sm) -> np.ndarray:
+    return np.asarray(sv._decode_pairs("chr1", st, en, sm)["pos"].data)
+
+
+@pytest.mark.parametrize("appended", [False, True])
+def test_site_ids_map_declared(tmp_path: Path, appended: bool):
+    """Every store of this build declares the feature: single-callset stores
+    (no map yet) and appended ones (map written)."""
+    _store(tmp_path, appended)
+    store = tmp_path / ("app.svar3" if appended else "one.svar3")
+    assert "site_ids_map" in _meta(store)["features"]["optional"]
+    assert any(store.rglob("site_ids/2.bin")) == appended
+
+
+def test_multi_callset_without_feature_fails_ids_only(tmp_path: Path):
+    """A multi-callset store whose meta.json lacks `site_ids_map` (appended by
+    a build that did not keep maps) ignores any map on disk: id queries fail,
+    every other read works."""
+    sv = _store(tmp_path, True)
+    st, en, sm = _pairs(sv)
+    want = _calls_pos(sv, st, en, sm)
+    store = tmp_path / "app.svar3"
+    _edit_meta(store, lambda m: m["features"]["optional"].remove("site_ids_map"))
+    assert any(store.rglob("site_ids/2.bin"))
+    sv = SparseVar3(store)
+    np.testing.assert_array_equal(_calls_pos(sv, st, en, sm), want)
+    with pytest.raises(OSError, match="re-convert"):
+        sv._decode_pairs_ids("chr1", st, en, sm)
+    with pytest.raises(OSError, match="re-convert"):
+        sv._site_table("chr1")
+
+
+def _write_e(tmp: Path) -> Path:
+    bld = VcfBuilder(samples=["e"], contigs=[("chr1", None)]).fmt("GT")
+    bld.record("chr1", 100, ref="A", alt=[Seq("G")], gt=["1|0"])
+    bld.record("chr1", 400, ref="G", alt=[Seq("T")], gt=["0|1"])
+    return bld.write(tmp / "e.vcf.gz", bgzip=True, index=True)
+
+
+def test_minor_zero_appended_store(tmp_path: Path):
+    """A minor-0 store appended before maps existed (no `format_minor`, no
+    `features`, no checksums, no `site_ids/`) reads as before with id
+    queries refused; appending to it with this build writes the map for
+    every callset and declares the feature (checksums stay absent)."""
+    sv = _store(tmp_path, True)
+    st, en, sm = _pairs(sv)
+    want = _calls_pos(sv, st, en, sm)
+    store = tmp_path / "app.svar3"
+
+    def strip(m):
+        del m["format_minor"]
+        del m["features"]
+        for c in m["committed"].values():
+            del c["chunk_crc32.bin"]
+
+    _edit_meta(store, strip)
+    for c in _meta(store)["contigs"]:
+        (store / c / "chunk_crc32.bin").unlink()
+        shutil.rmtree(store / c / "site_ids")
+    sv = SparseVar3(store)
+    np.testing.assert_array_equal(_calls_pos(sv, st, en, sm), want)
+    with pytest.raises(OSError, match="re-convert"):
+        sv._decode_pairs_ids("chr1", st, en, sm)
+
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(_write_e(tmp_path))
+    meta = _meta(store)
+    assert meta.get("format_minor", 0) == 0
+    assert meta["features"] == {"required": [], "optional": ["site_ids_map"]}
+    assert [p.name for p in store.rglob("site_ids/*")] == ["3.bin"]
+    sv = SparseVar3(store)
+    table = sv._site_table("chr1")
+    # RECS' five sites plus 400 G>T (100 A>G is shared).
+    np.testing.assert_array_equal(table["pos"], [99, 149, 199, 249, 299, 399])
+    st2, en2, sm2 = [*st, 0], [*en, 10_000], [*sm, "e"]
+    d = sv._decode_pairs_ids("chr1", st2, en2, sm2, subset=True)
+    np.testing.assert_array_equal(
+        table["pos"][d["site"]], _calls_pos(sv, st2, en2, sm2)
+    )
+    np.testing.assert_array_equal(d["subset_site_id"][d["call_local"]], d["site"])

@@ -52,7 +52,10 @@ def test_new_store_declares_minor_and_checksum(store: Path):
     meta = json.loads((store / "meta.json").read_text())
     assert meta["format_version"] == 3
     assert meta["format_minor"] >= 1
-    assert meta["features"] == {"required": [], "optional": ["chunk_checksum"]}
+    assert meta["features"] == {
+        "required": [],
+        "optional": ["chunk_checksum", "site_ids_map"],
+    }
     for c in meta["contigs"]:
         assert (store / c / "chunk_crc32.bin").is_file()
         assert (
@@ -133,7 +136,8 @@ def test_minor_zero_store_reads_without_checksums(store: Path):
 
 def test_minor_zero_store_appends_without_checksums(tmp_path: Path, store: Path):
     """Appending to a minor-0 store keeps it minor 0 with no checksums: no
-    `chunk_crc32.bin`, no committed key, no feature."""
+    `chunk_crc32.bin`, no committed key, no `chunk_checksum` feature. The
+    append writes the site-id maps, so it declares `site_ids_map`."""
 
     def strip(m):
         del m["format_minor"]
@@ -150,7 +154,7 @@ def test_minor_zero_store_appends_without_checksums(tmp_path: Path, store: Path)
         sv.append(_write(tmp_path, "b", B))
     meta = json.loads((store / "meta.json").read_text())
     assert meta.get("format_minor", 0) == 0
-    assert meta.get("features", {}).get("optional", []) == []
+    assert meta["features"] == {"required": [], "optional": ["site_ids_map"]}
     for c in meta["contigs"]:
         assert "chunk_crc32.bin" not in meta["committed"][c]
         assert not (store / c / "chunk_crc32.bin").exists()

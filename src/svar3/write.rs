@@ -44,6 +44,8 @@
 //! deleted, and recovery deletes every map but the committed count's.
 //! A reader opened before an append (on the older `meta.json`) must reopen
 //! to query ids once its map is deleted; its other queries are unaffected.
+//! Every append declares the `site_ids_map` feature (also on a store from a
+//! build without it, whose maps this append writes in full).
 //!
 //! # Chunk checksums (`chunk_crc32.bin`, feature `chunk_checksum`)
 //!
@@ -1618,6 +1620,9 @@ pub fn write_callset(
     for (contig, c) in absent {
         meta.committed.insert(contig, c);
     }
+    // Every append from this build keeps the maps (written above for a
+    // multi-callset result), so the feature holds whatever the store had.
+    meta.declare_site_ids_map();
     Ok(dropped)
 }
 

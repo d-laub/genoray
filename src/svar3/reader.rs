@@ -123,8 +123,10 @@
 //! site lists (`class row + rows of the other class before it`).
 //! Multi-callset stores read `site_ids/{n_callsets}.bin` (written by the
 //! append that made the store `n_callsets` wide; format in
-//! [`super::site_ids`]), mmapped and validated at `open`: a map that fails
-//! validation fails `open`; a missing one fails only id queries. Ids are
+//! [`super::site_ids`]), mmapped and validated at `open`, only when
+//! `meta.json` declares the `site_ids_map` feature: a map that fails
+//! validation fails `open`; a missing one, or a store without the feature
+//! (appended by a build that did not keep maps), fails only id queries. Ids are
 //! stable for a committed store, not across appends (an append can insert
 //! sites). [`ContigReader3::query_batch_ids`] returns per-cell id CSRs (and
 //! optionally the batch's sorted distinct sites plus each call's index into
@@ -1124,7 +1126,7 @@ impl ContigReader3 {
                 max_del: OnceLock::new(),
             });
         }
-        let site_ids = if callsets.len() > 1 {
+        let site_ids = if callsets.len() > 1 && meta.has_site_ids_map() {
             let path = p.site_ids_bin(callsets.len());
             // NotFound from either call is an absent map (only id queries
             // fail): an append may delete this count's map between them
@@ -2357,13 +2359,14 @@ impl ContigReader3 {
             .map_err(|_| ReadError::Corrupt("more than 2^32 sites on a contig".into()))
     }
 
-    /// `Err` for a multi-callset store without its site-id map (appended
-    /// before maps were written: re-append or re-convert).
+    /// `Err` for a multi-callset store without its site-id map, or without
+    /// the `site_ids_map` feature (appended by a build that did not keep
+    /// maps: re-convert, or append with this build).
     fn require_site_ids(&self) -> Result<(), ReadError> {
         if self.callsets.len() > 1 && self.site_ids.is_none() {
             return Err(ReadError::Corrupt(format!(
-                "this multi-callset SVAR3 store has no site_ids/{}.bin (written by append); \
-                 re-convert it to use site ids",
+                "this multi-callset SVAR3 store has no site-id map (site_ids/{}.bin, feature \
+                 site_ids_map; written by append); re-convert it to use site ids",
                 self.callsets.len()
             )));
         }

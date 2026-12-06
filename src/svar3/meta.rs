@@ -40,8 +40,8 @@ use super::layout;
 /// The major format version: readers refuse any other.
 pub const FORMAT_VERSION: u32 = 3;
 /// The format revision this writer produces (`meta.format_minor`):
-/// 0 = no features, 1 = `chunk_checksum`.
-pub const FORMAT_MINOR: u32 = 1;
+/// 0 = no features, 1 = `chunk_checksum`, 2 = `site_ids_map`.
+pub const FORMAT_MINOR: u32 = 2;
 
 /// Optional feature: `chunk_crc32.bin` holds a CRC-32 of every chunk
 /// ([`super::layout`]); stores without it read the same, unverified.
@@ -51,10 +51,24 @@ pub const FORMAT_MINOR: u32 = 1;
 /// it writes, with a matching `committed[c].chunk_crc32`; otherwise it drops
 /// this feature (and the key) from the output.
 pub const FEATURE_CHUNK_CHECKSUM: &str = "chunk_checksum";
+/// Optional feature: the store keeps a site-id map
+/// (`{contig}/site_ids/{n}.bin`, [`super::site_ids`]) for its committed
+/// callset count `n` whenever `n > 1`. Every new store declares it (a
+/// single-callset store has no map yet: declaring it means a build that
+/// does not know the map refuses to append, rather than making a
+/// multi-callset store without one); an append writes the map for its new
+/// count and declares it. Readers use the map only on a store that declares
+/// it: on a multi-callset store without it, id queries fail ("re-convert")
+/// and every other read works. A tool that copies, concatenates, subsets or
+/// rewrites a store calls [`Meta3::check_writable`], then either writes the
+/// output's `site_ids/{n}.bin` for its callset count and site lists (a
+/// byte copy is valid only when callsets and their site lists are copied
+/// unchanged), or drops this feature and writes no map.
+pub const FEATURE_SITE_IDS_MAP: &str = "site_ids_map";
 /// Required features this build reads.
 pub const KNOWN_REQUIRED: &[&str] = &[];
 /// Optional features this build reads and writes.
-pub const KNOWN_OPTIONAL: &[&str] = &[FEATURE_CHUNK_CHECKSUM];
+pub const KNOWN_OPTIONAL: &[&str] = &[FEATURE_CHUNK_CHECKSUM, FEATURE_SITE_IDS_MAP];
 
 /// `meta.features`: format features the store uses, by name (module doc,
 /// "Format evolution").
@@ -209,7 +223,7 @@ impl Meta3 {
             format_minor: FORMAT_MINOR,
             features: Features {
                 required: Vec::new(),
-                optional: vec![FEATURE_CHUNK_CHECKSUM.into()],
+                optional: vec![FEATURE_CHUNK_CHECKSUM.into(), FEATURE_SITE_IDS_MAP.into()],
             },
             samples: Vec::new(),
             ploidy,
@@ -290,6 +304,19 @@ impl Meta3 {
     /// Whether the store has per-chunk checksums (`chunk_crc32.bin`).
     pub fn has_chunk_checksum(&self) -> bool {
         self.features.has(FEATURE_CHUNK_CHECKSUM)
+    }
+
+    /// Whether the store keeps a site-id map per multi-callset contig
+    /// ([`FEATURE_SITE_IDS_MAP`]).
+    pub fn has_site_ids_map(&self) -> bool {
+        self.features.has(FEATURE_SITE_IDS_MAP)
+    }
+
+    /// Declare [`FEATURE_SITE_IDS_MAP`] (an append that wrote the maps).
+    pub fn declare_site_ids_map(&mut self) {
+        if !self.has_site_ids_map() {
+            self.features.optional.push(FEATURE_SITE_IDS_MAP.into());
+        }
     }
 
     /// Atomically write `store/meta.json`: `meta.json.tmp`, fsync, rename
@@ -391,7 +418,7 @@ mod tests {
         assert_eq!(v["format_minor"], FORMAT_MINOR);
         assert_eq!(
             v["features"],
-            json!({"required": [], "optional": ["chunk_checksum"]})
+            json!({"required": [], "optional": ["chunk_checksum", "site_ids_map"]})
         );
         assert_eq!(v["missingness"], "recorded");
         assert_eq!(v["blocks"][1], json!({"callset": 0, "n_haps": 2}));
@@ -470,12 +497,13 @@ mod tests {
         m.commit(tmp.path()).unwrap();
         m.check_writable().unwrap();
         assert!(m.has_chunk_checksum());
+        assert!(m.has_site_ids_map());
 
         // Unknown optional feature and the unknown keys of a future minor:
         // readable, but not writable.
         edit(tmp.path(), |v| {
             v["format_minor"] = json!(7);
-            v["features"]["optional"] = json!(["chunk_checksum", "future_opt"]);
+            v["features"]["optional"] = json!(["chunk_checksum", "site_ids_map", "future_opt"]);
             v["future_key"] = json!({"x": 1});
             v["committed"]["chr1"]["future.bin"] = json!(64);
         });
@@ -511,6 +539,7 @@ mod tests {
         assert_eq!(m.format_minor, 0);
         assert_eq!(m.features, Features::default());
         assert!(!m.has_chunk_checksum());
+        assert!(!m.has_site_ids_map());
         assert_eq!(m.committed["chr1"].chunk_crc32, None);
         m.check_writable().unwrap();
     }

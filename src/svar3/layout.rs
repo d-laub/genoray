@@ -16,7 +16,7 @@
 //!     ├── ilen_prefix_dir.bin         # optional, 16 B per ilen_prefix row
 //!     ├── callsets/{i}/{snp,indel}/sites.bin      # compact (pos, key) list (decision 12; svar3::sitelist)
 //!     ├── callsets/{i}/info/{name}.bin             # INFO: SNP rows then indel rows, resolved dtype
-//!     ├── site_ids/{n}.bin            # multi-callset stores: site-id map for n callsets (svar3::site_ids)
+//!     ├── site_ids/{n}.bin            # multi-callset stores: site-id map for n callsets (svar3::site_ids; feature `site_ids_map`)
 //!     └── indel/
 //!         ├── long_alleles.bin        # LUT bytes, append-only
 //!         └── long_allele_offsets.bin # u64 LE, append-only (ruling R4)
