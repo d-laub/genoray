@@ -135,6 +135,22 @@ impl HapSet {
         }
     }
 
+    /// The set of strictly ascending `ids` over `n_haps` haps, in the
+    /// smaller representation (as [`Self::from_bits`]).
+    pub fn from_sorted(ids: Vec<u32>, n_haps: u32) -> Self {
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(ids.last().is_none_or(|&h| h < n_haps));
+        let n_words = (n_haps as usize).div_ceil(64);
+        if 4 * ids.len() <= n_words * 8 {
+            return HapSet::List(ids);
+        }
+        let mut words = vec![0u64; n_words];
+        for h in ids {
+            words[(h >> 6) as usize] |= 1 << (h & 63);
+        }
+        HapSet::Bits(words)
+    }
+
     pub fn is_empty(&self) -> bool {
         match self {
             HapSet::List(ids) => ids.is_empty(),
@@ -494,6 +510,63 @@ impl Tiler {
                 dup: 0,
             });
         }
+        out
+    }
+
+    /// Push one site whose `key` is already valid in the contig's LUT
+    /// (`write_view`, which copies the source LUT): no classification, no
+    /// LUT spill, and the site is kept even with no carrier (a view keeps
+    /// every site its callset lists, spec §5.2). Positions must be
+    /// non-decreasing across the stream (asserted); duplicate atoms are
+    /// numbered (`dup`) in push order. Build the Tiler with no INFO
+    /// columns. Returns every tile that is now complete.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_keyed(
+        &mut self,
+        pos: u32,
+        class: Class,
+        key: u32,
+        ilen: i32,
+        carriers: HapSet,
+        missing: HapSet,
+        format: SiteFormat,
+    ) -> Vec<Tile> {
+        assert_eq!(self.n_info, 0, "push_keyed takes no INFO columns");
+        assert!(
+            pos >= self.last_pos,
+            "keyed stream not position-sorted: {pos} after {}",
+            self.last_pos
+        );
+        self.last_pos = pos;
+        let mut out = Vec::new();
+        let k = (pos / self.tile_size) as u64;
+        match self.cur {
+            Some(c) if c == k => {}
+            Some(_) => self.advance(k, &mut out),
+            None => self.cur = Some(k),
+        }
+        let del_len = match class {
+            Class::Snp => 0,
+            Class::Indel => svar2_codec::deletion_len(key),
+        };
+        let missing = if self.missing_unknown {
+            HapSet::List(Vec::new())
+        } else {
+            missing
+        };
+        self.open.push(TileSite {
+            pos,
+            class,
+            key,
+            del_len,
+            ilen,
+            cont_start: None,
+            carriers: Arc::new(carriers),
+            missing: Arc::new(missing),
+            info: Vec::new(),
+            format: Arc::new(format),
+            dup: 0,
+        });
         out
     }
 

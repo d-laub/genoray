@@ -2010,3 +2010,98 @@ Measured on the synthetic kgp corpus (`kgp_s3202.vcf.gz`, chr22, 3202 samples), 
 - The base build reads the new store unchanged: it ignores `chunk_crc32.bin` and the new keys. This is the "optional feature" case working backwards.
 - The base build would also append to it. Its `meta.json` rewrite drops `features` and the `chunk_crc32.bin` committed key, so the store becomes minor 0 without checksums: still correct, with a stale `chunk_crc32.bin` left on disk. Builds from here on refuse to append to stores with unknown features, so later features cannot be lost this way.
 - Site lists, `ilen_prefix*`, the LUT and the index files are not checksummed. They are validated structurally at open.
+
+## SVAR3 store operations (2026-12-06)
+
+Branch `feat/svar3-ops`, on `f4ca6be`. These are SVAR2's store operations for
+SVAR3: `subset_contigs`, `split_by_contig`, `concat` and `write_view`.
+
+### Setup
+
+- **Pinning:** `taskset -c 0-55`, `threads=48`. The host load average was
+  50–80 on 120 cores from other jobs, so treat timings as ±15 %.
+- **Sources:** both re-converted with this build, using `from_vcf(...,
+  ilen_prefix=True)`:
+  - synthetic 1kGP-like chr22 (`corpus/kgp_s3202.vcf.gz`): 3.1 s, 85 MB;
+  - real 1kGP chr22: 11.8 s, 162 MB.
+- **Query:** 1 Mb × 100 samples, plus whole chr22 × 100 samples. The samples
+  are a fixed random draw, seed 0.
+  - synthetic: `chr22:10,000,000-11,000,000`;
+  - real: `chr22:30,000,000-31,000,000`.
+- **Baseline:** `SparseVar3.from_svar2` of the same subset, from the matching
+  SVAR2 store.
+- **Scripts:** `tmp/opsbench/{op.py,run.sh}` (cold, one process per op, max
+  RSS from `getrusage`). Warm times repeat the call four times in one process
+  and drop the first run.
+
+### write_view vs from_svar2 (warm, median of 3)
+
+| Corpus | Query | write_view | from_svar2 |
+|---|---|---|---|
+| synthetic | 1 Mb × 100 | 0.15 s | 0.23 s |
+| synthetic | chr22 × 100 | 0.87 s | 0.88 s |
+| real kgp22 | 1 Mb × 100 | 0.14 s | 0.28 s |
+| real kgp22 | chr22 × 100 | 1.34 s | 1.62 s |
+
+Cold process, median of 3. "Max RSS" is for the whole process.
+
+| Corpus | Query | write_view | from_svar2 | Max RSS (view / svar2) |
+|---|---|---|---|---|
+| synthetic | 1 Mb × 100 | 2.16 s | 2.47 s | 438 / 447 MB |
+| synthetic | chr22 × 100 | 2.84 s | 1.03 s | 525 / 224 MB |
+| real kgp22 | 1 Mb × 100 | 2.13 s | 2.62 s | 433 / 453 MB |
+| real kgp22 | chr22 × 100 | 3.73 s | 2.11 s | 615 / 228 MB |
+
+- **Cold cost is mostly imports.** About 2–2.8 s of every cold call with
+  regions is a one-time import: region normalization
+  (`_normalize_svar2_regions`) imports `genoray._svar`, which pulls in
+  seqpro and numba.
+  - The Rust work for a 1 Mb view logs as 0.0 s.
+  - `from_svar2` without regions skips that import. That is why its
+    whole-contig run is faster cold, and why its RSS baseline is about
+    200 MB lower.
+  - The view's own memory above that baseline is about 90–180 MB for a whole
+    contig: one tile of 200 haplotypes, plus the LUT copy, plus the site lists.
+- **The view lists more sites, by design.** A view keeps every site its
+  callset listed, including sites with no carrier among the kept samples, so
+  hom-ref is not turned into unknown and `call_rate` is preserved.
+  `from_svar2` keeps only sites that have a carrier.
+
+  | Corpus | Query | View sites / size | from_svar2 sites / size |
+  |---|---|---|---|
+  | synthetic | 1 Mb | 23,700 / 375 KB | 9,245 / 159 KB |
+  | synthetic | chr22 | 499,337 / 5.3 MB | 199,983 / 3.4 MB |
+  | real kgp22 | 1 Mb | 23,502 / 428 KB | 8,789 / 149 KB |
+  | real kgp22 | chr22 | 1,065,095 / 10.5 MB | 410,657 / 6.9 MB |
+
+  The view is also `missingness="recorded"`; the `from_svar2` output is
+  `"unknown"`.
+
+### split / concat (real kgp22, 162 MB, warm page cache)
+
+| mode | split_by_contig | concat |
+|---|---|---|
+| copy | 0.046 s | 0.052 s |
+| hardlink | 0.004 s | 0.006 s |
+| symlink | 0.003 s | 0.004 s |
+
+`verify()` of the concatenated store takes 0.015 s, and the copied
+`chunk_crc32.bin` rows verify. These operations copy files only; nothing is
+decoded.
+
+### Format features (spec §6.1)
+
+- **subset / split / concat:**
+  - `check_writable` runs on every source;
+  - contig directories, including `chunk_crc32.bin`, are copied byte for
+    byte;
+  - `committed` is carried from the source;
+  - each contig's `chunk_crc32` key must agree with the source's
+    `chunk_checksum` feature, otherwise the source is reported as damaged;
+  - concat needs identical `features`, so it never drops one;
+  - `format_minor` becomes the largest among the sources.
+- **write_view:**
+  - `check_writable` runs on the source;
+  - the output is a fresh layout written by `ChunkWriter`, with this build's
+    features;
+  - its checksums are always recomputed, even when the source had none.

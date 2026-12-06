@@ -864,6 +864,107 @@ pub fn svar3_remove_store(py: Python, path: String) -> PyResult<()> {
     Ok(())
 }
 
+/// Validate that the stores in `parts` (`(store, contigs)`) can be combined
+/// into one store (`SparseVar3.subset_contigs` / `concat` /
+/// `split_by_contig`); with `output_dir`, commit the combined `meta.json`
+/// there (its contig directories already copied). Raises `ValueError` on
+/// mismatched stores, unknown or repeated contigs.
+#[pyfunction]
+#[pyo3(signature = (parts, output_dir=None))]
+pub fn svar3_compose_meta(
+    py: Python,
+    parts: Vec<(String, Vec<String>)>,
+    output_dir: Option<String>,
+) -> PyResult<()> {
+    py.detach(|| {
+        guard(|| {
+            let parts: Vec<(&Path, Vec<String>)> = parts
+                .iter()
+                .map(|(p, c)| (Path::new(p.as_str()), c.clone()))
+                .collect();
+            match &output_dir {
+                Some(out) => {
+                    crate::svar3::view::commit_composed(&parts, Path::new(out)).map(|_| ())
+                }
+                None => crate::svar3::view::compose_meta(&parts).map(|_| ()),
+            }
+        })
+    })??;
+    Ok(())
+}
+
+/// `(field, op, threshold, keep_missing, scope)` from Python.
+type PyCallFilter = (usize, String, f64, bool, Option<Vec<u32>>);
+
+/// Write a region/sample/field subset of the SVAR3 store `source_dir` as a
+/// new store at `output_dir` (`SparseVar3.write_view`). `contigs` and
+/// `regions` (one sorted `[(start, end)]` list per contig) use the source's
+/// contig spellings; `samples` and `fields` index the source's samples and
+/// `meta.fields` (fields ascending). `call_filter` is `(field, op,
+/// threshold, keep_missing, scope)` with `scope` source sample indices or
+/// `None` for all.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (*, source_dir, output_dir, contigs, regions, regions_overlap, samples, fields, call_filter=None, threads=None, log_level="info".to_string(), receiver=None))]
+pub fn run_svar3_view(
+    py: Python,
+    source_dir: String,
+    output_dir: String,
+    contigs: Vec<String>,
+    regions: Vec<Vec<(u32, u32)>>,
+    regions_overlap: String,
+    samples: Vec<u32>,
+    fields: Vec<usize>,
+    call_filter: Option<PyCallFilter>,
+    threads: Option<usize>,
+    log_level: String,
+    receiver: Option<Py<crate::PyEventReceiver>>,
+) -> PyResult<()> {
+    use crate::svar3::view::{CallFilter3, CmpOp, ViewParams, write_view};
+    let overlap = parse_overlap(&regions_overlap)?;
+    let call_filter = call_filter
+        .map(|(field, op, threshold, keep_missing, scope)| {
+            let op = CmpOp::parse(&op).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "call_filter op must be one of <, <=, >, >=, ==, !=; got {op:?}"
+                ))
+            })?;
+            Ok::<_, PyErr>(CallFilter3 {
+                field,
+                op,
+                threshold,
+                keep_missing,
+                scope: scope.map(|s| s.into_iter().collect()),
+            })
+        })
+        .transpose()?;
+    let (threads, _) = cores(threads);
+    let params = ViewParams {
+        contigs,
+        regions,
+        overlap,
+        samples,
+        fields,
+        call_filter,
+        threads,
+    };
+    let sink = event_sink(py, &receiver, 1);
+    // A panic on a corrupt source becomes OSError, as for the readers.
+    py.detach(|| {
+        guard(|| {
+            crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
+                write_view(
+                    Path::new(&source_dir),
+                    Path::new(&output_dir),
+                    &params,
+                    &sink,
+                )
+            })
+        })
+    })??;
+    Ok(())
+}
+
 /// Guards running now ([`guard`]); while > 0 the panic hook is silent.
 static QUIET_GUARDS: AtomicUsize = AtomicUsize::new(0);
 
