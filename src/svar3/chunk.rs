@@ -279,7 +279,8 @@ pub struct SiteIn {
     pub pos_off: u32,
     /// SNP: 2-bit code; indel: svar2 u32 key.
     pub key: u32,
-    /// `Some(negative offset of the true start from the tile start)` iff
+    /// `Some(negative offset of the original site's `pos` (its anchor base)
+    /// from the tile start)` iff
     /// this is a continuation row (spec §5.6).
     pub cont_start: Option<i32>,
     pub del_len: u32,

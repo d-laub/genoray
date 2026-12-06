@@ -52,7 +52,7 @@
 //! | field            | type       | len           | meaning                                      |
 //! |------------------|------------|---------------|----------------------------------------------|
 //! | `offsets`        | `Vec<i64>` | `n_cells + 1` | cell `i`'s calls are `offsets[i]..offsets[i+1]` |
-//! | `pos`            | `Vec<u32>` | `n_calls`     | 0-based start (true start for deletions)     |
+//! | `pos`            | `Vec<u32>` | `n_calls`     | 0-based anchor (first REF) base; DEL removes `[pos+1, pos+1-ilen)` |
 //! | `ilen`           | `Vec<i32>` | `n_calls`     | ALT − REF length: 0 SNP, > 0 INS, < 0 DEL    |
 //! | `allele_offsets` | `Vec<i64>` | `n_calls + 1` | call `j`'s ALT is `alleles[ao[j]..ao[j+1]]`  |
 //! | `alleles`        | `Vec<u8>`  | total bytes   | ALT bytes back to back (empty for a pure DEL)|
@@ -227,7 +227,9 @@ impl AltRef<'_> {
 /// One decoded call (or missing record) of a hap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Call<'a> {
-    /// 0-based start; a deletion's true start even from a continuation row.
+    /// 0-based anchor (first REF) base; a deletion removes
+    /// `[pos + 1, pos + 1 - ilen)`. A continuation row reports the original
+    /// site's anchor, not the tile start.
     pub pos: u32,
     /// ALT − REF length: 0 SNP, > 0 insertion, < 0 deletion.
     pub ilen: i32,
@@ -567,7 +569,7 @@ pub enum Overlap {
 /// [`ContigReader3::site_counts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SiteCount {
-    /// 0-based start (true start for deletions).
+    /// 0-based anchor (first REF) base, as in [`Call::pos`].
     pub pos: u32,
     pub class: Class,
     /// SNP: 2-bit code; indel: svar2 u32 key.

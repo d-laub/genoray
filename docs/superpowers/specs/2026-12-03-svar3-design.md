@@ -251,7 +251,7 @@ A deletion starting in tile `k` and ending in tile `k+j` is written in tile
 
 - A continuation row carries the same carrier and missing calls as the
   original, so a query in a tile never reads earlier tiles.
-- Its `pos_off` is 0. Its true start, as a negative offset from the tile
+- Its `pos_off` is 0. Its original `pos` (the anchor base), as a negative offset from the tile
   start, is in a small i32 column present only for continuation rows.
 - Continuation rows are excluded from `n_carrier`, `n_missing`, call rate,
   and `max_del`. A tile holding only continuation rows is still a non-empty

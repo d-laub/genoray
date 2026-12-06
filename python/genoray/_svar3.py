@@ -316,8 +316,9 @@ class SparseVar3:
     ) -> Ragged | tuple[Ragged, Ragged]:
         """Materialize the calls overlapping each region for `contig`.
 
-        Returns a record `Ragged` with fields `pos` (i32, 0-based, true start
-        for deletions), `ilen` (i32, ALT minus REF length) and `allele`
+        Returns a record `Ragged` with fields `pos` (i32, 0-based position of
+        the anchor/first REF base; a deletion removes `[pos + 1, pos + 1 -
+        ilen)`), `ilen` (i32, ALT minus REF length) and `allele`
         (opaque ALT bytes; empty for a pure deletion), shape
         `(R, S, P, None)`. Within a cell, calls are ordered by position.
         Each field selected at construction (`fields=`) is one more record
@@ -391,8 +392,8 @@ class SparseVar3:
         No haplotype is scanned: counts come from the chunk site tables and the
         callset site lists. One row per site overlapping each region (same
         overlap rule as `decode`), ordered by region then position. Columns:
-        `region` (u32, index into `regions`), `pos` (i32, 0-based, true start
-        for deletions), `ilen` (i32), `allele` (binary; empty for a pure
+        `region` (u32, index into `regions`), `pos` (i32, 0-based anchor base,
+        as in `decode`), `ilen` (i32), `allele` (binary; empty for a pure
         deletion), `n_listed` (i64, haplotypes whose callset lists the site),
         `n_missing` (i64, of those, no-calls) and `call_rate` (f64,
         `(n_listed - n_missing) / n_listed`). Haplotypes of a callset that

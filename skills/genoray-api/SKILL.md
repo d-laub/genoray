@@ -65,6 +65,11 @@ source** rather than reasoning from first principles.
   before assuming they mean the same thing as everywhere else this name
   appears (`VCF.chunk`/`chunk_ranges`, `PGEN.chunk`/`chunk_ranges`, etc.,
   where it caps one chunk directly).
+- Variant `pos` in SVAR2 and SVAR3 decoded output (`decode`, `_decode_pairs`, `call_rate`,
+  and the `pos` behind `ilen_prefix` / `region_ilen`) is the 0-based **anchor (first REF) base**,
+  not the first deleted base. A deletion with `ilen < 0` removes reference bases
+  `[pos + 1, pos + 1 - ilen)`, and a pure deletion's ALT (`allele`) is empty. This matches
+  GenVarLoader's convention; the anchor base is recovered downstream.
 - Contig names auto-normalize: `"chr1"` and `"1"` both work regardless of file convention (`ContigNormalizer`).
 - Missing genotype = `-1` (int). Missing dosage = `np.nan` (float32).
 - Ploidy is 2 by default; `SparseVar.from_vcf`/`from_pgen` (and `genoray write-svar1`) accept `haploid=True` / `--haploid`, which OR-collapses haplotypes into a single haploid call per sample and records `ploidy=1` in metadata (intended for unphased somatic data).
@@ -932,7 +937,7 @@ sv = SparseVar2("out.svar2")
 regions = [(0, 40), (1_000, 2_000)]   # 0-based half-open [start, end)
 
 # Analysis path — decode to a seqpro Ragged record (one call per contig)
-rag = sv.decode("chr1", regions)      # fields pos (i32), ilen (i32), allele (ALT bytes)
+rag = sv.decode("chr1", regions)      # fields pos (i32, anchor base), ilen (i32), allele (ALT bytes)
                                       # + one per selected field (see "Reading
                                       # INFO/FORMAT fields" below); shape
                                       # (R, S, P, None); pure-DEL ALT is empty
