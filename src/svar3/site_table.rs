@@ -111,9 +111,15 @@ const F_KEY: usize = 1;
 const F_DEL: usize = 2;
 const F_NC: usize = 3;
 const F_NM: usize = 4;
-const N_FIELDS: usize = 5;
-/// Bytes of a class head: 5 field widths, the `cont` column width, two zero
-/// bytes, `n_cont` (u32), and the 5 FOR bases (u32).
+/// Ordinal of the site among the callset list's rows with the same
+/// `(pos, key)` (0 unless the callset holds duplicate atoms). No FOR base:
+/// its width is head byte 6 and its base is 0.
+const F_DUP: usize = 5;
+/// Fields with a stored FOR base.
+const N_BASED: usize = 5;
+const N_FIELDS: usize = 6;
+/// Bytes of a class head: 5 field widths, the `cont` column width, the
+/// `dup` width, one zero byte, `n_cont` (u32), and the 5 FOR bases (u32).
 pub(super) const CLASS_HEAD: usize = 32;
 /// Marks a flag kind with no dense sites (its bitset is omitted).
 const ABSENT: usize = usize::MAX;
@@ -125,7 +131,7 @@ fn record_fields(s: &SiteIn) -> [u32; N_FIELDS] {
         Some(_) => (0, 0),
         None => (s.carriers.len() as u32, s.missing.len() as u32),
     };
-    [s.pos_off & SB_MASK, s.key, s.del_len, nc, nm]
+    [s.pos_off & SB_MASK, s.key, s.del_len, nc, nm, s.dup]
 }
 
 /// Bits needed for `v`.
@@ -149,8 +155,9 @@ fn write_class(buf: &mut Vec<u8>, sites: &[SiteIn]) {
             let (min, max) = recs
                 .iter()
                 .fold((u32::MAX, 0u32), |(lo, hi), r| (lo.min(r[f]), hi.max(r[f])));
-            base[f] = min;
-            width[f] = bit_width(max - min);
+            // `dup` has no stored base.
+            base[f] = if f == F_DUP { 0 } else { min };
+            width[f] = bit_width(max - base[f]);
         }
     }
     let cont: Vec<u32> = sites[..n_cont]
@@ -158,10 +165,10 @@ fn write_class(buf: &mut Vec<u8>, sites: &[SiteIn]) {
         .map(|s| s.cont_start.unwrap().unsigned_abs())
         .collect();
     let cw = cont.iter().copied().max().map_or(0, bit_width);
-    buf.extend_from_slice(&width);
-    buf.extend_from_slice(&[cw, 0, 0]);
+    buf.extend_from_slice(&width[..N_BASED]);
+    buf.extend_from_slice(&[cw, width[F_DUP], 0]);
     buf.extend_from_slice(&(n_cont as u32).to_le_bytes());
-    for b in base {
+    for b in &base[..N_BASED] {
         buf.extend_from_slice(&b.to_le_bytes());
     }
     let mut w = BitWriter::default();
@@ -287,15 +294,15 @@ impl<'a> ClassRecs<'a> {
         let err = ChunkError::Corrupt("site_table");
         let head = cur.words(CLASS_HEAD / 8)?;
         let mut width = [0u8; N_FIELDS];
-        width.copy_from_slice(&head[..N_FIELDS]);
-        let cw = head[N_FIELDS];
+        width[..N_BASED].copy_from_slice(&head[..N_BASED]);
+        width[F_DUP] = head[6];
+        let cw = head[N_BASED];
         let n_cont = rd_u32(head, 8);
         let mut base = [0u32; N_FIELDS];
-        for (f, b) in base.iter_mut().enumerate() {
+        for (f, b) in base[..N_BASED].iter_mut().enumerate() {
             *b = rd_u32(head, 12 + 4 * f);
         }
-        if head[6] != 0
-            || head[7] != 0
+        if head[7] != 0
             || width.iter().any(|&w| w > 32)
             || cw > 32
             || n_cont > n
@@ -446,6 +453,11 @@ impl SubCols<'_> {
 /// range `[lo, hi)`. Keyed by the address of the class's `first` column, so
 /// a cursor carried to another chunk or class just misses. The default
 /// matches nothing.
+///
+/// A cursor must not outlive the view it was used with: it holds no
+/// borrow, so once that view's bytes are unmapped another chunk mapped at
+/// the same address would match it (and get wrong sub-blocks). Keep one
+/// per view, in the scope that holds the view.
 #[derive(Debug, Clone, Copy)]
 pub struct SbCursor {
     col: usize,
@@ -691,6 +703,7 @@ impl<'a> SiteTable<'a> {
             class,
             n_carrier: r[F_NC],
             n_missing: r[F_NM],
+            dup: r[F_DUP],
         }
     }
 
@@ -807,4 +820,191 @@ fn check_sub_ranks(
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svar3::chunk::{ChunkIn, ChunkView, encode_chunk};
+    use proptest::prelude::*;
+
+    /// A class sub-table written by hand: `widths` (record order, `dup`
+    /// last), FOR `bases` of the first 5 fields, and per record the stored
+    /// deltas (each below `2^width`).
+    fn class_bytes(
+        widths: [u8; N_FIELDS],
+        bases: [u32; N_BASED],
+        deltas: &[[u64; N_FIELDS]],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&widths[..N_BASED]);
+        buf.extend_from_slice(&[0, widths[F_DUP], 0]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for b in bases {
+            buf.extend_from_slice(&b.to_le_bytes());
+        }
+        let mut w = BitWriter::default();
+        for d in deltas {
+            for f in 0..N_FIELDS {
+                w.push(d[f], widths[f] as usize);
+            }
+        }
+        push_words(&mut buf, &w.words);
+        buf
+    }
+
+    fn arb_class() -> impl Strategy<Value = ([u8; N_FIELDS], [u32; N_BASED], Vec<[u64; N_FIELDS]>)>
+    {
+        let widths = (0u8..=14, 0u8..=32, 0u8..=32, 0u8..=32, 0u8..=32, 0u8..=32)
+            .prop_map(|(a, b, c, d, e, f)| [a, b, c, d, e, f]);
+        // Bases: pos below a sub-block; the others anywhere, often near
+        // u32::MAX so base + delta wraps.
+        let near_max = prop_oneof![any::<u32>(), (0u32..64).prop_map(|x| u32::MAX - x)];
+        let bases = (
+            0u32..(1 << SUBBLOCK_SHIFT),
+            near_max.clone(),
+            near_max.clone(),
+            near_max.clone(),
+            near_max,
+        )
+            .prop_map(|(a, b, c, d, e)| [a, b, c, d, e]);
+        (widths, bases, 0usize..40).prop_flat_map(|(w, b, n)| {
+            let rec = w.map(|wi| (0u64..=low_mask(wi as usize)).boxed());
+            let rec = (
+                rec[0].clone(),
+                rec[1].clone(),
+                rec[2].clone(),
+                rec[3].clone(),
+                rec[4].clone(),
+                rec[5].clone(),
+            )
+                .prop_map(|(a, b, c, d, e, f)| [a, b, c, d, e, f]);
+            (Just(w), Just(b), proptest::collection::vec(rec, n))
+        })
+    }
+
+    proptest! {
+        /// Every field of every record reads back as base + delta (wrapping),
+        /// through both the one-window and the field-by-field (stride > 128
+        /// bits) decode.
+        #[test]
+        fn record_fields_roundtrip((widths, bases, deltas) in arb_class()) {
+            let bytes = class_bytes(widths, bases, &deltas);
+            let n = deltas.len() as u32;
+            let mut cur = Cursor { bytes: &bytes, at: 0, what: "site_table" };
+            let rc = ClassRecs::parse(&mut cur, n, false).unwrap();
+            cur.finish().unwrap();
+            for (i, d) in deltas.iter().enumerate() {
+                let want: [u32; N_FIELDS] = std::array::from_fn(|f| {
+                    let base = if f == F_DUP { 0 } else { bases[f] };
+                    base.wrapping_add(d[f] as u32)
+                });
+                prop_assert_eq!(rc.record(i as u32), want, "record {}", i);
+                for (f, &w) in want.iter().enumerate() {
+                    prop_assert_eq!(rc.field(i as u32, f), w);
+                }
+                prop_assert_eq!(rc.rel(i as u32), want[F_POS] & SB_MASK);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_records_use_field_fallback() {
+        // stride 14 + 5 * 32 = 174 bits > 128.
+        let widths = [14, 32, 32, 32, 32, 32];
+        let bases = [7, u32::MAX, u32::MAX - 1, 0, 1];
+        let deltas: Vec<[u64; N_FIELDS]> = (0..9u64)
+            .map(|i| [i * 1000 % 16384, i, u32::MAX as u64 - i, i << 28, 3 * i, i])
+            .collect();
+        let bytes = class_bytes(widths, bases, &deltas);
+        let mut cur = Cursor {
+            bytes: &bytes,
+            at: 0,
+            what: "site_table",
+        };
+        let rc = ClassRecs::parse(&mut cur, 9, false).unwrap();
+        assert_eq!(rc.stride, 174);
+        for (i, d) in deltas.iter().enumerate() {
+            let r = rc.record(i as u32);
+            assert_eq!(r[F_KEY], u32::MAX.wrapping_add(d[1] as u32));
+            assert_eq!(r[F_DEL], (u32::MAX - 1).wrapping_add(d[2] as u32));
+            assert_eq!(r[F_NC], d[3] as u32);
+            assert_eq!(r[F_DUP], d[5] as u32);
+        }
+    }
+
+    fn site(pos_off: u32, cont_start: Option<i32>, carriers: Vec<u32>) -> SiteIn {
+        SiteIn {
+            pos_off,
+            key: 0,
+            cont_start,
+            del_len: 5,
+            carriers,
+            missing: vec![],
+            dup: 0,
+        }
+    }
+
+    /// Sites at sub-block edges (16383 | 16384, 32768) and past an empty
+    /// interior sub-block (3): positions, `first_ge` and candidate ranges.
+    #[test]
+    fn subblock_edges_and_empty_interior() {
+        let pos = [0u32, 16383, 16384, 32768, 4 * 16384 + 5];
+        let c = ChunkIn {
+            n_haps: 2,
+            ploidy: 2,
+            snp: pos
+                .iter()
+                .map(|&p| SiteIn {
+                    del_len: 0,
+                    ..site(p, None, vec![0])
+                })
+                .collect(),
+            indel: vec![],
+            format: vec![],
+        };
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        for (i, &p) in pos.iter().enumerate() {
+            assert_eq!(v.site(i as u32).pos_off, p, "site {i}");
+        }
+        // Descending order through one cursor gives the same rows.
+        let mut cur = SbCursor::default();
+        for i in (0..pos.len() as u32).rev() {
+            assert_eq!(v.site_at(i, &mut cur).pos_off, pos[i as usize]);
+        }
+        let ge = |p| v.candidate_range(Class::Snp, p, p + 1).start;
+        assert_eq!(ge(16383), 1);
+        assert_eq!(ge(16384), 2);
+        assert_eq!(ge(16385), 3);
+        assert_eq!(ge(32768), 3);
+        assert_eq!(ge(32769), 4);
+        // Inside the empty sub-block 3: the next site is in sub-block 4.
+        assert_eq!(ge(3 * 16384 + 7), 4);
+        assert_eq!(v.candidate_range(Class::Snp, 3 * 16384, 4 * 16384), 4..4);
+        assert_eq!(v.candidate_range(Class::Snp, 16383, 32769), 1..4);
+    }
+
+    /// A chunk holding only continuation rows (a long deletion's later
+    /// tile): every row is at `pos_off` 0 with its `cont_start`, and counts 0.
+    #[test]
+    fn continuation_only_chunk() {
+        let c = ChunkIn {
+            n_haps: 4,
+            ploidy: 2,
+            snp: vec![],
+            indel: vec![site(0, Some(-30), vec![1]), site(0, Some(-7), vec![0, 3])],
+            format: vec![],
+        };
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        assert_eq!(v.n_sites(Class::Snp), 0);
+        assert_eq!(v.n_sites(Class::Indel), 2);
+        for (i, cs) in [(0u32, -30), (1, -7)] {
+            let s = v.site(i);
+            assert_eq!((s.pos_off, s.cont_start, s.n_carrier), (0, Some(cs), 0));
+            assert_eq!(s.del_len, 5);
+        }
+        assert_eq!(v.candidate_range(Class::Indel, 0, 100), 0..2);
+    }
 }

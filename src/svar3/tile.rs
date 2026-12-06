@@ -168,6 +168,10 @@ pub struct TileSite {
     pub info: Vec<u32>,
     /// FORMAT values of the carrier samples; shared with continuation rows.
     pub format: Arc<SiteFormat>,
+    /// Ordinal among the earlier callset-list rows of the class with the
+    /// same `(pos, key)` (duplicate atoms; 0 otherwise). Set by the tile
+    /// build; continuation rows keep the original's.
+    pub dup: u32,
 }
 
 /// One site's staged FORMAT values for its carrier samples.
@@ -233,6 +237,7 @@ struct PendingDel {
     carriers: Arc<HapSet>,
     missing: Arc<HapSet>,
     format: Arc<SiteFormat>,
+    dup: u32,
 }
 
 /// Long insertions already in a contig's LUT: position -> `(ALT bytes, LUT row)`.
@@ -486,6 +491,7 @@ impl Tiler {
                 missing: Arc::new(missing),
                 info,
                 format: Arc::new(format),
+                dup: 0,
             });
         }
         out
@@ -531,7 +537,14 @@ impl Tiler {
         let ts = self.tile_size as u64;
         let tile_start = t * ts;
 
+        // Stable: duplicate atoms keep stream order, which `dup` numbers.
         originals.sort_by_key(|s| (class_rank(s.class), s.pos, s.key));
+        for i in 1..originals.len() {
+            let (a, b) = (&originals[i - 1], &originals[i]);
+            if (a.class, a.pos, a.key) == (b.class, b.pos, b.key) {
+                originals[i].dup = originals[i - 1].dup + 1;
+            }
+        }
         for s in &originals {
             let cs = &mut self.sites;
             let (pos_list, key_list, info) = match s.class {
@@ -567,6 +580,7 @@ impl Tiler {
                     missing: Arc::clone(&d.missing),
                     info: Vec::new(),
                     format: Arc::clone(&d.format),
+                    dup: d.dup,
                 });
             }
         }
@@ -585,6 +599,7 @@ impl Tiler {
                         carriers: Arc::clone(&s.carriers),
                         missing: Arc::clone(&s.missing),
                         format: Arc::clone(&s.format),
+                        dup: s.dup,
                     });
                 }
             }
@@ -609,16 +624,16 @@ impl Tiler {
 mod tests {
     use super::*;
 
-    /// Row of `s`'s original in its class's callset list, by (pos, key).
+    /// Row of `s`'s original in its class's callset list: the first row
+    /// with its (pos, key), plus its `dup` ordinal.
     fn cs_row(cs: &CallsetSites, s: &TileSite) -> Option<u32> {
         let (p, k) = match s.class {
             Class::Snp => (&cs.snp_pos, &cs.snp_key),
             Class::Indel => (&cs.indel_pos, &cs.indel_key),
         };
         let pos = (s.pos as i64 + s.cont_start.unwrap_or(0) as i64) as u32;
-        (0..p.len())
-            .find(|&r| (p[r], k[r]) == (pos, s.key))
-            .map(|r| r as u32)
+        let r = (0..p.len()).find(|&r| (p[r], k[r]) == (pos, s.key))? + s.dup as usize;
+        (r < p.len() && (p[r], k[r]) == (pos, s.key)).then_some(r as u32)
     }
     use crate::rvk::{VarKey, classify_variant};
     use crossbeam_channel::{Receiver, unbounded};

@@ -255,6 +255,9 @@ struct FieldAt {
     /// site's identity in the callset site list.
     pos: u32,
     key: u32,
+    /// Ordinal among the list's rows with this `(pos, key)` (chunk record
+    /// `dup`).
+    dup: u32,
     chunk_row: u64,
     /// Block-local hap.
     hap: u32,
@@ -486,11 +489,12 @@ struct CallsetSites {
 
 impl CallsetSites {
     fn lists(&self, class: Class, pos: u32, key: u32) -> bool {
-        self.row_of(class, pos, key).is_some()
+        self.row_of(class, pos, key, 0).is_some()
     }
 
-    /// Row of `(pos, key)` in `class`'s list (binary search), if listed.
-    fn row_of(&self, class: Class, pos: u32, key: u32) -> Option<usize> {
+    /// Row of the `dup`-th site with `(pos, key)` in `class`'s list (binary
+    /// search for the first, then `dup` rows on), if listed.
+    fn row_of(&self, class: Class, pos: u32, key: u32, dup: u32) -> Option<usize> {
         let (p, k) = (
             self.pos[class as usize].get(),
             self.key[class as usize].get(),
@@ -505,6 +509,7 @@ impl CallsetSites {
                 hi = mid;
             }
         }
+        let lo = lo.checked_add(dup as usize)?;
         (lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key).then_some(lo)
     }
 
@@ -1243,6 +1248,7 @@ impl ContigReader3 {
                                     class: s.class,
                                     pos,
                                     key: s.key,
+                                    dup: s.dup,
                                     chunk_row: row,
                                     hap: local,
                                     loc,
@@ -1314,13 +1320,13 @@ impl ContigReader3 {
                 // The chunk stores no callset row: find the site by
                 // (pos, key) in its class's sorted list.
                 let k = at.class as usize;
-                let r = callset.row_of(at.class, at.pos, at.key).ok_or_else(|| {
-                    FieldReadError::InfoRow {
+                let r = callset
+                    .row_of(at.class, at.pos, at.key, at.dup)
+                    .ok_or_else(|| FieldReadError::InfoRow {
                         field: sel.field.name.clone(),
                         pos: at.pos,
                         key: at.key,
-                    }
-                })?;
+                    })?;
                 let row = at.class_rows[..k].iter().sum::<usize>() + r;
                 let b = callset.info[sel.meta_idx]
                     .as_ref()

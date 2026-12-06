@@ -351,3 +351,45 @@ def test_format_fields_missing_from_chunk_is_value_error(tmp_path: Path):
     sv3 = SparseVar3(out, fields=["GQ"])
     with pytest.raises(ValueError, match="FORMAT fields"):
         sv3.decode("chr1", [(0, 100)])
+
+
+@pytest.mark.parametrize("tile_size", [10, 1_000_000])
+def test_info_of_duplicate_atoms(tmp_path: Path, tile_size: int):
+    """Two records with the same (pos, ALT) are two rows of the callset site
+    list with equal (pos, key); each call reads its own row's INFO, whether
+    the duplicates' carriers share a block or not, and through a deletion's
+    continuation row too."""
+    b = (
+        VcfBuilder(samples=["a", "b", "c"], contigs=[("chr1", None)])
+        .fmt("GT")
+        .info("AC", Number.A, Type.INTEGER)
+    )
+    recs = [
+        # Same block (sample a, block_size=2): hap 0, then hap 1.
+        (3, "A", "C", ["1|0", "0|0", "0|0"], 11),
+        (3, "A", "C", ["0|1", "0|0", "0|0"], 12),
+        # Different blocks: sample b, then sample c.
+        (6, "G", "T", ["0|0", "1|0", "0|0"], 21),
+        (6, "G", "T", ["0|0", "0|0", "0|1"], 22),
+        # Duplicate deletions reaching later tiles, carriers in two blocks.
+        (8, "A" + "C" * 30, "A", ["0|0", "0|1", "0|0"], 31),
+        (8, "A" + "C" * 30, "A", ["0|0", "0|0", "1|0"], 32),
+    ]
+    for pos, ref, alt, gt, ac in recs:
+        b.record("chr1", pos, ref=ref, alt=[Seq(alt)], gt=gt, info={"AC": ac})
+    vcf = b.write(tmp_path / "d.vcf.gz", bgzip=True, index=True)
+    out = tmp_path / "d.svar3"
+    SparseVar3.from_vcf(out, vcf, tile_size=tile_size, block_size=2, info_fields=["AC"])
+    sv3 = SparseVar3(out, fields=["AC"])
+    rows = _rows(sv3.decode("chr1", [(0, 10)]), ["AC"])
+    assert rows == [
+        [(2, 0, b"C", 11)],
+        [(2, 0, b"C", 12)],
+        [(5, 0, b"T", 21)],
+        [(7, -30, b"", 31)],
+        [(7, -30, b"", 32)],
+        [(5, 0, b"T", 22)],
+    ]
+    # Through the continuation rows (tile 2 when tile_size = 10).
+    rows = _rows(sv3.decode("chr1", [(25, 30)]), ["AC"])
+    assert rows == [[], [], [], [(7, -30, b"", 31)], [(7, -30, b"", 32)], []]

@@ -273,6 +273,7 @@ fn encode_block(
             del_len: s.del_len,
             carriers,
             missing,
+            dup: s.dup,
         };
         match s.class {
             Class::Snp => snp.push(row),
@@ -2072,5 +2073,91 @@ mod tests {
         });
         let err = check_append(&meta, &mut params(&["x"]), &mut []).unwrap_err();
         assert!(err.to_string().contains("unknown"), "{err}");
+    }
+
+    /// Duplicate atoms (equal `(pos, key)`, two callset rows) each read their
+    /// own INFO row: duplicates in one block, in two blocks, and a deletion
+    /// pair read through its continuation rows in a later tile.
+    #[test]
+    fn info_of_duplicate_atoms() {
+        use crate::field::{FieldCategory, FieldSpec, HtslibType, StorageDtype};
+        use crate::svar3::reader::{ContigReader3, HapOut};
+        let tmp = tempfile::tempdir().unwrap();
+        let bcf = tmp.path().join("in.bcf");
+        // (pos, REF, ALT, haps, AC). Blocks are 2 haps (one sample) each.
+        let recs: [(i64, &[u8], &[u8], [i32; 6], i32); 6] = [
+            (3, b"A", b"C", [1, 0, 0, 0, 0, 0], 11),
+            (3, b"A", b"C", [0, 1, 0, 0, 0, 0], 12),
+            (6, b"G", b"T", [0, 0, 1, 0, 0, 0], 21),
+            (6, b"G", b"T", [0, 0, 0, 0, 0, 1], 22),
+            (8, b"ACCCCCCCCCCCCCCCCCCCC", b"A", [0, 0, 0, 1, 0, 0], 31),
+            (8, b"ACCCCCCCCCCCCCCCCCCCC", b"A", [0, 0, 0, 0, 1, 0], 32),
+        ];
+        {
+            let mut header = Header::new();
+            header.push_record(b"##contig=<ID=chr1,length=100000>");
+            header.push_record(b"##INFO=<ID=AC,Number=A,Type=Integer,Description=\"AC\">");
+            header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">");
+            for s in SAMPLES {
+                header.push_sample(s.as_bytes());
+            }
+            let mut w = Writer::from_path(&bcf, &header, false, Format::Bcf).unwrap();
+            for (pos, r, a, gt, ac) in &recs {
+                let mut rec = w.empty_record();
+                rec.set_rid(Some(0));
+                rec.set_pos(*pos);
+                rec.set_alleles(&[r, a]).unwrap();
+                rec.push_info_integer(b"AC", &[*ac]).unwrap();
+                let g: Vec<GenotypeAllele> =
+                    gt.iter().map(|&x| GenotypeAllele::Phased(x)).collect();
+                rec.push_genotypes(&g).unwrap();
+                w.write(&rec).unwrap();
+            }
+        }
+        crate::index_bcf_csi(bcf.to_str().unwrap()).unwrap();
+        for tile in [10u32, 1_000_000] {
+            let store = tmp.path().join(format!("store{tile}"));
+            let mut meta = Meta3::new(2, tile, 2, Missingness::Recorded);
+            let mut p = params(&SAMPLES);
+            p.fields = vec![FieldSpec {
+                name: "AC".into(),
+                category: FieldCategory::Info,
+                htype: HtslibType::Int,
+                dtype: StorageDtype::I32,
+                default: None,
+            }];
+            convert(
+                vec![("chr1".into(), vcf_source(&bcf))],
+                &store,
+                &mut meta,
+                p,
+                &EventSink::disabled(),
+            )
+            .unwrap();
+            let r = ContigReader3::open(&store, "chr1", &meta).unwrap();
+            let mut out = HapOut::default();
+            let ac = |out: &HapOut, i: usize| {
+                let v = &out.field_vals[0];
+                let at = out.calls[i].fidx as usize * 4;
+                i32::from_le_bytes(v[at..at + 4].try_into().unwrap())
+            };
+            // (hap, query) -> AC of each call, in call order.
+            let want: [(u32, u32, &[i32]); 8] = [
+                (0, 0, &[11]),
+                (1, 0, &[12]),
+                (2, 0, &[21]),
+                (5, 0, &[22]),
+                (3, 0, &[31]),
+                (4, 0, &[32]),
+                (3, 25, &[31]),
+                (4, 25, &[32]),
+            ];
+            for (hap, qs, acs) in want {
+                r.query_hap_fields(hap, qs, qs + 10, false, &[0], &mut out)
+                    .unwrap();
+                let got: Vec<i32> = (0..out.calls.len()).map(|i| ac(&out, i)).collect();
+                assert_eq!(got, acs, "tile {tile} hap {hap} qs {qs}");
+            }
+        }
     }
 }

@@ -76,10 +76,11 @@
 //!   | 5     | field widths u8 (<= 32), in record order: `pos`, `key`,      |
 //!   |       | `del_len`, `n_carrier`, `n_missing`                          |
 //!   | 1     | `cw` u8 (<= 32): width of the continuation column            |
-//!   | 2     | zero                                                         |
+//!   | 1     | width u8 (<= 32) of the sixth record field, `dup` (no base)  |
+//!   | 1     | zero                                                         |
 //!   | 4     | `n_cont` u32: leading continuation rows (0 for SNPs)         |
 //!   | 20    | FOR bases u32 of the 5 fields, in record order               |
-//!   | words | `n_class` records of `stride` = sum of the widths bits,      |
+//!   | words | `n_class` records of `stride` = sum of the 6 widths bits,    |
 //!   |       | LSB-first u64 words, no padding between records: record `i`  |
 //!   |       | is each field minus its base, at its width, in record order, |
 //!   |       | starting at bit `i * stride`; bits past the last are zero    |
@@ -87,18 +88,22 @@
 //!   |       | row `i` (no base), LSB-first u64 words                       |
 //!
 //!   Each width is the bit length of the class's (max - base) of the field
-//!   (base = min; 0 bits when constant), so a record is O(1)-addressable
+//!   (base = min, except `dup`'s, which is 0; 0 bits when constant), so a record is O(1)-addressable
 //!   and decodable without entropy coding. Fields: `pos` is
 //!   `pos_off & (SUBBLOCK_BP - 1)`, relative to the site's sub-block, which
-//!   the sub-index gives (the last `sb` with `first[sb] <= i`; the field is
+//!   the sub-index gives (the last `sb < n_subblocks` with
+//!   `first[sb] <= i`; the field is
 //!   at most 14 bits, its base below `SUBBLOCK_BP`, and a reader keeps the
 //!   low 14 bits of base + value); `key` (SNP: 2-bit code; indel:
 //!   svar2 u32 key); `del_len` (always 0 bits, base 0, for SNPs);
 //!   `n_carrier` / `n_missing` (calls of the site in this block; 0 on
-//!   continuation rows). Continuation rows (`pos_off` 0) are the first
-//!   `n_cont` records of the indel class. No record names the site's row
-//!   in the callset site list: INFO lookups find it by `(pos, key)` in the
-//!   class's sorted list. A region's rows of a class are the records
+//!   continuation rows); `dup`, the site's ordinal among its class's
+//!   callset-list rows with the same `(pos, key)` (0 bits unless the
+//!   callset holds duplicate atoms; continuation rows keep the original's).
+//!   Continuation rows (`pos_off` 0) are the first `n_cont` records of the
+//!   indel class. No record names the site's row in the callset site list:
+//!   INFO lookups take the first row with the site's `(pos, key)` in the
+//!   class's sorted list, plus `dup`. A region's rows of a class are the records
 //!   `[a, b)`: one contiguous byte range.
 //! - `hap_index`: three prefix-sum columns of `n_haps + 1` entries, stored
 //!   row-major (one record per hap) so that one hap's entries share a page:
@@ -283,6 +288,10 @@ pub struct SiteIn {
     /// Local hap ids in `[0, n_haps)`, strictly ascending, disjoint from
     /// `carriers`.
     pub missing: Vec<u32>,
+    /// Ordinal of the site among its class's callset-list rows with the
+    /// same `(pos, key)` (duplicate atoms; 0 otherwise). Continuation rows
+    /// keep their original's.
+    pub dup: u32,
 }
 
 /// One FORMAT field's values in a chunk, as given to [`encode_chunk`].
@@ -328,6 +337,8 @@ pub struct SiteOut {
     pub class: Class,
     pub n_carrier: u32,
     pub n_missing: u32,
+    /// See [`SiteIn::dup`].
+    pub dup: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1574,6 +1585,7 @@ mod tests {
             del_len,
             carriers,
             missing,
+            dup: 0,
         }
     }
 
@@ -1639,6 +1651,7 @@ mod tests {
                         del_len,
                         carriers,
                         missing,
+                        dup: r.below(3) as u32 * (r.below(4) == 0) as u32,
                     }
                 })
                 .collect()
@@ -1750,6 +1763,7 @@ mod tests {
                 class: *class,
                 n_carrier: if cont { 0 } else { s.carriers.len() as u32 },
                 n_missing: if cont { 0 } else { s.missing.len() as u32 },
+                dup: s.dup,
             };
             assert_eq!(v.site(i as u32), want, "site {i}");
         }
