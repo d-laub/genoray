@@ -856,6 +856,9 @@ pub enum ReadError {
     Corrupt(String),
     /// A field read met files that disagree with `meta.json`.
     Field(FieldReadError),
+    /// The store lacks data a query needs (not corruption): e.g. site ids
+    /// on a multi-callset store with no declared site-id map.
+    Unsupported(String),
 }
 
 impl ReadError {
@@ -867,7 +870,7 @@ impl ReadError {
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Corrupt(m) => f.write_str(m),
+            Self::Corrupt(m) | Self::Unsupported(m) => f.write_str(m),
             Self::Field(e) => e.fmt(f),
         }
     }
@@ -991,6 +994,10 @@ pub struct ContigReader3 {
     /// Multi-callset stores: the site-id map for the store's callset count
     /// (`site_ids/{n}.bin`, [`super::site_ids`]), if written.
     site_ids: Option<(Bytes, SiteIdLayout)>,
+    /// Multi-callset store without the `site_ids_map` feature whose map
+    /// file exists anyway (appended by a build that wrote maps before the
+    /// feature was declared): never used, only named in the id error.
+    site_ids_undeclared: bool,
 }
 
 /// One selected field, resolved for a query.
@@ -1257,8 +1264,12 @@ impl ContigReader3 {
         } else {
             None
         };
+        let site_ids_undeclared = callsets.len() > 1
+            && !meta.has_site_ids_map()
+            && p.site_ids_bin(callsets.len()).exists();
         Ok(ContigReader3 {
             site_ids,
+            site_ids_undeclared,
             contig: contig.to_string(),
             callsets,
             chunks,
@@ -2522,11 +2533,20 @@ impl ContigReader3 {
     /// maps: re-convert, or append with this build).
     fn require_site_ids(&self) -> Result<(), ReadError> {
         if self.callsets.len() > 1 && self.site_ids.is_none() {
-            return Err(ReadError::Corrupt(format!(
-                "this multi-callset SVAR3 store has no site-id map (site_ids/{}.bin, feature \
-                 site_ids_map; written by append); re-convert it to use site ids",
-                self.callsets.len()
-            )));
+            let n = self.callsets.len();
+            return Err(ReadError::Unsupported(if self.site_ids_undeclared {
+                format!(
+                    "this multi-callset SVAR3 store has site_ids/{n}.bin but does not declare \
+                     feature site_ids_map, so the map is not trusted; appending with this \
+                     genoray, or re-converting, adds it"
+                )
+            } else {
+                format!(
+                    "this multi-callset SVAR3 store has no site-id map (site_ids/{n}.bin, \
+                     feature site_ids_map; written by append); appending with this genoray, \
+                     or re-converting, adds it"
+                )
+            }));
         }
         Ok(())
     }

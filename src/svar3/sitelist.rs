@@ -869,6 +869,27 @@ mod tests {
                     let _ = (c.pos(), c.key());
                     c.advance();
                 }
+                let n = v.n_rows();
+                for blk in 0..n.div_ceil(ROWS_PER_BLOCK) {
+                    for p in [0, 1, 5, 12345, 1 << 20, u32::MAX] {
+                        let _ = v.block_successor(blk, p);
+                    }
+                }
+                for from in [0, n / 3, n / 2] {
+                    for end in [n, n / 2 + 1, from + 1] {
+                        let end = end.min(n);
+                        if from >= end {
+                            continue;
+                        }
+                        let mut c = v.cursor(from);
+                        for p in [0, 5, 12345, 1 << 20, u32::MAX] {
+                            c.seek_ge(p, end);
+                            if c.row() < v.n_rows() {
+                                let _ = (c.pos(), c.key());
+                            }
+                        }
+                    }
+                }
             }
         }
     }

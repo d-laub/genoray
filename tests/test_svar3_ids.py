@@ -193,10 +193,37 @@ def test_multi_callset_without_feature_fails_ids_only(tmp_path: Path):
     assert any(store.rglob("site_ids/2.bin"))
     sv = SparseVar3(store)
     np.testing.assert_array_equal(_calls_pos(sv, st, en, sm), want)
-    with pytest.raises(OSError, match="re-convert"):
+    with pytest.raises(OSError, match="re-convert") as e:
         sv._decode_pairs_ids("chr1", st, en, sm)
+    msg = str(e.value)
+    assert "does not declare" in msg and "appending with this genoray" in msg
+    assert "corrupt" not in msg
     with pytest.raises(OSError, match="re-convert"):
         sv._site_table("chr1")
+
+
+def test_append_to_undeclared_map_store(tmp_path: Path):
+    """Appending to a store with an old map file but no `site_ids_map`
+    writes a fresh map for the new callset count, removes the old one,
+    declares the feature, and gives correct ids."""
+    sv = _store(tmp_path, True)
+    store = tmp_path / "app.svar3"
+    _edit_meta(store, lambda m: m["features"]["optional"].remove("site_ids_map"))
+    assert any(store.rglob("site_ids/2.bin"))
+    sv = SparseVar3(store)
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(_write_e(tmp_path))
+    assert "site_ids_map" in _meta(store)["features"]["optional"]
+    assert [p.name for p in store.rglob("site_ids/*")] == ["3.bin"]
+    sv = SparseVar3(store)
+    table = sv._site_table("chr1")
+    np.testing.assert_array_equal(table["site_id"], np.arange(len(table["site_id"])))
+    np.testing.assert_array_equal(table["pos"], [99, 149, 199, 249, 299, 399])
+    st, en, sm = _pairs(sv)
+    _check_ids_follow_decode(sv, [*st, 0], [*en, 10_000], [*sm, "e"])
+    # 100 A>G is one site for callsets A, B and the new one.
+    d = sv._decode_pairs_ids("chr1", [99, 99, 99], [100, 100, 100], ["a", "c", "e"])
+    assert len(d["site"]) == 4 and set(d["site"].tolist()) == {0}
 
 
 def _write_e(tmp: Path) -> Path:

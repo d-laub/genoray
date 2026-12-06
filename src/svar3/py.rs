@@ -1046,11 +1046,13 @@ fn missingness_unknown(py: Python<'_>, msg: &str) -> PyErr {
 }
 
 /// A reader error as a Python exception: corruption is
-/// `OSError("store is corrupt: ...")`, a field/meta mismatch `ValueError`.
+/// `OSError("store is corrupt: ...")`, missing optional data (e.g. no
+/// site-id map) a plain `OSError`, a field/meta mismatch `ValueError`.
 fn read_err(e: ReadError) -> PyErr {
     match e {
         ReadError::Corrupt(m) => PyIOError::new_err(format!("store is corrupt: {m}")),
         ReadError::Field(f) => PyValueError::new_err(f.to_string()),
+        ReadError::Unsupported(m) => PyIOError::new_err(m),
     }
 }
 

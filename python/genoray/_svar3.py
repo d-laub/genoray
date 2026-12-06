@@ -1513,7 +1513,12 @@ class SparseVar3:
             mode: `"copy"` (default), `"hardlink"`, `"symlink"` or `"move"`
                 (moves the directories out of this store, which can no longer
                 read them). A store sharing contig directories with another
-                (`"hardlink"`/`"symlink"`) refuses `append`.
+                (`"hardlink"`/`"symlink"`) refuses `append`. A `"symlink"`
+                output's source does not: appending to the source changes
+                the output too, and deletes the superseded site-id map
+                (`site_ids/{n}.bin`) through the shared directories, so the
+                output's site-id queries then fail. Re-copy it, or use
+                `"copy"`.
             overwrite: Replace an existing `output`.
 
         Raises:

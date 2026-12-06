@@ -39,8 +39,12 @@ use super::layout;
 
 /// The major format version: readers refuse any other.
 pub const FORMAT_VERSION: u32 = 3;
-/// The format revision this writer produces (`meta.format_minor`):
-/// 0 = no features, 1 = `chunk_checksum`, 2 = `site_ids_map`.
+/// The format revision this writer produces (`meta.format_minor`): the
+/// newest feature a fresh store of this build may declare (1 =
+/// `chunk_checksum`, 2 = `site_ids_map`). Informational only: features
+/// gate readers. Minor 0 is a store written before features existed; an
+/// append keeps a store's minor, so a minor-0 store appended by this build
+/// declares `site_ids_map`.
 pub const FORMAT_MINOR: u32 = 2;
 
 /// Optional feature: `chunk_crc32.bin` holds a CRC-32 of every chunk
