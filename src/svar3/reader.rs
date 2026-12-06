@@ -1452,9 +1452,12 @@ impl ContigReader3 {
         }
         // Tiles are scanned in order, but SNP/indel rows of a tile and the
         // continuation rows (reported at earlier positions) need merging.
+        // The calls are a few ascending runs (per tile and class), which the
+        // stable sort detects and merges in linear time; the unstable one
+        // does not.
         let order = |c: &Call| (c.pos, c.class as u8, c.key);
-        out.calls.sort_unstable_by_key(order);
-        out.missing.sort_unstable_by_key(order);
+        out.calls.sort_by_key(order);
+        out.missing.sort_by_key(order);
         Ok(())
     }
 

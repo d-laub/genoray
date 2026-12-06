@@ -449,6 +449,9 @@ impl SubCols<'_> {
     }
 }
 
+/// Sub-blocks an [`SbCursor`] steps forward through before searching.
+const SB_FORWARD_STEPS: u32 = 4;
+
 /// The sub-block a [`SiteTable::row_at`] call last found, with its site
 /// range `[lo, hi)`. Keyed by the address of the class's `first` column, so
 /// a cursor carried to another chunk or class just misses. The default
@@ -710,11 +713,40 @@ impl<'a> SiteTable<'a> {
     /// [`Self::sb_of`] through `cur`: the sub-block whose site range
     /// `[first[sb], first[sb + 1])` holds `idx` is the answer for every
     /// index in that range (`first` is nondecreasing), so it is cached.
+    ///
+    /// An ascending sweep that leaves the cached range steps forward from
+    /// it: `cur.hi` is `first[cur.sb + 1]`, so sub-block `cur.sb + 1` (or
+    /// the next non-empty one) costs one read of `first`, not a search.
+    /// Past [`SB_FORWARD_STEPS`] sub-blocks it falls back to the search.
     #[inline]
     fn sb_cached(&self, k: usize, idx: u32, cur: &mut SbCursor) -> u32 {
         let f = &self.sub[k].first;
-        if cur.col == f.addr() && cur.lo <= idx && idx < cur.hi {
-            return cur.sb;
+        if cur.col == f.addr() {
+            if cur.lo <= idx && idx < cur.hi {
+                return cur.sb;
+            }
+            if idx >= cur.hi {
+                let (mut sb, mut lo) = (cur.sb, cur.hi);
+                for _ in 0..SB_FORWARD_STEPS {
+                    sb += 1;
+                    if sb >= self.n_sb {
+                        break;
+                    }
+                    // `first[sb] == lo <= idx`; with `first` nondecreasing,
+                    // `idx < first[sb + 1]` makes `sb` the last such.
+                    let hi = f.get(sb + 1);
+                    if idx < hi {
+                        *cur = SbCursor {
+                            col: f.addr(),
+                            sb,
+                            lo,
+                            hi,
+                        };
+                        return sb;
+                    }
+                    lo = hi;
+                }
+            }
         }
         let sb = self.sb_of(k, idx);
         *cur = SbCursor {
@@ -983,6 +1015,51 @@ mod tests {
         assert_eq!(ge(3 * 16384 + 7), 4);
         assert_eq!(v.candidate_range(Class::Snp, 3 * 16384, 4 * 16384), 4..4);
         assert_eq!(v.candidate_range(Class::Snp, 16383, 32769), 1..4);
+    }
+
+    /// Ascending sweeps through one cursor, seeded by a candidate range and
+    /// skipping rows by several strides, cross sub-blocks forward
+    /// (including runs of empty ones and jumps past any forward-step
+    /// limit) and give the same rows and dense slots as fresh lookups.
+    #[test]
+    fn forward_sweeps_through_one_cursor() {
+        use crate::svar3::chunk::CallKind;
+        // Sub-blocks 0-2 hold 5 sites each, 3-9 are empty, then 10, 11, 30.
+        let mut pos: Vec<u32> = (0..3u32)
+            .flat_map(|sb| (0..5).map(move |j| sb * 16384 + 1000 * j))
+            .collect();
+        pos.extend([10 * 16384 + 3, 11 * 16384, 11 * 16384 + 9, 30 * 16384 + 1]);
+        let c = ChunkIn {
+            n_haps: 2,
+            ploidy: 2,
+            snp: pos
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| SiteIn {
+                    del_len: 0,
+                    ..site(p, None, if i % 2 == 0 { vec![0, 1] } else { vec![1] })
+                })
+                .collect(),
+            indel: vec![],
+            format: vec![],
+        };
+        let bytes = encode_chunk(&c);
+        let v = ChunkView::parse(&bytes).unwrap();
+        let n = pos.len() as u32;
+        for start in [0u32, 1, 4, 5, 14, 15, 16] {
+            for stride in [1usize, 2, 3, 6] {
+                let mut cur = SbCursor::default();
+                let p = pos[start as usize];
+                let r = v.candidate_range_cur(Class::Snp, p, u32::MAX, &mut cur);
+                assert_eq!(r.start, start);
+                for i in (start..n).step_by(stride) {
+                    let got = v.site_at(i, &mut cur).pos_off;
+                    assert_eq!(got, pos[i as usize], "{start} {stride} {i}");
+                    let fresh = v.dense_slot_at(CallKind::Carrier, i, &mut SbCursor::default());
+                    assert_eq!(v.dense_slot_at(CallKind::Carrier, i, &mut cur), fresh);
+                }
+            }
+        }
     }
 
     /// A chunk holding only continuation rows (a long deletion's later
