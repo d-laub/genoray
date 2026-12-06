@@ -1851,3 +1851,16 @@ than that bias.
 - `gvl-vars` (+3-5 %) and `read_bench` bb (-4-5 % q/s) remain slightly
   behind R8 on the final build, at about the run-to-run spread. Neither path
   touches the new site lists or `ilen_prefix`.
+
+## Accepted targets (maintainer decision, 2026-12-06)
+
+- **Cold pages:** ≤3 pages per occupied tile is met at biobank width (1.6 at
+  1 kb) and not at 1kGP density, where it is about 6.7. The maintainer accepted
+  this; no further layout change before release. At this density a 1 kb region's
+  site records alone span about 4 pages, and a 1kGP-scale store fits in page
+  cache.
+- **Cross product:** 2.4–2.6× SVAR2 at 100 kb, and 5.8–7.3× at 1 kb, is
+  accepted in place of ≥3×. The remaining time is per-hap queries plus writing
+  about 4 GB of output. The two output shrinks that could reach 3× are rejected:
+  - `str_off` as i32 would overflow past 2 GB of alleles per batch;
+  - dropping SNP allele bytes would change the output contract.
