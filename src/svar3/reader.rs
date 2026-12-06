@@ -614,9 +614,10 @@ pub struct ContigReader3 {
     field_layout: Vec<(usize, Option<u32>)>,
     /// Rows of `lut_offsets` (`n_long + 1`, or 0 when absent).
     n_lut_offsets: usize,
-    /// `ilen_prefix.bin` (spec §5.6), if the store has one, and the i32
-    /// element of each block's first row (layout.rs).
-    ilen_prefix: Option<Bytes>,
+    /// `ilen_prefix.bin` and `ilen_prefix_dir.bin` (spec §5.6), if the
+    /// store has them, and the directory row of each block's first row
+    /// (layout.rs).
+    ilen_prefix: Option<(Bytes, Bytes)>,
     ilen_prefix_start: Vec<u64>,
     /// Per chunk row: has [`ChunkView::parse`] fully validated it? Later
     /// reads of the row use [`ChunkView::parse_prevalidated`], skipping the
@@ -746,24 +747,44 @@ impl ContigReader3 {
             });
             field_layout.push((w, fmt));
         }
-        // `ilen_prefix.bin`: block b has (block_ntiles[b] + 1) rows of n_haps(b).
+        // `ilen_prefix`: block b has (block_ntiles[b] + 1) packed rows of
+        // n_haps(b) values, one directory entry each.
         let mut ilen_prefix_start = Vec::with_capacity(n_blocks);
-        let mut elems = 0u64;
-        for (b, &n) in block_ntiles.iter().enumerate() {
-            ilen_prefix_start.push(elems);
-            elems += (n as u64 + 1) * meta.blocks[b].n_haps as u64;
+        let mut rows_ip = 0u64;
+        for &n in &block_ntiles {
+            ilen_prefix_start.push(rows_ip);
+            rows_ip += n as u64 + 1;
         }
-        let ilen_prefix = match committed.ilen_prefix {
-            Some(len) => {
-                if len != 4 * elems {
+        let ilen_prefix = match (committed.ilen_prefix, committed.ilen_prefix_dir) {
+            (Some(_), None) => {
+                return Err(invalid(format!(
+                    "ilen_prefix.bin of {contig} is the pre-release raw i32 layout (no \
+                     ilen_prefix_dir.bin); re-convert this SVAR3 store"
+                )));
+            }
+            (Some(len), Some(dir_len)) => {
+                let want = rows_ip * super::ilen_prefix::DIR_ENTRY as u64;
+                if dir_len != want {
                     return Err(invalid(format!(
-                        "ilen_prefix.bin of {contig} has {len} committed bytes, expected {}",
-                        4 * elems
+                        "ilen_prefix_dir.bin of {contig} has {dir_len} committed bytes, \
+                         expected {want}"
                     )));
                 }
-                Some(Bytes::open(&p.ilen_prefix_bin(), len)?)
+                let data = Bytes::open(&p.ilen_prefix_bin(), len)?;
+                let dir = Bytes::open(&p.ilen_prefix_dir_bin(), dir_len)?;
+                let mut e = dir.get().chunks_exact(super::ilen_prefix::DIR_ENTRY);
+                for (b, &n) in block_ntiles.iter().enumerate() {
+                    for t in 0..=n {
+                        let entry = e.next().expect("length checked above");
+                        super::ilen_prefix::check_entry(entry, meta.blocks[b].n_haps, len)
+                            .map_err(|m| {
+                                invalid(format!("ilen_prefix of {contig} block {b} tile {t}: {m}"))
+                            })?;
+                    }
+                }
+                Some((data, dir))
             }
-            None => None,
+            (None, _) => None,
         };
         let mut callsets = Vec::with_capacity(meta.callsets.len());
         for (i, cs) in meta.callsets.iter().enumerate() {
@@ -853,13 +874,13 @@ impl ContigReader3 {
     /// last tile it is the hap's total. `None` when the store has no
     /// `ilen_prefix.bin`. Panics if `hap >= n_haps()`.
     pub fn ilen_prefix(&self, tile: u32, hap: u32) -> Option<i32> {
-        let bytes = self.ilen_prefix.as_ref()?;
+        let (data, dir) = self.ilen_prefix.as_ref()?;
         let (b, local) = self.locate(hap);
         let t = tile.min(self.block_ntiles[b]) as u64;
-        let width =
-            (self.block_hap_end[b] - if b == 0 { 0 } else { self.block_hap_end[b - 1] }) as u64;
-        let i = self.ilen_prefix_start[b] + t * width + local as u64;
-        Some(rd_u32(bytes.get(), i as usize) as i32)
+        let at = (self.ilen_prefix_start[b] + t) as usize * super::ilen_prefix::DIR_ENTRY;
+        // In range and checked at open.
+        let e = &dir.get()[at..at + super::ilen_prefix::DIR_ENTRY];
+        Some(super::ilen_prefix::get(e, data.get(), local))
     }
 
     /// `meta.fields` of the store this reader was opened on.

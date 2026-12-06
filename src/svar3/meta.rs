@@ -70,6 +70,14 @@ pub struct CommittedLens {
         skip_serializing_if = "Option::is_none"
     )]
     pub ilen_prefix: Option<u64>,
+    /// `ilen_prefix_dir.bin`: present iff `ilen_prefix` is (a store with
+    /// `ilen_prefix.bin` but no directory is a pre-release raw-i32 store).
+    #[serde(
+        rename = "ilen_prefix_dir.bin",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ilen_prefix_dir: Option<u64>,
     #[serde(rename = "indel/long_alleles.bin")]
     pub long_alleles: u64,
     #[serde(rename = "indel/long_allele_offsets.bin")]
@@ -199,6 +207,7 @@ mod tests {
                 chunk_len: 16,
                 block_ntiles: 8,
                 ilen_prefix: None,
+                ilen_prefix_dir: None,
                 long_alleles: 0,
                 long_allele_offsets: 8,
             },

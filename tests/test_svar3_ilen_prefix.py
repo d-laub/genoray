@@ -136,12 +136,31 @@ def test_ilen_prefix_meta(store: SparseVar3):
     meta = json.loads((store.path / "meta.json").read_text())
     assert meta["ilen_prefix"] is True
     for contig in meta["contigs"]:
-        n = meta["committed"][contig]["ilen_prefix.bin"]
+        c = meta["committed"][contig]
+        n, nd = c["ilen_prefix.bin"], c["ilen_prefix_dir.bin"]
         assert (store.path / contig / "ilen_prefix.bin").stat().st_size == n
-        # Decision 2 + one total row: (block_ntiles[b] + 1) rows per block.
+        assert (store.path / contig / "ilen_prefix_dir.bin").stat().st_size == nd
+        # Decision 2 + one total row: (block_ntiles[b] + 1) packed rows per
+        # block, one 16-byte directory entry each; rows are 8-byte words.
         ntiles = np.fromfile(store.path / contig / "block_ntiles.bin", "<u4")
+        assert nd == 16 * sum(int(t) + 1 for t in ntiles)
+        assert n % 8 == 0
+        # Packed: never more than the raw i32 grid.
         haps = [b["n_haps"] for b in meta["blocks"]]
-        assert n == 4 * sum((int(t) + 1) * h for t, h in zip(ntiles, haps))
+        assert n <= 4 * sum((int(t) + 1) * h for t, h in zip(ntiles, haps)) + 8 * nd
+
+
+def test_raw_ilen_prefix_store_is_refused(tmp_path: Path, vcf: Path):
+    """A pre-release store (raw i32 `ilen_prefix.bin`, no directory) raises
+    a clear OSError on read (appends: Rust `append_refuses_raw_ilen_prefix_store`)."""
+    out = tmp_path / "s.svar3"
+    SparseVar3.from_vcf(out, vcf, tile_size=TILE, block_size=4, ilen_prefix=True)
+    meta = json.loads((out / "meta.json").read_text())
+    for c in meta["committed"].values():
+        del c["ilen_prefix_dir.bin"]
+    (out / "meta.json").write_text(json.dumps(meta))
+    with pytest.raises(OSError, match="re-convert"):
+        SparseVar3(out).ilen_prefix("chr1", [0])
 
 
 def test_ilen_prefix_absent_raises(tmp_path: Path, vcf: Path):
@@ -167,12 +186,16 @@ def test_ilen_prefix_after_append(tmp_path: Path):
     SparseVar3.from_vcf(out, a, tile_size=TILE, block_size=2, ilen_prefix=True)
     meta = json.loads((out / "meta.json").read_text())
     old = {
-        c: (out / c / "ilen_prefix.bin").read_bytes()[: lens["ilen_prefix.bin"]]
+        c: {
+            f: (out / c / f).read_bytes()[: lens[f]]
+            for f in ("ilen_prefix.bin", "ilen_prefix_dir.bin")
+        }
         for c, lens in meta["committed"].items()
     }
     # A crashed earlier append: uncommitted rows and a writer spool linger.
-    with open(out / "chr2" / "ilen_prefix.bin", "ab") as f:
-        f.write(b"\xff" * 12)
+    for f in ("ilen_prefix.bin", "ilen_prefix_dir.bin"):
+        with open(out / "chr2" / f, "ab") as fh:
+            fh.write(b"\xff" * 12)
     (out / "chr1" / "ilen_prefix.spool").write_bytes(b"\xff" * 8)
     sv = SparseVar3(out)
     with pytest.warns(SparseVar3AppendWarning):
@@ -180,10 +203,12 @@ def test_ilen_prefix_after_append(tmp_path: Path):
     new = json.loads((out / "meta.json").read_text())
     assert new["ilen_prefix"] is True
     assert not list(out.rglob("*.spool"))
-    for c, before in old.items():
-        n = new["committed"][c]["ilen_prefix.bin"]
-        assert n > len(before)  # new blocks got their own rows
-        assert (out / c / "ilen_prefix.bin").read_bytes()[: len(before)] == before
+    for c, files in old.items():
+        for f, before in files.items():
+            assert (out / c / f).read_bytes()[: len(before)] == before
+        # New blocks got their own rows.
+        n = new["committed"][c]["ilen_prefix_dir.bin"]
+        assert n > len(files["ilen_prefix_dir.bin"])
     _check_all(sv, n_tiles=70)
     # Old blocks past their last tile read their total.
     got = sv.ilen_prefix("chr1", [8, 63, 64])

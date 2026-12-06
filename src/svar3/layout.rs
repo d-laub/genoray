@@ -11,7 +11,8 @@
 //!     ├── chunk_offset.bin            # u64 LE, ragged block-major (decision 1)
 //!     ├── chunk_len.bin               # u32 LE, parallel to chunk_offset.bin
 //!     ├── block_ntiles.bin            # u32 LE, one per block: its row count
-//!     ├── ilen_prefix.bin             # optional, i32 LE (decision 2; see below)
+//!     ├── ilen_prefix.bin             # optional, packed rows (decision 2; see below)
+//!     ├── ilen_prefix_dir.bin         # optional, 16 B per ilen_prefix row
 //!     ├── callsets/{i}/{snp,indel}/sites.bin      # compact (pos, key) list (decision 12; svar3::sitelist)
 //!     ├── callsets/{i}/info/{name}.bin             # INFO: SNP rows then indel rows, resolved dtype
 //!     └── indel/
@@ -40,16 +41,19 @@
 //! # `ilen_prefix.bin` (spec §5.6, decision 2; present iff `meta.ilen_prefix`)
 //!
 //! Block-major like the chunk index: block 0's rows, then block 1's ...
-//! Block `b` has `block_ntiles[b] + 1` rows of `n_haps(b)` i32 each (hap
-//! order within the block). Row `t <= block_ntiles[b]` of hap `h` is the sum
+//! Block `b` has `block_ntiles[b] + 1` rows of `n_haps(b)` i32 values each
+//! (hap order within the block), frame-of-reference packed per row
+//! ([`crate::svar3::ilen_prefix`]): `ilen_prefix_dir.bin` has one 16-byte
+//! entry per row (data offset, base, bit width) and `ilen_prefix.bin` the
+//! rows' packed words. Row `t <= block_ntiles[b]` of hap `h` is the sum
 //! of the full `ilen` (`decode`'s: INS > 0, DEL < 0, SNP 0) of every call of
 //! `h` whose position lies in a tile `< t`, deletions crossing into later
 //! tiles included and counted once, in their start tile. The extra last row
 //! (`t = block_ntiles[b]`) is therefore the hap's total on the contig, which
 //! is also the value of every tile `t > block_ntiles[b]` (a block has no call
 //! there), so readers answer any tile without the block's rows ever being
-//! widened by a later append. The first row of block `b` therefore starts at
-//! element `sum((block_ntiles[c] + 1) * n_haps(c) for c < b)`.
+//! widened by a later append. The directory entry of block `b`'s first row
+//! is therefore entry `sum(block_ntiles[c] + 1 for c < b)`.
 //!
 //! # Long-allele LUT
 //!
@@ -84,6 +88,7 @@ pub const CHUNK_OFFSET_BIN: &str = "chunk_offset.bin";
 pub const CHUNK_LEN_BIN: &str = "chunk_len.bin";
 pub const BLOCK_NTILES_BIN: &str = "block_ntiles.bin";
 pub const ILEN_PREFIX_BIN: &str = "ilen_prefix.bin";
+pub const ILEN_PREFIX_DIR_BIN: &str = "ilen_prefix_dir.bin";
 pub const LONG_ALLELES_BIN: &str = "indel/long_alleles.bin";
 pub const LONG_ALLELE_OFFSETS_BIN: &str = "indel/long_allele_offsets.bin";
 
@@ -122,6 +127,12 @@ impl Paths3 {
 
     pub fn ilen_prefix_bin(&self) -> PathBuf {
         self.contig_dir.join(ILEN_PREFIX_BIN)
+    }
+
+    /// `ilen_prefix_dir.bin`: one 16-byte entry per `ilen_prefix` row
+    /// ([`crate::svar3::ilen_prefix`]).
+    pub fn ilen_prefix_dir_bin(&self) -> PathBuf {
+        self.contig_dir.join(ILEN_PREFIX_DIR_BIN)
     }
 
     /// Writer scratch: `ilen_prefix.bin` rows tile-major, transposed to

@@ -62,6 +62,7 @@ use crate::nrvk::LongAlleleTableWriter;
 use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
 
 use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, encode_chunk};
+use super::ilen_prefix;
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, sync_dir};
 use super::sitelist;
@@ -499,18 +500,20 @@ impl IlenPrefix {
         Ok(())
     }
 
-    /// Spool the total row, then append the rows to `ilen_prefix.bin` after
-    /// its committed `base` bytes, block-major: first one zero row per hap of
-    /// `old_haps` (earlier blocks, when the contig is new to the store: no
-    /// tile, so their only row is a zero total), then for each of `blocks`
-    /// its `next_tile + 1` rows. Deletes the spool; returns the new length.
+    /// Spool the total row, then append the rows, packed
+    /// ([`super::ilen_prefix`]), to `ilen_prefix.bin` / `ilen_prefix_dir.bin`
+    /// after their committed `base` bytes, block-major: first one zero row
+    /// (width 0, no data) per block of `old_blocks` (earlier blocks, when the
+    /// contig is new to the store: no tile, so their only row is a zero
+    /// total), then for each of `blocks` its `next_tile + 1` rows. Deletes
+    /// the spool.
     fn finish(
         mut self,
         paths: &Paths3,
-        base: u64,
-        old_haps: u64,
+        base: (u64, u64),
+        old_blocks: usize,
         blocks: &[(u32, u32)],
-    ) -> Result<u64, ConversionError> {
+    ) -> Result<(), ConversionError> {
         self.emit()?;
         let IlenPrefix {
             spool,
@@ -523,16 +526,16 @@ impl IlenPrefix {
             .into_inner()
             .map_err(|e| io_err(format!("flush {}", spool_path.display()))(e.into_error()))?;
         let path = paths.ilen_prefix_bin();
-        let mut out = BufWriter::with_capacity(1 << 20, open_at(&path, base)?);
-        let werr = || io_err(format!("write {}", path.display()));
-        let zeros = vec![0u8; 4 * n_haps.max(1) as usize];
-        let mut left = 4 * old_haps;
-        while left > 0 {
-            let n = left.min(zeros.len() as u64);
-            out.write_all(&zeros[..n as usize]).map_err(werr())?;
-            left -= n;
+        let dir_path = paths.ilen_prefix_dir_bin();
+        let mut out = BufWriter::with_capacity(1 << 20, open_at(&path, base.0)?);
+        let mut dir = BufWriter::with_capacity(1 << 16, open_at(&dir_path, base.1)?);
+        let werr = |p: &Path| io_err(format!("write {}", p.display()));
+        let zero = ilen_prefix::pack_row(&[], base.0, &mut Vec::new());
+        for _ in 0..old_blocks {
+            dir.write_all(&zero).map_err(werr(&dir_path))?;
         }
-        let mut buf = Vec::new();
+        let mut off = base.0;
+        let (mut buf, mut vals, mut data) = (Vec::new(), Vec::new(), Vec::new());
         for &(lo, hi) in blocks {
             buf.resize(4 * (hi - lo) as usize, 0);
             for t in 0..=next_tile as u64 {
@@ -540,16 +543,27 @@ impl IlenPrefix {
                     .seek(SeekFrom::Start(4 * (t * n_haps as u64 + lo as u64)))
                     .and_then(|_| io::Read::read_exact(&mut spool, &mut buf))
                     .map_err(io_err(format!("read {}", spool_path.display())))?;
-                out.write_all(&buf).map_err(werr())?;
+                vals.clear();
+                vals.extend(
+                    buf.chunks_exact(4)
+                        .map(|c| i32::from_le_bytes(c.try_into().unwrap())),
+                );
+                data.clear();
+                let e = ilen_prefix::pack_row(&vals, off, &mut data);
+                out.write_all(&data).map_err(werr(&path))?;
+                dir.write_all(&e).map_err(werr(&dir_path))?;
+                off += data.len() as u64;
             }
         }
-        let f = out
-            .into_inner()
-            .map_err(|e| io_err(format!("flush {}", path.display()))(e.into_error()))?;
-        f.sync_all().map_err(werr())?;
+        for (w, p) in [(out, &path), (dir, &dir_path)] {
+            let f = w
+                .into_inner()
+                .map_err(|e| io_err(format!("flush {}", p.display()))(e.into_error()))?;
+            f.sync_all().map_err(werr(p))?;
+        }
         drop(spool);
         fs::remove_file(&spool_path).map_err(io_err(format!("remove {}", spool_path.display())))?;
-        file_len(&path)
+        Ok(())
     }
 }
 
@@ -562,8 +576,6 @@ struct ContigCtx<'a> {
     blocks: &'a [(u32, u32)],
     /// Blocks the store had before this callset.
     old_blocks: usize,
-    /// Haplotypes in those blocks.
-    old_haps: u64,
     /// Write `ilen_prefix.bin` rows (`meta.ilen_prefix`).
     ilen_prefix: bool,
     /// Committed lengths before this callset (absent: a new contig).
@@ -734,8 +746,11 @@ fn write_contig(
         debug_assert!(ip.as_ref().is_none_or(|ip| ip.next_tile == cw.next_tile));
         cw.finish(&paths, &base, old_blocks)?;
         if let Some(ip) = ip {
-            let old_haps = if old_blocks > 0 { cx.old_haps } else { 0 };
-            ip.finish(&paths, base.ilen_prefix.unwrap_or(0), old_haps, cx.blocks)?;
+            let bases = (
+                base.ilen_prefix.unwrap_or(0),
+                base.ilen_prefix_dir.unwrap_or(0),
+            );
+            ip.finish(&paths, bases, old_blocks, cx.blocks)?;
         }
         Ok((sites, lut_offsets, atoms))
     })();
@@ -855,6 +870,11 @@ fn committed_lens(paths: &Paths3, ilen_prefix: bool) -> Result<CommittedLens, Co
         } else {
             None
         },
+        ilen_prefix_dir: if ilen_prefix {
+            Some(file_len(&paths.ilen_prefix_dir_bin())?)
+        } else {
+            None
+        },
         long_alleles: file_len(&paths.long_alleles_bin())?,
         long_allele_offsets: file_len(&paths.long_allele_offsets_bin())?,
     })
@@ -962,14 +982,13 @@ fn write_empty_site_list(
 
 /// A contig the store has but callset `callset` lacks: an empty site list
 /// and `n_blocks` zero `block_ntiles` entries (no tile) after `base`; with an
-/// `ilen_prefix.bin`, each new block's single (total) row, all zeros:
-/// `n_haps` (the callset's haps) zeros in all.
+/// `ilen_prefix.bin`, each new block's single (total) row, all zeros: one
+/// width-0 directory entry per block, no data.
 fn write_absent_contig(
     store: &Path,
     contig: &str,
     callset: usize,
     n_blocks: usize,
-    n_haps: u32,
     base: &CommittedLens,
     fields: &[FieldSpec],
 ) -> Result<CommittedLens, ConversionError> {
@@ -982,13 +1001,10 @@ fn write_absent_contig(
     )?;
     let mut out = base.clone();
     out.block_ntiles += 4 * n_blocks as u64;
-    if let Some(ip) = base.ilen_prefix {
-        append_synced(
-            &paths.ilen_prefix_bin(),
-            ip,
-            &vec![0u8; 4 * n_haps as usize],
-        )?;
-        out.ilen_prefix = Some(ip + 4 * n_haps as u64);
+    if let (Some(ip), Some(dir)) = (base.ilen_prefix, base.ilen_prefix_dir) {
+        let zero = ilen_prefix::pack_row(&[], ip, &mut Vec::new());
+        append_synced(&paths.ilen_prefix_dir_bin(), dir, &zero.repeat(n_blocks))?;
+        out.ilen_prefix_dir = Some(dir + (ilen_prefix::DIR_ENTRY * n_blocks) as u64);
     }
     Ok(out)
 }
@@ -1045,6 +1061,17 @@ pub fn check_append(
             "contig {c}: committed ilen_prefix.bin disagrees with meta.json ilen_prefix={}; \
              the store is damaged",
             meta.ilen_prefix
+        ));
+    }
+    if let Some(c) = meta
+        .committed
+        .iter()
+        .find(|(_, c)| c.ilen_prefix.is_some() && c.ilen_prefix_dir.is_none())
+        .map(|(c, _)| c)
+    {
+        return bad(format!(
+            "contig {c}: ilen_prefix.bin is the pre-release raw i32 layout (no \
+             ilen_prefix_dir.bin); re-convert this SVAR3 store"
         ));
     }
     let names = |it: &mut dyn Iterator<Item = (String, FieldCategory)>| {
@@ -1134,6 +1161,9 @@ fn recover_uncommitted(
         ];
         if let Some(n) = c.ilen_prefix {
             files.push((p.ilen_prefix_bin(), n));
+        }
+        if let Some(n) = c.ilen_prefix_dir {
+            files.push((p.ilen_prefix_dir_bin(), n));
         }
         for (path, len) in files {
             let have = file_len(&path)?;
@@ -1310,7 +1340,6 @@ pub fn write_callset(
         ploidy,
         blocks: &blocks,
         old_blocks: meta.blocks.len(),
-        old_haps: meta.blocks.iter().map(|b| b.n_haps as u64).sum(),
         ilen_prefix: meta.ilen_prefix,
         committed: &meta.committed,
         params: &params,
@@ -1339,15 +1368,7 @@ pub fn write_callset(
         let base = meta.committed.get(contig).ok_or_else(|| {
             ConversionError::Input(format!("contig {contig} has no committed lengths"))
         })?;
-        let c = write_absent_contig(
-            store,
-            contig,
-            callset,
-            blocks.len(),
-            n_haps,
-            base,
-            &params.fields,
-        )?;
+        let c = write_absent_contig(store, contig, callset, blocks.len(), base, &params.fields)?;
         absent.push((contig.clone(), c));
     }
     let all_contigs: Vec<String> = contigs
@@ -2059,6 +2080,26 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("changed since"), "{err}");
         assert_eq!(fs::read(p.chunks_bin()).unwrap(), chunks);
+    }
+
+    #[test]
+    fn append_refuses_raw_ilen_prefix_store() {
+        let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
+        meta.ilen_prefix = true;
+        meta.callsets.push(CallsetMeta {
+            first_block: 0,
+            n_blocks: 0,
+            sources: Vec::new(),
+        });
+        meta.committed.insert(
+            "chr1".into(),
+            CommittedLens {
+                ilen_prefix: Some(8),
+                ..CommittedLens::default()
+            },
+        );
+        let err = check_append(&meta, &mut params(&["x"]), &mut []).unwrap_err();
+        assert!(err.to_string().contains("re-convert"), "{err}");
     }
 
     #[test]

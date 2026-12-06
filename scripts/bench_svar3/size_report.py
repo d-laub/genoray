@@ -294,8 +294,9 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
             (cdir / f).stat().st_size
             for f in ("chunk_offset.bin", "chunk_len.bin", "block_ntiles.bin")
         )
-        p = cdir / "ilen_prefix.bin"
-        ilen += p.stat().st_size if p.exists() else 0
+        for f in ("ilen_prefix.bin", "ilen_prefix_dir.bin"):
+            p = cdir / f
+            ilen += p.stat().st_size if p.exists() else 0
     total = dir_bytes(store)
     fixed = tot["header_bytes"] + tot["hap_index_bytes"]
     out = {
