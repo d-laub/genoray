@@ -1729,3 +1729,124 @@ per-row sub-block lookup that relative `pos` needs: a 100 kb region crosses
 about 6 sub-blocks, and each crossing refills the cursor. Making
 the hit test branch-light and the refill out of line did not change it
 (1.00 against the seeded build).
+
+
+## Wave C: compact site lists, packed ilen_prefix, parallel output (2026-12-06)
+
+Commits fc005e3..bbe6af4 on `feat/svar3`. The format changed in place (SV3C is
+unreleased). Stores written before Wave C fail to open with an `OSError` that
+says to re-convert. That covers both the raw `pos.bin`/`key.bin` site lists and
+a raw `ilen_prefix.bin` with no `ilen_prefix_dir.bin`. `append` refuses those
+stores the same way.
+
+### What changed
+
+- **Callset site lists (`{snp,indel}/sites.bin`).** These replace the raw u32
+  `pos.bin` + `key.bin`.
+  - A 32-byte header (`SV3SITES`, version 1).
+  - A dictionary of the distinct keys.
+  - Blocks of 128 rows. Each block has a 16-byte head, Elias-Fano positions
+    (low bits plus unary high bits) and bit-packed dictionary indices.
+  - INFO rows stay parallel to the list. Lookups go through
+    `lower_bound` / `row_of_in`. Every header and head is checked at open, and
+    corrupt bytes give an error, never a panic.
+- **Packed `ilen_prefix`.** Each (block, tile) row of `n_haps` values is stored
+  as a frame of reference: the row minimum plus the narrowest width (≤ 32 bits)
+  that holds every value, in 8-byte words.
+  - `ilen_prefix_dir.bin` holds one 16-byte entry per row: u64 word offset,
+    i32 base, u8 width, 3 zero bytes. Every entry is checked at open.
+  - Blocks from before an append get width-0 rows.
+- **Duplicate-atom INFO (R8 review item 1).** Records carry a sixth field,
+  `dup`: the atom's ordinal among same-(pos, key) atoms of its class. It is
+  zero-width when no duplicates exist, so it is byte-compatible with R8 chunks.
+  - The INFO row is `lower_bound(pos, key) + dup`.
+  - Deviation from the brief's suggestion: a chunk-row ordinal is wrong once
+    duplicates straddle a block boundary, so the ordinal is stored instead.
+  - INFO rows are memoized per chunk site (`InfoMemo`, review item 3) and
+    narrowed to the tile's range of the list.
+- **Batch output assembly.**
+  - `query_batch*` parts are concatenated into columns allocated once and
+    filled in parallel. `pos` is emitted as i32.
+  - The Python dict takes each column by move (`PyArray1::from_vec`), so there
+    is no second copy under the GIL.
+  - Outputs under 4 MiB (GVL-sized batches) append on the calling thread. The
+    parallel fill made 64-row decodes 30-50 % slower in process; see
+    bbe6af4.
+  - Public dtypes are unchanged (`str_off` and `off` stay i64).
+- **Sub-block cursor and call order.**
+  - `SbCursor` steps forward up to 4 sub-blocks (one read of `first` each)
+    before falling back to the search.
+  - A hap's calls are put in order with the stable sort, which merges the
+    per-tile/per-class ascending runs in linear time.
+
+### Sizes
+
+Bytes from `size_report` against the same contigs' SVAR2 genotype bytes
+(SVAR2 `fields/` and `mutcat/` excluded). Before = R8 (08f5271) stores;
+after = Wave C stores converted from the same VCFs with the same options.
+
+| Store | SVAR2 geno | SVAR3 before | SVAR3 after | ratio before → after |
+|---|---|---|---|---|
+| GDC chr22 | 31.4 MB | 64.9 MB | 37.0 MB | 2.063 → **1.177** |
+| GDC chr1 | 219.7 MB | 452.7 MB | 259.8 MB | 2.060 → 1.183 |
+| kgp22 | 212.0 MB | 169.8 MB | 162.0 MB | 0.801 → 0.764 |
+| kgp1 | 1124.6 MB | 905.0 MB | 864.4 MB | 0.805 → 0.769 |
+| synthetic kgp | 101.0 MB | 88.9 MB | 85.4 MB | 0.880 → 0.845 |
+| synthetic bb | 508.0 MB | 595.4 MB | 520.4 MB | 1.172 → 1.024 |
+| synthetic fmt (geno) | 217.9 MB | 43.7 MB | 42.1 MB | 0.200 → 0.193 |
+
+On GDC chr22 the site lists went from 27.7 MB to 4.5 MB and `ilen_prefix`
+from 6.7 MB to 1.9 MB. `chunks.bin` (29.2 MB) is unchanged. The GDC gate
+(≤ 1.25×) passes. The fmt FORMAT bytes (89.7 MB vs SVAR2's 102.5 MB) did not
+change.
+
+### Read speed
+
+Process-level interleaved A/B: A = R8 build on R8 stores, B = Wave C on
+Wave C stores, 16 pinned CPUs within 64-119. Each side ran from its own
+checkout. Medians are over rounds; the ratio is B/A time (or
+queries/s for `read_bench`). The first suite ran 2 rounds on the build
+before bbe6af4. The small-batch rows were re-run with 3 rounds on the
+final build.
+
+| Bench | B/A |
+|---|---|
+| `cross` kgp22 1 kb / 100 kb | 0.63 / **0.27** |
+| `cross` kgp1 1 kb / 100 kb | 0.68 / **0.27** |
+| `read_bench` kgp 1 kb / 100 kb (q/s, warmup 16) | 1.11 / 1.80 |
+| `read_bench` bb 1 kb / 100 kb (q/s, final build) | 0.95 / 0.96 |
+| `gvl-haps` kgp 1 kb / 16 kb / 131 kb (final build) | 0.87 / 0.76 / 1.00 |
+| `gvl-haps` bb 1 kb / 16 kb / 131 kb (final build) | 0.85 / 0.94 / 0.95 |
+| `gvl-vars` fmt 1 kb / 16 kb / 131 kb (final build) | 1.04 / 0.98 / 1.03 |
+| `lai` kgp frac 0.01 / 1.0 (final build) | 0.97 / 0.85 |
+| `hap-stream` kgp one_hap / samples_64 | 0.91 / 0.82 |
+| `lai_ingest` kgp/bb `dense_slab` | 0.90-1.17 (mixed, ms scale) |
+| `lai_ingest` bb `svar3_points` panel | 0.73 |
+
+SVAR3 against SVAR2 `cross` (Wave C build) is 5.8× at 1 kb and **2.37×** at
+100 kb on kgp22, and 7.3× / **2.58×** on kgp1. Before Wave C these were
+0.79× and 0.88× at 100 kb. The brief's ≥ 3× target at 100 kb is not met.
+At 225 M calls per batch, the remaining time is the per-hap queries plus
+writing roughly 4 GB of output columns.
+
+`region_ilen_batch` at 100 kb, in process (kgp, 512 regions × 256 haps,
+20 interleaved rounds):
+
+- forward step alone: 0.99× the previous Wave C build;
+- with the stable sort: 0.90× that build, and **0.965× the pre-R8 build**
+  (faster in 20 of 20 rounds).
+
+The R8 5 % cost is recovered.
+
+The in-process harness that loads two `_core` builds side by side favors
+the first-loaded module by about 7 % (R8 against a byte-identical copy:
+1.074). Its ratios above come from symmetric comparisons or are much larger
+than that bias.
+
+### Notes
+
+- `scripts/bench_svar3` read `pos.bin` for spans. They now use
+  `PyContigReader3.site_positions()` (internal, GIL released).
+- `gvl-vars` (+3-5 %) and `read_bench` bb (-4-5 % q/s) remain slightly
+  behind R8 on the final build, at about the run-to-run spread. Neither path
+  touches the new site lists or `ilen_prefix`.
