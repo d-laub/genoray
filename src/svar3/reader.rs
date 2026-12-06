@@ -417,7 +417,7 @@ impl InfoMemo {
         } else {
             0..callset.n_rows(other)
         };
-        let id = reader.id_of_row(cs, s.class, row, pos, hint)?;
+        let id = reader.id_of_row(cs, s.class, row, pos, s.key, hint)?;
         if let Some(slot) = self.ids.get_mut(idx as usize) {
             *slot = id as u64 + 1;
         }
@@ -1990,7 +1990,9 @@ pub struct BatchIds {
 
 /// Zero-copy view of a contig's long-allele LUT: allele `i` is
 /// `alleles[offset(i)..offset(i + 1)]` (indel keys with bit 0 set name row
-/// `key >> 1`).
+/// `key >> 1`). From [`ContigReader3::long_allele_lut`], which checks that
+/// the offsets are whole u64s, start at 0, never decrease and end within
+/// `alleles`, so every `offset` / `get` of a view it returns is in bounds.
 #[derive(Debug, Clone, Copy)]
 pub struct LutView<'a> {
     /// `long_alleles.bin`, as mmapped.
@@ -2000,15 +2002,57 @@ pub struct LutView<'a> {
     pub offsets_le: &'a [u8],
 }
 
-impl LutView<'_> {
+impl<'a> LutView<'a> {
     /// Long alleles in the LUT.
     pub fn n_rows(&self) -> usize {
         (self.offsets_le.len() / 8).saturating_sub(1)
     }
 
-    /// Offset `i` (`i <= n_rows()`).
-    pub fn offset(&self, i: usize) -> u64 {
-        rd_u64(self.offsets_le, i)
+    /// Offset `i`; `None` past `n_rows()` (or past the offsets file).
+    pub fn offset(&self, i: usize) -> Option<u64> {
+        let b = self.offsets_le.get(8 * i..8 * i + 8)?;
+        Some(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    /// Allele `i`; `None` if `i >= n_rows()` or its offsets do not name a
+    /// range of `alleles`.
+    pub fn get(&self, i: usize) -> Option<&'a [u8]> {
+        if i >= self.n_rows() {
+            return None;
+        }
+        let (a, b) = (self.offset(i)?, self.offset(i + 1)?);
+        self.alleles
+            .get(usize::try_from(a).ok()?..usize::try_from(b).ok()?)
+    }
+
+    /// The checks [`ContigReader3::long_allele_lut`] makes, O(n_rows).
+    fn validate(&self) -> Result<(), String> {
+        let o = self.offsets_le;
+        if !o.len().is_multiple_of(8) {
+            return Err(format!("LUT offsets are {} bytes, not whole u64s", o.len()));
+        }
+        if o.is_empty() {
+            return if self.alleles.is_empty() {
+                Ok(())
+            } else {
+                Err("LUT has alleles but no offsets".into())
+            };
+        }
+        let mut prev = 0u64;
+        for i in 0..o.len() / 8 {
+            let v = rd_u64(o, i);
+            if (i == 0 && v != 0) || v < prev {
+                return Err(format!("LUT offset {i} ({v}) is out of order"));
+            }
+            prev = v;
+        }
+        if prev > self.alleles.len() as u64 {
+            return Err(format!(
+                "LUT offsets end at {prev}, past the {} allele bytes",
+                self.alleles.len()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2099,20 +2143,43 @@ impl ContigReader3 {
     /// multi-callset store, else the row plus the other class's rows ordered
     /// before it (one lower bound over `hint`, other-class rows known to
     /// hold the answer: it is in `hint.start..=hint.end`).
+    ///
+    /// A map's id is checked against its source row: the source must be a
+    /// row of the same class at the same `(pos, key)` (the same row when it
+    /// is in `cs`), so an in-range but wrong forward entry is an error, not
+    /// a silently wrong id.
+    #[allow(clippy::too_many_arguments)]
     fn id_of_row(
         &self,
         cs: usize,
         class: Class,
         row: usize,
         pos: u32,
+        key: u32,
         hint: Range<usize>,
     ) -> Result<u32, ReadError> {
         if let Some((b, l)) = &self.site_ids {
-            return l.id_of(b.get(), cs, class, row).ok_or_else(|| {
+            let b = b.get();
+            let bad = || {
                 ReadError::Corrupt(format!(
                     "SVAR3 site-id map has no valid id for callset {cs} {class:?} row {row}"
                 ))
-            });
+            };
+            let id = l.id_of(b, cs, class, row).ok_or_else(bad)?;
+            let (c0, class0, row0) = l.source(b, id).ok_or_else(bad)?;
+            let same = class0 == class
+                && if c0 == cs {
+                    row0 == row
+                } else {
+                    let src = self.callsets.get(c0).map(|c| c.list(class));
+                    src.is_some_and(|li| {
+                        row0 < li.n_rows() && li.pos_at(row0) == pos && li.key_at(row0) == key
+                    })
+                };
+            if !same {
+                return Err(bad());
+            }
+            return Ok(id);
         }
         self.require_site_ids()?;
         let c = &self.callsets[cs];
@@ -2198,13 +2265,13 @@ impl ContigReader3 {
     /// a row of the first callset listing the site.
     fn rows_of_ids(
         &self,
-        ids: &[u32],
+        ids: impl IntoIterator<Item = u32>,
         mut f: impl FnMut(u32, usize, Class, usize),
     ) -> Result<(), ReadError> {
         self.require_site_ids()?;
         let n = self.n_site_ids()?;
         if let Some((b, l)) = &self.site_ids {
-            for &id in ids {
+            for id in ids {
                 let (cs, class, row) = l.source(b.get(), id).ok_or_else(|| {
                     ReadError::Corrupt(format!("SVAR3 site id {id} has no valid source row"))
                 })?;
@@ -2216,7 +2283,7 @@ impl ContigReader3 {
         // otherwise.
         const WALK: u32 = 64;
         let mut cur: Option<(u32, IdCursor)> = None;
-        for &id in ids {
+        for id in ids {
             if id as u64 >= n {
                 return Err(ReadError::Corrupt(format!(
                     "site id {id} out of range (contig has {n})"
@@ -2245,7 +2312,7 @@ impl ContigReader3 {
     /// order. `Err` for an id `>= n_site_ids()` or a corrupt map.
     pub fn site_columns(&self, ids: &[u32]) -> Result<SiteTable, ReadError> {
         let mut out = SiteTable::with_capacity(ids.len());
-        self.rows_of_ids(ids, |id, cs, class, row| {
+        self.rows_of_ids(ids.iter().copied(), |id, cs, class, row| {
             let l = self.callsets[cs].list(class);
             out.push(id, l.pos_at(row), class, l.key_at(row));
         })?;
@@ -2253,11 +2320,24 @@ impl ContigReader3 {
     }
 
     /// The contig's site table for ids `ids` (e.g. `0..n_site_ids()` for
-    /// the whole contig, for one-time GPU residency). `Err` if the range
-    /// reaches past `n_site_ids()`.
-    pub fn site_table(&self, ids: Range<u32>) -> Result<SiteTable, ReadError> {
-        let v: Vec<u32> = ids.collect();
-        self.site_columns(&v)
+    /// the whole contig, for one-time GPU residency; `u64` so the full
+    /// range of 2^32 ids is expressible). `Err` if the range reaches past
+    /// `n_site_ids()`.
+    pub fn site_table(&self, ids: Range<u64>) -> Result<SiteTable, ReadError> {
+        let n = self.n_site_ids()?;
+        if ids.end > n {
+            return Err(ReadError::Corrupt(format!(
+                "site id range {ids:?} reaches past the contig's {n} ids"
+            )));
+        }
+        let len = ids.end.saturating_sub(ids.start) as usize;
+        let mut out = SiteTable::with_capacity(len);
+        // Ids are < n <= 2^32, so they fit u32.
+        self.rows_of_ids(ids.map(|i| i as u32), |id, cs, class, row| {
+            let l = self.callsets[cs].list(class);
+            out.push(id, l.pos_at(row), class, l.key_at(row));
+        })?;
+        Ok(out)
     }
 
     /// INFO row (in `callsets/{callset}/info/*.bin`: SNP rows, then indel
@@ -2269,7 +2349,7 @@ impl ContigReader3 {
             "callset {callset} out of range"
         );
         let mut src = None;
-        self.rows_of_ids(&[id], |_, cs, class, row| src = Some((cs, class, row)))?;
+        self.rows_of_ids([id], |_, cs, class, row| src = Some((cs, class, row)))?;
         let (cs, class, row) = src.expect("one id looked up");
         let row = if cs == callset {
             Some(row)
@@ -2284,11 +2364,16 @@ impl ContigReader3 {
     }
 
     /// The contig's long-allele LUT, zero-copy (for a one-time upload).
-    pub fn long_allele_lut(&self) -> LutView<'_> {
-        LutView {
+    /// Validates the offsets (O(LUT rows), see [`LutView`]): corrupt ones
+    /// give [`ReadError::Corrupt`].
+    pub fn long_allele_lut(&self) -> Result<LutView<'_>, ReadError> {
+        let v = LutView {
             alleles: self.lut.get(),
             offsets_le: self.lut_offsets.get(),
-        }
+        };
+        v.validate()
+            .map_err(|e| ReadError::Corrupt(format!("SVAR3 long-allele LUT: {e}")))?;
+        Ok(v)
     }
 
     /// Advise the kernel that `chunks.bin` is read at random
@@ -2333,18 +2418,19 @@ impl ContigReader3 {
         let n = cells.len();
         let order: Vec<u32> = if q.sort_cells {
             let t_size = self.tile_size;
-            // Haps are block-ordered, so (tile, hap) is (tile, block, hap):
-            // chunks.bin order within a callset.
-            let mut keyed: Vec<(u64, u32)> = cells
+            // chunks.bin file order: chunk rows are block-major (`row =
+            // block_row_start[b] + t`), so sort by (block, tile, hap).
+            let mut keyed: Vec<(u64, u32, u32)> = cells
                 .par_iter()
                 .enumerate()
                 .map(|(i, &(r, h))| {
                     let t = regions[r as usize].0 / t_size;
-                    (((t as u64) << 32) | h as u64, i as u32)
+                    let b = self.locate(h).0 as u64;
+                    ((b << 32) | t as u64, h, i as u32)
                 })
                 .collect();
             keyed.par_sort_unstable();
-            keyed.into_iter().map(|(_, i)| i).collect()
+            keyed.into_iter().map(|(_, _, i)| i).collect()
         } else {
             (0..n as u32).collect()
         };

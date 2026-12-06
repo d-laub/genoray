@@ -1503,18 +1503,18 @@ impl PyContigReader3 {
     fn site_table<'py>(
         &self,
         py: Python<'py>,
-        start: u32,
+        start: u64,
         end: Option<u64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let n = guard(|| self.inner.n_site_ids())?.map_err(read_err)?;
         let end = end.unwrap_or(n);
-        if end > n || (start as u64) > end {
+        if end > n || start > end {
             return Err(PyValueError::new_err(format!(
                 "site id range [{start}, {end}) is outside [0, {n})"
             )));
         }
         let t = py
-            .detach(|| guard(|| self.inner.site_table(start..end as u32)))?
+            .detach(|| guard(|| self.inner.site_table(start..end)))?
             .map_err(read_err)?;
         let d = PyDict::new(py);
         site_table_into_dict(py, &d, "", t)?;
@@ -1540,17 +1540,23 @@ impl PyContigReader3 {
     }
 
     /// The long-allele LUT as `(alleles u8, offsets u64)` copies (the Rust
-    /// API, `ContigReader3::long_allele_lut`, is zero-copy).
+    /// API, `ContigReader3::long_allele_lut`, is zero-copy). Offsets are
+    /// validated first (monotone, starting at 0, within the alleles):
+    /// corrupt ones raise `OSError`.
+    #[allow(clippy::type_complexity)]
     fn long_allele_lut<'py>(
         &self,
         py: Python<'py>,
-    ) -> (Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<u64>>) {
-        let v = self.inner.long_allele_lut();
-        let offs: Vec<u64> = (0..v.offsets_le.len() / 8).map(|i| v.offset(i)).collect();
-        (
+    ) -> PyResult<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<u64>>)> {
+        let v = guard(|| self.inner.long_allele_lut())?.map_err(read_err)?;
+        let offs: Vec<u64> = (0..=v.n_rows())
+            .map_while(|i| v.offset(i))
+            .take(v.offsets_le.len() / 8)
+            .collect();
+        Ok((
             PyArray1::from_slice(py, v.alleles),
             PyArray1::from_vec(py, offs),
-        )
+        ))
     }
 
     /// `MADV_RANDOM` (or back to normal) on this contig's `chunks.bin`.

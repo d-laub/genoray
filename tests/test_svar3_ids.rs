@@ -167,7 +167,7 @@ fn check_table(r: &ContigReader3, store: &Path, meta: &Meta3) {
     let (per, union) = union_sites(store, meta);
     let n = r.n_site_ids().unwrap();
     assert_eq!(n, union.len() as u64);
-    let t = r.site_table(0..n as u32).unwrap();
+    let t = r.site_table(0..n).unwrap();
     let got: Vec<(u32, u8, u32)> = (0..n as usize)
         .map(|j| (t.pos[j], t.class[j], t.key[j]))
         .collect();
@@ -194,7 +194,7 @@ fn check_table(r: &ContigReader3, store: &Path, meta: &Meta3) {
             }
         }
     }
-    assert!(r.site_table(0..n as u32 + 1).is_err());
+    assert!(r.site_table(0..n + 1).is_err());
 }
 
 fn all_cells(n_regions: usize, n_haps: u32) -> Vec<(u32, u32)> {
@@ -406,6 +406,42 @@ fn shared_sites_share_ids() {
     assert_eq!(r.site_info_row(1, 1).unwrap(), Some(2));
 }
 
+/// Sites in the contig's last tile (the test contig is 1_000_000 bp; the
+/// last site is its last base), shared and not, including a deletion that
+/// runs to the end; regions reaching past the contig (to `u32::MAX`).
+#[test]
+fn sites_in_last_tile() {
+    let dir = tempdir().unwrap();
+    let a = vec![
+        rec(999_950, b"C", b"G", vec![1, 0]),
+        rec(999_990, b"ACCCCCCCC", b"A", vec![0, 1]),
+        rec(999_999, b"A", b"T", vec![1, 1]),
+    ];
+    let b = vec![
+        rec(999_950, b"C", b"G", vec![0, 1]),
+        rec(999_985, b"G", b"A", vec![1, 0]),
+        rec(999_999, b"A", b"T", vec![0, 1]),
+        rec(999_999, b"A", b"AGG", vec![1, 0]),
+    ];
+    let (store, mut meta) = store_of(dir.path(), "a", 1, 16, 2, &a);
+    let regions = [
+        (999_900u32, 1_000_000u32),
+        (999_999, u32::MAX),
+        (0, u32::MAX),
+        (999_991, 999_995),
+    ];
+    let r = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    check_store(&r, &regions, 2);
+    check_table(&r, &store, &meta);
+    append_svar3_store(dir.path(), "b", &store, &mut meta, CHROM, &["t0"], &b);
+    let r = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    assert_eq!(r.n_site_ids().unwrap(), 5);
+    check_store(&r, &regions, 4);
+    check_table(&r, &store, &meta);
+    let t = r.site_table(0..5).unwrap();
+    assert_eq!(t.pos, vec![999_950, 999_985, 999_990, 999_999, 999_999]);
+}
+
 /// Duplicate atoms (two records atomizing to the same `(pos, key)`) are two
 /// sites with distinct ids, in both a single and an appended store.
 #[test]
@@ -494,15 +530,46 @@ fn corrupt_site_id_map() {
     fs::write(&path, &bad).unwrap();
     assert!(ContigReader3::open(&store, CHROM, &meta).is_err());
 
+    // Map sections: header (24 B + 16 B per callset), forward map (u32 per
+    // row), padding, sources (u64 per id).
+    let n_cs = meta.callsets.len();
+    let rows: u64 = (0..2 * n_cs)
+        .map(|k| u64::from_le_bytes(good[24 + 8 * k..32 + 8 * k].try_into().unwrap()))
+        .sum();
+    let fwd = 24 + 16 * n_cs..24 + 16 * n_cs + 4 * rows as usize;
+    // A forward entry set to another valid id is caught (the id's source
+    // names another site).
+    for k in 0..rows as usize {
+        for id in 0..3u32 {
+            let at = fwd.start + 4 * k;
+            if good[at..at + 4] == id.to_le_bytes() {
+                continue;
+            }
+            let mut c = good.clone();
+            c[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            fs::write(&path, &c).unwrap();
+            let r = ContigReader3::open(&store, CHROM, &meta).unwrap();
+            assert!(
+                r.query_batch_ids(&cells, &regions, q).is_err(),
+                "forward entry {k} set to {id}"
+            );
+        }
+    }
     for i in 0..good.len() {
         for flip in [0x01u8, 0x80, 0xFF] {
             let mut c = good.clone();
             c[i] ^= flip;
             fs::write(&path, &c).unwrap();
             if let Ok(r) = ContigReader3::open(&store, CHROM, &meta) {
-                // Ok results are possible (a flip in padding); no panic.
-                let _ = r.query_batch_ids(&cells, &regions, q);
-                let _ = r.n_site_ids().and_then(|n| r.site_table(0..n as u32));
+                let got = r.query_batch_ids(&cells, &regions, q);
+                if fwd.contains(&i) {
+                    // A changed forward entry is never a silently wrong id.
+                    assert!(got.is_err(), "forward byte {i} ^ {flip:#x}");
+                } else if let Ok(got) = got {
+                    // Elsewhere (sources, padding) an Ok answer is right.
+                    assert_eq!(got, want, "byte {i} ^ {flip:#x}");
+                }
+                let _ = r.n_site_ids().and_then(|n| r.site_table(0..n));
                 let _ = r.site_info_row(1, 1);
             }
         }
@@ -531,13 +598,12 @@ fn lut_view_and_advice() {
     ];
     let (store, meta) = store_of(dir.path(), "a", 1, 16, 2, &recs);
     let r = ContigReader3::open(&store, CHROM, &meta).unwrap();
-    let v = r.long_allele_lut();
+    let v = r.long_allele_lut().unwrap();
     assert_eq!(v.n_rows(), 1);
-    assert_eq!(v.offset(0), 0);
-    assert_eq!(
-        &v.alleles[v.offset(0) as usize..v.offset(1) as usize],
-        &long[..]
-    );
+    assert_eq!(v.offset(0), Some(0));
+    assert_eq!(v.offset(2), None);
+    assert_eq!(v.get(1), None);
+    assert_eq!(v.get(0), Some(&long[..]));
     let p = Paths3::new(&store, CHROM);
     assert_eq!(v.alleles, &fs::read(p.long_alleles_bin()).unwrap()[..]);
     assert_eq!(
@@ -555,4 +621,19 @@ fn lut_view_and_advice() {
         .unwrap();
     r.advise_chunks_random(false).unwrap();
     assert_eq!(before, after);
+
+    // Offsets past the alleles: Err, never a bad slice. [0, 0] is valid
+    // (an empty allele) and stays in bounds.
+    let offs = fs::read(p.long_allele_offsets_bin()).unwrap();
+    for v in [10_000u64, 0] {
+        let mut c = offs.clone();
+        c[8..16].copy_from_slice(&v.to_le_bytes());
+        fs::write(p.long_allele_offsets_bin(), &c).unwrap();
+        let r = ContigReader3::open(&store, CHROM, &meta).unwrap();
+        if v == 0 {
+            assert_eq!(r.long_allele_lut().unwrap().get(0), Some(&[][..]));
+        } else {
+            assert!(r.long_allele_lut().is_err());
+        }
+    }
 }

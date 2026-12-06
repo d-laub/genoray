@@ -113,3 +113,37 @@ def test_site_table_range(tmp_path: Path):
     np.testing.assert_array_equal(part["pos"], full["pos"][1:3])
     with pytest.raises(ValueError):
         sv._site_table("chr1", 0, len(full["site_id"]) + 1)
+
+
+def test_corrupt_site_id_map_raises(tmp_path: Path):
+    sv = _store(tmp_path, True)
+    st, en, sm = _pairs(sv)
+    want = sv._decode_pairs_ids("chr1", st, en, sm)
+    (path,) = (tmp_path / "app.svar3").rglob("site_ids/2.bin")
+    good = path.read_bytes()
+    n_ids = int.from_bytes(good[16:24], "little")
+    # First forward entry (after the 24 B header and 2 x 16 B row counts)
+    # set to another valid id: its source names another site.
+    at = 24 + 16 * 2
+    v = int.from_bytes(good[at : at + 4], "little")
+    bad = bytearray(good)
+    bad[at : at + 4] = ((v + 1) % n_ids).to_bytes(4, "little")
+    path.write_bytes(bytes(bad))
+    with pytest.raises(OSError, match="corrupt"):
+        SparseVar3(tmp_path / "app.svar3")._decode_pairs_ids("chr1", st, en, sm)
+    path.write_bytes(good)
+    got = SparseVar3(tmp_path / "app.svar3")._decode_pairs_ids("chr1", st, en, sm)
+    for k in want:
+        np.testing.assert_array_equal(got[k], want[k])
+
+
+def test_corrupt_lut_offsets_raise(tmp_path: Path):
+    sv = _store(tmp_path, False)
+    alleles, offsets = sv._reader("chr1").long_allele_lut()
+    assert offsets[0] == 0 and offsets[-1] == len(alleles)
+    (path,) = (tmp_path / "one.svar3").rglob("long_allele_offsets.bin")
+    o = bytearray(path.read_bytes())
+    o[-8:] = (len(alleles) + 1).to_bytes(8, "little")
+    path.write_bytes(bytes(o))
+    with pytest.raises(OSError, match="LUT"):
+        SparseVar3(tmp_path / "one.svar3")._reader("chr1").long_allele_lut()
