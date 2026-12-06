@@ -430,8 +430,8 @@ impl ChunkWriter {
 /// [`super::layout`]). Tiles arrive in order and every row covers all of the
 /// callset's haps, but the file is block-major and a block's row count is
 /// known only at the end, so rows are spooled tile-major to a scratch file
-/// and transposed by [`Self::finish`]. RAM stays `O(n_haps)` (the full
-/// grid is 4 B per (tile, hap): ~12 GB at 1M haps and 3000 tiles).
+/// and transposed by [`Self::finish`]. RAM stays `O(n_haps)` (the spooled
+/// grid is 4 B per (tile, hap), before bit-packing: ~12 GB at 1M haps and 3000 tiles).
 struct IlenPrefix {
     spool: BufWriter<File>,
     spool_path: std::path::PathBuf,

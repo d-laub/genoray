@@ -88,7 +88,7 @@
 //!   |       | row `i` (no base), LSB-first u64 words                       |
 //!
 //!   Each width is the bit length of the class's (max - base) of the field
-//!   (base = min, except `dup`'s, which is 0; 0 bits when constant), so a record is O(1)-addressable
+//!   (base = min, so 0 bits when constant; except `dup`, whose base is 0, so it is 0 bits only when every value is 0), so a record is O(1)-addressable
 //!   and decodable without entropy coding. Fields: `pos` is
 //!   `pos_off & (SUBBLOCK_BP - 1)`, relative to the site's sub-block, which
 //!   the sub-index gives (the last `sb < n_subblocks` with

@@ -148,7 +148,9 @@ site. Unknown haplotypes drop out of both numerator and denominator.
 
 INFO columns live in the callset site list, once per callset, not once per
 block (decided: avoids repeating INFO in every block at biobank width).
-Chunk site rows point to their callset site list row.
+Chunk site rows find their callset site list row by (position, key), plus
+the `dup` ordinal when the list holds duplicate atoms (R8 and Wave C; no stored
+row index).
 
 `from_vcf_list` is one callset. Its existing rule stays: a site absent from
 one input file is hom-ref for that file's samples, because all files are
@@ -176,8 +178,9 @@ Columns:
   per-contig long-allele LUT).
 - `n_carrier`, `n_missing`: per-site counts within the block (u16 when
   `B <= 65535`). Continuation rows (5.6) are excluded from counts.
-- `cs_row`: row index into the callset site list (FOR bit-packed), for INFO
-  and cohort-level lookups.
+- `dup`: ordinal among atoms with the same (position, key) in the callset site
+  list (usually 0 bits). INFO and cohort lookups binary-search the list by
+  (position, key) and add `dup` (R8 dropped the stored `cs_row`).
 - `cont` flag (indel sub-table only): this row is a copy of a deletion that
   started in an earlier tile and spans into this one (section 5.6).
 - `dense_c`, `dense_m` flags: whether this site's carriers / missing calls are
@@ -293,7 +296,7 @@ store.svar3/
     ├── chunk_offset.bin      # u64 (n_blocks, n_tiles), block-major so appends add rows
     ├── chunk_len.bin         # u32 (n_blocks, n_tiles); 0 = empty chunk
     ├── ilen_prefix.bin       # optional, packed rows (block, tile) of n_haps values
-    ├── ilen_prefix_dir.bin   # with it: u64 offset, i32 base, u8 width (+3 pad) per row
+    ├── ilen_prefix_dir.bin   # with it: u64 byte offset, i32 base, u8 width (+3 pad) per row
     ├── callsets/{i}/         # one per callset (5.2)
     │   ├── {snp,indel}/sites.bin  # callset site list: Elias-Fano pos + dictionary key index
     │   └── info/{name}.bin   # INFO columns, parallel to sites.bin

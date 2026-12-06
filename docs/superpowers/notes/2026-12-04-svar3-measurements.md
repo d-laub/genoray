@@ -1748,12 +1748,13 @@ stores the same way.
   - Blocks of 128 rows. Each block has a 16-byte head, Elias-Fano positions
     (low bits plus unary high bits) and bit-packed dictionary indices.
   - INFO rows stay parallel to the list. Lookups go through
-    `lower_bound` / `row_of_in`. Every header and head is checked at open, and
-    corrupt bytes give an error, never a panic.
+    `lower_bound` / `row_of_in`. Every header and block head is checked at open. Corrupt row data
+    is not detected (it can give wrong answers) but never panics or reads out
+    of bounds.
 - **Packed `ilen_prefix`.** Each (block, tile) row of `n_haps` values is stored
   as a frame of reference: the row minimum plus the narrowest width (≤ 32 bits)
   that holds every value, in 8-byte words.
-  - `ilen_prefix_dir.bin` holds one 16-byte entry per row: u64 word offset,
+  - `ilen_prefix_dir.bin` holds one 16-byte entry per row: u64 byte offset (a multiple of 8),
     i32 base, u8 width, 3 zero bytes. Every entry is checked at open.
   - Blocks from before an append get width-0 rows.
 - **Duplicate-atom INFO (R8 review item 1).** Records carry a sixth field,
