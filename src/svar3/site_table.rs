@@ -1,11 +1,12 @@
-//! Site table and 16 kb sub-index of an SVAR3 chunk, plus the bitset and
-//! bounds-checked cursor helpers the chunk codec shares. The byte layout of
-//! both sections is documented in [`super::chunk`].
+//! Site table (row-major records) and 16 kb sub-index (with the dense flags)
+//! of an SVAR3 chunk, plus the bitset and bounds-checked cursor helpers the
+//! chunk codec shares. The byte layout of both sections is documented in
+//! [`super::chunk`].
 
 use std::ops::Range;
 
 use super::chunk::{ChunkError, Class, SUBBLOCK_SHIFT, SiteIn, SiteOut};
-use super::pack::{PackedView, pack_for, try_read_packed, write_packed};
+use super::pack::{BitWriter, PackedView, pack_for, try_read_packed, write_packed};
 
 // ---------------------------------------------------------------- bit helpers
 
@@ -76,7 +77,10 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn words(&mut self, n_words: usize) -> Result<&'a [u8], ChunkError> {
-        let end = self.at + n_words * 8;
+        let end = n_words
+            .checked_mul(8)
+            .and_then(|b| b.checked_add(self.at))
+            .ok_or(ChunkError::Corrupt(self.what))?;
         let s = self
             .bytes
             .get(self.at..end)
@@ -92,42 +96,78 @@ impl<'a> Cursor<'a> {
     }
 }
 
-// -------------------------------------------------------------------- writers
+// ------------------------------------------------------------ record layout
 
-fn write_class(buf: &mut Vec<u8>, sites: &[SiteIn]) {
-    let col = |f: &dyn Fn(&SiteIn) -> u32| sites.iter().map(f).collect::<Vec<u32>>();
-    let cont = |s: &SiteIn| s.cont_start.is_some();
-    for c in [
-        col(&|s| s.pos_off),
-        col(&|s| s.key),
-        col(&|s| s.cs_row),
-        col(&|s| s.del_len),
-        col(&|s| if cont(s) { 0 } else { s.carriers.len() as u32 }),
-        col(&|s| if cont(s) { 0 } else { s.missing.len() as u32 }),
-    ] {
-        write_packed(buf, &pack_for(&c));
-    }
-    let (idx, start): (Vec<u32>, Vec<u32>) = sites
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.cont_start.map(|x| (i as u32, x as u32)))
-        .unzip();
-    write_packed(buf, &pack_for(&idx));
-    write_packed(buf, &pack_for(&start));
+/// Fields of a site record, in record (bit) order.
+const F_POS: usize = 0;
+const F_CONT: usize = 1;
+const F_KEY: usize = 2;
+const F_CS: usize = 3;
+const F_DEL: usize = 4;
+const F_NC: usize = 5;
+const F_NM: usize = 6;
+const N_FIELDS: usize = 7;
+/// Bytes of a class head: 7 field widths, a zero byte, and the FOR bases
+/// of every field but `cont` (6 × u32).
+pub(super) const CLASS_HEAD: usize = 32;
+
+/// A site's stored record fields, before the FOR base is subtracted. A
+/// continuation row stores `-cont_start` in the `pos_off` field (its
+/// `pos_off` is 0 by definition) and 0 counts.
+fn record_fields(s: &SiteIn) -> [u32; N_FIELDS] {
+    let (pos, cont, nc, nm) = match s.cont_start {
+        Some(x) => (x.unsigned_abs(), 1, 0, 0),
+        None => (
+            s.pos_off,
+            0,
+            s.carriers.len() as u32,
+            s.missing.len() as u32,
+        ),
+    };
+    [pos, cont, s.key, s.cs_row, s.del_len, nc, nm]
 }
 
-/// Append the `site_table` section: both classes' columns, then the
-/// `dense_c` / `dense_m` flag bitsets.
-pub(super) fn write_site_table(
-    buf: &mut Vec<u8>,
-    snp: &[SiteIn],
-    indel: &[SiteIn],
-    flags: &[Vec<u64>; 2],
-) {
+// -------------------------------------------------------------------- writers
+
+/// Append one class sub-table: its head (widths, FOR bases), then one
+/// record per site, LSB-first, no padding between records.
+fn write_class(buf: &mut Vec<u8>, sites: &[SiteIn]) {
+    let recs: Vec<[u32; N_FIELDS]> = sites.iter().map(record_fields).collect();
+    let mut base = [0u32; N_FIELDS];
+    let mut width = [0u8; N_FIELDS];
+    if !recs.is_empty() {
+        for f in 0..N_FIELDS {
+            let (min, max) = recs
+                .iter()
+                .fold((u32::MAX, 0u32), |(lo, hi), r| (lo.min(r[f]), hi.max(r[f])));
+            // `cont` is a plain bit (base 0): 1 bit wide iff the class has
+            // a continuation row.
+            if f != F_CONT {
+                base[f] = min;
+            }
+            width[f] = (32 - (max - base[f]).leading_zeros()) as u8;
+        }
+    }
+    buf.extend_from_slice(&width);
+    buf.push(0);
+    for (f, &b) in base.iter().enumerate() {
+        if f != F_CONT {
+            buf.extend_from_slice(&b.to_le_bytes());
+        }
+    }
+    let mut w = BitWriter::default();
+    for r in &recs {
+        for f in 0..N_FIELDS {
+            w.push((r[f] - base[f]) as u64, width[f] as usize);
+        }
+    }
+    push_words(buf, &w.words);
+}
+
+/// Append the `site_table` section: the SNP sub-table, then the indel one.
+pub(super) fn write_site_table(buf: &mut Vec<u8>, snp: &[SiteIn], indel: &[SiteIn]) {
     write_class(buf, snp);
     write_class(buf, indel);
-    push_words(buf, &flags[0]);
-    push_words(buf, &flags[1]);
 }
 
 /// Number of sub-index entries covering every site's `pos_off`.
@@ -139,7 +179,10 @@ pub(super) fn n_subblocks(snp: &[SiteIn], indel: &[SiteIn]) -> u32 {
         .unwrap_or(0)
 }
 
-/// Append the `site_subidx` section (`n_sb + 1` entries per column).
+/// Append the `site_subidx` section: 6 packed columns of `n_sb + 1`
+/// entries, then the `dense_c` / `dense_m` flags of all sites, word-
+/// interleaved (word `2w + k` holds kind `k`'s flags of sites
+/// `64w..64w + 64`).
 pub(super) fn write_subidx(
     buf: &mut Vec<u8>,
     snp: &[SiteIn],
@@ -169,20 +212,137 @@ pub(super) fn write_subidx(
         }
         class_off += class.len();
     }
+    let inter: Vec<u64> = flags[0]
+        .iter()
+        .zip(&flags[1])
+        .flat_map(|(&c, &m)| [c, m])
+        .collect();
+    push_words(buf, &inter);
 }
 
 // --------------------------------------------------------------------- reader
 
+/// One class sub-table: fixed-width records of `stride` bits.
 #[derive(Debug, Clone, Copy)]
-struct ClassCols<'a> {
-    pos: PackedView<'a>,
-    key: PackedView<'a>,
-    cs_row: PackedView<'a>,
-    del_len: PackedView<'a>,
-    n_c: PackedView<'a>,
-    n_m: PackedView<'a>,
-    cont_idx: PackedView<'a>,
-    cont_start: PackedView<'a>,
+struct ClassRecs<'a> {
+    /// The record words (exactly as many as the class's records need).
+    words: &'a [u8],
+    width: [u8; N_FIELDS],
+    base: [u32; N_FIELDS],
+    /// Bit offset of each field in a record.
+    at: [usize; N_FIELDS],
+    stride: usize,
+}
+
+impl<'a> ClassRecs<'a> {
+    /// Read a class head and its `n` records, checking the widths (each at
+    /// most 32, `cont` at most 1; SNP rows have neither `cont` nor a
+    /// `del_len`) and the exact record size.
+    fn parse(cur: &mut Cursor<'a>, n: u32, snp: bool) -> Result<Self, ChunkError> {
+        let err = ChunkError::Corrupt("site_table");
+        let head = cur.words(CLASS_HEAD / 8)?;
+        let mut width = [0u8; N_FIELDS];
+        width.copy_from_slice(&head[..N_FIELDS]);
+        if head[N_FIELDS] != 0 || width.iter().any(|&w| w > 32) || width[F_CONT] > 1 {
+            return Err(err);
+        }
+        let mut base = [0u32; N_FIELDS];
+        let mut slot = 0;
+        for (f, b) in base.iter_mut().enumerate() {
+            if f != F_CONT {
+                *b = rd_u32(head, 8 + 4 * slot);
+                slot += 1;
+            }
+        }
+        if snp && (width[F_CONT] != 0 || width[F_DEL] != 0 || base[F_DEL] != 0) {
+            return Err(err);
+        }
+        let mut at = [0usize; N_FIELDS];
+        let mut stride = 0usize;
+        for f in 0..N_FIELDS {
+            at[f] = stride;
+            stride += width[f] as usize;
+        }
+        let words = cur.words((n as usize * stride).div_ceil(64))?;
+        Ok(ClassRecs {
+            words,
+            width,
+            base,
+            at,
+            stride,
+        })
+    }
+
+    /// Field `f` of record `i` (in bounds after parse; never panics: bits
+    /// past the records read as 0).
+    #[inline]
+    fn field(&self, i: u32, f: usize) -> u32 {
+        let w = self.width[f] as usize;
+        if w == 0 {
+            return self.base[f];
+        }
+        let bit = i as usize * self.stride + self.at[f];
+        let (wi, off) = (bit >> 6, bit & 63);
+        let mut v = word_at(self.words, wi) >> off;
+        if off + w > 64 {
+            v |= word_at(self.words, wi + 1) << (64 - off);
+        }
+        self.base[f].wrapping_add((v & low_mask(w)) as u32)
+    }
+
+    #[inline]
+    fn is_cont(&self, i: u32) -> bool {
+        self.width[F_CONT] != 0 && self.field(i, F_CONT) != 0
+    }
+
+    /// `pos_off` of record `i` (0 on continuation rows).
+    #[inline]
+    fn pos(&self, i: u32) -> u32 {
+        if self.is_cont(i) {
+            0
+        } else {
+            self.field(i, F_POS)
+        }
+    }
+}
+
+/// The `dense_c` / `dense_m` flag bitsets, word-interleaved: word `2w + k`
+/// holds kind `k`'s flags of sites `64w..64w + 64` (0 = carrier,
+/// 1 = missing). Reads past the end are 0.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Flags<'a> {
+    bytes: &'a [u8],
+}
+
+impl Flags<'_> {
+    /// Kind `k`'s flag word `w` (sites `64w..64w + 64`).
+    #[inline]
+    pub fn word(&self, k: usize, w: usize) -> u64 {
+        word_at(self.bytes, 2 * w + k)
+    }
+
+    /// Kind `k`'s flag of site `i`.
+    #[inline]
+    pub fn get(&self, k: usize, i: usize) -> bool {
+        (self.word(k, i >> 6) >> (i & 63)) & 1 == 1
+    }
+
+    /// Kind `k`'s set flags in `[a, b)`.
+    pub fn popcount(&self, k: usize, a: usize, b: usize) -> u32 {
+        if a >= b {
+            return 0;
+        }
+        let (wa, wb) = (a >> 6, (b - 1) >> 6);
+        (wa..=wb)
+            .map(|w| {
+                let mut x = self.word(k, w) & low_mask(b - w * 64);
+                if w == wa {
+                    x &= !0u64 << (a & 63);
+                }
+                x.count_ones()
+            })
+            .sum()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,17 +359,18 @@ pub(super) struct SiteTable<'a> {
     n_indel: u32,
     n_sb: u32,
     n_dense: [u32; 2],
-    cols: [ClassCols<'a>; 2],
-    /// `dense_c`, `dense_m` flag bitsets over all sites.
-    pub flags: [&'a [u8]; 2],
+    recs: [ClassRecs<'a>; 2],
+    /// Dense flags over all sites.
+    pub flags: Flags<'a>,
     sub: [SubCols<'a>; 2],
 }
 
 impl<'a> SiteTable<'a> {
     /// Parse `bytes[st]` (site_table) and `bytes[sub]` (site_subidx),
-    /// checking every column against the header counts. `check_ranks`
-    /// adds the O(sites / 64) checks that the dense flags and sub-index
-    /// ranks agree; skip them only for bytes that already passed them.
+    /// checking every head and size against the header counts.
+    /// `check_ranks` adds the O(sites / 64) checks that the dense flags
+    /// and sub-index ranks agree; skip them only for bytes that already
+    /// passed them.
     #[allow(clippy::too_many_arguments)]
     pub fn parse(
         bytes: &'a [u8],
@@ -227,42 +388,20 @@ impl<'a> SiteTable<'a> {
             at: st.start,
             what: "site_table",
         };
-        let mut class_cols = |nk: u32| -> Result<ClassCols<'a>, ChunkError> {
-            let [pos, key, cs_row, del_len, n_c, n_m] = [(); 6].map(|_| cur.packed(Some(nk)));
-            let cont_idx = cur.packed(None)?;
-            let cont_start = cur.packed(Some(cont_idx.len))?;
-            if cont_idx.len > nk {
-                return Err(ChunkError::Corrupt("site_table"));
-            }
-            Ok(ClassCols {
-                pos: pos?,
-                key: key?,
-                cs_row: cs_row?,
-                del_len: del_len?,
-                n_c: n_c?,
-                n_m: n_m?,
-                cont_idx,
-                cont_start,
-            })
-        };
-        let cols = [class_cols(n_snp)?, class_cols(n_indel)?];
-        let flag_words = (n as usize).div_ceil(64);
-        let flags = [cur.words(flag_words)?, cur.words(flag_words)?];
+        let recs = [
+            ClassRecs::parse(&mut cur, n_snp, true)?,
+            ClassRecs::parse(&mut cur, n_indel, false)?,
+        ];
         cur.finish()?;
-        for k in 0..2 {
-            if check_ranks && popcount_range(flags[k], 0, n as usize) != n_dense[k] {
-                return Err(ChunkError::Corrupt("site_table"));
-            }
-        }
 
         // n_sb must be exactly what the writer derives from the last (largest)
         // pos_off of each class: 0 for an empty chunk, else at most
         // (u32::MAX >> 14) + 1. This bounds the validation loop below, since
         // width-0 packed columns cost 16 bytes whatever their length.
-        let want_sb = [(n_snp, &cols[0]), (n_indel, &cols[1])]
+        let want_sb = [(n_snp, &recs[0]), (n_indel, &recs[1])]
             .iter()
             .filter(|(nk, _)| *nk > 0)
-            .map(|(nk, c)| (c.pos.get(nk - 1) >> SUBBLOCK_SHIFT) + 1)
+            .map(|(nk, r)| (r.pos(nk - 1) >> SUBBLOCK_SHIFT) + 1)
             .max()
             .unwrap_or(0);
         if n_sb != want_sb {
@@ -273,47 +412,32 @@ impl<'a> SiteTable<'a> {
             at: sub.start,
             what: "site_subidx",
         };
-        let mut sub_cols = |cr: Range<u32>| -> Result<SubCols<'a>, ChunkError> {
+        let mut sub_cols = || -> Result<SubCols<'a>, ChunkError> {
             let first = cur.packed(Some(n_sb + 1))?;
             let rank = [cur.packed(Some(n_sb + 1))?, cur.packed(Some(n_sb + 1))?];
-            if !check_ranks {
-                return Ok(SubCols { first, rank });
-            }
-            // Each rank must be exactly the dense flags set before `first`:
-            // a dense rank derived from it then stays below `n_dense`.
-            // `first` is nondecreasing, so count incrementally (O(n / 64)).
-            let mut last = cr.start;
-            let mut want = [
-                popcount_range(flags[0], 0, last as usize),
-                popcount_range(flags[1], 0, last as usize),
-            ];
-            for sb in 0..=n_sb {
-                let f = first.get(sb);
-                if f < last || f > cr.end {
-                    return Err(ChunkError::Corrupt("site_subidx"));
-                }
-                for (k, w) in want.iter_mut().enumerate() {
-                    *w += popcount_range(flags[k], last as usize, f as usize);
-                    if rank[k].get(sb) != *w {
-                        return Err(ChunkError::Corrupt("site_subidx"));
-                    }
-                }
-                last = f;
-            }
-            if last != cr.end {
-                return Err(ChunkError::Corrupt("site_subidx"));
-            }
             Ok(SubCols { first, rank })
         };
-        let sub = [sub_cols(0..n_snp)?, sub_cols(n_snp..n)?];
+        let sub = [sub_cols()?, sub_cols()?];
+        let flags = Flags {
+            bytes: cur.words(2 * (n as usize).div_ceil(64))?,
+        };
         cur.finish()?;
+        if check_ranks {
+            for (k, &nd) in n_dense.iter().enumerate() {
+                if flags.popcount(k, 0, n as usize) != nd {
+                    return Err(ChunkError::Corrupt("site_subidx"));
+                }
+            }
+            check_sub_ranks(&sub[0], &flags, 0..n_snp, n_sb)?;
+            check_sub_ranks(&sub[1], &flags, n_snp..n, n_sb)?;
+        }
 
         Ok(SiteTable {
             n_snp,
             n_indel,
             n_sb,
             n_dense,
-            cols,
+            recs,
             flags,
             sub,
         })
@@ -342,19 +466,18 @@ impl<'a> SiteTable<'a> {
     /// Row `idx`; `idx` must be `< n_snp + n_indel`.
     pub fn row(&self, idx: u32) -> SiteOut {
         let (class, local) = self.locate(idx);
-        let c = &self.cols[class as usize];
-        let j = c.cont_idx.lower_bound(local);
-        let cont_start =
-            (j < c.cont_idx.len && c.cont_idx.get(j) == local).then(|| c.cont_start.get(j) as i32);
+        let r = &self.recs[class as usize];
+        let pos = r.field(local, F_POS);
+        let cont = r.is_cont(local);
         SiteOut {
-            pos_off: c.pos.get(local),
-            key: c.key.get(local),
-            cs_row: c.cs_row.get(local),
-            cont_start,
-            del_len: c.del_len.get(local),
+            pos_off: if cont { 0 } else { pos },
+            key: r.field(local, F_KEY),
+            cs_row: r.field(local, F_CS),
+            cont_start: cont.then(|| (pos as i32).wrapping_neg()),
+            del_len: r.field(local, F_DEL),
             class,
-            n_carrier: c.n_c.get(local),
-            n_missing: c.n_m.get(local),
+            n_carrier: r.field(local, F_NC),
+            n_missing: r.field(local, F_NM),
         }
     }
 
@@ -368,11 +491,11 @@ impl<'a> SiteTable<'a> {
         let s = &self.sub[c as usize];
         let lo = s.first.get(sb).clamp(cr.start, cr.end);
         let hi = s.first.get(sb + 1).clamp(lo, cr.end);
-        let pos = &self.cols[c as usize].pos;
+        let r = &self.recs[c as usize];
         let (mut a, mut b) = (lo - cr.start, hi - cr.start);
         while a < b {
             let mid = a + (b - a) / 2;
-            if pos.get(mid) < p {
+            if r.pos(mid) < p {
                 a = mid + 1;
             } else {
                 b = mid;
@@ -390,9 +513,41 @@ impl<'a> SiteTable<'a> {
         }
         let (class, local) = self.locate(i);
         let k = class as usize;
-        let sb = (self.cols[k].pos.get(local) >> SUBBLOCK_SHIFT).min(self.n_sb - 1);
+        let sb = (self.recs[k].pos(local) >> SUBBLOCK_SHIFT).min(self.n_sb - 1);
         let s = &self.sub[k];
         let first = s.first.get(sb).min(i);
-        s.rank[kind].get(sb) + popcount_range(self.flags[kind], first as usize, i as usize)
+        s.rank[kind].get(sb) + self.flags.popcount(kind, first as usize, i as usize)
     }
+}
+
+/// Each rank must be exactly the dense flags set before `first`, so a
+/// dense rank derived from it stays below `n_dense`; `first` must be
+/// nondecreasing inside the class range `cr` and end at its end. Counts
+/// incrementally (O(n / 64)).
+fn check_sub_ranks(
+    s: &SubCols,
+    flags: &Flags,
+    cr: Range<u32>,
+    n_sb: u32,
+) -> Result<(), ChunkError> {
+    let err = ChunkError::Corrupt("site_subidx");
+    let mut last = cr.start;
+    let mut want = [0, 1].map(|k| flags.popcount(k, 0, last as usize));
+    for sb in 0..=n_sb {
+        let f = s.first.get(sb);
+        if f < last || f > cr.end {
+            return Err(err);
+        }
+        for (k, w) in want.iter_mut().enumerate() {
+            *w += flags.popcount(k, last as usize, f as usize);
+            if s.rank[k].get(sb) != *w {
+                return Err(err);
+            }
+        }
+        last = f;
+    }
+    if last != cr.end {
+        return Err(err);
+    }
+    Ok(())
 }

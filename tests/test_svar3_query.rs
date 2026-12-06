@@ -625,9 +625,9 @@ fn corrupt_hap_index_is_err_not_panic() {
         if l == 0 {
             continue;
         }
-        // Header: `hap_index` (offset, len) at byte 48.
+        // Header: `hap_index` (offset, len) at byte 56.
         let o = o as usize;
-        let at = o + u32::from_le_bytes(all[o + 48..o + 52].try_into().unwrap()) as usize;
+        let at = o + u32::from_le_bytes(all[o + 56..o + 60].try_into().unwrap()) as usize;
         for k in 0..2 {
             // A width-0 column has no bits to set (nothing corrupted).
             n_bad += set_entry_ones(&mut all, at, k, 1) as usize;
