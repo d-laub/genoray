@@ -113,10 +113,10 @@ struct ContigOut {
 }
 
 /// FORMAT layout every chunk of a callset shares.
-struct FormatSpec {
-    ploidy: u32,
+pub(super) struct FormatSpec {
+    pub(super) ploidy: u32,
     /// Per FORMAT field (in `fields` order): staged float?
-    fields: Vec<bool>,
+    pub(super) fields: Vec<bool>,
 }
 
 impl FormatSpec {
@@ -137,7 +137,7 @@ fn field_idx(fields: &[FieldSpec], cat: FieldCategory) -> Vec<usize> {
         .collect()
 }
 
-fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> ConversionError {
+pub(super) fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> ConversionError {
     let context = context.into();
     move |source| ConversionError::Io { context, source }
 }
@@ -178,12 +178,12 @@ impl StoreLock {
     }
 }
 
-fn create_dir(dir: &Path) -> Result<(), ConversionError> {
+pub(super) fn create_dir(dir: &Path) -> Result<(), ConversionError> {
     fs::create_dir_all(dir).map_err(io_err(format!("create_dir_all {}", dir.display())))
 }
 
 /// Write `bytes` to `path` (truncating) and fsync it.
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), ConversionError> {
+pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), ConversionError> {
     let mut f = File::create(path).map_err(io_err(format!("create {}", path.display())))?;
     f.write_all(bytes)
         .and_then(|_| f.sync_all())
@@ -198,7 +198,7 @@ fn u64s_le(v: &[u64]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn file_len(path: &Path) -> Result<u64, ConversionError> {
+pub(super) fn file_len(path: &Path) -> Result<u64, ConversionError> {
     Ok(fs::metadata(path)
         .map_err(io_err(format!("stat {}", path.display())))?
         .len())
@@ -228,7 +228,7 @@ fn append_synced(path: &Path, base: u64, bytes: &[u8]) -> Result<(), ConversionE
 }
 
 /// The first `len` bytes of `path` (its committed prefix).
-fn read_prefix(path: &Path, len: u64) -> Result<Vec<u8>, ConversionError> {
+pub(super) fn read_prefix(path: &Path, len: u64) -> Result<Vec<u8>, ConversionError> {
     let mut b = fs::read(path).map_err(io_err(format!("read {}", path.display())))?;
     if (b.len() as u64) < len {
         return Err(ConversionError::Input(format!(
@@ -242,8 +242,9 @@ fn read_prefix(path: &Path, len: u64) -> Result<Vec<u8>, ConversionError> {
 }
 
 /// Encode block `[lo, hi)` of `tile`: every row with at least one carrier or
-/// missing call in the block (spec §5.3). `None` when no row qualifies, i.e.
-/// an empty chunk.
+/// missing call in the block (spec §5.3), plus, in the first block
+/// (`lo == 0`), every row with no call in any block. `None` when no row
+/// qualifies, i.e. an empty chunk.
 fn encode_block(
     tile: &Tile,
     tile_start: u32,
@@ -258,7 +259,12 @@ fn encode_block(
     for s in &tile.sites {
         let carriers = s.carriers.slice(lo, hi);
         let missing = s.missing.slice(lo, hi);
-        if carriers.is_empty() && missing.is_empty() {
+        // A site with no call in any block (only `write_view` makes one:
+        // conversion drops zero-carrier atoms) still needs one chunk row,
+        // in the callset's first block, so `call_rate` (which enumerates
+        // chunk rows) lists it.
+        let anchor = lo == 0 && s.carriers.is_empty() && s.missing.is_empty();
+        if carriers.is_empty() && missing.is_empty() && !anchor {
             continue;
         }
         for (f, v) in vals.iter_mut().enumerate() {
@@ -307,7 +313,7 @@ fn encode_block(
 /// Appends one contig's chunks in (tile, block) order and accumulates the
 /// block-major chunk index in memory (it is written once the contig ends,
 /// since a block's rows must be contiguous).
-struct ChunkWriter {
+pub(super) struct ChunkWriter {
     out: BufWriter<File>,
     /// Bytes written to `chunks.bin` so far.
     end: u64,
@@ -324,7 +330,7 @@ struct ChunkWriter {
 impl ChunkWriter {
     /// Write chunks to `path` after its first `base` bytes (0 for a new
     /// contig), with a CRC-32 per chunk iff `checksum`.
-    fn create(
+    pub(super) fn create(
         path: &Path,
         n_blocks: usize,
         base: u64,
@@ -350,7 +356,7 @@ impl ChunkWriter {
     }
 
     /// Record `tile` (and empty rows for every skipped tile before it).
-    fn write_tile(
+    pub(super) fn write_tile(
         &mut self,
         tile: &Tile,
         tile_size: u32,
@@ -417,7 +423,7 @@ impl ChunkWriter {
     /// index files after their committed lengths (`base`). `old_blocks`
     /// zero `block_ntiles` entries come first: earlier blocks of a contig
     /// new to the store.
-    fn finish(
+    pub(super) fn finish(
         self,
         paths: &Paths3,
         base: &CommittedLens,
@@ -469,7 +475,7 @@ impl ChunkWriter {
 /// known only at the end, so rows are spooled tile-major to a scratch file
 /// and transposed by [`Self::finish`]. RAM stays `O(n_haps)` (the spooled
 /// grid is 4 B per (tile, hap), before bit-packing: ~12 GB at 1M haps and 3000 tiles).
-struct IlenPrefix {
+pub(super) struct IlenPrefix {
     spool: BufWriter<File>,
     spool_path: std::path::PathBuf,
     n_haps: u32,
@@ -481,7 +487,7 @@ struct IlenPrefix {
 }
 
 impl IlenPrefix {
-    fn create(paths: &Paths3, n_haps: u32) -> Result<Self, ConversionError> {
+    pub(super) fn create(paths: &Paths3, n_haps: u32) -> Result<Self, ConversionError> {
         let spool_path = paths.ilen_prefix_spool();
         let f = OpenOptions::new()
             .create(true)
@@ -520,7 +526,7 @@ impl IlenPrefix {
     /// Spool the rows of every tile up to `tile.index` (skipped tiles repeat
     /// the running sum), then add `tile`'s indels. Continuation rows are
     /// skipped: a deletion counts once, in its start tile.
-    fn push(&mut self, tile: &Tile) -> Result<(), ConversionError> {
+    pub(super) fn push(&mut self, tile: &Tile) -> Result<(), ConversionError> {
         debug_assert!(tile.index >= self.next_tile, "tiles out of order");
         while self.next_tile <= tile.index {
             self.emit()?;
@@ -544,7 +550,7 @@ impl IlenPrefix {
     /// contig is new to the store: no tile, so their only row is a zero
     /// total), then for each of `blocks` its `next_tile + 1` rows. Deletes
     /// the spool.
-    fn finish(
+    pub(super) fn finish(
         mut self,
         paths: &Paths3,
         base: (u64, u64),
@@ -903,7 +909,7 @@ fn write_contig(
 
 /// Current lengths of a contig's append-only files (`ilen_prefix.bin` iff
 /// `ilen_prefix`, `chunk_crc32.bin` iff `checksum`).
-fn committed_lens(
+pub(super) fn committed_lens(
     paths: &Paths3,
     ilen_prefix: bool,
     checksum: bool,

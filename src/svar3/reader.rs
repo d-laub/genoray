@@ -1108,6 +1108,39 @@ impl ContigReader3 {
         self.tile_size
     }
 
+    /// Chunk-index rows (tiles) of block `b` on this contig (spec §6).
+    /// Panics if `b` is out of range.
+    pub fn block_ntiles(&self, b: usize) -> u32 {
+        self.block_ntiles[b]
+    }
+
+    /// Parsed chunk of `(block, tile)`, or `None` if it is empty (including
+    /// `tile >= block_ntiles(block)`). Panics if `block` is out of range.
+    pub fn chunk_at(&self, block: usize, tile: u32) -> Result<Option<ChunkView<'_>>, ReadError> {
+        if tile >= self.block_ntiles[block] {
+            return Ok(None);
+        }
+        self.chunk(self.block_row_start[block] + tile as u64)
+    }
+
+    /// Callset `c`'s compact site list of `class` on this contig (sorted by
+    /// `(pos, key)`). Panics if `c` is out of range.
+    pub fn callset_sites(&self, c: usize, class: Class) -> SiteList<'_> {
+        self.callsets[c].list(class)
+    }
+
+    /// Largest deletion length in callset `c`'s indel list.
+    pub fn callset_max_del(&self, c: usize) -> u32 {
+        self.callsets[c].max_del()
+    }
+
+    /// Callset `c`'s `info/{name}.bin` bytes for `meta.fields[field]`
+    /// (`None` for a FORMAT field): SNP rows then indel rows, in the
+    /// field's resolved dtype.
+    pub fn callset_info_bytes(&self, c: usize, field: usize) -> Option<&[u8]> {
+        self.callsets[c].info[field].as_ref().map(Bytes::get)
+    }
+
     /// (block, local hap) of global hap `hap`. Panics if out of range.
     fn locate(&self, hap: u32) -> (usize, u32) {
         let b = self.block_hap_end.partition_point(|&e| e <= hap);
