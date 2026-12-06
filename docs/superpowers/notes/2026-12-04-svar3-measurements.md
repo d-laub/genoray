@@ -11,8 +11,8 @@ pod (120 cores, load average 90 to 112 throughout, so timings carry roughly
 | Target | Result | Pass? |
 |---|---|---|
 | Read throughput ≥5× SVAR2 (random (region, sample) pairs) | 1kGP-like 70× / 251× / 209× at 1 / 10 / 100 kb (worst seed 55×); biobank-width 20× / 19× / 18× (worst 16×). Equal-work cross product (1024 regions × 1024 samples): only 3.2× / 1.9× / 1.2× | PASS for pairs; **not met for equal-work cross product** |
-| Size ≤1.25× SVAR2 | 1kGP-like 0.965×; biobank-width 1.443× | PASS on 1kGP-like, **FAIL on biobank-width** |
-| ≤3 distinct 4 KB pages per occupied tile per (region, hap), cold | 1kGP-like 146 mean, 167 max; biobank-width 16.4 mean, 19 max | **FAIL** |
+| Size ≤1.25× SVAR2 | 1kGP-like 0.965×; biobank-width 1.443×. After R8 (re-converted stores): 1kGP-like 0.880×, biobank-width 1.165×, 1kGP chr22 0.801×, GDC chr22 2.063× | PASS on 1kGP-like, biobank-width and 1kGP chr22 after R8; **FAIL on GDC chr22** (callset, outside R8) |
+| ≤3 distinct 4 KB pages per occupied tile per (region, hap), cold | 1kGP-like 146 mean, 167 max; biobank-width 16.4 mean, 19 max. After R8 ([R8](#r8-row-major-site-table-2026-12-06)), 1 kb, mean (max): 1kGP-like 6.84 (9), biobank-width 1.62 (3), 1kGP chr22 6.60 (9), GDC chr22 4.30 (6) | PASS on biobank-width after R8; **FAIL on 1kGP-like, 1kGP chr22 and GDC chr22** |
 
 Defaults stay at `tile_size=1_000_000`, `block_size=1024` (see
 [Default decision](#default-decision)).
@@ -1520,3 +1520,212 @@ python -m scripts.bench_svar3.lai_ingest_bench --svar3 kgp22.svar3 --svar2 kgp22
 ```
 
 Prefix each command with `taskset -c 0-31 pixi run`.
+
+## R8: row-major site table (2026-12-06)
+
+Ruling R8 replaces the column-major chunk site table with fixed-width,
+bit-packed records. SV3C stays at version 1 and was changed in place. The
+format spec is the module doc of `src/svar3/chunk.rs`.
+
+### Layout
+
+The header grows from 72 to 80 bytes, and the sections move: `site_subidx`
+@40, `site_table` @48, `hap_index` @56, `hap_runs` @64, `fields` @72.
+
+`site_table` holds the SNP class, then the indel class. Each class is:
+
+| Part | Content |
+|---|---|
+| Head, 32 B | u8 widths of `pos`, `key`, `del_len`, `n_carrier`, `n_missing`; u8 `cw`; 2 zero bytes; u32 `n_cont`; u32×5 FOR bases |
+| Records | `n` records, stride = sum of the 5 widths, LSB-first, no padding, packed into u64 words |
+| Continuation column | `n_cont` × `cw` bits of `-cont_start`, no base |
+
+- `pos` is relative to the record's 16 kb sub-block (14 bits at most).
+  The sub-block comes from the `site_subidx` `first` column (see
+  Speed below).
+- Continuation rows lead the indel class, store `pos` 0 and 0 counts, and
+  report their original position.
+- `cs_row` is gone. An INFO lookup binary-searches the callset site list by
+  `(pos, key)` (`CallsetSites::row_of`).
+- The SNP class has `n_cont = 0`, and its `del_len` width and base are 0.
+
+`site_subidx` holds, per class, the `first` column, then one rank column
+per dense kind that is present (`n_dense_c` / `n_dense_m` > 0). The dense
+flags follow: word-interleaved when both kinds are present, a plain bitset
+when one is, nothing when neither is. An absent kind reads as rank 0.
+
+`ChunkView::parse` no longer reads any site record. It checks the class
+heads, the exact section sizes, and the `first` column end points in O(1).
+The rank checks stay lazy and memoized per reader.
+
+Fixtures that hard-code byte layout were changed:
+
+- `hap_index` header offset 48 → 56 in `tests/test_svar3_robustness.py`,
+  `tests/test_svar3_query.rs` and `tests/test_svar3_slab.rs`.
+- `chunk_validation_is_memoized_per_reader` (`tests/test_svar3_query.rs`)
+  builds a store whose dense counts are ≥2 and lowers one. Moving a count
+  between 0 and nonzero now changes the layout, not just a rank check.
+- Unit tests inside `src/svar3/chunk.rs` and `src/svar3/tile.rs`.
+
+### Size
+
+Stores were re-converted with the R8 build. Totals, before → after:
+
+| Store | SVAR2 | SVAR3 before | SVAR3 after | Ratio vs SVAR2 |
+|---|---|---|---|---|
+| 1kGP-like | 101.0 MB | 95.2 MB | 88.9 MB | 0.942× → **0.880×** |
+| Biobank-width | 511.0 MB | 605.8 MB | 595.4 MB | 1.185× → **1.165×** |
+| FORMAT DP+GQ | 320.4 MB | 134.2 MB | 133.4 MB | 0.419× → **0.416×** |
+| 1kGP chr22 | 212.0 MB | 180.1 MB | 169.8 MB | 0.850× → **0.801×** |
+| GDC chr22 (16,007 samples) | 31.4 MB | 81.0 MB | 64.9 MB | 2.576× → **2.063×** |
+
+Site table plus subidx (flags included), before → after:
+
+| Store | Before | After |
+|---|---|---|
+| 1kGP-like | 16.71 MB | 10.39 MB |
+| Biobank-width | 25.21 MB | 14.75 MB |
+| FORMAT DP+GQ | 1.97 MB | 1.13 MB |
+| 1kGP chr22 | 26.34 MB | 16.01 MB |
+| GDC chr22 | 34.16 MB | 18.02 MB |
+
+Where the bytes went, on the real stores (before → after):
+
+| Field | GDC chr22 | 1kGP chr22 |
+|---|---|---|
+| `pos` | 13.02 → 9.08 MB (20 → 14 bits) | 9.53 → 6.67 MB |
+| `cs_row` | 10.65 → 0 MB | 6.94 → 0 MB |
+| `key` | 5.46 → 5.42 MB | 3.39 → 3.38 MB |
+| Dense flags | 1.31 → 0 MB (no dense sites) | 0.95 → 0.48 MB (one kind) |
+| Column / class heads | 0.32 → 0.08 MB | 0.07 → 0.02 MB |
+
+GDC chr22 is still 2.06× SVAR2: its 28.2 MB callset and 6.7 MB
+`ilen_prefix` are outside R8.
+
+### Pages per occupied tile per (region, hap)
+
+Page model (`scripts/bench_svar3/page_model.py`, 256 sampled queries, cold,
+as built), mean pages per occupied tile at 1 / 10 / 100 kb:
+
+| Store | Before | After |
+|---|---|---|
+| 1kGP-like | 13.87 / 14.28 / 16.13 | 6.78 / 6.90 / 7.86 |
+| Biobank-width | 3.46 / 3.45 / 3.45 | 2.28 / 2.32 / 2.32 |
+| 1kGP chr22 | 12.48 / 13.46 / 15.45 | 6.66 / 6.74 / 7.87 |
+| GDC chr22 | 7.68 / 8.27 / 8.68 | 4.71 / 4.71 / 4.91 |
+
+By section at 1 kb, before → after:
+
+| Section | 1kGP-like | Biobank-width | 1kGP chr22 | GDC chr22 |
+|---|---|---|---|---|
+| Header | 1 → 1.02 | 1 → 1.01 | 1 → 1.01 | 1 → 1.01 |
+| site_table (+ flags before) | 10.23 → 3.81 | 1.11 → 1.27 | 8.94 → 3.78 | 5.08 → 3.08 |
+| site_subidx (+ flags after) | 1.06 → 1.40 | 1.03 → 1.01 | 1.12 → 1.51 | 1.12 → 1.04 |
+| hap_index | 1.44 → 1.47 | 1.02 → 1.01 | 1.24 → 1.19 | 1.22 → 1.26 |
+| hap run | 1.12 → 1.18 | 1.02 → 1.00 | 1.16 → 1.16 | 0.83 → 0.83 |
+
+**≤3 pages is still not met on 1kGP-like data.** A 1 kb region at 1kGP
+density covers several KB of site records, so the records alone span about
+4 pages. The header, the subidx, `hap_index` and the hap run add one each.
+
+Measured by `read_bench.py` (`--page-samples 32 --cold-method fadvise`,
+seeds 1 to 3, medians), pages of `chunks.bin` per occupied tile, mean
+(max), before → after:
+
+| Store | 1 kb | 100 kb |
+|---|---|---|
+| 1kGP-like | 15.69 (19) → **6.84 (9)** | 18.72 (22) → **8.16 (10)** |
+| Biobank-width | 2.77 (4) → **1.62 (3)** | 3.38 (4) → **2.02 (3)** |
+| 1kGP chr22 | 14.23 (19) → **6.60 (9)** | 16.77 (22) → **7.81 (10)** |
+| GDC chr22 | 7.83 (10) → **4.30 (6)** | 7.67 (11) → **4.38 (6)** |
+
+Pages per query fall by about half on 1kGP-like data (18.2 → 8.9 at 1 kb)
+and by a quarter on biobank-width (3.4 → 2.6).
+
+### Speed
+
+Sub-block-relative `pos` makes a row decode find its sub-block. Doing that
+by bisecting the packed `first` column cost about 12% of warm decode at
+100 kb. Two changes recover it:
+
+- `sb_of` guesses the sub-block by interpolation and gallops from the
+  guess.
+- An `SbCursor` caches the last sub-block's site range, so rows decoded
+  in ascending order skip the lookup. Used by `site_at` and
+  `dense_slot_at` in the reader's call, missing-count and `dense_slab`
+  paths.
+- `candidate_range_cur` seeds the cursor from `first_ge`, which already
+  found the range's first sub-block. The walk's dense rank and first row
+  decode then skip the lookup too.
+
+**In-process A/B** (both builds loaded in one process, each on its own
+store, interleaved, 10 rounds, 16 threads), warm `decode_pairs`, R8 / pre-R8
+throughput:
+
+| Shape | Ratio | R8 faster in |
+|---|---|---|
+| 1 kb random pairs, batch 1024 | 1.05× | 6 / 10 |
+| 100 kb random pairs, batch 1024 | 1.00× | 5 / 10 |
+| 1 bp random pairs, batch 1024 | 1.08× | 10 / 10 |
+| 131 kb pairs, batch 64 (`gvl-haps` shape) | 1.02× | 7 / 10 |
+| 16 kb pairs, batch 64 | 0.99× | 4 / 10 |
+
+`decode_batch` in the `svar3_points` shape, 1-bp regions at consecutive
+sites × 1,024 haps, `missing=True`, time ratio R8 / pre-R8:
+
+| Regions | Time ratio |
+|---|---|
+| 2,048 | 1.02 |
+| 40,000 | 1.00 |
+
+**Process-level interleaved A/B** (`ab` script: pre-R8 build + stores vs
+R8 build + stores, 3 rounds, CPUs 64–119, a second benchmark job on CPUs
+0–31). Time ratios, R8 / pre-R8 (below 1 is faster):
+
+| Bench | Ratio |
+|---|---|
+| `lai` full scan (`frac_1.0`) | 0.89 |
+| `lai` 1% windows | 1.00 |
+| `cross` 1 kb / 100 kb (region_ilen pairs inside) | 1.08 / 1.07 |
+| `gvl-vars` (FORMAT) | 0.92 to 1.01 |
+| `dense_slab` (`lai_ingest_bench`, 10 shapes) | 0.86 to 1.05 |
+| `gvl-haps` | 1.00 to 1.27 |
+| `svar3_points` kgp | 0.95 to 1.25 |
+
+`read_bench` queries/s (R8 / pre-R8): 1kGP-like 1.49× / 1.06×,
+biobank-width 2.94× / 1.00×, 1kGP chr22 1.00× / 0.99×, GDC chr22
+1.02× / 1.18× (1 kb / 100 kb).
+
+The process-level `gvl-haps` and `svar3_points` gaps are not the code. A
+follow-up ran 8 processes in ABBA ABBA order, pinned to node-0 CPUs 64–95.
+Each process was either fast or slow, and the slow ones clustered in time
+whatever the build. For `svar3_points` on the panel:
+
+| Run | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| Build | A | B | B | A | A | B | B | A |
+| Seconds | 1.80 | 1.51 | 1.53 | 1.52 | 1.47 | 1.91 | 1.98 | 1.53 |
+
+Fast-mode runs are at parity. `gvl-haps` decode in the same runs was at
+parity: 1.02 at 16 kb and 0.99 at 131 kb. The in-process A/Bs above run
+the same shapes with the same `.so` files and stores, and are at parity
+too.
+
+The process-level `cross` gap was checked the same way, in process
+(`decode_batch` and `region_ilen_batch`, 512 random regions × 256 random
+haps, 20 interleaved rounds, 16 threads on node-1 CPUs 96–119). Time
+ratios, R8 / pre-R8:
+
+| Call | 1 kb before seed | 1 kb | 100 kb |
+|---|---|---|---|
+| `decode_batch` | 1.09 | 1.00 (R8 faster in 12 / 20) | 1.01 (7 / 20) |
+| `region_ilen_batch` | 1.03 | 0.96 (18 / 20) | **1.05 (0 / 20)** |
+
+"Before seed" is the build without the cursor seed (256 regions, 10
+rounds). **`region_ilen_batch` at 100 kb is a real 5% cost.** It repeated
+in 3 runs, with R8 slower in 59 of 60 rounds. A build with absolute `pos` and
+`cs_row` (before the slimmer records) ran it at 0.95, so the cost most likely is the
+per-row sub-block lookup that relative `pos` needs: a 100 kb region crosses
+about 6 sub-blocks, and each crossing refills the cursor. Making
+the hit test branch-light and the refill out of line did not change it
+(1.00 against the seeded build).

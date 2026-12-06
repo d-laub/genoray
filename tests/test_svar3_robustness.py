@@ -108,7 +108,7 @@ def test_corrupt_chunk_raises_oserror(store: Path):
 
 def _hap_index(b: bytes, off: int) -> tuple[int, list[int], list[int], int]:
     """Chunk at `off`'s `hap_index` (src/svar3/chunk.rs): header u32x2
-    (offset, len) at byte 48; the section is a 16-byte head (`sc`, `sm`,
+    (offset, len) at byte 56; the section is a 16-byte head (`sc`, `sm`,
     `dv` totals as u32, then their widths as u8, then a zero pad byte) and
     one record per hap of the three entries (`sc_start[h]`, `sm_start[h]`,
     `dv_start[h]`, at those widths), LSB-first with no padding. Entries are
@@ -116,7 +116,7 @@ def _hap_index(b: bytes, off: int) -> tuple[int, list[int], list[int], int]:
     column is its total, in the head. Returns (record words' byte offset,
     totals, widths, record stride in bits).
     """
-    at = off + int.from_bytes(b[off + 48 : off + 52], "little")
+    at = off + int.from_bytes(b[off + 56 : off + 60], "little")
     tot = [int.from_bytes(b[at + 4 * k : at + 4 * k + 4], "little") for k in range(3)]
     width = list(b[at + 12 : at + 15])
     return at + 16, tot, width, sum(width)

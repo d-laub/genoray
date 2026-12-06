@@ -269,7 +269,6 @@ fn encode_block(
         let row = SiteIn {
             pos_off: s.pos - tile_start,
             key: s.key,
-            cs_row: s.cs_row,
             cont_start: s.cont_start,
             del_len: s.del_len,
             carriers,

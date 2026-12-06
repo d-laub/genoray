@@ -355,12 +355,12 @@ fn corrupt_hap_run_is_err() {
     assert_eq!(read_u32s(&p.block_ntiles_bin()), vec![1, 1]);
     assert!(lens[0] > 0);
     let mut all = fs::read(p.chunks_bin()).unwrap();
-    // Header: `hap_index` (offset, len) at byte 48; its head is 16 bytes
+    // Header: `hap_index` (offset, len) at byte 56; its head is 16 bytes
     // (3 totals, 3 widths, 1 pad), then the records. Set every record bit
     // to one: hap 0's entries exceed the totals.
     let o = offs[0] as usize;
-    let hi_off = o + u32::from_le_bytes(all[o + 48..o + 52].try_into().unwrap()) as usize;
-    let hi_len = u32::from_le_bytes(all[o + 52..o + 56].try_into().unwrap()) as usize;
+    let hi_off = o + u32::from_le_bytes(all[o + 56..o + 60].try_into().unwrap()) as usize;
+    let hi_len = u32::from_le_bytes(all[o + 60..o + 64].try_into().unwrap()) as usize;
     for b in &mut all[hi_off + 16..hi_off + hi_len] {
         *b = 0xff;
     }

@@ -489,12 +489,20 @@ fn small_store(dir: &Path) -> (std::path::PathBuf, Meta3) {
 fn chunk_validation_is_memoized_per_reader() {
     use std::io::{Seek, SeekFrom, Write};
     let dir = tempdir().unwrap();
-    let (store, meta) = small_store(dir.path());
+    // Every hap carries every site: with 3 sites and 2-hap blocks, each
+    // site's carriers route dense, so each chunk has n_dense_c = 3.
+    let recs: Vec<_> = [5, 6, 7]
+        .map(|p| rec(p, b"A", b"C", vec![1, 1, 1, 1]))
+        .into();
+    let (store, meta) = store_of(dir.path(), 2, 100, 2, &recs);
     let warm = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let want = warm.site_counts(0, 100).unwrap();
     assert!(!want.is_empty());
 
-    // Header u32 n_dense_c (byte 32) of every non-empty chunk, in place.
+    // Lower a header dense count (u32 n_dense_c at byte 32, n_dense_m at
+    // 36) that is at least 2, in place: the flag and rank sections stay
+    // present (their layout depends only on count > 0), so only the
+    // O(sites) popcount check sees it.
     let p = Paths3::new(&store, CHROM);
     let (offs, lens) = (
         read_u64s(&p.chunk_offset_bin()),
@@ -505,16 +513,23 @@ fn chunk_validation_is_memoized_per_reader() {
         .open(p.chunks_bin())
         .unwrap();
     let all = fs::read(p.chunks_bin()).unwrap();
+    let mut hit = 0;
     for (&o, &l) in offs.iter().zip(&lens) {
         if l == 0 {
             continue;
         }
-        let at = o as usize + 32;
-        let n = u32::from_le_bytes(all[at..at + 4].try_into().unwrap()) + 1;
-        f.seek(SeekFrom::Start(at as u64)).unwrap();
-        f.write_all(&n.to_le_bytes()).unwrap();
+        for at in [o as usize + 32, o as usize + 36] {
+            let n = u32::from_le_bytes(all[at..at + 4].try_into().unwrap());
+            if n >= 2 {
+                f.seek(SeekFrom::Start(at as u64)).unwrap();
+                f.write_all(&(n - 1).to_le_bytes()).unwrap();
+                hit += 1;
+                break;
+            }
+        }
     }
     drop(f);
+    assert!(hit > 0, "no chunk has 2+ dense sites of a kind");
 
     let cold = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let err = cold.site_counts(0, 100).unwrap_err();
@@ -625,9 +640,9 @@ fn corrupt_hap_index_is_err_not_panic() {
         if l == 0 {
             continue;
         }
-        // Header: `hap_index` (offset, len) at byte 48.
+        // Header: `hap_index` (offset, len) at byte 56.
         let o = o as usize;
-        let at = o + u32::from_le_bytes(all[o + 48..o + 52].try_into().unwrap()) as usize;
+        let at = o + u32::from_le_bytes(all[o + 56..o + 60].try_into().unwrap()) as usize;
         for k in 0..2 {
             // A width-0 column has no bits to set (nothing corrupted).
             n_bad += set_entry_ones(&mut all, at, k, 1) as usize;

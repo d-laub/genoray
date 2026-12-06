@@ -143,6 +143,7 @@ use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::layout::Paths3;
 use super::meta::Meta3;
+use super::site_table::SbCursor;
 use crate::field::FieldCategory;
 use crate::field_finalize::{ResolvedField, encode};
 
@@ -240,8 +241,6 @@ pub struct Call<'a> {
     pub class: Class,
     /// SNP: 2-bit code; indel: svar2 u32 key.
     pub key: u32,
-    /// Row of the site in its class's callset site list.
-    pub cs_row: u32,
     /// Index of this call's values in [`HapOut::field_vals`] (calls read
     /// with fields only; 0 otherwise).
     pub fidx: u32,
@@ -252,7 +251,10 @@ struct FieldAt {
     /// The block's callset rows per class `[snp, indel]`.
     class_rows: [usize; 2],
     class: Class,
-    cs_row: u32,
+    /// Reported position (a continuation row's original pos) and key: the
+    /// site's identity in the callset site list.
+    pos: u32,
+    key: u32,
     chunk_row: u64,
     /// Block-local hap.
     hap: u32,
@@ -399,8 +401,8 @@ pub struct SiteCount {
 /// files disagree with `meta.json` (corruption, or a foreign writer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldReadError {
-    /// A site's callset row is past its class's rows in the INFO file.
-    InfoRow { field: String, row: u32, rows: u32 },
+    /// A site is missing from its callset site list (so has no INFO row).
+    InfoRow { field: String, pos: u32, key: u32 },
     /// A chunk stores fewer FORMAT fields than `meta.json` declares.
     FormatFields {
         chunk_row: u64,
@@ -414,9 +416,9 @@ pub enum FieldReadError {
 impl std::fmt::Display for FieldReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InfoRow { field, row, rows } => write!(
+            Self::InfoRow { field, pos, key } => write!(
                 f,
-                "SVAR3 INFO {field}: callset row {row} out of range ({rows} rows)"
+                "SVAR3 INFO {field}: site (pos {pos}, key {key}) is not in the callset site list"
             ),
             Self::FormatFields {
                 chunk_row,
@@ -484,6 +486,11 @@ struct CallsetSites {
 
 impl CallsetSites {
     fn lists(&self, class: Class, pos: u32, key: u32) -> bool {
+        self.row_of(class, pos, key).is_some()
+    }
+
+    /// Row of `(pos, key)` in `class`'s list (binary search), if listed.
+    fn row_of(&self, class: Class, pos: u32, key: u32) -> Option<usize> {
         let (p, k) = (
             self.pos[class as usize].get(),
             self.key[class as usize].get(),
@@ -498,7 +505,7 @@ impl CallsetSites {
                 hi = mid;
             }
         }
-        lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key
+        (lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key).then_some(lo)
     }
 
     /// Rows of `class`'s list.
@@ -1178,8 +1185,11 @@ impl ContigReader3 {
                 };
                 site_in(overlap, pos, s.del_len, qs, qe).then_some(pos as u32)
             };
+            // Calls arrive in ascending site order: one sub-block cursor
+            // per view.
+            let mut sbc = SbCursor::default();
             for class in [Class::Snp, Class::Indel] {
-                let range = view.candidate_range(class, qs_off, qe_off);
+                let range = view.candidate_range_cur(class, qs_off, qe_off, &mut sbc);
                 if range.is_empty() {
                     continue;
                 }
@@ -1199,6 +1209,8 @@ impl ContigReader3 {
                     &[CallKind::Carrier]
                 };
                 for &kind in kinds {
+                    // The range's start sub-block, for the walk's dense rank.
+                    let seed = sbc;
                     let is_call = kind == CallKind::Carrier;
                     let (dst, vals) = match kind {
                         CallKind::Carrier => (&mut out.calls, &mut out.field_vals),
@@ -1209,7 +1221,7 @@ impl ContigReader3 {
                         if err.is_some() {
                             return;
                         }
-                        let s = view.site(idx);
+                        let s = view.site_at(idx, &mut sbc);
                         if let Some(pos) = keep(&s) {
                             let decoded = if alleles {
                                 self.decode(s.class, s.key)
@@ -1229,7 +1241,8 @@ impl ContigReader3 {
                                 let at = FieldAt {
                                     class_rows,
                                     class: s.class,
-                                    cs_row: s.cs_row,
+                                    pos,
+                                    key: s.key,
                                     chunk_row: row,
                                     hap: local,
                                     loc,
@@ -1253,7 +1266,6 @@ impl ContigReader3 {
                                 chunk_site: idx,
                                 class: s.class,
                                 key: s.key,
-                                cs_row: s.cs_row,
                                 fidx,
                             });
                         }
@@ -1261,11 +1273,15 @@ impl ContigReader3 {
                     // Only FORMAT values need a call's `CallLoc`; without fields the
                     // loc-free walk skips the dense-rank popcount (`loc` is unused).
                     let walked = if is_call && !sel.is_empty() {
-                        view.run_calls_at(&run, range.clone(), kind, &mut on_call)
+                        view.run_calls_seeded::<true>(&run, range.clone(), kind, seed, &mut on_call)
                     } else {
-                        view.run_calls(&run, range.clone(), kind, |idx| {
-                            on_call(idx, CallLoc::Dense(0))
-                        })
+                        view.run_calls_seeded::<false>(
+                            &run,
+                            range.clone(),
+                            kind,
+                            seed,
+                            &mut on_call,
+                        )
                     };
                     if let Some(e) = err {
                         return Err(e);
@@ -1295,16 +1311,17 @@ impl ContigReader3 {
         match sel.fmt {
             None => {
                 // Rows are the callset's SNP rows, then its indel rows.
+                // The chunk stores no callset row: find the site by
+                // (pos, key) in its class's sorted list.
                 let k = at.class as usize;
-                let rows = at.class_rows[k];
-                if at.cs_row as usize >= rows {
-                    return Err(FieldReadError::InfoRow {
+                let r = callset.row_of(at.class, at.pos, at.key).ok_or_else(|| {
+                    FieldReadError::InfoRow {
                         field: sel.field.name.clone(),
-                        row: at.cs_row,
-                        rows: rows as u32,
-                    });
-                }
-                let row = at.class_rows[..k].iter().sum::<usize>() + at.cs_row as usize;
+                        pos: at.pos,
+                        key: at.key,
+                    }
+                })?;
+                let row = at.class_rows[..k].iter().sum::<usize>() + r;
                 let b = callset.info[sel.meta_idx]
                     .as_ref()
                     .expect("INFO file opened for every INFO field")
@@ -1378,9 +1395,10 @@ impl ContigReader3 {
                 let ts = t * t_size;
                 let qs_off = (qs as u64).saturating_sub(ts) as u32;
                 let qe_off = (qe_scan - ts).min(u32::MAX as u64) as u32;
+                let mut sbc = SbCursor::default();
                 for class in [Class::Snp, Class::Indel] {
                     for idx in view.candidate_range(class, qs_off, qe_off) {
-                        let s = view.site(idx);
+                        let s = view.site_at(idx, &mut sbc);
                         match s.cont_start {
                             None => {
                                 let pos = ts + s.pos_off as u64;
@@ -1873,6 +1891,9 @@ fn slab_sites(
     let tile_pos = &positions[marks.start as usize..marks.end as usize];
     let off = |p: u32| (p as u64 - ts) as u32;
     let mut out = Vec::new();
+    // Sites are visited in ascending order per class: one sub-block cursor
+    // for the slot lookups and one for the row decodes.
+    let (mut slot_cur, mut site_cur) = (SbCursor::default(), SbCursor::default());
     let mut push = |idx: u32, s: &SiteOut, c_code: u8, c: Range<u32>, m: Range<u32>| {
         // Original rows carry counts: skip a probe no hap can satisfy.
         // Continuation rows carry none, so they are always probed.
@@ -1892,12 +1913,12 @@ fn slab_sites(
             c_slot: if c.is_empty() {
                 None
             } else {
-                view.dense_slot(CallKind::Carrier, idx)
+                view.dense_slot_at(CallKind::Carrier, idx, &mut slot_cur)
             },
             m_slot: if m.is_empty() {
                 None
             } else {
-                view.dense_slot(CallKind::Missing, idx)
+                view.dense_slot_at(CallKind::Missing, idx, &mut slot_cur)
             },
         });
     };
@@ -1907,7 +1928,7 @@ fn slab_sites(
         // SNP rows have no continuation rows and del_len 0: exactly those
         // at `o`.
         for idx in view.candidate_range(Class::Snp, o, o + 1) {
-            let s = view.site(idx);
+            let s = view.site_at(idx, &mut site_cur);
             if s.pos_off != o {
                 continue;
             }
@@ -1920,7 +1941,7 @@ fn slab_sites(
     }
     let (first, last) = (off(tile_pos[0]), off(tile_pos[tile_pos.len() - 1]));
     for idx in view.candidate_range(Class::Indel, first, last + 1) {
-        let s = view.site(idx);
+        let s = view.site_at(idx, &mut site_cur);
         let pos = ts as i64 + s.cont_start.map_or(s.pos_off as i64, |c| c as i64);
         let end = pos + 1 + s.del_len as i64;
         // Markers in the span [pos, end); a carrier removes [pos + 1, end)
