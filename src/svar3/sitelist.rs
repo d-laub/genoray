@@ -512,6 +512,234 @@ impl<'a> SiteList<'a> {
     pub fn block_first(&self, blk: usize) -> u32 {
         self.first(blk)
     }
+
+    /// A [`RowCursor`] at row `row` (past the end: exhausted).
+    pub fn cursor(&self, row: usize) -> RowCursor<'a> {
+        let mut c = RowCursor {
+            list: *self,
+            row,
+            j: 0,
+            m: 0,
+            h: Head {
+                first: 0,
+                low: 0,
+                high: 0,
+                idx: 0,
+                l: 0,
+                iw: 0,
+                n_high: 0,
+                idx_base: 0,
+            },
+            w: 0,
+            x: 0,
+            pos: 0,
+            key: 0,
+        };
+        c.seek(row);
+        c
+    }
+
+    /// Rows of block `blk` whose high part (`(pos - first) >> l`) is below
+    /// that of `p`: every row before them has a position `< p`, and the
+    /// first row with position `>= p` is at most a high bucket after. In
+    /// `0..=block_rows`.
+    fn block_successor(&self, blk: usize, p: u32) -> usize {
+        let h = self.head(blk);
+        let m = self.block_rows(blk);
+        if p <= h.first {
+            return 0;
+        }
+        let hb = ((p - h.first) as u64 >> h.l) as usize;
+        if hb == 0 {
+            return 0;
+        }
+        // Row j's high bit is at `high_j + j`, after `high_j` zeros; rows
+        // with high < hb are the ones before zero number `hb - 1` (0-based).
+        let words = self.b.get(h.high..h.high + 8 * h.n_high).unwrap_or(&[]);
+        let mut need = hb - 1;
+        for w in 0..h.n_high {
+            let z = !word(words, w);
+            let c = z.count_ones() as usize;
+            if need < c {
+                let at = w * 64 + select_in_word(z, need as u32) as usize;
+                return (at - (hb - 1)).min(m);
+            }
+            need -= c;
+        }
+        m
+    }
+
+    #[inline]
+    fn key_of_idx(&self, idx: u32) -> u32 {
+        if idx < self.l.n_dict {
+            rd_u32(self.b, self.l.dict + 4 * idx as usize)
+        } else {
+            0
+        }
+    }
+}
+
+/// Rows of a [`SiteList`] read in order: each [`Self::advance`] decodes the
+/// next row's `(pos, key)` from the high-part bits where the last stopped,
+/// with no per-row select or block-head decode (merge sweeps over a list).
+/// Gives the same values as [`SiteList::pos_at`] / [`SiteList::key_at`] on
+/// a valid list (on a corrupt one, wrong values, never a panic).
+#[derive(Debug, Clone)]
+pub struct RowCursor<'a> {
+    list: SiteList<'a>,
+    row: usize,
+    /// Row within its block, and the block's row count.
+    j: usize,
+    m: usize,
+    h: Head,
+    /// High-part word index and its set bits not yet consumed.
+    w: usize,
+    x: u64,
+    pos: u32,
+    key: u32,
+}
+
+impl<'a> RowCursor<'a> {
+    /// Current row (`>= n_rows` when exhausted).
+    #[inline]
+    pub fn row(&self) -> usize {
+        self.row
+    }
+
+    /// `(pos, key)` of the current row; meaningless when exhausted.
+    #[inline]
+    pub fn pos(&self) -> u32 {
+        self.pos
+    }
+
+    #[inline]
+    pub fn key(&self) -> u32 {
+        self.key
+    }
+
+    /// Move to row `row` (O(1): one block head and one select).
+    pub fn seek(&mut self, row: usize) {
+        self.row = row;
+        if row >= self.list.n_rows() {
+            return;
+        }
+        let blk = row / ROWS_PER_BLOCK;
+        self.h = self.list.head(blk);
+        self.m = self.list.block_rows(blk);
+        self.j = row % ROWS_PER_BLOCK;
+        // The j-th set bit of the high part.
+        let hb = self.high_bytes();
+        let mut k = self.j as u32;
+        self.w = self.h.n_high;
+        self.x = 0;
+        for w in 0..self.h.n_high {
+            let x = word(hb, w);
+            let c = x.count_ones();
+            if k < c {
+                let bit = select_in_word(x, k);
+                self.w = w;
+                // Bits above `bit` are still to be read.
+                self.x = if bit >= 63 { 0 } else { x & (!0u64 << (bit + 1)) };
+                self.set(w as u32 * 64 + bit);
+                return;
+            }
+            k -= c;
+        }
+        // Corrupt high part: as `pos_in`, high bits 0.
+        self.set(self.j as u32);
+    }
+
+    /// Move forward to the first row in `self.row()..end` with position
+    /// `>= p` (a row `>= end` if none; `end <= n_rows`). Never moves back.
+    /// Skips whole blocks by their heads (galloping), then finds the row in
+    /// its block from the Elias-Fano high bits (a select over at most 6
+    /// words) and a step or two: O(log gap), no per-row bisection.
+    pub fn seek_ge(&mut self, p: u32, end: usize) {
+        if self.row >= end || self.pos >= p {
+            return;
+        }
+        let list = self.list;
+        let last_blk = (end - 1) / ROWS_PER_BLOCK;
+        let mut blk = self.row / ROWS_PER_BLOCK;
+        // Last block in blk..=last_blk whose first position is < p: the
+        // answer is in it or is the first row after it.
+        if blk < last_blk && list.first(blk + 1) < p {
+            let mut lo = blk + 1;
+            let mut step = 1;
+            while lo + step <= last_blk && list.first(lo + step) < p {
+                lo += step;
+                step *= 2;
+            }
+            let mut hi = (lo + step).min(last_blk + 1);
+            // first(lo) < p; first(hi) >= p or hi = last_blk + 1.
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if list.first(mid) < p {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            blk = lo;
+        }
+        let base = blk * ROWS_PER_BLOCK;
+        let j = list.block_successor(blk, p);
+        let row = (base + j).max(self.row);
+        if row >= list.n_rows() {
+            self.row = row;
+            return;
+        }
+        if row != self.row {
+            self.seek(row);
+        }
+        // Rows in the same high bucket: compare the low bits by stepping.
+        while self.row < end && self.pos < p {
+            self.advance();
+        }
+    }
+
+    /// Move to the next row.
+    #[inline]
+    pub fn advance(&mut self) {
+        self.row += 1;
+        if self.row >= self.list.n_rows() {
+            return;
+        }
+        self.j += 1;
+        if self.j >= self.m {
+            self.seek(self.row);
+            return;
+        }
+        while self.x == 0 {
+            self.w += 1;
+            if self.w >= self.h.n_high {
+                // Corrupt high part: as `pos_in`, high bits 0.
+                self.set(self.j as u32);
+                return;
+            }
+            self.x = word(self.high_bytes(), self.w);
+        }
+        let bit = self.x.trailing_zeros();
+        self.x &= self.x - 1;
+        self.set(self.w as u32 * 64 + bit);
+    }
+
+    #[inline]
+    fn high_bytes(&self) -> &'a [u8] {
+        let (b, h) = (self.list.b, &self.h);
+        b.get(h.high..h.high + 8 * h.n_high).unwrap_or(&[])
+    }
+
+    /// Decode the current row, its high-part bit being `bit`.
+    #[inline]
+    fn set(&mut self, bit: u32) {
+        let (h, j) = (&self.h, self.j);
+        let hi = bit.saturating_sub(j as u32);
+        let low = bits(self.list.b.get(h.low..).unwrap_or(&[]), j * h.l as usize, h.l);
+        self.pos = h.first.wrapping_add(hi.checked_shl(h.l).unwrap_or(0) | low);
+        let idx = self.list.idx_in(h, j);
+        self.key = self.list.key_of_idx(idx);
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +798,53 @@ mod tests {
                 prop_assert_eq!(v.row_of_in(a..b, pos[i], key[i], dup), Some(i));
             }
             prop_assert_eq!(v.row_of(probe, probe ^ 1, 0), rows.iter().position(|r| *r == (probe, probe ^ 1)));
+            // A cursor from several starts (and re-seeked) reads every row.
+            for from in [0, n / 3, n / 2, n.saturating_sub(1), n] {
+                let mut c = v.cursor(from);
+                for i in from..n {
+                    prop_assert_eq!(c.row(), i);
+                    prop_assert_eq!((c.pos(), c.key()), (pos[i], key[i]), "row {} from {}", i, from);
+                    c.advance();
+                }
+                prop_assert!(c.row() >= n);
+                if n > 0 {
+                    let to = (from + 7) % n;
+                    c.seek(to);
+                    prop_assert_eq!((c.pos(), c.key()), (pos[to], key[to]));
+                }
+            }
+            // seek_ge: from several starts, to listed and unlisted
+            // positions, bounded by several ends; then forward again.
+            for &t in &targets {
+                for from in [0, n / 3, n / 2] {
+                    for end in [n, (n * 3) / 4, from + 1] {
+                        let end = end.min(n);
+                        if from >= end {
+                            continue;
+                        }
+                        let mut c = v.cursor(from);
+                        c.seek_ge(t, end);
+                        let want = from + pos[from..end].partition_point(|&p| p < t);
+                        if want < end {
+                            prop_assert_eq!(c.row(), want, "t {} from {} end {}", t, from, end);
+                            prop_assert_eq!((c.pos(), c.key()), (pos[want], key[want]));
+                        } else {
+                            prop_assert!(c.row() >= end, "t {} from {} end {}", t, from, end);
+                        }
+                        if c.row() < end {
+                            let t2 = t.saturating_add(1000);
+                            let r0 = c.row();
+                            c.seek_ge(t2, end);
+                            let want = r0 + pos[r0..end].partition_point(|&p| p < t2);
+                            if want < end {
+                                prop_assert_eq!(c.row(), want);
+                            } else {
+                                prop_assert!(c.row() >= end);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         /// Arbitrary bytes after a valid header never panic.
@@ -589,6 +864,11 @@ mod tests {
                 let _ = v.decode_all();
                 let _ = v.lower_bound(0, 12345);
                 let _ = v.row_of(5, 1, 3);
+                let mut c = v.cursor(0);
+                while c.row() < v.n_rows() {
+                    let _ = (c.pos(), c.key());
+                    c.advance();
+                }
             }
         }
     }

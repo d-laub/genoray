@@ -182,7 +182,7 @@ use super::layout::Paths3;
 use super::meta::Meta3;
 use super::site_ids::SiteIdLayout;
 use super::site_table::SbCursor;
-use super::sitelist::{SiteList, SiteListLayout};
+use super::sitelist::{RowCursor, SiteList, SiteListLayout};
 use crate::field::FieldCategory;
 use crate::field_finalize::{ResolvedField, encode};
 
@@ -306,7 +306,7 @@ struct FieldAt {
 /// haps of its block read in one task (each site's callset row is looked
 /// up once).
 #[derive(Debug, Default)]
-struct InfoMemo {
+struct InfoMemo<'a> {
     /// Per chunk site: its callset class row + 1 (0 = not looked up yet).
     rows: Vec<u64>,
     /// Per chunk site: its site id + 1 (0 = not looked up yet).
@@ -315,9 +315,11 @@ struct InfoMemo {
     /// which hold every non-continuation site of the chunk (found on first
     /// need).
     tile_rows: Option<[Range<usize>; 2]>,
+    /// Per class: merge cursors for ids ([`InfoMemo::site_id_merge`]).
+    cursors: [Option<IdCursors<'a>>; 2],
 }
 
-impl InfoMemo {
+impl<'a> InfoMemo<'a> {
     /// Per class: the callset rows at positions inside the tile `[ts, ts +
     /// tile_size)`.
     fn tile_rows(&mut self, callset: &CallsetSites, ts: u64, tile_size: u32) -> &[Range<usize>; 2] {
@@ -439,6 +441,114 @@ impl InfoMemo {
         }
         Ok(id)
     }
+
+    /// Site id of chunk site `idx` (as [`Self::site_id`], same ids and
+    /// errors), found by a forward merge instead of a lookup: a hap's calls
+    /// arrive in ascending `(pos, key)` order within a class, as the
+    /// callset's site list is sorted, so a per-class [`RowCursor`] kept here
+    /// moves forward to each call's row ([`RowCursor::seek_ge`]: steps for
+    /// short gaps, block heads and the Elias-Fano high bits for long ones),
+    /// and restarts at the tile's first row when a later hap's walk starts
+    /// over. A single-callset store's id also counts the other class's rows
+    /// before the site: a second cursor, moved the same way. A multi-callset
+    /// store maps the row through its site-id map (with the same source
+    /// checks). Continuation rows, and a site not where the merge expects
+    /// it, go through [`Self::site_id`]. Each chunk site is resolved once
+    /// per memo; the other haps of the block reuse it.
+    #[allow(clippy::too_many_arguments)]
+    fn site_id_merge(
+        &mut self,
+        reader: &'a ContigReader3,
+        cs: usize,
+        n_sites: u32,
+        idx: u32,
+        s: &SiteOut,
+        pos: u32,
+        ts: u64,
+        tile_size: u32,
+    ) -> Result<u32, ReadError> {
+        if self.ids.len() != n_sites as usize {
+            self.ids = vec![0; n_sites as usize];
+        }
+        if let Some(&slot) = self.ids.get(idx as usize)
+            && slot != 0
+        {
+            return Ok((slot - 1) as u32);
+        }
+        if s.cont_start.is_some() {
+            // The original is in an earlier tile: one lookup.
+            return self.site_id(reader, cs, n_sites, idx, s, pos, ts, tile_size);
+        }
+        let callset = &reader.callsets[cs];
+        let tr = self.tile_rows(callset, ts, tile_size).clone();
+        let class = s.class;
+        let other = match class {
+            Class::Snp => Class::Indel,
+            Class::Indel => Class::Snp,
+        };
+        let (list, olist) = (callset.list(class), callset.list(other));
+        let (rows, orows) = (tr[class as usize].clone(), tr[other as usize].clone());
+        let c = self.cursors[class as usize].get_or_insert_with(|| IdCursors {
+            lc: list.cursor(rows.start),
+            last: (0, 0),
+            oc: olist.cursor(orows.start),
+            olast: 0,
+        });
+        if (pos, s.key) < c.last {
+            c.lc.seek(rows.start);
+        }
+        c.last = (pos, s.key);
+        let lc = &mut c.lc;
+        lc.seek_ge(pos, rows.end);
+        while lc.row() < rows.end && lc.pos() == pos && lc.key() < s.key {
+            lc.advance();
+        }
+        let row = lc.row() + s.dup as usize;
+        let found = lc.row() < rows.end
+            && lc.pos() == pos
+            && lc.key() == s.key
+            && (s.dup == 0
+                || (row < rows.end && list.pos_at(row) == pos && list.key_at(row) == s.key));
+        if !found {
+            return self.site_id(reader, cs, n_sites, idx, s, pos, ts, tile_size);
+        }
+        let id = if reader.site_ids.is_none() {
+            // Other-class rows before the site: indels at `< pos` for a
+            // SNP, SNPs at `<= pos` for an indel.
+            let bound = match class {
+                Class::Snp => Some(pos),
+                Class::Indel => pos.checked_add(1),
+            };
+            let before = match bound {
+                Some(p) => {
+                    if p < c.olast {
+                        c.oc.seek(orows.start);
+                    }
+                    c.olast = p;
+                    c.oc.seek_ge(p, orows.end);
+                    c.oc.row().min(orows.end)
+                }
+                None => callset.n_rows(Class::Snp),
+            };
+            u32::try_from(row + before)
+                .map_err(|_| ReadError::Corrupt("more than 2^32 sites on a contig".into()))?
+        } else {
+            reader.map_id(cs, class, row, pos, s.key)?
+        };
+        self.ids[idx as usize] = id as u64 + 1;
+        Ok(id)
+    }
+}
+
+/// [`InfoMemo::site_id_merge`]'s cursors for one class of one chunk: into
+/// the class's site list (at the lower bound of target `last`) and the
+/// other class's (at the lower bound of position `olast`).
+#[derive(Debug, Clone)]
+struct IdCursors<'a> {
+    lc: RowCursor<'a>,
+    last: (u32, u32),
+    oc: RowCursor<'a>,
+    olast: u32,
 }
 
 /// Small per-task cache of parsed chunks, so the haps of one block read in
@@ -450,7 +560,7 @@ struct ViewCache<'a> {
     owner: usize,
     /// Chunk row, view, FORMAT columns (parsed on first need), INFO rows
     /// found so far.
-    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>, InfoMemo)>,
+    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>, InfoMemo<'a>)>,
 }
 
 /// Reusable per-hap output (and scratch): [`ContigReader3::query_hap`] clears
@@ -1734,7 +1844,7 @@ impl ContigReader3 {
                                 }
                             };
                             let fidx = if how.ids {
-                                match memo.site_id(self, cs_idx, n_sites, idx, &s, pos, ts, t_size)
+                                match memo.site_id_merge(self, cs_idx, n_sites, idx, &s, pos, ts, t_size)
                                 {
                                     Ok(id) => {
                                         id_dst.push(id);
@@ -2320,31 +2430,8 @@ impl ContigReader3 {
         key: u32,
         hint: Range<usize>,
     ) -> Result<u32, ReadError> {
-        if let Some((b, l)) = &self.site_ids {
-            let b = b.get();
-            let bad = || {
-                ReadError::Corrupt(format!(
-                    "SVAR3 site-id map has no valid id for callset {cs} {class:?} row {row}"
-                ))
-            };
-            let id = l.id_of(b, cs, class, row).ok_or_else(bad)?;
-            let (c0, class0, row0) = l.source(b, id).ok_or_else(bad)?;
-            let same = class0 == class
-                && if c0 == cs {
-                    row0 == row
-                } else {
-                    let src = self.callsets.get(c0).map(|c| c.list(class));
-                    src.is_some_and(|li| {
-                        row0 < li.n_rows()
-                            && li.pos_at(row0) == pos
-                            && li.key_at(row0) == key
-                            && dup_of(li, row0) == dup_of(self.callsets[cs].list(class), row)
-                    })
-                };
-            if !same {
-                return Err(bad());
-            }
-            return Ok(id);
+        if self.site_ids.is_some() {
+            return self.map_id(cs, class, row, pos, key);
         }
         self.require_site_ids()?;
         let c = &self.callsets[cs];
@@ -2357,6 +2444,44 @@ impl ContigReader3 {
         };
         u32::try_from(row + before)
             .map_err(|_| ReadError::Corrupt("more than 2^32 sites on a contig".into()))
+    }
+
+    /// Site id of `cs`'s `class` row `row` (at `(pos, key)`) from the map of
+    /// a multi-callset store, its source checked as [`Self::id_of_row`]
+    /// says. Panics without a map.
+    fn map_id(
+        &self,
+        cs: usize,
+        class: Class,
+        row: usize,
+        pos: u32,
+        key: u32,
+    ) -> Result<u32, ReadError> {
+        let (b, l) = self.site_ids.as_ref().expect("map_id needs a site-id map");
+        let b = b.get();
+        let bad = || {
+            ReadError::Corrupt(format!(
+                "SVAR3 site-id map has no valid id for callset {cs} {class:?} row {row}"
+            ))
+        };
+        let id = l.id_of(b, cs, class, row).ok_or_else(bad)?;
+        let (c0, class0, row0) = l.source(b, id).ok_or_else(bad)?;
+        let same = class0 == class
+            && if c0 == cs {
+                row0 == row
+            } else {
+                let src = self.callsets.get(c0).map(|c| c.list(class));
+                src.is_some_and(|li| {
+                    row0 < li.n_rows()
+                        && li.pos_at(row0) == pos
+                        && li.key_at(row0) == key
+                        && dup_of(li, row0) == dup_of(self.callsets[cs].list(class), row)
+                })
+            };
+        if !same {
+            return Err(bad());
+        }
+        Ok(id)
     }
 
     /// `Err` for a multi-callset store without its site-id map, or without
