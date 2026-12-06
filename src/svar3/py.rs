@@ -23,8 +23,8 @@ use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
 use crate::svar3::reader::{
-    BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, Overlap, ReadError, SiteTable,
-    SlabLayout,
+    BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, OpenOptions3, Overlap, ReadError,
+    SiteTable, SlabLayout,
 };
 use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
 
@@ -73,6 +73,8 @@ fn start_meta(
     }
     let meta = Meta3::load(Path::new(output_dir))
         .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
+    meta.check_writable()
+        .map_err(|e| PyIOError::new_err(e.to_string()))?;
     if ilen_prefix && !meta.ilen_prefix {
         return Err(PyValueError::new_err(
             "the store has no ilen_prefix.bin; an append cannot add one",
@@ -1095,8 +1097,11 @@ impl PyContigReader3 {
 
 #[pymethods]
 impl PyContigReader3 {
+    /// `verify_checksums`: check each chunk's CRC-32 on first read
+    /// ([`OpenOptions3`]); `ValueError` on a store without checksums.
     #[new]
-    fn new(store: String, contig: String) -> PyResult<Self> {
+    #[pyo3(signature = (store, contig, verify_checksums=false))]
+    fn new(store: String, contig: String, verify_checksums: bool) -> PyResult<Self> {
         let store = Path::new(&store);
         // Guarded as a backstop: `Meta3::load` / `ContigReader3::open` return
         // `io::Error` for the corruption they detect (a bad meta.json or
@@ -1105,8 +1110,13 @@ impl PyContigReader3 {
         // boundary.
         let meta = guard(|| Meta3::load(store))?
             .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
-        let inner = guard(|| ContigReader3::open(store, &contig, &meta))?
-            .map_err(|e| PyIOError::new_err(format!("cannot open contig {contig:?}: {e}")))?;
+        let opts = OpenOptions3 { verify_checksums };
+        let inner = guard(|| ContigReader3::open_with(store, &contig, &meta, opts))?.map_err(
+            |e| match e.kind() {
+                std::io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
+                _ => PyIOError::new_err(format!("cannot open contig {contig:?}: {e}")),
+            },
+        )?;
         Ok(Self {
             inner,
             ploidy: meta.ploidy,
@@ -1118,6 +1128,27 @@ impl PyContigReader3 {
     #[getter]
     fn n_haps(&self) -> u32 {
         self.inner.n_haps()
+    }
+
+    /// Check every chunk of the contig against its CRC-32
+    /// (`ContigReader3::verify_checksums`); returns the number of non-empty
+    /// chunks checked. `ValueError` if the store has no checksums,
+    /// `OSError` naming the first bad chunk. Releases the GIL.
+    fn verify_checksums(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| guard(|| self.inner.verify_checksums()))?
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
+                _ => PyIOError::new_err(format!("store is corrupt: {e}")),
+            })
+    }
+
+    /// Check a store's `meta.json` the way readers do (format major,
+    /// required features); `OSError` naming the problem.
+    #[staticmethod]
+    fn check_meta(store: String) -> PyResult<()> {
+        guard(|| Meta3::load(Path::new(&store)))?
+            .map(|_| ())
+            .map_err(|e| PyIOError::new_err(format!("cannot read meta.json of {store}: {e}")))
     }
 
     /// Every callset's listed site positions (u32, 0-based) on this contig:

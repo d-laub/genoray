@@ -251,7 +251,7 @@ A deletion starting in tile `k` and ending in tile `k+j` is written in tile
 
 - A continuation row carries the same carrier and missing calls as the
   original, so a query in a tile never reads earlier tiles.
-- Its `pos_off` is 0. Its true start, as a negative offset from the tile
+- Its `pos_off` is 0. Its original `pos` (the anchor base), as a negative offset from the tile
   start, is in a small i32 column present only for continuation rows.
 - Continuation rows are excluded from `n_carrier`, `n_missing`, call rate,
   and `max_del`. A tile holding only continuation rows is still a non-empty
@@ -289,12 +289,14 @@ fewer than 32 bits).
 
 ```
 store.svar3/
-├── meta.json                 # format_version=3, samples (in block order), ploidy,
-│                             # contigs, tile_size, block_size, missingness, fields
+├── meta.json                 # format_version=3, format_minor, features, samples (in
+│                             # block order), ploidy, contigs, tile_size, block_size,
+│                             # missingness, fields
 └── {contig}/
     ├── chunks.bin            # all chunks, append-only
     ├── chunk_offset.bin      # u64 (n_blocks, n_tiles), block-major so appends add rows
     ├── chunk_len.bin         # u32 (n_blocks, n_tiles); 0 = empty chunk
+    ├── chunk_crc32.bin       # feature chunk_checksum: u32 CRC-32 per chunk (0 = empty)
     ├── ilen_prefix.bin       # optional, packed rows (block, tile) of n_haps values
     ├── ilen_prefix_dir.bin   # with it: u64 byte offset, i32 base, u8 width (+3 pad) per row
     ├── callsets/{i}/         # one per callset (5.2)
@@ -327,6 +329,75 @@ chunks to the end of `chunks.bin`, add rows to the LUT, append rows to
 Readers take `n_blocks` from `meta.json`, so a reader running during an
 append sees the old store until the rename. Append warns as described in
 5.2.
+
+### 6.1 Format evolution
+
+SVAR3 has to grow without forcing re-conversion each time. The rules
+(implemented in `src/svar3/meta.rs`, `chunk.rs`, `sitelist.rs`; per-file
+notes in `layout.rs`):
+
+- **Major version.** `meta.json` `format_version` is the major version (3).
+  A reader refuses any other value with an error that names it ("re-convert
+  with this genoray, or read it with the genoray that wrote it"). A major
+  bump is reserved for changes that cannot be expressed as features.
+- **Features.** Every addition within major 3 is named in
+  `meta.json` `features = {"required": [...], "optional": [...]}`.
+  - A **required** feature changes how bytes an old reader would read must
+    be interpreted (a new chunk encoding, meaning for reserved bytes). A
+    reader that does not know one refuses the store, naming the feature
+    ("upgrade genoray"); Python raises `OSError` at `SparseVar3(path)`.
+  - An **optional** feature only adds data an old reader can skip: a new
+    per-contig file (with its own `committed` key), a new `meta.json` key,
+    an optional chunk / site-list flag with a trailing extension. Readers
+    ignore unknown optional features and unknown JSON keys.
+  - **Writers** (append, and any tool that rewrites a store) refuse a store
+    with any unknown feature, required *or* optional: they cannot keep data
+    they do not understand consistent with what they add (an append that
+    ignored an unknown per-chunk column would leave it short). The error
+    names the feature. Rewriting `meta.json` drops unknown keys, which is
+    safe only because of this rule.
+  - Any tool that copies, concatenates, subsets or rewrites a store (not
+    only append) must call `Meta3::check_writable` first and keep every
+    known feature's data consistent with the rows it writes. For
+    `chunk_checksum`: for each chunk-index row it copies, carry the
+    matching `chunk_crc32.bin` row (and set `committed[c].chunk_crc32` to
+    the new length), or recompute the CRC for chunks it re-lays out;
+    otherwise drop `chunk_checksum` from the output's features and write
+    no `chunk_crc32.bin` / committed key. A feature whose data was not
+    kept consistent must never be left declared.
+  - Every new key or file must come with a feature name; nothing new may
+    appear in a store silently.
+- **Minor version.** `format_minor` records the writer's format revision
+  (0 = no features; 1 = `chunk_checksum`). It is informational: readers
+  never gate on it, features do. An absent `format_minor` / `features` is
+  minor 0 with no features, so stores written before this section still
+  read (and append, without checksums).
+- **Binary files.** `SV3C` chunks and `SV3SITES` site lists carry a u16
+  codec version (a major: other values are refused) and a u16 `flags`
+  field: bits 0-7 required (an unknown set bit is refused), bits 8-15
+  optional. An optional bit may append a trailing extension of whole u64
+  words after the last known section, which old readers skip; with no
+  optional bit set the file must end exactly at its last section, so
+  truncation and stray bytes are still caught. Both fields replaced bytes
+  that were always zero, so files written before read unchanged. A store
+  whose chunks use a flag also declares a matching `meta.json` feature, so
+  readers learn of it before touching a chunk. Headerless files (chunk
+  index, `block_ntiles.bin`, `ilen_prefix*`, the LUT, INFO columns) never
+  change shape: new per-row data goes in a new parallel file under an
+  optional feature (as `chunk_crc32.bin`); the zero padding of an
+  `ilen_prefix_dir.bin` entry is checked, so giving it meaning is a
+  required feature.
+
+Known features: `chunk_checksum` (optional, minor 1): `chunk_crc32.bin`
+holds the CRC-32 (IEEE, via `crc32fast`) of every chunk's bytes, parallel to
+`chunk_len.bin`, 0 for an empty chunk; stored in the index so chunk bytes do
+not change. Every writer produces it; an append writes it iff the store has
+it. Verification is opt-in (`SparseVar3(path, verify_checksums=True)` /
+`ContigReader3::open_with`): each chunk is hashed once per reader, on its
+first full validation, and a mismatch names contig, block and tile.
+`SparseVar3.verify()` checks every chunk of every contig. Site lists,
+`ilen_prefix*` and the index files have no checksum (they are validated
+structurally when a contig is opened).
 
 ## 7. Write path
 

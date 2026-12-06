@@ -14,7 +14,8 @@
 //! | off | type    | field                                                  |
 //! |-----|---------|--------------------------------------------------------|
 //! | 0   | [u8; 8] | magic `b"SV3SITES"`                                    |
-//! | 8   | u32     | version = 1                                            |
+//! | 8   | u16     | version = 1 (major; readers refuse others)             |
+//! | 10  | u16     | `flags`: bits 0-7 required, 8-15 optional (all 0 now)  |
 //! | 12  | u32     | `n_rows`                                               |
 //! | 16  | u32     | `n_dict`: distinct keys                                |
 //! | 20  | u32     | `n_blocks` = `ceil(n_rows / 128)`                      |
@@ -40,6 +41,15 @@
 //! index order is key order. Duplicate rows (equal `(pos, key)`) are kept,
 //! in list order (chunk records name them by ordinal, `dup`).
 //!
+//! # Format evolution (spec §6.1)
+//!
+//! As a chunk's header ([`super::chunk`]): an unknown required `flags` bit
+//! makes a reader refuse the list; an optional bit may append a trailing
+//! extension of whole u64 words after the block data, which readers that
+//! do not know the bit skip. Without an optional bit the file ends exactly
+//! at the block data. (Version 1 files written before the split read the
+//! same: the old u32 version 1 is u16 version 1 and flags 0.)
+//!
 //! # Corruption
 //!
 //! [`SiteList::parse`] checks the header, the exact size, the dictionary
@@ -55,7 +65,10 @@ use super::pack::BitWriter;
 /// Rows per block.
 pub const ROWS_PER_BLOCK: usize = 128;
 const MAGIC: &[u8; 8] = b"SV3SITES";
-const VERSION: u32 = 1;
+const VERSION: u16 = 1;
+/// Required `flags` bits this build reads: none yet.
+const KNOWN_REQUIRED_FLAGS: u16 = 0;
+const REQUIRED_FLAGS_MASK: u16 = 0x00ff;
 const HEADER: usize = 32;
 const HEAD: usize = 16;
 
@@ -174,6 +187,7 @@ pub fn encode(pos: &[u32], key: &[u32]) -> Vec<u8> {
     );
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
     out.extend_from_slice(&n.to_le_bytes());
     out.extend_from_slice(&(dict.len() as u32).to_le_bytes());
     out.extend_from_slice(&(n_blocks as u32).to_le_bytes());
@@ -238,10 +252,19 @@ impl SiteListLayout {
         if b.len() < HEADER || &b[..8] != MAGIC {
             return Err("not an SVAR3 site list (bad magic)".into());
         }
-        let version = rd_u32(b, 8);
+        let version = u16::from_le_bytes([b[8], b[9]]);
         if version != VERSION {
             return Err(format!("site list version {version}, expected {VERSION}"));
         }
+        let flags = u16::from_le_bytes([b[10], b[11]]);
+        let unknown = flags & REQUIRED_FLAGS_MASK & !KNOWN_REQUIRED_FLAGS;
+        if unknown != 0 {
+            return Err(format!(
+                "site list uses required format flags {unknown:#06x} this genoray does not \
+                 support; upgrade genoray"
+            ));
+        }
+        let has_ext = flags & !REQUIRED_FLAGS_MASK != 0;
         let (n_rows, n_dict, n_blocks) = (rd_u32(b, 12), rd_u32(b, 16), rd_u32(b, 20));
         let n_words = u64::from_le_bytes(b[24..32].try_into().unwrap());
         if n_blocks as usize != (n_rows as usize).div_ceil(ROWS_PER_BLOCK)
@@ -254,7 +277,8 @@ impl SiteListLayout {
         let heads = dict + (4 * n_dict as usize).next_multiple_of(8);
         let data = heads + HEAD * n_blocks as usize;
         let want = (n_words as u128) * 8 + data as u128;
-        if b.len() as u128 != want {
+        let len = b.len() as u128;
+        if len != want && !(has_ext && len > want && (len - want).is_multiple_of(8)) {
             return Err(format!("site list is {} bytes, expected {want}", b.len()));
         }
         let l = SiteListLayout {
@@ -580,6 +604,31 @@ mod tests {
         let mut b = encode(&[1, 2, 3], &[0, 0, 1]);
         b.pop();
         assert!(SiteListLayout::parse(&b).is_err());
+    }
+
+    #[test]
+    fn flags_gate_site_lists() {
+        let (pos, key) = (vec![1u32, 2, 3, 300], vec![0u32, 0, 1, 7]);
+        let bytes = encode(&pos, &key);
+        assert_eq!(&bytes[8..12], &[1, 0, 0, 0]);
+        let read = |b: &[u8]| {
+            let l = SiteListLayout::parse(b)?;
+            Ok::<_, String>(l.view(b).decode_all())
+        };
+        let want = read(&bytes).unwrap();
+        // Unknown required bit: refused, naming the flags.
+        let mut b = bytes.clone();
+        b[10] = 0x02;
+        assert!(read(&b).unwrap_err().contains("required format flags"));
+        // Unknown optional bit plus a trailing extension: read as before.
+        let mut b = bytes.clone();
+        b[11] = 0x80;
+        b.extend_from_slice(&[0xCD; 16]);
+        assert_eq!(read(&b).unwrap(), want);
+        // Without an optional bit, trailing bytes are corruption.
+        let mut b = bytes.clone();
+        b.extend_from_slice(&[0; 8]);
+        assert!(read(&b).is_err());
     }
 
     #[test]

@@ -7,6 +7,24 @@
 //! store directory. A reader that sees a `meta.json` sees a complete store,
 //! clamped to `committed`. (SVAR2's `crate::meta::write_meta` is a plain
 //! `fs::write` and is deliberately not reused.)
+//!
+//! # Format evolution (spec §6.1)
+//!
+//! `format_version` is the major version: a reader refuses any other value
+//! ([`Meta3::load`]). Everything added within major 3 is named by a
+//! *feature* in `features`: `required` features change how existing bytes
+//! must be read (a reader that does not know one refuses the store, naming
+//! it), `optional` features only add data an old reader can ignore (a new
+//! file with its own `committed` key, an optional chunk flag or trailing
+//! section). `format_minor` is informational: the writer's format revision,
+//! bumped with each new feature; readers never gate on it. A writer
+//! (append) refuses a store with any feature it does not know, required or
+//! optional ([`Meta3::check_writable`]): it cannot keep data it does not
+//! understand consistent with what it adds. A `meta.json` without
+//! `format_minor` / `features` is minor 0 with no features. Unknown JSON
+//! keys are ignored on read (and dropped by a rewrite, which only a writer
+//! that passed `check_writable` does), so every new key must come with a
+//! feature name.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -19,7 +37,66 @@ use crate::field_finalize::ResolvedField;
 
 use super::layout;
 
+/// The major format version: readers refuse any other.
 pub const FORMAT_VERSION: u32 = 3;
+/// The format revision this writer produces (`meta.format_minor`):
+/// 0 = no features, 1 = `chunk_checksum`.
+pub const FORMAT_MINOR: u32 = 1;
+
+/// Optional feature: `chunk_crc32.bin` holds a CRC-32 of every chunk
+/// ([`super::layout`]); stores without it read the same, unverified.
+/// A tool that copies, concatenates, subsets or rewrites a store calls
+/// [`Meta3::check_writable`], then carries (copied chunks) or recomputes
+/// (re-laid-out chunks) the `chunk_crc32.bin` row of every chunk-index row
+/// it writes, with a matching `committed[c].chunk_crc32`; otherwise it drops
+/// this feature (and the key) from the output.
+pub const FEATURE_CHUNK_CHECKSUM: &str = "chunk_checksum";
+/// Required features this build reads.
+pub const KNOWN_REQUIRED: &[&str] = &[];
+/// Optional features this build reads and writes.
+pub const KNOWN_OPTIONAL: &[&str] = &[FEATURE_CHUNK_CHECKSUM];
+
+/// `meta.features`: format features the store uses, by name (module doc,
+/// "Format evolution").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Features {
+    /// Readers that do not know one of these must refuse the store.
+    #[serde(default)]
+    pub required: Vec<String>,
+    /// Readers that do not know one of these ignore it.
+    #[serde(default)]
+    pub optional: Vec<String>,
+}
+
+impl Features {
+    /// Whether the store uses feature `name` (either kind).
+    pub fn has(&self, name: &str) -> bool {
+        self.required
+            .iter()
+            .chain(&self.optional)
+            .any(|f| f == name)
+    }
+
+    /// Required features this build does not know.
+    pub fn unknown_required(&self) -> Vec<&str> {
+        unknown(&self.required, KNOWN_REQUIRED)
+    }
+
+    /// Features of either kind this build does not know.
+    pub fn unknown_any(&self) -> Vec<&str> {
+        let mut v = self.unknown_required();
+        v.extend(unknown(&self.optional, KNOWN_OPTIONAL));
+        v
+    }
+}
+
+fn unknown<'a>(names: &'a [String], known: &[&str]) -> Vec<&'a str> {
+    names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !known.contains(n))
+        .collect()
+}
 
 /// Whether the store's missing calls are known (spec §5.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +138,14 @@ pub struct CommittedLens {
     pub chunk_offset: u64,
     #[serde(rename = "chunk_len.bin")]
     pub chunk_len: u64,
+    /// `chunk_crc32.bin`: present iff the store has the `chunk_checksum`
+    /// feature.
+    #[serde(
+        rename = "chunk_crc32.bin",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chunk_crc32: Option<u64>,
     #[serde(rename = "block_ntiles.bin")]
     pub block_ntiles: u64,
     /// `None` when the store has no `ilen_prefix.bin` (decision 2, Task 14).
@@ -86,8 +171,15 @@ pub struct CommittedLens {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Meta3 {
-    /// Always [`FORMAT_VERSION`].
+    /// Always [`FORMAT_VERSION`] (the major version).
     pub format_version: u32,
+    /// The writer's format revision ([`FORMAT_MINOR`] for a new store);
+    /// informational, never checked. 0 when absent.
+    #[serde(default)]
+    pub format_minor: u32,
+    /// Format features the store uses (module doc). Empty when absent.
+    #[serde(default)]
+    pub features: Features,
     /// Sample names in block order.
     pub samples: Vec<String>,
     pub ploidy: u32,
@@ -114,6 +206,11 @@ impl Meta3 {
     pub fn new(ploidy: u32, tile_size: u32, block_size: u32, missingness: Missingness) -> Self {
         Self {
             format_version: FORMAT_VERSION,
+            format_minor: FORMAT_MINOR,
+            features: Features {
+                required: Vec::new(),
+                optional: vec![FEATURE_CHUNK_CHECKSUM.into()],
+            },
             samples: Vec::new(),
             ploidy,
             contigs: Vec::new(),
@@ -128,22 +225,71 @@ impl Meta3 {
         }
     }
 
-    /// Read `store/meta.json`. Errors with `InvalidData` on a parse failure
-    /// or a `format_version` other than 3.
+    /// Read `store/meta.json`. Errors with `InvalidData` on a parse failure,
+    /// a `format_version` other than 3, or a required feature this build
+    /// does not know (the error names it). Unknown optional features are
+    /// ignored.
     pub fn load(store: &Path) -> io::Result<Self> {
         let bytes = fs::read(layout::meta_json(store))?;
-        let meta: Meta3 = serde_json::from_slice(&bytes)
+        // Check the major version before the full parse, so a store of
+        // another major gets this message, not a schema error.
+        #[derive(Deserialize)]
+        struct Major {
+            format_version: Option<u32>,
+        }
+        let major: Major = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if meta.format_version != FORMAT_VERSION {
+        if major.format_version != Some(FORMAT_VERSION) {
+            let v = major
+                .format_version
+                .map_or_else(|| "missing".to_string(), |v| v.to_string());
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "meta.json format_version {} is not an SVAR3 store (expected {FORMAT_VERSION})",
-                    meta.format_version
+                    "meta.json format_version is {v}; this genoray reads SVAR3 format_version \
+                     {FORMAT_VERSION} only (re-convert the store with this genoray, or read it \
+                     with the genoray that wrote it)"
+                ),
+            ));
+        }
+        let meta: Meta3 = serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let unknown = meta.features.unknown_required();
+        if !unknown.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "this SVAR3 store requires format feature(s) {unknown:?} (format_minor {}), \
+                     which this genoray does not support; upgrade genoray to read it",
+                    meta.format_minor
                 ),
             ));
         }
         Ok(meta)
+    }
+
+    /// Error unless this build can write into the store: every feature,
+    /// required or optional, must be known (a writer cannot keep data it
+    /// does not understand consistent with what it appends).
+    pub fn check_writable(&self) -> io::Result<()> {
+        let unknown = self.features.unknown_any();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cannot write into this SVAR3 store: it uses format feature(s) {unknown:?} \
+                 (format_minor {}) that this genoray does not know, and a writer cannot keep \
+                 them consistent with what it adds; upgrade genoray to append to it",
+                self.format_minor
+            ),
+        ))
+    }
+
+    /// Whether the store has per-chunk checksums (`chunk_crc32.bin`).
+    pub fn has_chunk_checksum(&self) -> bool {
+        self.features.has(FEATURE_CHUNK_CHECKSUM)
     }
 
     /// Atomically write `store/meta.json`: `meta.json.tmp`, fsync, rename
@@ -205,6 +351,7 @@ mod tests {
                 chunks: 160,
                 chunk_offset: 32,
                 chunk_len: 16,
+                chunk_crc32: Some(16),
                 block_ntiles: 8,
                 ilen_prefix: None,
                 ilen_prefix_dir: None,
@@ -241,6 +388,11 @@ mod tests {
         });
         let v: Value = serde_json::to_value(&m).unwrap();
         assert_eq!(v["format_version"], 3);
+        assert_eq!(v["format_minor"], FORMAT_MINOR);
+        assert_eq!(
+            v["features"],
+            json!({"required": [], "optional": ["chunk_checksum"]})
+        );
         assert_eq!(v["missingness"], "recorded");
         assert_eq!(v["blocks"][1], json!({"callset": 0, "n_haps": 2}));
         assert_eq!(
@@ -255,6 +407,7 @@ mod tests {
                 "chunks.bin": 160,
                 "chunk_offset.bin": 32,
                 "chunk_len.bin": 16,
+                "chunk_crc32.bin": 16,
                 "block_ntiles.bin": 8,
                 "indel/long_alleles.bin": 0,
                 "indel/long_allele_offsets.bin": 8,
@@ -290,5 +443,75 @@ mod tests {
         m.commit(tmp.path()).unwrap();
         let err = Meta3::load(tmp.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("format_version is 1"), "{err}");
+        // A future major whose schema this build cannot parse still gets
+        // the version message.
+        fs::write(
+            layout::meta_json(tmp.path()),
+            br#"{"format_version": 4, "samples": 7}"#,
+        )
+        .unwrap();
+        let err = Meta3::load(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("format_version is 4"), "{err}");
+    }
+
+    /// Rewrite `meta.json` through a JSON edit.
+    fn edit(store: &Path, f: impl FnOnce(&mut Value)) {
+        let p = layout::meta_json(store);
+        let mut v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        f(&mut v);
+        fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn features_gate_reads_and_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = sample_meta();
+        m.commit(tmp.path()).unwrap();
+        m.check_writable().unwrap();
+        assert!(m.has_chunk_checksum());
+
+        // Unknown optional feature and the unknown keys of a future minor:
+        // readable, but not writable.
+        edit(tmp.path(), |v| {
+            v["format_minor"] = json!(7);
+            v["features"]["optional"] = json!(["chunk_checksum", "future_opt"]);
+            v["future_key"] = json!({"x": 1});
+            v["committed"]["chr1"]["future.bin"] = json!(64);
+        });
+        let got = Meta3::load(tmp.path()).unwrap();
+        assert_eq!(got.format_minor, 7);
+        assert!(got.has_chunk_checksum());
+        let err = got.check_writable().unwrap_err();
+        assert!(err.to_string().contains("future_opt"), "{err}");
+
+        // Unknown required feature: refused, naming it.
+        edit(tmp.path(), |v| {
+            v["features"]["required"] = json!(["future_req"]);
+        });
+        let err = Meta3::load(tmp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("future_req"), "{err}");
+    }
+
+    #[test]
+    fn minor_zero_meta_without_features_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        sample_meta().commit(tmp.path()).unwrap();
+        edit(tmp.path(), |v| {
+            let o = v.as_object_mut().unwrap();
+            o.remove("format_minor");
+            o.remove("features");
+            o["committed"]["chr1"]
+                .as_object_mut()
+                .unwrap()
+                .remove("chunk_crc32.bin");
+        });
+        let m = Meta3::load(tmp.path()).unwrap();
+        assert_eq!(m.format_minor, 0);
+        assert_eq!(m.features, Features::default());
+        assert!(!m.has_chunk_checksum());
+        assert_eq!(m.committed["chr1"].chunk_crc32, None);
+        m.check_writable().unwrap();
     }
 }

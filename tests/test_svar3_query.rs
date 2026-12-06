@@ -11,7 +11,7 @@ use common::{OwnedRecord, build_svar3_store};
 use genoray_core::svar3::layout::Paths3;
 use genoray_core::svar3::meta::Meta3;
 use genoray_core::svar3::reader::{
-    AltRef, BatchOut3, Call, ContigReader3, HapOut, Overlap, ReadError,
+    AltRef, BatchOut3, Call, ContigReader3, HapOut, OpenOptions3, Overlap, ReadError,
 };
 use proptest::prelude::*;
 use tempfile::tempdir;
@@ -372,9 +372,12 @@ fn empty_chunk_and_short_block() {
     fs::write(p.chunk_offset_bin(), le(offs, u64::to_le_bytes)).unwrap();
     fs::write(p.chunk_len_bin(), le(lens, u32::to_le_bytes)).unwrap();
     fs::write(p.block_ntiles_bin(), le(&[3u32, 1], u32::to_le_bytes)).unwrap();
+    let crcs = read_u32s(&p.chunk_crc32_bin());
+    fs::write(p.chunk_crc32_bin(), le(&crcs[..4], u32::to_le_bytes)).unwrap();
     let c = meta.committed.get_mut(CHROM).unwrap();
     c.chunk_offset = 8 * offs.len() as u64;
     c.chunk_len = 4 * lens.len() as u64;
+    c.chunk_crc32 = Some(4 * lens.len() as u64);
 
     let reader = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let mut out = HapOut::default();
@@ -535,6 +538,113 @@ fn chunk_validation_is_memoized_per_reader() {
     let err = cold.site_counts(0, 100).unwrap_err();
     assert!(err.to_string().contains("corrupt"), "{err}");
     assert_eq!(warm.site_counts(0, 100).unwrap(), want);
+}
+
+/// Per-chunk CRC-32 (`chunk_crc32.bin`): written by every store, verified
+/// only on request, once per chunk per reader; a mismatch names the
+/// contig, block and tile; verification of a store without checksums is an
+/// error.
+#[test]
+fn chunk_checksums() {
+    use std::io::ErrorKind;
+    let dir = tempdir().unwrap();
+    let (store, meta) = small_store(dir.path());
+    assert!(meta.has_chunk_checksum());
+    let p = Paths3::new(&store, CHROM);
+    let (offs, lens, crcs) = (
+        read_u64s(&p.chunk_offset_bin()),
+        read_u32s(&p.chunk_len_bin()),
+        read_u32s(&p.chunk_crc32_bin()),
+    );
+    assert_eq!(crcs.len(), lens.len());
+    let n_chunks = lens.iter().filter(|&&l| l > 0).count() as u64;
+    assert!(n_chunks > 0);
+    let verify = OpenOptions3 {
+        verify_checksums: true,
+    };
+    let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    assert!(plain.has_chunk_checksums());
+    assert_eq!(plain.verify_checksums().unwrap(), n_chunks);
+    let warm = ContigReader3::open_with(&store, CHROM, &meta, verify).unwrap();
+    let want = warm.site_counts(0, 100).unwrap();
+
+    // Flip one bit of the first record of the first non-empty chunk's site
+    // table: structurally valid, so only the checksum sees it.
+    let row = lens.iter().position(|&l| l > 0).unwrap();
+    let mut all = fs::read(p.chunks_bin()).unwrap();
+    let o = offs[row] as usize;
+    let st = u32::from_le_bytes(all[o + 48..o + 52].try_into().unwrap()) as usize;
+    all[o + st + 32] ^= 1;
+    fs::write(p.chunks_bin(), &all).unwrap();
+
+    // Off: no check (the flipped record just reads differently).
+    let cold = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    assert!(cold.site_counts(0, 100).is_ok());
+    // On: the first read of the chunk fails, naming where.
+    let cold = ContigReader3::open_with(&store, CHROM, &meta, verify).unwrap();
+    let err = cold.site_counts(0, 100).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, ReadError::Corrupt(_)), "{msg}");
+    assert!(
+        msg.contains("checksum mismatch") && msg.contains("\"chr1\" block 0 tile"),
+        "{msg}"
+    );
+    // A reader that verified the chunk before the damage does not rehash.
+    assert_eq!(warm.site_counts(0, 100).unwrap(), want);
+    // The full scan reports it whatever the open options.
+    let err = plain.verify_checksums().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(err.to_string().contains("checksum mismatch"), "{err}");
+
+    // A store without the feature reads as before but cannot be verified.
+    let mut old = meta.clone();
+    old.features.optional.clear();
+    old.committed.get_mut(CHROM).unwrap().chunk_crc32 = None;
+    let r = ContigReader3::open(&store, CHROM, &old).unwrap();
+    assert!(!r.has_chunk_checksums());
+    assert_eq!(
+        r.verify_checksums().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let err = ContigReader3::open_with(&store, CHROM, &old, verify).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    // The feature without its committed column is meta/file disagreement.
+    let mut bad = meta.clone();
+    bad.committed.get_mut(CHROM).unwrap().chunk_crc32 = None;
+    let err = ContigReader3::open(&store, CHROM, &bad).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+}
+
+/// A zeroed `chunk_len` entry hides a chunk (the row reads as empty); with
+/// verification on, its non-zero stored CRC catches that.
+#[test]
+fn chunk_checksum_catches_zeroed_len() {
+    use std::io::ErrorKind;
+    let dir = tempdir().unwrap();
+    let (store, meta) = small_store(dir.path());
+    let p = Paths3::new(&store, CHROM);
+    let mut lens = read_u32s(&p.chunk_len_bin());
+    let row = lens.iter().position(|&l| l > 0).unwrap();
+    lens[row] = 0;
+    let raw: Vec<u8> = lens.iter().flat_map(|l| l.to_le_bytes()).collect();
+    fs::write(p.chunk_len_bin(), raw).unwrap();
+    let verify = OpenOptions3 {
+        verify_checksums: true,
+    };
+
+    // Off: the hidden chunk just reads as empty.
+    let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    assert!(plain.site_counts(0, 100).is_ok());
+    // On: the empty row's stored CRC is not 0.
+    let r = ContigReader3::open_with(&store, CHROM, &meta, verify).unwrap();
+    let err = r.site_counts(0, 100).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, ReadError::Corrupt(_)), "{msg}");
+    assert!(msg.contains("checksum mismatch"), "{msg}");
+    assert!(msg.contains("computed 0x00000000"), "{msg}");
+    let err = plain.verify_checksums().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(err.to_string().contains("checksum mismatch"), "{err}");
 }
 
 /// A chunk row reaching past the committed chunks.bin fails `open`, not a

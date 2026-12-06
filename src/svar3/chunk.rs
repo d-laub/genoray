@@ -17,8 +17,8 @@
 //! | off | type    | field                                                     |
 //! |-----|---------|-----------------------------------------------------------|
 //! | 0   | [u8; 4] | magic `b"SV3C"`                                           |
-//! | 4   | u16     | codec version = 1                                         |
-//! | 6   | u16     | reserved, 0                                               |
+//! | 4   | u16     | codec version = 1 (major; readers refuse others)          |
+//! | 6   | u16     | `flags`: bits 0-7 required, bits 8-15 optional (all 0 now)|
 //! | 8   | u32     | `n_haps` (haplotypes in the block)                        |
 //! | 12  | u32     | `n_snp`                                                   |
 //! | 16  | u32     | `n_indel`                                                 |
@@ -36,8 +36,24 @@
 //! | 72  | u32×2   | `fields` offset, length (empty without FORMAT fields)     |
 //!
 //! Offsets are from the chunk start. Sections are contiguous, in this order,
-//! starting at byte 80; the last one ends at the end of the chunk. The bit
-//! width of a site index is `b_idx = max(1, ceil(log2(n_snp + n_indel)))`.
+//! starting at byte 80; the last one ends at the end of the chunk (unless an
+//! optional flag adds a trailing extension, below). The bit width of a site
+//! index is `b_idx = max(1, ceil(log2(n_snp + n_indel)))`.
+//!
+//! # Format evolution (spec §6.1)
+//!
+//! The codec version is the chunk's major version: a change to the layout
+//! above is a new version, which readers refuse ([`ChunkError::BadVersion`]).
+//! Additions within version 1 are named by `flags` bits. A *required* bit
+//! (0-7) changes how the sections above are read: a reader refuses a chunk
+//! with a required bit it does not know ([`ChunkError::UnknownFlags`]). An
+//! *optional* bit (8-15) only adds data after the `fields` section, a
+//! trailing extension of whole u64 words that a reader which does not know
+//! the bit skips (the chunk's length comes from the index). A chunk with no
+//! optional bit set must end exactly at the end of `fields`, as before. This
+//! build knows no flag bit, so every chunk it writes has `flags` 0. A store
+//! that writes a flag bit also lists a matching `meta.json` feature (spec
+//! §6.1), so a reader learns of it before reading any chunk.
 //!
 //! The order puts everything a region lookup needs besides its site
 //! records (the sub-index entries and the dense flags) right after the
@@ -240,6 +256,10 @@ use super::site_table::{
 
 pub const MAGIC: [u8; 4] = *b"SV3C";
 pub const VERSION: u16 = 1;
+/// Required `flags` bits (header offset 6) this build reads: none yet.
+pub const KNOWN_REQUIRED_FLAGS: u16 = 0;
+/// The required half of `flags`; the high byte is optional bits.
+pub const REQUIRED_FLAGS_MASK: u16 = 0x00ff;
 pub const HEADER_LEN: usize = 80;
 /// Sub-index granularity in bp (decision 6): the sub-block of `pos_off` is
 /// `pos_off >> SUBBLOCK_SHIFT`.
@@ -279,7 +299,8 @@ pub struct SiteIn {
     pub pos_off: u32,
     /// SNP: 2-bit code; indel: svar2 u32 key.
     pub key: u32,
-    /// `Some(negative offset of the true start from the tile start)` iff
+    /// `Some(negative offset of the original site's `pos` (its anchor base)
+    /// from the tile start)` iff
     /// this is a continuation row (spec §5.6).
     pub cont_start: Option<i32>,
     pub del_len: u32,
@@ -347,6 +368,8 @@ pub enum ChunkError {
     TooShort,
     BadMagic,
     BadVersion(u16),
+    /// `flags` has required bits this build does not know.
+    UnknownFlags(u16),
     /// A section's offset or length is misaligned, out of order, or runs
     /// past the end of the bytes (e.g. truncation).
     Section(&'static str),
@@ -360,6 +383,11 @@ impl fmt::Display for ChunkError {
             ChunkError::TooShort => write!(f, "SVAR3 chunk shorter than its header"),
             ChunkError::BadMagic => write!(f, "not an SVAR3 chunk (bad magic)"),
             ChunkError::BadVersion(v) => write!(f, "unsupported SVAR3 chunk version {v}"),
+            ChunkError::UnknownFlags(b) => write!(
+                f,
+                "SVAR3 chunk uses required format flags {b:#06x} this genoray does not \
+                 support; upgrade genoray"
+            ),
             ChunkError::Section(s) => write!(f, "SVAR3 chunk section {s} is out of bounds"),
             ChunkError::Corrupt(s) => write!(f, "SVAR3 chunk section {s} is corrupt"),
         }
@@ -905,6 +933,13 @@ impl<'a> ChunkView<'a> {
         if version != VERSION {
             return Err(ChunkError::BadVersion(version));
         }
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let unknown = flags & REQUIRED_FLAGS_MASK & !KNOWN_REQUIRED_FLAGS;
+        if unknown != 0 {
+            return Err(ChunkError::UnknownFlags(unknown));
+        }
+        // Trailing extension bytes are allowed only under an optional flag.
+        let has_ext = flags & !REQUIRED_FLAGS_MASK != 0;
         let [
             n_haps,
             n_snp,
@@ -930,9 +965,11 @@ impl<'a> ChunkView<'a> {
             }
             *s = (off, len);
         }
-        if at != bytes.len() {
+        if at != bytes.len() && !(has_ext && (bytes.len() - at).is_multiple_of(8)) {
             return Err(ChunkError::Section("fields"));
         }
+        // Parse only the sections this build knows.
+        let bytes = &bytes[..at];
         let range = |i: usize| {
             let (off, len) = (sections[i].0 as usize, sections[i].1 as usize);
             off..off + len
@@ -2738,6 +2775,47 @@ mod tests {
         let mut b = bytes.clone();
         b[4] = 2;
         assert_eq!(ChunkView::parse(&b).err(), Some(ChunkError::BadVersion(2)));
+    }
+
+    #[test]
+    fn flags_gate_chunks() {
+        let c = gen_chunk(3, 9, 12, 12);
+        let bytes = encode_chunk(&c);
+        assert_eq!(&bytes[6..8], &[0, 0]);
+        let want = read_all(&ChunkView::parse(&bytes).unwrap());
+
+        // Unknown required bit: refused.
+        let mut b = bytes.clone();
+        b[6] = 0x04;
+        assert_eq!(
+            ChunkView::parse(&b).err(),
+            Some(ChunkError::UnknownFlags(0x04))
+        );
+        assert!(ChunkView::parse_prevalidated(&b).is_err());
+
+        // Unknown optional bit with a trailing extension: read as before.
+        let mut b = bytes.clone();
+        b[7] = 0x01;
+        b.extend_from_slice(&[0xAB; 24]);
+        let v = ChunkView::parse(&b).unwrap();
+        assert_eq!(read_all(&v), want);
+        assert_eq!(read_all(&ChunkView::parse_prevalidated(&b).unwrap()), want);
+        // ... but the extension must be whole words.
+        b.push(0);
+        assert!(ChunkView::parse(&b).is_err());
+
+        // No optional bit: trailing bytes are corruption.
+        let mut b = bytes.clone();
+        b.extend_from_slice(&[0; 8]);
+        assert_eq!(
+            ChunkView::parse(&b).err(),
+            Some(ChunkError::Section("fields"))
+        );
+    }
+
+    /// Every hap's decoded calls (for comparing two views of one chunk).
+    fn read_all(v: &ChunkView) -> Vec<Vec<(u32, u8, Vec<u64>)>> {
+        (0..v.n_haps()).map(|h| read_hap(v, h).unwrap()).collect()
     }
 
     /// Everything `hap` reads through a validated run: its calls of both
