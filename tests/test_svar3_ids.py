@@ -63,7 +63,10 @@ def _pairs(sv: SparseVar3):
 @pytest.mark.parametrize("appended", [False, True])
 def test_ids_follow_decode(tmp_path: Path, appended: bool):
     sv = _store(tmp_path, appended)
-    st, en, sm = _pairs(sv)
+    _check_ids_follow_decode(sv, *_pairs(sv))
+
+
+def _check_ids_follow_decode(sv: SparseVar3, st, en, sm):
     calls, miss = sv._decode_pairs("chr1", st, en, sm, missing=True)
     d = sv._decode_pairs_ids("chr1", st, en, sm, missing=True, subset=True)
     table = sv._site_table("chr1")
@@ -244,3 +247,64 @@ def test_minor_zero_appended_store(tmp_path: Path):
         table["pos"][d["site"]], _calls_pos(sv, st2, en2, sm2)
     )
     np.testing.assert_array_equal(d["subset_site_id"][d["call_local"]], d["site"])
+
+
+def _ids_equal(a: SparseVar3, b: SparseVar3):
+    """Same site table and the same ids for `_pairs`' cells."""
+    ta, tb = a._site_table("chr1"), b._site_table("chr1")
+    for k in ta:
+        np.testing.assert_array_equal(ta[k], tb[k])
+    st, en, sm = _pairs(a)
+    da = a._decode_pairs_ids("chr1", st, en, sm, missing=True)
+    db = b._decode_pairs_ids("chr1", st, en, sm, missing=True)
+    assert da.keys() == db.keys()
+    for k in da:
+        np.testing.assert_array_equal(da[k], db[k])
+
+
+def test_write_view_multi_callset_ids(tmp_path: Path):
+    """A view keeping both callsets writes its own site-id map and declares
+    the feature; ids then work and follow decode."""
+    app = _store(tmp_path, True)
+    out = tmp_path / "view.svar3"
+    app.write_view(("chr1", 0, 10_000), A + B, out)
+    assert "site_ids_map" in _meta(out)["features"]["optional"]
+    assert [p.name for p in (out / "chr1" / "site_ids").iterdir()] == ["2.bin"]
+    view = SparseVar3(out)
+    _check_ids_follow_decode(view, *_pairs(view))
+    # Every site and sample kept: the same union, so the same ids.
+    _ids_equal(view, app)
+    # A part of the contig and one sample per callset: the view's own ids.
+    part = tmp_path / "part.svar3"
+    app.write_view(("chr1", 120, 280), ["b", "c"], part)
+    pv = SparseVar3(part)
+    assert (part / "chr1" / "site_ids" / "2.bin").exists()
+    d = pv._decode_pairs_ids("chr1", [0, 0], [10_000, 10_000], ["b", "c"], subset=True)
+    table = pv._site_table("chr1")
+    assert np.all((table["pos"] >= 120) & (table["pos"] < 280))
+    np.testing.assert_array_equal(d["subset_pos"], table["pos"][d["subset_site_id"]])
+
+
+def test_write_view_one_callset_no_map(tmp_path: Path):
+    """A view keeping one callset of an appended store needs no map."""
+    app = _store(tmp_path, True)
+    out = tmp_path / "view.svar3"
+    app.write_view(("chr1", 0, 10_000), B, out)
+    assert not (out / "chr1" / "site_ids").exists()
+    view = SparseVar3(out)
+    st, en, sm = [0, 0], [10_000, 10_000], B
+    _check_ids_follow_decode(view, st, en, sm)
+
+
+def test_concat_and_subset_carry_site_ids(tmp_path: Path):
+    """Store-copy ops copy `site_ids/` with the contig and keep the
+    feature: ids on the copies equal the source's."""
+    app = _store(tmp_path, True)
+    sub = tmp_path / "sub.svar3"
+    app.subset_contigs(sub, ["chr1"])
+    cat = tmp_path / "cat.svar3"
+    SparseVar3.concat(cat, [sub])
+    for p in (sub, cat):
+        assert _meta(p)["features"] == _meta(app.path)["features"]
+        assert (p / "chr1" / "site_ids" / "2.bin").exists()
+        _ids_equal(SparseVar3(p), app)

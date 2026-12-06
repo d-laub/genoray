@@ -1020,7 +1020,7 @@ fn lut_known(
 /// ([`site_ids::encode_to`]): memory is O(callsets), not O(sites). The file
 /// is new (`site_ids/{n_callsets}.bin`); the caller deletes older maps once
 /// the new `meta.json` is committed ([`remove_site_id_maps`]).
-fn write_site_ids(store: &Path, contig: &str, n_callsets: usize) -> Result<(), ConversionError> {
+pub(super) fn write_site_ids(store: &Path, contig: &str, n_callsets: usize) -> Result<(), ConversionError> {
     let paths = Paths3::new(store, contig);
     let mut maps = Vec::with_capacity(n_callsets);
     for j in 0..n_callsets {

@@ -451,10 +451,12 @@ Conversions: `from_vcf`, `from_vcf_list`, `from_pgen`, `from_svar2`,
 
 - `subset_contigs`, `split_by_contig`, `concat` copy whole contig
   directories byte for byte and commit a new `meta.json` (6.1 applies: copied
-  `chunk_crc32.bin` rows are carried, and `concat` sources must agree on
-  features).
+  `chunk_crc32.bin` rows are carried, a contig's `site_ids/` is copied
+  with its directory, and `concat` sources must agree on features).
 - `write_view(regions, samples, fields)` re-tiles a subset through the
-  normal writer (fresh layout, recomputed checksums):
+  normal writer (fresh layout, recomputed checksums; a view keeping more
+  than one callset gets each contig's site-id map, written from the view's
+  site lists by the append-time writer, so its ids are the view's own):
   - **Samples are grouped by callset**: callsets keep store order, kept
     samples the caller's order within a callset; a callset with no kept
     sample is dropped. Each view callset lists exactly the source callset's
