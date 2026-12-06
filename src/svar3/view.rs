@@ -786,6 +786,10 @@ pub fn write_view(
         "read {}",
         super::layout::meta_json(src).display()
     )))?;
+    // Spec §6.1: a store-rewriting tool refuses features it does not know.
+    src_meta
+        .check_writable()
+        .map_err(io_err(format!("{}", src.display())))?;
     if params.regions.len() != params.contigs.len() {
         return Err(input("one region list per contig is required"));
     }
@@ -922,8 +926,8 @@ fn differing_keys(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> {
 /// and the callsets' `sources` (so samples and their order, ploidy, tile and
 /// block size, missingness, ilen prefix, fields with their resolved dtypes,
 /// blocks and callsets, and `features`: a store with `chunk_checksum` does
-/// not combine with one without; `format_minor` may differ and becomes this
-/// writer's). Every store must pass [`Meta3::check_writable`]. Contigs must
+/// not combine with one without; `format_minor` may differ and becomes the
+/// largest source's). Every store must pass [`Meta3::check_writable`]. Contigs must
 /// be committed in their store and appear once overall. The result keeps
 /// the first store's structure; each callset's `sources` is the union, in
 /// order of first appearance.
@@ -931,6 +935,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     let mut out: Option<(Meta3, serde_json::Value, &Path)> = None;
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
+    let mut minor = 0;
     for (store, wanted) in parts {
         let m = Meta3::load(store).map_err(io_err(format!(
             "read {}",
@@ -940,6 +945,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
         // cannot vouch for.
         m.check_writable().map_err(io_err(format!("{}", store.display())))?;
         let s = structure_of(&m)?;
+        minor = minor.max(m.format_minor);
         for c in wanted {
             let lens = m.committed.get(c).ok_or_else(|| {
                 input(format!(
@@ -993,7 +999,8 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
         }
     }
     let (mut meta, _, _) = out.ok_or_else(|| input("no source stores"))?;
-    meta.format_minor = super::meta::FORMAT_MINOR;
+    // Copied bytes are no newer than the newest source's writer.
+    meta.format_minor = minor;
     meta.contigs = contigs.iter().map(|(c, _)| c.clone()).collect();
     meta.committed = contigs.into_iter().collect();
     Ok(meta)

@@ -528,3 +528,10 @@ def test_ops_checksums_and_features(tmp_path, single):
     with pytest.raises(OSError, match="from_the_future"):
         sv_unk.subset_contigs(tmp_path / "u2.svar3", sv_unk.contigs)
     assert not (tmp_path / "u2.svar3").exists()
+    with pytest.raises(OSError, match="from_the_future"):
+        sv_unk.write_view(_bed(REGIONS), SAMPLES[:1], tmp_path / "u3.svar3")
+    assert not (tmp_path / "u3.svar3" / "meta.json").exists()
+
+    # A copy of a minor-0 store stays minor 0.
+    old_meta = json.loads((tmp_path / "old_sub.svar3" / "meta.json").read_text())
+    assert old_meta.get("format_minor", 0) == 0

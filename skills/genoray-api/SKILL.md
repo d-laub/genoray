@@ -1596,7 +1596,7 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     field dtypes, write the sources with explicit dtypes). **Format
     features must match too**: a store with chunk checksums
     (`has_checksums`) does not concat with one without (`ValueError` naming
-    `features`); `format_minor` may differ. The copied `chunk_crc32.bin`
+    `features`); `format_minor` may differ (the output takes the largest). The copied `chunk_crc32.bin`
     stays valid, so the output has checksums iff the sources do. A source
     with a format feature this genoray does not know raises `OSError`. Each callset's
     `sources` becomes the union. `subset_contigs` accepts `chr1`/`1`
@@ -1614,7 +1614,9 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     `tile_size`, `block_size`, `missingness`, the `ilen_prefix` sidecar and
     field dtypes. The output is a new layout written with this genoray's
     format features: it always has chunk checksums (recomputed), even from a
-    source without them. `fields=None` carries no fields; otherwise
+    source without them. Like every store-rewriting op (and `append`), it
+    raises `OSError` on a source with a format feature this genoray does not
+    know. `fields=None` carries no fields; otherwise
     `available_fields` keys. `regions_overlap="pos"` keeps sites whose
     position is in a region, `"variant"` sites whose span overlaps one.
     Contigs without a region are dropped. **Samples are grouped by callset**
