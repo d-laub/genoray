@@ -36,6 +36,12 @@
 //! categories); the new values are checked against, and written in, the
 //! store's resolved dtypes, which never change.
 //!
+//! An append that makes a store `n` callsets wide also writes, per contig,
+//! `site_ids/{n}.bin`: the union of every callset's site list as site ids
+//! ([`super::site_ids`]). It is a new file, never a rewrite, so readers of
+//! the previous `meta.json` keep their own map; recovery removes maps for
+//! uncommitted callset counts.
+//!
 //! # `ilen_prefix.bin` (spec §5.6, `meta.ilen_prefix`)
 //!
 //! Built per contig by [`IlenPrefix`] from the same tile stream: each
@@ -65,6 +71,7 @@ use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, encode_chunk};
 use super::ilen_prefix;
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, sync_dir};
+use super::site_ids;
 use super::sitelist;
 use super::tile::{CallsetSites, LutKnown, Tile, Tiler};
 
@@ -943,6 +950,47 @@ fn lut_known(
     Ok(known)
 }
 
+/// Write `contig`'s site-id map for callsets `0..n_callsets`
+/// ([`super::site_ids`]) from their committed or just-written site lists.
+/// The file is new (`site_ids/{n_callsets}.bin`): the maps of earlier
+/// callset counts stay for readers of the older `meta.json`.
+fn write_site_ids(store: &Path, contig: &str, n_callsets: usize) -> Result<(), ConversionError> {
+    let paths = Paths3::new(store, contig);
+    let mut bytes = Vec::with_capacity(n_callsets);
+    for j in 0..n_callsets {
+        let mut pair = Vec::with_capacity(2);
+        for class in [Class::Snp, Class::Indel] {
+            let path = paths.callset_sites_bin(j, class);
+            pair.push(fs::read(&path).map_err(io_err(format!("read {}", path.display())))?);
+        }
+        bytes.push(pair);
+    }
+    let mut layouts = Vec::with_capacity(n_callsets);
+    for (j, pair) in bytes.iter().enumerate() {
+        let mut l = [sitelist::SiteListLayout::default(); 2];
+        for (k, b) in pair.iter().enumerate() {
+            l[k] = sitelist::SiteListLayout::parse(b).map_err(|e| {
+                ConversionError::Input(format!("callset {j} site list of {contig}: {e}"))
+            })?;
+        }
+        layouts.push(l);
+    }
+    let views: Vec<[sitelist::SiteList; 2]> = layouts
+        .iter()
+        .zip(&bytes)
+        .map(|(l, b)| [l[0].view(&b[0]), l[1].view(&b[1])])
+        .collect();
+    let map = site_ids::encode(&views)
+        .map_err(|e| ConversionError::Input(format!("site ids of {contig}: {e}")))?;
+    let dir = paths.site_ids_dir();
+    create_dir(&dir)?;
+    write_synced(&paths.site_ids_bin(n_callsets), &map)?;
+    for d in [dir.as_path(), paths.contig_dir()] {
+        sync_dir(d).map_err(io_err(format!("fsync dir {}", d.display())))?;
+    }
+    Ok(())
+}
+
 /// Write callset `callset`'s site list on this contig as empty (it lists no
 /// site here), with a 0-row file per INFO field of `fields`.
 fn write_empty_site_list(
@@ -1204,6 +1252,24 @@ fn recover_uncommitted(
             }
         }
     }
+    // Site-id maps of a callset count `meta` does not have.
+    for contig in meta.committed.keys() {
+        let dir = Paths3::new(store, contig).site_ids_dir();
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let known = name
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".bin"))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n <= meta.callsets.len());
+                if !known {
+                    let path = e.path();
+                    fs::remove_file(&path).map_err(io_err(format!("remove {}", path.display())))?;
+                }
+            }
+        }
+    }
     for contig in new_contigs {
         let dir = Paths3::new(store, contig).contig_dir().to_path_buf();
         if dir.is_dir() {
@@ -1376,6 +1442,13 @@ pub fn write_callset(
         .chain(absent.iter().map(|(c, _)| c))
         .cloned()
         .collect();
+    // A multi-callset store gets a site-id map per contig for its new
+    // callset count (svar3::site_ids), from every callset's site list.
+    if callset >= 1 {
+        all_contigs
+            .par_iter()
+            .try_for_each(|c| write_site_ids(store, c, callset + 1))?;
+    }
     let resolved = finalize_fields3(
         store,
         callset,
