@@ -130,7 +130,7 @@ fn batch_cell(out: &BatchOut3, i: usize, missing: bool) -> Vec<Expect> {
     (csr.offsets[i] as usize..csr.offsets[i + 1] as usize)
         .map(|j| {
             let a = csr.allele_offsets[j] as usize..csr.allele_offsets[j + 1] as usize;
-            (csr.pos[j], csr.ilen[j], csr.alleles[a].to_vec())
+            (csr.pos[j] as u32, csr.ilen[j], csr.alleles[a].to_vec())
         })
         .collect()
 }
