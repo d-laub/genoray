@@ -394,9 +394,25 @@ impl CallsCsr {
     }
 
     /// Concatenate per-thread parts, in order, rebasing their offsets.
-    /// The output columns are allocated once (zeroed lazily by the OS) and
-    /// filled by every part in parallel, each into its own slices.
+    /// Small outputs (GVL-sized batches) are appended on this thread, as
+    /// zeroed columns and the fork-join cost more than the copy; larger
+    /// ones are filled in parallel ([`Self::concat_par`]).
     fn concat(parts: Vec<CallsCsr>, n_cells: usize) -> Self {
+        let width: usize = parts
+            .first()
+            .map_or(0, |p| p.fields.iter().map(|&(w, _)| w).sum());
+        let n_calls: usize = parts.iter().map(|p| p.pos.len()).sum();
+        let n_bytes: usize = parts.iter().map(|p| p.alleles.len()).sum();
+        if n_calls * (16 + width) + n_bytes < CONCAT_PAR_MIN_BYTES {
+            Self::concat_serial(parts, n_cells)
+        } else {
+            Self::concat_par(parts, n_cells)
+        }
+    }
+
+    /// [`Self::concat`] into columns allocated once (zeroed lazily by the
+    /// OS) and filled by every part in parallel, each into its own slices.
+    fn concat_par(parts: Vec<CallsCsr>, n_cells: usize) -> Self {
         let n_fields = parts.first().map_or(0, |p| p.fields.len());
         let sizes: Vec<usize> = parts
             .first()
@@ -470,25 +486,59 @@ impl CallsCsr {
                 bb += nb as i64;
             }
         }
-        dsts.into_par_iter()
-            .zip(parts.par_iter())
-            .for_each(|(d, p)| {
-                for (o, &x) in d.offsets.iter_mut().zip(&p.offsets[1..]) {
-                    *o = x + d.cell_base;
-                }
-                for (o, &x) in d.allele_offsets.iter_mut().zip(&p.allele_offsets[1..]) {
-                    *o = x + d.byte_base;
-                }
-                d.pos.copy_from_slice(&p.pos);
-                d.ilen.copy_from_slice(&p.ilen);
-                d.alleles.copy_from_slice(&p.alleles);
-                for (o, (_, v)) in d.fields.into_iter().zip(&p.fields) {
-                    o.copy_from_slice(v);
-                }
-            });
+        let fill = |(d, p): (Dst, &CallsCsr)| {
+            for (o, &x) in d.offsets.iter_mut().zip(&p.offsets[1..]) {
+                *o = x + d.cell_base;
+            }
+            for (o, &x) in d.allele_offsets.iter_mut().zip(&p.allele_offsets[1..]) {
+                *o = x + d.byte_base;
+            }
+            d.pos.copy_from_slice(&p.pos);
+            d.ilen.copy_from_slice(&p.ilen);
+            d.alleles.copy_from_slice(&p.alleles);
+            for (o, (_, v)) in d.fields.into_iter().zip(&p.fields) {
+                o.copy_from_slice(v);
+            }
+        };
+        dsts.into_par_iter().zip(parts.par_iter()).for_each(fill);
+        out
+    }
+
+    /// [`Self::concat`] on this thread, appending to the first part.
+    fn concat_serial(parts: Vec<CallsCsr>, n_cells: usize) -> Self {
+        let n_calls: usize = parts.iter().map(|p| p.pos.len()).sum();
+        let n_bytes: usize = parts.iter().map(|p| p.alleles.len()).sum();
+        let mut parts = parts.into_iter();
+        let Some(mut out) = parts.next() else {
+            return CallsCsr::with_cells(0, &[]);
+        };
+        if out.offsets.len() == n_cells + 1 {
+            return out;
+        }
+        out.offsets.reserve(n_cells + 1 - out.offsets.len());
+        out.pos.reserve(n_calls - out.pos.len());
+        out.ilen.reserve(n_calls - out.ilen.len());
+        out.allele_offsets
+            .reserve(n_calls + 1 - out.allele_offsets.len());
+        out.alleles.reserve(n_bytes - out.alleles.len());
+        for p in parts {
+            let (cb, ab) = (out.pos.len() as i64, out.alleles.len() as i64);
+            out.offsets.extend(p.offsets[1..].iter().map(|&o| o + cb));
+            out.allele_offsets
+                .extend(p.allele_offsets[1..].iter().map(|&o| o + ab));
+            out.pos.extend_from_slice(&p.pos);
+            out.ilen.extend_from_slice(&p.ilen);
+            out.alleles.extend_from_slice(&p.alleles);
+            for ((_, o), (_, v)) in out.fields.iter_mut().zip(&p.fields) {
+                o.extend_from_slice(v);
+            }
+        }
         out
     }
 }
+
+/// Output size from which [`CallsCsr::concat`] copies parts in parallel.
+const CONCAT_PAR_MIN_BYTES: usize = 4 << 20;
 
 /// Result of [`ContigReader3::query_batch`]: calls and missing records per
 /// cell, in cell order (module doc).
@@ -2157,14 +2207,20 @@ mod tests {
                 want.alleles.extend_from_slice(&p.alleles);
                 want.fields[0].1.extend_from_slice(&p.fields[0].1);
             }
-            let got = CallsCsr::concat(parts, n_cells);
-            assert_eq!(got.offsets, want.offsets, "{n_parts}");
-            assert_eq!(got.pos, want.pos);
-            assert_eq!(got.ilen, want.ilen);
-            assert_eq!(got.allele_offsets, want.allele_offsets);
-            assert_eq!(got.alleles, want.alleles);
-            if n_parts > 0 {
-                assert_eq!(got.fields, want.fields);
+            let got = [
+                CallsCsr::concat(parts.clone(), n_cells),
+                CallsCsr::concat_par(parts.clone(), n_cells),
+                CallsCsr::concat_serial(parts, n_cells),
+            ];
+            for got in got {
+                assert_eq!(got.offsets, want.offsets, "{n_parts}");
+                assert_eq!(got.pos, want.pos);
+                assert_eq!(got.ilen, want.ilen);
+                assert_eq!(got.allele_offsets, want.allele_offsets);
+                assert_eq!(got.alleles, want.alleles);
+                if n_parts > 0 {
+                    assert_eq!(got.fields, want.fields);
+                }
             }
         }
     }
