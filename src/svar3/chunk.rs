@@ -9,7 +9,8 @@
 //!
 //! SNP sites are `0..n_snp`, indel sites are `n_snp..n_snp + n_indel`
 //! (decision 5). Each class is sorted by `pos_off` (then key, by the caller).
-//! Continuation rows (spec §5.6) have `pos_off == 0` and so sort first.
+//! Continuation rows (spec §5.6) have `pos_off == 0` and must come first in
+//! their (indel) class, ahead of original rows at the tile start.
 //!
 //! # Header (80 bytes)
 //!
@@ -49,43 +50,55 @@
 //! Packed columns are [`super::pack`] serialized columns (16-byte header +
 //! words). Bitsets are raw LSB-first u64 words, `ceil(n_bits / 64)` of them.
 //!
-//! - `site_subidx`: 6 packed columns of `n_subblocks + 1` entries: for SNP
-//!   then indel, `first` (global index of the first site of the class with
-//!   `pos_off >> 14 >= sb`; the last entry is the class end), `rank_c` and
-//!   `rank_m` (number of carrier-/missing-dense sites before `first`).
-//!   Then the `dense_c` / `dense_m` flags over all `n = n_snp + n_indel`
-//!   sites (is the site's carrier / missing set routed dense), as one
-//!   word-interleaved bitset of `2 * ceil(n / 64)` u64 words: word `2w` holds
-//!   the `dense_c` flags of sites `64w..64w + 64` (LSB first) and word
-//!   `2w + 1` their `dense_m` flags, so one region's flags of both kinds are
-//!   one contiguous byte range. Bits past site `n` are zero. Dense rank of
-//!   site `i` = entry rank + popcount of the flags from `first` to `i`.
+//! - `site_subidx`: per class (SNP then indel), the packed `first` column
+//!   and then, for each flag kind present (`rank_c` iff `n_dense_c > 0`,
+//!   `rank_m` iff `n_dense_m > 0`), its packed rank column; each has
+//!   `n_subblocks + 1` entries. `first[sb]` is the global index of the first
+//!   site of the class with `pos_off >> 14 >= sb` (entry 0 is the class
+//!   start, the last entry the class end); `rank_c` / `rank_m` count the
+//!   carrier- / missing-dense sites before `first`. `n_subblocks` is
+//!   minimal: some class has a site in sub-block `n_subblocks - 1` (0 for
+//!   an empty chunk). Then the `dense_c` / `dense_m` flags (is the site's
+//!   carrier / missing set routed dense) over all `n = n_snp + n_indel`
+//!   sites, for the present kinds only: with both, one word-interleaved
+//!   bitset of `2 * ceil(n / 64)` u64 words (word `2w` holds the `dense_c`
+//!   flags of sites `64w..64w + 64`, LSB first, and word `2w + 1` their
+//!   `dense_m` flags, so one region's flags of both kinds are one
+//!   contiguous byte range); with one, that kind's `ceil(n / 64)` words;
+//!   with neither, nothing. An absent kind's flags and ranks read as 0.
+//!   Bits past site `n` are zero. Dense rank of site `i` = entry rank +
+//!   popcount of the flags from `first` to `i`.
 //! - `site_table`: row-major (ruling R8). For SNP then indel, a class
-//!   sub-table: a 32-byte head, then one fixed-width record per site in
-//!   site order, LSB-first u64 words with no padding between records; bits
-//!   past the last record are zero.
+//!   sub-table: a 32-byte head, the records, then the continuation column.
 //!
 //!   | bytes | content                                                      |
 //!   |-------|--------------------------------------------------------------|
-//!   | 7     | field widths u8 (<= 32; `cont` <= 1), in record order:       |
-//!   |       | `pos`, `cont`, `key`, `cs_row`, `del_len`, `n_carrier`,      |
-//!   |       | `n_missing`                                                  |
-//!   | 1     | zero                                                         |
-//!   | 24    | FOR bases u32 of `pos`, `key`, `cs_row`, `del_len`,          |
-//!   |       | `n_carrier`, `n_missing` (`cont` has none)                   |
-//!   | words | `n_class` records of `stride` = sum of the widths bits:      |
-//!   |       | record `i` is each field minus its base, at its width, in    |
-//!   |       | record order, starting at bit `i * stride`                   |
+//!   | 5     | field widths u8 (<= 32), in record order: `pos`, `key`,      |
+//!   |       | `del_len`, `n_carrier`, `n_missing`                          |
+//!   | 1     | `cw` u8 (<= 32): width of the continuation column            |
+//!   | 2     | zero                                                         |
+//!   | 4     | `n_cont` u32: leading continuation rows (0 for SNPs)         |
+//!   | 20    | FOR bases u32 of the 5 fields, in record order               |
+//!   | words | `n_class` records of `stride` = sum of the widths bits,      |
+//!   |       | LSB-first u64 words, no padding between records: record `i`  |
+//!   |       | is each field minus its base, at its width, in record order, |
+//!   |       | starting at bit `i * stride`; bits past the last are zero    |
+//!   | words | `n_cont` entries of `cw` bits: `-cont_start` of continuation |
+//!   |       | row `i` (no base), LSB-first u64 words                       |
 //!
 //!   Each width is the bit length of the class's (max - base) of the field
 //!   (base = min; 0 bits when constant), so a record is O(1)-addressable
-//!   and decodable without entropy coding. Fields: `pos` is `pos_off`;
-//!   `cont` is 1 on continuation rows (0 bits wide unless the class has
-//!   one; always 0 bits for SNPs), whose `pos` field holds `-cont_start`
-//!   (their `pos_off` is 0) and whose `n_carrier` / `n_missing` are 0;
-//!   `key` (SNP: 2-bit code; indel: svar2 u32 key); `cs_row`; `del_len`
-//!   (always 0 bits, base 0, for SNPs); `n_carrier` / `n_missing` (calls of
-//!   the site in this block). A region's rows of a class are the records
+//!   and decodable without entropy coding. Fields: `pos` is
+//!   `pos_off & (SUBBLOCK_BP - 1)`, relative to the site's sub-block, which
+//!   the sub-index gives (the last `sb` with `first[sb] <= i`; the field is
+//!   at most 14 bits, its base below `SUBBLOCK_BP`, and a reader keeps the
+//!   low 14 bits of base + value); `key` (SNP: 2-bit code; indel:
+//!   svar2 u32 key); `del_len` (always 0 bits, base 0, for SNPs);
+//!   `n_carrier` / `n_missing` (calls of the site in this block; 0 on
+//!   continuation rows). Continuation rows (`pos_off` 0) are the first
+//!   `n_cont` records of the indel class. No record names the site's row
+//!   in the callset site list: INFO lookups find it by `(pos, key)` in the
+//!   class's sorted list. A region's rows of a class are the records
 //!   `[a, b)`: one contiguous byte range.
 //! - `hap_index`: three prefix-sum columns of `n_haps + 1` entries, stored
 //!   row-major (one record per hap) so that one hap's entries share a page:
@@ -151,16 +164,19 @@
 //! # Validation: what is checked lazily, and what cannot be
 //!
 //! [`ChunkView::parse`] is O(sites / 64) plus O(1) per column; it never
-//! reads a site record other than each class's last one, a `hap_index`
-//! record or a hap's run bits. It checks each site-table class head (widths
-//! in range, no `cont` or `del_len` field for SNPs) and the exact record
-//! size, that `n_subblocks` matches the last record's `pos_off`, that the
-//! dense flags count `n_dense_c` / `n_dense_m` set bits and that every
-//! sub-index entry agrees with them (`first` nondecreasing within the
-//! class, each rank exactly the flags set before it; these O(sites / 64)
-//! checks are skipped by [`ChunkView::parse_prevalidated`]). Site records
-//! are otherwise not validated: a corrupt record reads as a wrong row (or
-//! makes a region lookup miss rows when it breaks the `pos_off` order),
+//! reads a site record, a `hap_index` record or a hap's run bits. It checks
+//! each site-table class head (widths in range, `n_cont <= n_class`, a
+//! relative `pos` of at most 14 bits, no continuation rows or
+//! `del_len` field for SNPs) and the exact record and continuation-column
+//! sizes; that `n_subblocks` is 0 iff the chunk is empty, at most what a
+//! u32 `pos_off` needs, and minimal, and that each class's `first` column
+//! starts and ends at the class bounds (O(1)); that the dense flags count
+//! `n_dense_c` / `n_dense_m` set bits and that every sub-index entry agrees
+//! with them (`first` nondecreasing within the class, each rank exactly the
+//! flags set before it; these O(sites / 64) checks are skipped by
+//! [`ChunkView::parse_prevalidated`]). Site records are otherwise not
+//! validated: a corrupt record reads as a wrong row (or makes a region
+//! lookup miss rows when it breaks the `pos_off` order),
 //! never a panic. It checks the `hap_index` head
 //! and exact size, and cross-checks the totals in the head (O(1)): `sc_tot`
 //! and `sm_tot` against the exact size of `hap_runs`, and `sc_tot` /
@@ -258,8 +274,6 @@ pub struct SiteIn {
     pub pos_off: u32,
     /// SNP: 2-bit code; indel: svar2 u32 key.
     pub key: u32,
-    /// Row in the callset site list of this class.
-    pub cs_row: u32,
     /// `Some(negative offset of the true start from the tile start)` iff
     /// this is a continuation row (spec §5.6).
     pub cont_start: Option<i32>,
@@ -309,7 +323,6 @@ pub enum CallLoc {
 pub struct SiteOut {
     pub pos_off: u32,
     pub key: u32,
-    pub cs_row: u32,
     pub cont_start: Option<i32>,
     pub del_len: u32,
     pub class: Class,
@@ -360,6 +373,10 @@ fn validate_class(sites: &[SiteIn], n_haps: u32, what: &str) {
         }
         if let Some(cs) = s.cont_start {
             assert!(cs < 0, "{what} site {i}: cont_start must be negative");
+            assert!(
+                i == 0 || sites[i - 1].cont_start.is_some(),
+                "{what} site {i}: continuation rows must lead their class"
+            );
             assert_eq!(
                 s.pos_off, 0,
                 "{what} site {i}: continuation row needs pos_off 0"
@@ -456,7 +473,7 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     // site_subidx (sub-index columns, then the dense flags)
     let off = buf.len();
     let n_sb = n_subblocks(&c.snp, &c.indel);
-    write_subidx(&mut buf, &c.snp, &c.indel, &flags, n_sb);
+    write_subidx(&mut buf, &c.snp, &c.indel, &flags, n_dense, n_sb);
     sec[SEC_SUB] = (off, buf.len() - off);
 
     // site_table
@@ -1505,7 +1522,6 @@ mod tests {
         SiteIn {
             pos_off,
             key: 1,
-            cs_row: 0,
             cont_start: None,
             del_len,
             carriers,
@@ -1571,7 +1587,6 @@ mod tests {
                         } else {
                             r.below(4) as u32
                         },
-                        cs_row: r.below(1_000_000) as u32,
                         cont_start,
                         del_len,
                         carriers,
@@ -1682,7 +1697,6 @@ mod tests {
             let want = SiteOut {
                 pos_off: s.pos_off,
                 key: s.key,
-                cs_row: s.cs_row,
                 cont_start: s.cont_start,
                 del_len: s.del_len,
                 class: *class,
@@ -2221,10 +2235,76 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "continuation rows must lead their class")]
+    fn writer_rejects_cont_after_original() {
+        let mut cont = site(0, 30, vec![1], vec![]);
+        cont.cont_start = Some(-10);
+        let c = ChunkIn {
+            n_haps: 2,
+            ploidy: 2,
+            format: vec![],
+            snp: vec![],
+            indel: vec![site(0, 0, vec![0], vec![]), cont],
+        };
+        encode_chunk(&c);
+    }
+
+    /// Flag bitsets and rank columns exist only for kinds with dense sites;
+    /// every mix round-trips.
+    #[test]
+    fn flags_omitted_per_absent_kind() {
+        let mut sizes = Vec::new();
+        for (dc, dm) in [(false, false), (true, false), (false, true), (true, true)] {
+            // 3 sites over 2 haps: a 2-call set routes dense.
+            let set = |d: bool, h: u32| if d { vec![0, 1] } else { vec![h] };
+            let snp: Vec<SiteIn> = (0..3)
+                .map(|i| {
+                    if i == 0 {
+                        site(i * 10, 0, set(dc, 0), vec![])
+                    } else if i == 1 {
+                        site(i * 10, 0, vec![], set(dm, 1))
+                    } else {
+                        site(i * 10, 0, vec![0], vec![])
+                    }
+                })
+                .collect();
+            let c = ChunkIn {
+                n_haps: 2,
+                ploidy: 2,
+                format: vec![],
+                snp,
+                indel: vec![],
+            };
+            let bytes = encode_chunk(&c);
+            let v = ChunkView::parse(&bytes).unwrap();
+            assert_eq!(rd_u32(&bytes, 32), dc as u32);
+            assert_eq!(rd_u32(&bytes, 36), dm as u32);
+            for h in 0..2 {
+                for (kind, k) in [(CallKind::Carrier, 0), (CallKind::Missing, 1)] {
+                    let want: Vec<u32> = c
+                        .snp
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| [&s.carriers, &s.missing][k].contains(&h))
+                        .map(|(i, _)| i as u32)
+                        .collect();
+                    assert_eq!(calls(&v, h, 0..3, kind), want, "{dc} {dm} hap {h}");
+                }
+            }
+            sizes.push(rd_u32(&bytes, 44));
+        }
+        // Each present kind adds 2 rank columns (16 B each, width 0 here
+        // or not) and one flag word.
+        assert!(sizes[0] < sizes[1] && sizes[1] < sizes[3], "{sizes:?}");
+        assert_eq!(sizes[1], sizes[2]);
+    }
+
+    #[test]
     fn crafted_huge_n_subblocks_is_err() {
-        // Empty chunk: site_subidx is 6 width-0 packed columns of len 1 (16
-        // bytes each). Rewrite their lens and the header n_sb to 1e9: the
-        // bytes stay well-formed, so only the n_sb check can reject it.
+        // Empty chunk: site_subidx is 2 width-0 packed `first` columns of
+        // len 1 (16 bytes each; no rank columns without dense sites).
+        // Rewrite their lens and the header n_sb to 1e9: the bytes stay
+        // well-formed, so only the n_sb check can reject it.
         let mut bytes = encode_chunk(&ChunkIn {
             n_haps: 2,
             ploidy: 2,
@@ -2235,8 +2315,8 @@ mod tests {
         let n_sb = 1_000_000_000u32;
         bytes[28..32].copy_from_slice(&n_sb.to_le_bytes());
         let sub_off = rd_u32(&bytes, 40) as usize;
-        assert_eq!(rd_u32(&bytes, 44), 6 * 16);
-        for col in 0..6 {
+        assert_eq!(rd_u32(&bytes, 44), 2 * 16);
+        for col in 0..2 {
             let at = sub_off + 16 * col + 8;
             bytes[at..at + 4].copy_from_slice(&(n_sb + 1).to_le_bytes());
         }
@@ -2785,7 +2865,9 @@ mod tests {
     /// FORMAT fields, and the head's pad byte zero.
     #[test]
     fn hap_index_head_is_checked() {
-        let good = encode_chunk(&gen_chunk(4, 6, 30, 30));
+        let mut c = gen_chunk(4, 6, 30, 30);
+        c.format.clear();
+        let good = encode_chunk(&c);
         assert_eq!(rd_u32(&good, 76), 0, "no fields");
         let head = rd_u32(&good, 56) as usize;
         for (at, x) in [

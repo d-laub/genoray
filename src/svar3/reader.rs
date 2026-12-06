@@ -240,8 +240,6 @@ pub struct Call<'a> {
     pub class: Class,
     /// SNP: 2-bit code; indel: svar2 u32 key.
     pub key: u32,
-    /// Row of the site in its class's callset site list.
-    pub cs_row: u32,
     /// Index of this call's values in [`HapOut::field_vals`] (calls read
     /// with fields only; 0 otherwise).
     pub fidx: u32,
@@ -252,7 +250,10 @@ struct FieldAt {
     /// The block's callset rows per class `[snp, indel]`.
     class_rows: [usize; 2],
     class: Class,
-    cs_row: u32,
+    /// Reported position (a continuation row's original pos) and key: the
+    /// site's identity in the callset site list.
+    pos: u32,
+    key: u32,
     chunk_row: u64,
     /// Block-local hap.
     hap: u32,
@@ -399,8 +400,8 @@ pub struct SiteCount {
 /// files disagree with `meta.json` (corruption, or a foreign writer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldReadError {
-    /// A site's callset row is past its class's rows in the INFO file.
-    InfoRow { field: String, row: u32, rows: u32 },
+    /// A site is missing from its callset site list (so has no INFO row).
+    InfoRow { field: String, pos: u32, key: u32 },
     /// A chunk stores fewer FORMAT fields than `meta.json` declares.
     FormatFields {
         chunk_row: u64,
@@ -414,9 +415,9 @@ pub enum FieldReadError {
 impl std::fmt::Display for FieldReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InfoRow { field, row, rows } => write!(
+            Self::InfoRow { field, pos, key } => write!(
                 f,
-                "SVAR3 INFO {field}: callset row {row} out of range ({rows} rows)"
+                "SVAR3 INFO {field}: site (pos {pos}, key {key}) is not in the callset site list"
             ),
             Self::FormatFields {
                 chunk_row,
@@ -484,6 +485,11 @@ struct CallsetSites {
 
 impl CallsetSites {
     fn lists(&self, class: Class, pos: u32, key: u32) -> bool {
+        self.row_of(class, pos, key).is_some()
+    }
+
+    /// Row of `(pos, key)` in `class`'s list (binary search), if listed.
+    fn row_of(&self, class: Class, pos: u32, key: u32) -> Option<usize> {
         let (p, k) = (
             self.pos[class as usize].get(),
             self.key[class as usize].get(),
@@ -498,7 +504,7 @@ impl CallsetSites {
                 hi = mid;
             }
         }
-        lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key
+        (lo < n && rd_u32(p, lo) == pos && rd_u32(k, lo) == key).then_some(lo)
     }
 
     /// Rows of `class`'s list.
@@ -1229,7 +1235,8 @@ impl ContigReader3 {
                                 let at = FieldAt {
                                     class_rows,
                                     class: s.class,
-                                    cs_row: s.cs_row,
+                                    pos,
+                                    key: s.key,
                                     chunk_row: row,
                                     hap: local,
                                     loc,
@@ -1253,7 +1260,6 @@ impl ContigReader3 {
                                 chunk_site: idx,
                                 class: s.class,
                                 key: s.key,
-                                cs_row: s.cs_row,
                                 fidx,
                             });
                         }
@@ -1295,16 +1301,17 @@ impl ContigReader3 {
         match sel.fmt {
             None => {
                 // Rows are the callset's SNP rows, then its indel rows.
+                // The chunk stores no callset row: find the site by
+                // (pos, key) in its class's sorted list.
                 let k = at.class as usize;
-                let rows = at.class_rows[k];
-                if at.cs_row as usize >= rows {
-                    return Err(FieldReadError::InfoRow {
+                let r = callset.row_of(at.class, at.pos, at.key).ok_or_else(|| {
+                    FieldReadError::InfoRow {
                         field: sel.field.name.clone(),
-                        row: at.cs_row,
-                        rows: rows as u32,
-                    });
-                }
-                let row = at.class_rows[..k].iter().sum::<usize>() + at.cs_row as usize;
+                        pos: at.pos,
+                        key: at.key,
+                    }
+                })?;
+                let row = at.class_rows[..k].iter().sum::<usize>() + r;
                 let b = callset.info[sel.meta_idx]
                     .as_ref()
                     .expect("INFO file opened for every INFO field")

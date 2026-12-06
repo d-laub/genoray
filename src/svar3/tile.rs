@@ -11,14 +11,15 @@
 //! - A deletion at `pos` with `del_len` spans `[pos, pos + 1 + del_len)`
 //!   (decision 9). Its last tile is `(pos + del_len) / T`. It is emitted in
 //!   its own tile and as a continuation row (`pos` = tile start,
-//!   `cont_start = Some(pos - tile_start)`, same key / `del_len` / `cs_row`,
-//!   same `Arc<HapSet>`s) in every later tile it reaches.
+//!   `cont_start = Some(pos - tile_start)`, same key / `del_len`, same
+//!   `Arc<HapSet>`s) in every later tile it reaches.
 //! - Tile `k` is complete once the stream reaches `(k+1)*T`: every original
 //!   row of tile `k` has then been seen, and every deletion reaching tile `k`
 //!   started earlier, so its continuation rows are known too.
-//! - `cs_row` is assigned when a tile is built, after sorting the tile's
-//!   originals by (class, pos, key); tiles are built in order, so each class's
-//!   callset list is globally sorted by (pos, key).
+//! - A tile's originals join the callset site list when it is built, after
+//!   sorting by (class, pos, key); tiles are built in order, so each class's
+//!   callset list is globally sorted by (pos, key). Chunks store no row into
+//!   it: readers find a site's row by binary search on (pos, key).
 //!
 //! - Fields (spec §5.4, §5.7): each site carries its staged INFO values
 //!   (raw 4-byte bits, one per INFO field) and its carrier samples' staged
@@ -158,8 +159,6 @@ pub struct TileSite {
     /// insertions, < 0 for deletions. Continuation rows keep the original's
     /// value.
     pub ilen: i32,
-    /// Row in this class's callset site list.
-    pub cs_row: u32,
     /// `Some(original pos - tile start)` (negative) iff a continuation row.
     pub cont_start: Option<i32>,
     pub carriers: Arc<HapSet>,
@@ -202,9 +201,8 @@ fn staged_bits(c: &StagedColumn, i: usize) -> u32 {
 }
 
 /// One complete tile. `sites` is sorted by (class, pos, key), SNP before
-/// indel. Continuation rows have pos = tile start; no stronger ordering is
-/// promised (an original indel at the tile start with a smaller key sorts
-/// before them).
+/// indel, except that continuation rows (pos = tile start) lead the indel
+/// rows, ahead of any original indel at the tile start.
 #[derive(Debug, Clone)]
 pub struct Tile {
     pub index: u32,
@@ -212,7 +210,7 @@ pub struct Tile {
 }
 
 /// The callset site list (spec §5.2, decision 12): every kept atom, per
-/// class, sorted by (pos, key). `cs_row` indexes these.
+/// class, sorted by (pos, key).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CallsetSites {
     pub snp_pos: Vec<u32>,
@@ -231,7 +229,6 @@ struct PendingDel {
     key: u32,
     del_len: u32,
     ilen: i32,
-    cs_row: u32,
     last_tile: u64,
     carriers: Arc<HapSet>,
     missing: Arc<HapSet>,
@@ -247,7 +244,7 @@ pub struct Tiler {
     bank: LongAlleleTableWriter,
     /// Tile currently collecting original rows; `None` before the first atom.
     cur: Option<u64>,
-    /// Original rows of tile `cur` (`cs_row` assigned at build time).
+    /// Original rows of tile `cur`.
     open: Vec<TileSite>,
     /// Deletions reaching past the last built tile.
     pending: Vec<PendingDel>,
@@ -484,7 +481,6 @@ impl Tiler {
                 key,
                 del_len,
                 ilen,
-                cs_row: u32::MAX,
                 cont_start: None,
                 carriers: Arc::new(carriers),
                 missing: Arc::new(missing),
@@ -529,19 +525,23 @@ impl Tiler {
     }
 
     /// Build tile `t` from its originals plus continuation rows of pending
-    /// deletions, assign `cs_row`s, and update the pending set.
+    /// deletions, add its originals to the callset site list, and update
+    /// the pending set.
     fn build(&mut self, t: u64, mut originals: Vec<TileSite>) -> Option<Tile> {
         let ts = self.tile_size as u64;
         let tile_start = t * ts;
 
         originals.sort_by_key(|s| (class_rank(s.class), s.pos, s.key));
-        for s in &mut originals {
+        for s in &originals {
             let cs = &mut self.sites;
             let (pos_list, key_list, info) = match s.class {
                 Class::Snp => (&mut cs.snp_pos, &mut cs.snp_key, &mut cs.snp_info),
                 Class::Indel => (&mut cs.indel_pos, &mut cs.indel_key, &mut cs.indel_info),
             };
-            s.cs_row = u32::try_from(pos_list.len()).expect("callset site list exceeds u32 rows");
+            assert!(
+                u32::try_from(pos_list.len()).is_ok(),
+                "callset site list exceeds u32 rows"
+            );
             pos_list.push(s.pos);
             key_list.push(s.key);
             for (col, &x) in info.iter_mut().zip(&s.info) {
@@ -562,7 +562,6 @@ impl Tiler {
                     key: d.key,
                     del_len: d.del_len,
                     ilen: d.ilen,
-                    cs_row: d.cs_row,
                     cont_start: Some(i32::try_from(off).expect("cont_start overflows i32")),
                     carriers: Arc::clone(&d.carriers),
                     missing: Arc::clone(&d.missing),
@@ -582,7 +581,6 @@ impl Tiler {
                         key: s.key,
                         del_len: s.del_len,
                         ilen: s.ilen,
-                        cs_row: s.cs_row,
                         last_tile,
                         carriers: Arc::clone(&s.carriers),
                         missing: Arc::clone(&s.missing),
@@ -597,8 +595,9 @@ impl Tiler {
         if sites.is_empty() {
             return None;
         }
-        // Stable: continuation rows (pushed first) lead ties at the tile start.
-        sites.sort_by_key(|s| (class_rank(s.class), s.pos, s.key));
+        // Continuation rows (pos = tile start, the minimum) lead their class,
+        // as the chunk codec requires.
+        sites.sort_by_key(|s| (class_rank(s.class), s.cont_start.is_none(), s.pos, s.key));
         Some(Tile {
             index: u32::try_from(t).expect("tile index exceeds u32"),
             sites,
@@ -609,6 +608,18 @@ impl Tiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row of `s`'s original in its class's callset list, by (pos, key).
+    fn cs_row(cs: &CallsetSites, s: &TileSite) -> Option<u32> {
+        let (p, k) = match s.class {
+            Class::Snp => (&cs.snp_pos, &cs.snp_key),
+            Class::Indel => (&cs.indel_pos, &cs.indel_key),
+        };
+        let pos = (s.pos as i64 + s.cont_start.unwrap_or(0) as i64) as u32;
+        (0..p.len())
+            .find(|&r| (p[r], k[r]) == (pos, s.key))
+            .map(|r| r as u32)
+    }
     use crate::rvk::{VarKey, classify_variant};
     use crossbeam_channel::{Receiver, unbounded};
     use proptest::prelude::*;
@@ -680,7 +691,6 @@ mod tests {
         let sites = all_sites(&tiles);
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].pos, 20);
-        assert_eq!(sites[0].cs_row, 0);
         assert_eq!(*sites[0].carriers, HapSet::List(vec![1]));
         assert!(sites[0].missing.is_empty());
         assert_eq!(cs.snp_pos, vec![20]);
@@ -712,8 +722,8 @@ mod tests {
         assert_eq!(orig.len(), 1);
         let del = &orig[0];
         assert_eq!(
-            (del.pos, del.class, del.del_len, del.cont_start, del.cs_row),
-            (150, Class::Indel, 260, None, 0)
+            (del.pos, del.class, del.del_len, del.cont_start),
+            (150, Class::Indel, 260, None)
         );
         assert_eq!(*del.carriers, HapSet::List(vec![1, 2]));
         assert_eq!(*del.missing, HapSet::List(vec![3]));
@@ -729,7 +739,7 @@ mod tests {
             assert_eq!(c.pos, ti as u32 * 100);
             assert_eq!(c.class, Class::Indel);
             assert_eq!(c.cont_start, Some(want_cs));
-            assert_eq!((c.key, c.del_len, c.cs_row), (del.key, 260, 0));
+            assert_eq!((c.key, c.del_len), (del.key, 260));
             assert!(Arc::ptr_eq(&c.carriers, &del.carriers));
             assert!(Arc::ptr_eq(&c.missing, &del.missing));
         }
@@ -740,7 +750,7 @@ mod tests {
         assert_eq!(cs.snp_pos, vec![5, 420]);
     }
 
-    /// INFO lands in the callset list in cs_row order; FORMAT keeps the
+    /// INFO lands in the callset list in (pos, key) order; FORMAT keeps the
     /// carrier samples' values, shared by continuation rows.
     #[test]
     fn carries_info_and_format() {
@@ -974,7 +984,7 @@ mod tests {
             for tile in &tiles {
                 prop_assert!(!tile.sites.is_empty());
                 let start = tile.index * tile_size;
-                let k = |s: &TileSite| (s.class == Class::Indel, s.pos, s.key);
+                let k = |s: &TileSite| (s.class == Class::Indel, s.cont_start.is_none(), s.pos, s.key);
                 for w in tile.sites.windows(2) {
                     prop_assert!(k(&w[0]) <= k(&w[1]));
                 }
@@ -1014,22 +1024,14 @@ mod tests {
             prop_assert_eq!(got(Class::Snp), want_snp.clone());
             prop_assert_eq!(got(Class::Indel), want_indel.clone());
 
-            // Callset site list = the originals, and cs_row indexes it.
+            // Callset site list = the originals, and every row (continuation
+            // rows at their original pos) is in it.
             prop_assert_eq!(&cs.snp_pos, &want_snp.iter().map(|x| x.0).collect::<Vec<_>>());
             prop_assert_eq!(&cs.snp_key, &want_snp.iter().map(|x| x.1).collect::<Vec<_>>());
             prop_assert_eq!(&cs.indel_pos, &want_indel.iter().map(|x| x.0).collect::<Vec<_>>());
             prop_assert_eq!(&cs.indel_key, &want_indel.iter().map(|x| x.1).collect::<Vec<_>>());
             for s in all_sites(&tiles) {
-                let r = s.cs_row as usize;
-                let (p, k) = match s.class {
-                    Class::Snp => (cs.snp_pos[r], cs.snp_key[r]),
-                    Class::Indel => (cs.indel_pos[r], cs.indel_key[r]),
-                };
-                prop_assert_eq!(k, s.key);
-                match s.cont_start {
-                    None => prop_assert_eq!(p, s.pos),
-                    Some(off) => prop_assert_eq!(p as i64, s.pos as i64 + off as i64),
-                }
+                prop_assert!(cs_row(&cs, s).is_some());
             }
 
             // Continuation rows: exactly the tiles each deletion spans past its own.
@@ -1049,7 +1051,7 @@ mod tests {
                     t.sites
                         .iter()
                         .filter(|s| s.cont_start.is_some())
-                        .map(move |s| (t.index, s.cs_row))
+                        .map(|s| (t.index, cs_row(&cs, s).unwrap()))
                 })
                 .collect();
             got_conts.sort();
