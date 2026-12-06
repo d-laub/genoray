@@ -26,6 +26,7 @@ Reports, summed over contigs:
 - `callset_bytes`: `callsets/` (per-callset site lists and INFO) plus the
   long-allele LUT under `indel/`.
 - `index_bytes`: `chunk_offset.bin`, `chunk_len.bin`, `block_ntiles.bin`.
+- `checksum_bytes`: `chunk_crc32.bin` (4 bytes per chunk-index row).
 - `ilen_prefix_bytes`, `meta_bytes`.
 - `unaccounted_bytes`: `total_bytes` minus the disjoint categories (fixed
   overhead, site table, subidx, hap runs, fields, callset, index, ilen_prefix,
@@ -282,7 +283,7 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
     meta = json.loads((store / "meta.json").read_text())
     tot: dict = {}
     per_contig = {}
-    callset = index = ilen = 0
+    callset = index = ilen = crc = 0
     for c in meta["contigs"]:
         cdir = store / c
         r = _contig_report(cdir, meta["tile_size"])
@@ -297,6 +298,8 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
         for f in ("ilen_prefix.bin", "ilen_prefix_dir.bin"):
             p = cdir / f
             ilen += p.stat().st_size if p.exists() else 0
+        p = cdir / "chunk_crc32.bin"
+        crc += p.stat().st_size if p.exists() else 0
     total = dir_bytes(store)
     fixed = tot["header_bytes"] + tot["hap_index_bytes"]
     out = {
@@ -308,13 +311,15 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
         "chunks_bytes": sum(dir_bytes(store / c) for c in meta["contigs"])
         - callset
         - index
-        - ilen,
+        - ilen
+        - crc,
         "fixed_overhead_bytes": fixed,
         "fixed_overhead_per_chunk": fixed / max(tot["n_chunks"], 1),
         **tot,
         "callset_bytes": callset,
         "index_bytes": index,
         "ilen_prefix_bytes": ilen,
+        "checksum_bytes": crc,
         "meta_bytes": (store / "meta.json").stat().st_size,
         "per_contig": per_contig,
     }
@@ -329,6 +334,7 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
             "callset_bytes",
             "index_bytes",
             "ilen_prefix_bytes",
+            "checksum_bytes",
             "meta_bytes",
         )
     )

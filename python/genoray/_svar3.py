@@ -84,6 +84,17 @@ class SparseVar3:
             of `available_fields` (the bare name when unique across INFO and
             FORMAT, else `INFO/<name>` / `FORMAT/<name>`). `None` (default)
             reads none. An unknown key raises `ValueError`.
+        verify_checksums: Check each chunk's CRC-32 the first time this
+            object reads it (once per chunk per object; a mismatch raises
+            `OSError` naming the contig, block and tile). Default `False`:
+            reads cost the same as on a store without checksums. Raises
+            `ValueError` on a store without checksums. `verify()` checks a
+            whole store at once.
+
+    Raises:
+        OSError: if `meta.json` is not a readable SVAR3 store: another
+            `format_version` (re-convert with this genoray), or a required
+            format feature this genoray does not know (upgrade genoray).
     """
 
     #: `dense_slab` codes (cuevo's LAI alphabet); see `dense_slab`.
@@ -93,18 +104,28 @@ class SparseVar3:
     SLAB_UNKNOWN: int = 3
     SLAB_GAP: int = 4
 
-    def __init__(self, path: str | Path, *, fields: Sequence[str] | None = None):
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        fields: Sequence[str] | None = None,
+        verify_checksums: bool = False,
+    ):
         self.path = Path(path)
         meta_path = self.path / "meta.json"
         if not meta_path.is_file():
             raise FileNotFoundError(f"{self.path} is not an SVAR3 store (no meta.json)")
         meta = json.loads(meta_path.read_text())
-        if meta.get("format_version") != 3:
-            raise ValueError(
-                f"{self.path} has format_version {meta.get('format_version')!r}; "
-                "SparseVar3 reads format_version 3."
-            )
+        # Format major and required features, checked by the Rust reader.
+        _core.PyContigReader3.check_meta(str(self.path))
         self._meta = meta
+        self._verify_checksums = bool(verify_checksums)
+        if self._verify_checksums and not self.has_checksums:
+            raise ValueError(
+                f"{self.path} has no chunk checksums (written before they were "
+                "added); re-convert it to verify, or open it with "
+                "verify_checksums=False."
+            )
         #: Fields stored in this store, by canonical key (as SVAR2).
         self.available_fields: dict[str, StoredField] = _load_field_manifest(meta)
         self._fields: list[StoredField] = _resolve_read_fields(
@@ -125,7 +146,42 @@ class SparseVar3:
 
         Keys are those of `available_fields`.
         """
-        return SparseVar3(self.path, fields=fields)
+        return SparseVar3(
+            self.path, fields=fields, verify_checksums=self._verify_checksums
+        )
+
+    @property
+    def has_checksums(self) -> bool:
+        """Whether the store has per-chunk checksums.
+
+        Needed by `verify_checksums` and `verify`; every store this genoray
+        writes has them.
+        """
+        feats = self._meta.get("features", {})
+        return "chunk_checksum" in feats.get("required", []) + feats.get("optional", [])
+
+    def verify(self) -> dict[str, int]:
+        """Check every chunk of every contig against its stored CRC-32.
+
+        Reads the whole store (in parallel per contig); independent of
+        `verify_checksums`. Site lists, `ilen_prefix` files and the index
+        files have no checksum (they are structurally validated when a
+        contig is opened).
+
+        Returns:
+            Per contig, the number of (non-empty) chunks verified.
+
+        Raises:
+            ValueError: if the store has no chunk checksums.
+            OSError: on the first mismatch, naming the contig, block and
+                tile (or if a contig cannot be opened).
+        """
+        if not self.has_checksums:
+            raise ValueError(
+                f"{self.path} has no chunk checksums (written before they were "
+                "added); re-convert it to verify it."
+            )
+        return {c: int(self._reader(c).verify_checksums()) for c in self.contigs}
 
     @property
     def contigs(self) -> list[str]:
@@ -173,7 +229,7 @@ class SparseVar3:
         r = self._readers.get(resolved)
         if r is None:
             r = self._readers[resolved] = _core.PyContigReader3(
-                str(self.path), resolved
+                str(self.path), resolved, self._verify_checksums
             )
         return r
 
@@ -1306,7 +1362,10 @@ class SparseVar3:
             OSError: if another process is writing the store (a store takes a
                 single writer; nothing is written). If another writer
                 committed since `self` was opened, `ValueError` (reopen and
-                retry).
+                retry). Also, before writing, if the store uses a format
+                feature (`meta.json` `features`, required or optional) this
+                genoray does not know: a writer cannot keep data it does not
+                understand consistent (upgrade genoray).
         """
         warnings.warn(_APPEND_WARNING, SparseVar3AppendWarning, stacklevel=2)
         builders = {"vcf": _vcf_job, "vcf_list": _vcf_list_job, "pgen": _pgen_job}
@@ -1339,7 +1398,11 @@ class SparseVar3:
             append=True,
             **run_kw,
         )
-        self.__init__(self.path, fields=[f.key for f in self._fields])
+        self.__init__(
+            self.path,
+            fields=[f.key for f in self._fields],
+            verify_checksums=self._verify_checksums,
+        )
         return n
 
     def _check_append(self, job: _Job) -> None:

@@ -10,6 +10,7 @@
 //!     ├── chunks.bin                  # append-only; chunks back to back
 //!     ├── chunk_offset.bin            # u64 LE, ragged block-major (decision 1)
 //!     ├── chunk_len.bin               # u32 LE, parallel to chunk_offset.bin
+//!     ├── chunk_crc32.bin             # optional (feature chunk_checksum): u32 LE, parallel
 //!     ├── block_ntiles.bin            # u32 LE, one per block: its row count
 //!     ├── ilen_prefix.bin             # optional, packed rows (decision 2; see below)
 //!     ├── ilen_prefix_dir.bin         # optional, 16 B per ilen_prefix row
@@ -34,6 +35,13 @@
 //! - A non-empty chunk is `chunks.bin[offset .. offset + len]`, parsed with
 //!   `svar3::chunk::ChunkView::parse`. Offsets and lengths are multiples of 8.
 //!
+//! `chunk_crc32.bin` (present iff `meta.features` has `chunk_checksum`)
+//! holds, parallel to `chunk_len.bin`, the CRC-32 (IEEE 802.3 polynomial,
+//! as zlib's `crc32`; computed with `crc32fast`) of each chunk's bytes,
+//! 0 for an empty chunk. It is part of the index, not of the chunk, so
+//! chunk bytes are the same with or without it. Readers verify it only on
+//! request ([`crate::svar3::reader::OpenOptions3`]).
+//!
 //! `block_ntiles[b]` is `max tile index + 1` over the tiles the callset
 //! writing block `b` produced on this contig (0 if none): every block of one
 //! callset has the same count.
@@ -54,6 +62,18 @@
 //! there), so readers answer any tile without the block's rows ever being
 //! widened by a later append. The directory entry of block `b`'s first row
 //! is therefore entry `sum(block_ntiles[c] + 1 for c < b)`.
+//!
+//! # Evolving the files (spec §6.1)
+//!
+//! Headerless files (the chunk index, `block_ntiles.bin`, `ilen_prefix*`,
+//! the LUT, INFO columns) never change shape within format major 3: a new
+//! per-row value goes in a new parallel file, declared by an optional
+//! feature in `meta.json` and given its own `committed` key (as
+//! `chunk_crc32.bin`). The three zero bytes of an `ilen_prefix_dir.bin`
+//! entry are checked to be zero, so giving them meaning is a required
+//! feature. Chunks (`SV3C`) and site lists (`SV3SITES`) carry a codec
+//! version and a flags field in their header ([`crate::svar3::chunk`],
+//! [`crate::svar3::sitelist`]).
 //!
 //! # Long-allele LUT
 //!
@@ -86,6 +106,7 @@ pub fn meta_json_tmp(store: &Path) -> PathBuf {
 pub const CHUNKS_BIN: &str = "chunks.bin";
 pub const CHUNK_OFFSET_BIN: &str = "chunk_offset.bin";
 pub const CHUNK_LEN_BIN: &str = "chunk_len.bin";
+pub const CHUNK_CRC32_BIN: &str = "chunk_crc32.bin";
 pub const BLOCK_NTILES_BIN: &str = "block_ntiles.bin";
 pub const ILEN_PREFIX_BIN: &str = "ilen_prefix.bin";
 pub const ILEN_PREFIX_DIR_BIN: &str = "ilen_prefix_dir.bin";
@@ -119,6 +140,11 @@ impl Paths3 {
 
     pub fn chunk_len_bin(&self) -> PathBuf {
         self.contig_dir.join(CHUNK_LEN_BIN)
+    }
+
+    /// `chunk_crc32.bin` (feature `chunk_checksum`).
+    pub fn chunk_crc32_bin(&self) -> PathBuf {
+        self.contig_dir.join(CHUNK_CRC32_BIN)
     }
 
     pub fn block_ntiles_bin(&self) -> PathBuf {

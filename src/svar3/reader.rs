@@ -122,6 +122,18 @@
 //! (corruption after `open`, naming the bad row) and never panic on them; a
 //! hap or field index out of range is a caller bug and panics.
 //!
+//! # Checksums (feature `chunk_checksum`)
+//!
+//! With [`OpenOptions3::verify_checksums`], a chunk's CRC-32
+//! (`chunk_crc32.bin`, [`super::layout`]) is checked the first time the
+//! reader fully validates the chunk, before parsing it, so each chunk is
+//! hashed at most once per reader (the `validated` memo); a mismatch is
+//! [`ReadError::Corrupt`] naming the contig, block and tile. Off (the
+//! default) no checksum page is touched, so reads cost the same as
+//! without it. [`ContigReader3::verify_checksums`] checks every chunk of
+//! the contig at once. Opening with verification on a store without the
+//! feature is an error, never a silent no-op.
+//!
 //! Chunk validation is lazy ([`ChunkView::parse`]): opening a chunk checks
 //! only its O(1) / O(sites) structure, and each hap's run is checked when
 //! that hap is read. Corruption confined to one hap's run is reported by
@@ -707,12 +719,25 @@ impl CallsetSites {
     }
 }
 
+/// Options of [`ContigReader3::open_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenOptions3 {
+    /// Check each chunk's CRC-32 the first time it is read (module doc,
+    /// "Checksums"). Needs a store with the `chunk_checksum` feature.
+    pub verify_checksums: bool,
+}
+
 /// mmap-backed reader of one contig of an SVAR3 store.
 #[derive(Debug)]
 pub struct ContigReader3 {
+    contig: String,
     chunks: Bytes,
     chunk_offset: Bytes,
     chunk_len: Bytes,
+    /// `chunk_crc32.bin`, if the store has it.
+    chunk_crc: Option<Bytes>,
+    /// Verify chunks on first validation ([`OpenOptions3`]).
+    verify: bool,
     lut: Bytes,
     lut_offsets: Bytes,
     /// Rows per block in the chunk index (decision 1).
@@ -779,8 +804,20 @@ fn site_in(overlap: Overlap, pos: u64, del_len: u32, qs: u32, qe: u32) -> bool {
 }
 
 impl ContigReader3 {
-    /// Open `contig` of the store at `store` described by `meta`.
+    /// Open `contig` of the store at `store` described by `meta`, with
+    /// default [`OpenOptions3`] (no checksum verification).
     pub fn open(store: &Path, contig: &str, meta: &Meta3) -> io::Result<Self> {
+        Self::open_with(store, contig, meta, OpenOptions3::default())
+    }
+
+    /// [`Self::open`] with options. `verify_checksums` on a store without
+    /// the `chunk_checksum` feature is an `InvalidInput` error.
+    pub fn open_with(
+        store: &Path,
+        contig: &str,
+        meta: &Meta3,
+        opts: OpenOptions3,
+    ) -> io::Result<Self> {
         if meta.tile_size == 0 {
             return Err(invalid("meta.json tile_size is 0"));
         }
@@ -835,6 +872,26 @@ impl ContigReader3 {
         let chunks = Bytes::open(&p.chunks_bin(), committed.chunks)?;
         let chunk_offset = Bytes::open(&p.chunk_offset_bin(), committed.chunk_offset)?;
         let chunk_len = Bytes::open(&p.chunk_len_bin(), committed.chunk_len)?;
+        let has_crc = meta.has_chunk_checksum();
+        if has_crc && committed.chunk_crc32 != Some(rows * 4) {
+            return Err(invalid(format!(
+                "chunk_crc32.bin of {contig} ({:?} committed bytes) does not match {rows} rows",
+                committed.chunk_crc32
+            )));
+        }
+        if opts.verify_checksums && !has_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this SVAR3 store has no chunk checksums (no chunk_checksum feature); \
+                 re-convert it with this genoray to verify, or open without verification",
+            ));
+        }
+        // Mapped whenever present (no page is touched unless verifying).
+        let chunk_crc = if has_crc {
+            Some(Bytes::open(&p.chunk_crc32_bin(), rows * 4)?)
+        } else {
+            None
+        };
         // Every non-empty chunk must lie inside the committed chunks.bin, so
         // queries never index past it.
         let (offs, lens) = (chunk_offset.get(), chunk_len.get());
@@ -959,10 +1016,13 @@ impl ContigReader3 {
             });
         }
         Ok(ContigReader3 {
+            contig: contig.to_string(),
             callsets,
             chunks,
             chunk_offset,
             chunk_len,
+            chunk_crc,
+            verify: opts.verify_checksums,
             lut: Bytes::open(&p.long_alleles_bin(), committed.long_alleles)?,
             n_lut_offsets: lut_offsets.len / 8,
             lut_offsets,
@@ -1060,20 +1120,92 @@ impl ContigReader3 {
         (b, hap - start)
     }
 
-    /// Parsed chunk at chunk-index `row`, or `None` for an empty chunk.
-    fn chunk(&self, row: u64) -> Result<Option<ChunkView<'_>>, ReadError> {
+    /// (block, tile) of chunk-index `row`. Panics if out of range.
+    fn row_loc(&self, row: u64) -> (usize, u64) {
+        let b = self.block_row_start.partition_point(|&s| s <= row) - 1;
+        (b, row - self.block_row_start[b])
+    }
+
+    /// The bytes of the chunk at `row` (empty for an empty chunk).
+    fn chunk_bytes(&self, row: u64) -> Result<&[u8], ReadError> {
         let r = row as usize;
         let len = rd_u32(self.chunk_len.get(), r) as usize;
         if len == 0 {
-            return Ok(None);
+            return Ok(&[]);
         }
         let off = rd_u64(self.chunk_offset.get(), r) as usize;
-        let bytes = off
-            .checked_add(len)
+        off.checked_add(len)
             .and_then(|end| self.chunks.get().get(off..end))
             .ok_or_else(|| {
                 ReadError::Corrupt(format!("SVAR3 chunk row {row} runs past chunks.bin"))
-            })?;
+            })
+    }
+
+    /// Check `bytes` (chunk `row`) against its stored CRC-32 in `crc`.
+    fn check_crc(&self, crc: &[u8], row: u64, bytes: &[u8]) -> Result<(), ReadError> {
+        let want = rd_u32(crc, row as usize);
+        let got = if bytes.is_empty() {
+            0
+        } else {
+            crc32fast::hash(bytes)
+        };
+        if got == want {
+            return Ok(());
+        }
+        let (b, t) = self.row_loc(row);
+        Err(ReadError::Corrupt(format!(
+            "SVAR3 chunk checksum mismatch in contig {:?} block {b} tile {t} (chunk row \
+             {row}): stored {want:#010x}, computed {got:#010x}; the store is corrupt",
+            self.contig
+        )))
+    }
+
+    /// Whether the store has per-chunk checksums (feature
+    /// `chunk_checksum`).
+    pub fn has_chunk_checksums(&self) -> bool {
+        self.chunk_crc.is_some()
+    }
+
+    /// Check every chunk of the contig against its CRC-32, in parallel,
+    /// whatever the open options. Returns the number of non-empty chunks
+    /// checked. Errors: `InvalidInput` if the store has no checksums,
+    /// `InvalidData` naming the first (lowest-row) bad chunk.
+    pub fn verify_checksums(&self) -> io::Result<u64> {
+        let Some(crc) = &self.chunk_crc else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this SVAR3 store has no chunk checksums (no chunk_checksum feature); \
+                 re-convert it with this genoray to verify it",
+            ));
+        };
+        let crc = crc.get();
+        let rows = self.validated.len() as u64;
+        let bad = (0..rows as usize)
+            .into_par_iter()
+            .with_min_len(64)
+            .filter_map(|row| {
+                let row = row as u64;
+                self.chunk_bytes(row)
+                    .and_then(|b| self.check_crc(crc, row, b))
+                    .err()
+                    .map(|e| (row, e))
+            })
+            .min_by_key(|(row, _)| *row);
+        if let Some((_, e)) = bad {
+            return Err(invalid(e.to_string()));
+        }
+        Ok((0..rows as usize)
+            .filter(|&r| rd_u32(self.chunk_len.get(), r) > 0)
+            .count() as u64)
+    }
+
+    /// Parsed chunk at chunk-index `row`, or `None` for an empty chunk.
+    fn chunk(&self, row: u64) -> Result<Option<ChunkView<'_>>, ReadError> {
+        let r = row as usize;
+        let bytes = self.chunk_bytes(row)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
         // Committed bytes never change under a reader (see `Bytes::open`),
         // so a row that passed full validation once needs only the O(1)
         // structural parse.
@@ -1082,6 +1214,11 @@ impl ContigReader3 {
             return ChunkView::parse_prevalidated(bytes)
                 .map(Some)
                 .map_err(|e| ReadError::chunk(row, e));
+        }
+        if self.verify
+            && let Some(crc) = &self.chunk_crc
+        {
+            self.check_crc(crc.get(), row, bytes)?;
         }
         let v = ChunkView::parse(bytes).map_err(|e| ReadError::chunk(row, e))?;
         flag.store(true, Ordering::Relaxed);

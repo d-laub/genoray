@@ -36,6 +36,13 @@
 //! categories); the new values are checked against, and written in, the
 //! store's resolved dtypes, which never change.
 //!
+//! # Chunk checksums (`chunk_crc32.bin`, feature `chunk_checksum`)
+//!
+//! Each chunk's CRC-32 is computed on the encode pool, next to its
+//! encoding, and kept with its index row; the column is appended with the
+//! index. Every new store has the feature; an append writes the column iff
+//! the store has it, so its rows always cover every chunk-index row.
+//!
 //! # `ilen_prefix.bin` (spec §5.6, `meta.ilen_prefix`)
 //!
 //! Built per contig by [`IlenPrefix`] from the same tile stream: each
@@ -307,20 +314,29 @@ struct ChunkWriter {
     /// Per block, per tile: offset into `chunks.bin` and length (0 = empty).
     offsets: Vec<Vec<u64>>,
     lens: Vec<Vec<u32>>,
+    /// Per block, per tile: the chunk's CRC-32 (0 = empty), when the store
+    /// has `chunk_crc32.bin`.
+    crcs: Option<Vec<Vec<u32>>>,
     /// Tiles recorded so far for every block (`0..next_tile`).
     next_tile: u32,
 }
 
 impl ChunkWriter {
     /// Write chunks to `path` after its first `base` bytes (0 for a new
-    /// contig).
-    fn create(path: &Path, n_blocks: usize, base: u64) -> Result<Self, ConversionError> {
+    /// contig), with a CRC-32 per chunk iff `checksum`.
+    fn create(
+        path: &Path,
+        n_blocks: usize,
+        base: u64,
+        checksum: bool,
+    ) -> Result<Self, ConversionError> {
         let f = open_at(path, base)?;
         Ok(Self {
             out: BufWriter::with_capacity(1 << 20, f),
             end: base,
             offsets: vec![Vec::new(); n_blocks],
             lens: vec![Vec::new(); n_blocks],
+            crcs: checksum.then(|| vec![Vec::new(); n_blocks]),
             next_tile: 0,
         })
     }
@@ -328,6 +344,9 @@ impl ChunkWriter {
     fn push_empty(&mut self, b: usize) {
         self.offsets[b].push(self.end);
         self.lens[b].push(0);
+        if let Some(c) = &mut self.crcs {
+            c[b].push(0);
+        }
     }
 
     /// Record `tile` (and empty rows for every skipped tile before it).
@@ -353,16 +372,22 @@ impl ChunkWriter {
         }
         let tile_start = u32::try_from(tile.index as u64 * tile_size as u64)
             .expect("tile start exceeds u32 positions");
-        let encoded: Vec<Option<Vec<u8>>> = pool.install(|| {
+        let checksum = self.crcs.is_some();
+        let encoded: Vec<Option<(Vec<u8>, u32)>> = pool.install(|| {
             blocks
                 .par_iter()
-                .map(|&(lo, hi)| encode_block(tile, tile_start, lo, hi, fmt))
+                .map(|&(lo, hi)| {
+                    encode_block(tile, tile_start, lo, hi, fmt).map(|bytes| {
+                        let crc = if checksum { crc32fast::hash(&bytes) } else { 0 };
+                        (bytes, crc)
+                    })
+                })
                 .collect()
         });
         for (b, chunk) in encoded.into_iter().enumerate() {
             match chunk {
                 None => self.push_empty(b),
-                Some(bytes) => {
+                Some((bytes, crc)) => {
                     debug_assert_eq!(bytes.len() % 8, 0);
                     let len = u32::try_from(bytes.len()).map_err(|_| {
                         ConversionError::Input(format!(
@@ -377,6 +402,9 @@ impl ChunkWriter {
                         .map_err(io_err("write chunks.bin"))?;
                     self.offsets[b].push(self.end);
                     self.lens[b].push(len);
+                    if let Some(c) = &mut self.crcs {
+                        c[b].push(crc);
+                    }
                     self.end += len as u64;
                 }
             }
@@ -399,6 +427,7 @@ impl ChunkWriter {
             out,
             offsets,
             lens,
+            crcs,
             next_tile,
             ..
         } = self;
@@ -418,6 +447,14 @@ impl ChunkWriter {
             &u64s_le(&flat_off),
         )?;
         append_synced(&paths.chunk_len_bin(), base.chunk_len, &u32s_le(&flat_len))?;
+        if let Some(crcs) = crcs {
+            let flat: Vec<u32> = crcs.into_iter().flatten().collect();
+            append_synced(
+                &paths.chunk_crc32_bin(),
+                base.chunk_crc32.unwrap_or(0),
+                &u32s_le(&flat),
+            )?;
+        }
         append_synced(
             &paths.block_ntiles_bin(),
             base.block_ntiles,
@@ -578,6 +615,8 @@ struct ContigCtx<'a> {
     old_blocks: usize,
     /// Write `ilen_prefix.bin` rows (`meta.ilen_prefix`).
     ilen_prefix: bool,
+    /// Write `chunk_crc32.bin` rows (feature `chunk_checksum`).
+    checksum: bool,
     /// Committed lengths before this callset (absent: a new contig).
     committed: &'a BTreeMap<String, CommittedLens>,
     params: &'a WriteParams,
@@ -717,7 +756,12 @@ fn write_contig(
         if !cx.missing_recorded {
             tiler = tiler.with_missing_unknown();
         }
-        let mut cw = ChunkWriter::create(&paths.chunks_bin(), cx.blocks.len(), base.chunks)?;
+        let mut cw = ChunkWriter::create(
+            &paths.chunks_bin(),
+            cx.blocks.len(),
+            base.chunks,
+            cx.checksum,
+        )?;
         let mut ip = if cx.ilen_prefix {
             Some(IlenPrefix::create(&paths, n_haps)?)
         } else {
@@ -842,7 +886,7 @@ fn write_contig(
         sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
 
-    let committed = committed_lens(&paths, cx.ilen_prefix)?;
+    let committed = committed_lens(&paths, cx.ilen_prefix, cx.checksum)?;
     cx.sink.flush(contig);
     cx.sink.contig_done(
         contig,
@@ -858,12 +902,21 @@ fn write_contig(
 }
 
 /// Current lengths of a contig's append-only files (`ilen_prefix.bin` iff
-/// `ilen_prefix`).
-fn committed_lens(paths: &Paths3, ilen_prefix: bool) -> Result<CommittedLens, ConversionError> {
+/// `ilen_prefix`, `chunk_crc32.bin` iff `checksum`).
+fn committed_lens(
+    paths: &Paths3,
+    ilen_prefix: bool,
+    checksum: bool,
+) -> Result<CommittedLens, ConversionError> {
     Ok(CommittedLens {
         chunks: file_len(&paths.chunks_bin())?,
         chunk_offset: file_len(&paths.chunk_offset_bin())?,
         chunk_len: file_len(&paths.chunk_len_bin())?,
+        chunk_crc32: if checksum {
+            Some(file_len(&paths.chunk_crc32_bin())?)
+        } else {
+            None
+        },
         block_ntiles: file_len(&paths.block_ntiles_bin())?,
         ilen_prefix: if ilen_prefix {
             Some(file_len(&paths.ilen_prefix_bin())?)
@@ -1028,6 +1081,10 @@ pub fn check_append(
     sources: &mut [(String, SourceSpec)],
 ) -> Result<(), ConversionError> {
     let bad = |m: String| Err(ConversionError::Input(m));
+    meta.check_writable().map_err(|e| ConversionError::Io {
+        context: "SVAR3 meta.json features".into(),
+        source: e,
+    })?;
     let mut seen: std::collections::HashSet<&str> =
         meta.samples.iter().map(String::as_str).collect();
     let dup: Vec<&str> = params
@@ -1061,6 +1118,18 @@ pub fn check_append(
             "contig {c}: committed ilen_prefix.bin disagrees with meta.json ilen_prefix={}; \
              the store is damaged",
             meta.ilen_prefix
+        ));
+    }
+    if let Some(c) = meta
+        .committed
+        .iter()
+        .find(|(_, c)| c.chunk_crc32.is_some() != meta.has_chunk_checksum())
+        .map(|(c, _)| c)
+    {
+        return bad(format!(
+            "contig {c}: committed chunk_crc32.bin disagrees with meta.json feature \
+             chunk_checksum={}; the store is damaged",
+            meta.has_chunk_checksum()
         ));
     }
     if let Some(c) = meta
@@ -1161,6 +1230,9 @@ fn recover_uncommitted(
         ];
         if let Some(n) = c.ilen_prefix {
             files.push((p.ilen_prefix_bin(), n));
+        }
+        if let Some(n) = c.chunk_crc32 {
+            files.push((p.chunk_crc32_bin(), n));
         }
         if let Some(n) = c.ilen_prefix_dir {
             files.push((p.ilen_prefix_dir_bin(), n));
@@ -1341,6 +1413,7 @@ pub fn write_callset(
         blocks: &blocks,
         old_blocks: meta.blocks.len(),
         ilen_prefix: meta.ilen_prefix,
+        checksum: meta.has_chunk_checksum(),
         committed: &meta.committed,
         params: &params,
         missing_recorded: meta.missingness == Missingness::Recorded,
@@ -2095,11 +2168,40 @@ mod tests {
             "chr1".into(),
             CommittedLens {
                 ilen_prefix: Some(8),
+                chunk_crc32: Some(0),
                 ..CommittedLens::default()
             },
         );
         let err = check_append(&meta, &mut params(&["x"]), &mut []).unwrap_err();
         assert!(err.to_string().contains("re-convert"), "{err}");
+    }
+
+    #[test]
+    fn append_refuses_unknown_features() {
+        for required in [false, true] {
+            let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
+            if required {
+                meta.features.required.push("future_req".into());
+            } else {
+                meta.features.optional.push("future_opt".into());
+            }
+            let err = check_append(&meta, &mut params(&["x"]), &mut []).unwrap_err();
+            assert!(matches!(err, ConversionError::Io { .. }), "{err}");
+            let want = if required { "future_req" } else { "future_opt" };
+            let msg = err.to_string();
+            assert!(msg.contains(want) && msg.contains("cannot write"), "{msg}");
+        }
+        // Store and committed lengths disagree on the checksum column.
+        let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
+        meta.callsets.push(CallsetMeta {
+            first_block: 0,
+            n_blocks: 0,
+            sources: Vec::new(),
+        });
+        meta.committed
+            .insert("chr1".into(), CommittedLens::default());
+        let err = check_append(&meta, &mut params(&["x"]), &mut []).unwrap_err();
+        assert!(err.to_string().contains("chunk_crc32.bin"), "{err}");
     }
 
     #[test]
