@@ -122,7 +122,8 @@ Two smaller SVAR2 limits are fixed by the same layout:
   block; it never fills an old one **[call]**.
 - A **chunk** is one (tile, block) pair. It is the unit of I/O: one
   contiguous byte range in the contig's chunk file. Empty chunks (no carriers
-  and no missing calls) are not written.
+  and no missing calls) are not written, except that a chunk may hold only
+  **anchor rows** (5.3) and nothing else.
 
 ### 5.2 Callsets and the callset site list
 
@@ -133,6 +134,12 @@ sorted by (position, key). Atoms with zero carriers in the callset are
 dropped, as SVAR2 drops zero-carrier atoms (`src/rvk.rs:461`), even if some
 haplotypes are missing at them. This keeps no-call-only sites from bloating
 the tables.
+
+A list **may** still hold sites with zero calls (no carrier and no missing
+haplotype anywhere in the callset): `write_view` (7.1) keeps every site the
+source callset listed, even when none of the kept samples carries it, so
+that hom-ref stays hom-ref and does not become unknown. Readers must accept
+such sites; conversion never writes them.
 
 The callset site list gives three states for a (site, haplotype) pair:
 
@@ -187,6 +194,13 @@ Columns:
   routed dense. Each 16 kb sub-index entry stores the dense rank of its first
   site, so a haplotype slices its dense rows by sub-index rank + popcount of
   the flags, without a scan **[call]**.
+
+**Anchor rows.** A listed site with no carrier and no missing haplotype in
+any block of its callset still gets one site row, with zero counts, in the
+chunk of the callset's **first block** (the tile holding the site). Without
+it, `call_rate` (which enumerates sites from chunk site tables) would not see
+the site. Such a chunk may consist of anchor rows only. Only zero-call sites
+get an anchor, so conversion output is unchanged.
 
 Because the site table is per chunk, common sites repeat in every block.
 At 1M haplotypes (about 1000 blocks) that costs about 8 KB per common site
@@ -414,6 +428,28 @@ building the callset site list.
 
 Conversions: `from_vcf`, `from_vcf_list`, `from_pgen`, `from_svar2`,
 `from_svar1` (the last two write `missingness = "unknown"`).
+
+### 7.1 Store operations
+
+- `subset_contigs`, `split_by_contig`, `concat` copy whole contig
+  directories byte for byte and commit a new `meta.json` (6.1 applies: copied
+  `chunk_crc32.bin` rows are carried, and `concat` sources must agree on
+  features).
+- `write_view(regions, samples, fields)` re-tiles a subset through the
+  normal writer (fresh layout, recomputed checksums):
+  - **Samples are grouped by callset**: callsets keep store order, kept
+    samples the caller's order within a callset; a callset with no kept
+    sample is dropped. Each view callset lists exactly the source callset's
+    sites in the regions.
+  - **Zero-carrier sites are kept** (5.2), with an anchor row (5.3), so
+    `decode(missing=True)`, `region_counts`, `call_rate` and fields equal the
+    source's restricted to the view's samples and regions (same
+    `regions_overlap`, no `call_filter`).
+  - **`call_filter`** turns a failing call into a missing call when
+    `missingness = "recorded"`, or drops it (hom-ref) when `"unknown"`; the
+    site stays listed. Tile size, block size, missingness, `ilen_prefix` and
+    field dtypes are kept; the long-allele LUT is copied so keys stay valid.
+  - Memory grows with one contig's selected sites, as conversion.
 
 ## 8. Read path and public API
 
