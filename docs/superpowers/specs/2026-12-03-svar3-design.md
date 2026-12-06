@@ -267,8 +267,11 @@ consumer compute haplotype coordinates without walking earlier tiles. It sums
 the full `ilen` of every indel whose start lies in an earlier tile, including
 deletions that cross into this tile. This
 lives in its own sidecar (`ilen_prefix.bin`) so stores that do not need it can
-skip it **[call]**. Size: 4 B per (tile, hap), about 12 GB at 1M haplotypes
-and 3000 tiles.
+skip it **[call]**. Size: at most 4 B per (tile, hap), about 12 GB at 1M
+haplotypes and 3000 tiles. Each (block, tile) row is stored frame-of-reference
+packed (row minimum + the narrowest bit width that holds the row), located by
+a 16-byte entry per row in `ilen_prefix_dir.bin` (Wave C; most rows need far
+fewer than 32 bits).
 
 ### 5.7 FORMAT fields
 
@@ -289,9 +292,10 @@ store.svar3/
     ├── chunks.bin            # all chunks, append-only
     ├── chunk_offset.bin      # u64 (n_blocks, n_tiles), block-major so appends add rows
     ├── chunk_len.bin         # u32 (n_blocks, n_tiles); 0 = empty chunk
-    ├── ilen_prefix.bin       # optional, i32 (n_tiles, n_haps)
+    ├── ilen_prefix.bin       # optional, packed rows (block, tile) of n_haps values
+    ├── ilen_prefix_dir.bin   # with it: u64 offset, i32 base, u8 width (+3 pad) per row
     ├── callsets/{i}/         # one per callset (5.2)
-    │   ├── sites.bin         # callset site list: pos, key
+    │   ├── {snp,indel}/sites.bin  # callset site list: Elias-Fano pos + dictionary key index
     │   └── info/{name}.bin   # INFO columns, parallel to sites.bin
     └── indel/
         ├── long_alleles.bin  # per-contig LUT, append-only

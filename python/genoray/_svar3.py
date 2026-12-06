@@ -750,8 +750,8 @@ class SparseVar3:
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive multiple of `ploidy`.
             ilen_prefix: Also write the per-(tile, haplotype) indel-length
-                prefix sidecar (`ilen_prefix.bin`, 4 bytes per tile and
-                haplotype), read with `ilen_prefix()`. Fixed for the store's
+                prefix sidecar (`ilen_prefix.bin`, at most 4 bytes per tile
+                and haplotype, bit-packed per row), read with `ilen_prefix()`. Fixed for the store's
                 lifetime: `append` writes rows for its samples iff it is set.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (it is deleted first).
@@ -852,8 +852,8 @@ class SparseVar3:
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive multiple of `ploidy`.
             ilen_prefix: Also write the per-(tile, haplotype) indel-length
-                prefix sidecar (`ilen_prefix.bin`, 4 bytes per tile and
-                haplotype), read with `ilen_prefix()`. Fixed for the store's
+                prefix sidecar (`ilen_prefix.bin`, at most 4 bytes per tile
+                and haplotype, bit-packed per row), read with `ilen_prefix()`. Fixed for the store's
                 lifetime: `append` writes rows for its samples iff it is set.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (deleted only after every
@@ -942,8 +942,8 @@ class SparseVar3:
             tile_size: Genomic bin width in bp (spec §5.1).
             block_size: Haplotypes per block; a positive even number.
             ilen_prefix: Also write the per-(tile, haplotype) indel-length
-                prefix sidecar (`ilen_prefix.bin`, 4 bytes per tile and
-                haplotype), read with `ilen_prefix()`. Fixed for the store's
+                prefix sidecar (`ilen_prefix.bin`, at most 4 bytes per tile
+                and haplotype, bit-packed per row), read with `ilen_prefix()`. Fixed for the store's
                 lifetime: `append` writes rows for its samples iff it is set.
             threads: Thread cap; `None` uses every available core.
             overwrite: Replace an existing `out` (deleted only after every

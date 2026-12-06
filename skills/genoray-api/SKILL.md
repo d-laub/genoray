@@ -1431,8 +1431,8 @@ sv.ilen_prefix("chr1", [0, 1, 2])                              # (T, S, P) int32
   currently always 0 (`skip_out_of_scope` is not exposed).
   `block_size` must be a positive multiple of `ploidy`.
 - `ilen_prefix=True` (every `from_*` writer, including `from_svar2`/
-  `from_svar1`) also writes the optional `ilen_prefix.bin` sidecar, 4 bytes
-  per (tile, haplotype). Read it with `sv.ilen_prefix(contig, tiles,
+  `from_svar1`) also writes the optional `ilen_prefix.bin` sidecar, at most 4 bytes
+  per (tile, haplotype) (rows are bit-packed). Read it with `sv.ilen_prefix(contig, tiles,
   samples=None, *, haplotypes=None) -> np.ndarray` of shape
   `(len(tiles), S, P)` (or `(len(tiles), H)`), `int32`: entry
   `[i, s, p]` is the sum of the full `ilen` (as `decode` reports it: INS > 0,
