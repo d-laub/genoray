@@ -1936,6 +1936,60 @@ are the median output per batch. Forms:
 - Equivalence (outside timing): offsets equal `_decode_pairs`', the site
   positions of ids equal the decoded positions, and the subset round-trips.
 
+### Feature `site_ids_map` and forward-merge id assignment (2026-12-06)
+
+- **Feature.** The map is declared as optional feature `site_ids_map`
+  (format_minor 2). Every new store declares it, single-callset ones
+  included, so a build that does not know the map refuses to append (§6.1)
+  instead of making a multi-callset store without one. Every append writes
+  the map and declares the feature, also on a minor-0 store (its
+  `format_minor` is kept). A reader uses a map only when the feature is
+  declared; a multi-callset store without it reads normally, and its id
+  queries return the "re-convert" error. `write_view` keeping several
+  callsets writes the map from the view's site lists;
+  `subset_contigs` / `split_by_contig` / `concat` copy `site_ids/` with the
+  contig and require identical features.
+- **Id assignment.** The per-site `(pos, key)` bisection is replaced by a
+  forward merge. Each chunk memo keeps, per class, a cursor into the
+  callset's site list (`RowCursor::seek_ge`: single steps for short gaps,
+  block heads plus Elias-Fano high bits for long ones). A hap's calls
+  arrive in `(pos, key)` order, so the cursor only moves forward and
+  restarts at the tile's first row for the next hap. Single-callset ids
+  count the other class's rows with a second cursor; multi-callset stores
+  translate the row through the map, with the same source checks.
+  Continuation rows and any miss fall back to the old lookup (same ids,
+  same errors). No format change.
+- A first attempt swept every kept site of the region once per chunk. With
+  2 haps per region (the gvl-vars shape) it resolved ~6.5× more sites than
+  were called, and was slower than the bisection on kgp22 128 k (2.27 vs
+  1.54 ms). Resolving only called sites with persistent cursors fixed
+  that.
+
+Interleaved A/B against 1677af9: 4 rounds, alternating process order,
+each run `--rounds 3 --n-batches 8 --cpus 48` (CPUs 64-119). The value is
+the median over rounds of `ids_ab` ms per batch, batch = 64 rows. Stores
+were re-converted with this build: synthetic kgp/bb, and real kgp22 from
+`real/`.
+
+| store | L | alleles (base / new) | ids (base → new) | ids + subset (base → new) |
+|---|---|---|---|---|
+| kgp | 16 k | 0.49 / 0.49 | 0.60 → 0.51 | 1.00 → 1.01 |
+| bb | 16 k | 0.39 / 0.47 | 0.40 → 0.42 | 0.53 → 0.54 |
+| kgp22 (real) | 128 k | 0.69 / 0.81 | 1.12 → 1.03 | 2.37 → 1.97 |
+
+Single thread, kgp22 128 k, 64 regions (`_decode_pairs*`, with Python):
+
+| haps per region | alleles | ids base → new | ids + subset base → new |
+|---|---|---|---|
+| 2 | 1.7 ms | 12.9 → 4.7 ms | 14.3 → 5.9 ms |
+| 128 | 129-134 ms | 294 → 149 ms | 397 → 229 ms |
+
+- Id work drops 2-2.8× single-threaded. At 48 threads and 64-row batches,
+  Python and pool overhead dominate: kgp22 ids go 1.12 → 1.03 ms, against
+  0.69-0.81 ms for allele copies. **The target, ids ≤ allele copies on
+  kgp22, is not met in the gvl-vars bench.** It is met within ~12 % at 128
+  haps per region single-threaded. bb (0.4 ms either way) is noise-level.
+
 ## Accepted targets (maintainer decision, 2026-12-06)
 
 - **Cold pages:** ≤3 pages per occupied tile is met at biobank width (1.6 at
