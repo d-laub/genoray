@@ -22,7 +22,7 @@ use crate::logging::EventSink;
 use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
-use crate::svar3::reader::{CallsCsr, ContigReader3, Overlap, ReadError, SlabLayout};
+use crate::svar3::reader::{BatchOut3, CallsCsr, ContigReader3, Overlap, ReadError, SlabLayout};
 use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
@@ -964,30 +964,31 @@ fn csr_into_dict<'py>(
     py: Python<'py>,
     d: &Bound<'py, PyDict>,
     prefix: &str,
-    csr: &CallsCsr,
+    csr: CallsCsr,
 ) -> PyResult<()> {
-    let pos: Vec<i32> = csr.pos.iter().map(|&p| p as i32).collect();
+    // Each column's Vec becomes its numpy array's buffer: no copy.
+    let CallsCsr {
+        offsets,
+        pos,
+        ilen,
+        allele_offsets,
+        alleles,
+        fields,
+    } = csr;
     d.set_item(format!("{prefix}pos"), PyArray1::from_vec(py, pos))?;
-    d.set_item(format!("{prefix}ilen"), PyArray1::from_slice(py, &csr.ilen))?;
-    d.set_item(
-        format!("{prefix}allele"),
-        PyArray1::from_slice(py, &csr.alleles),
-    )?;
+    d.set_item(format!("{prefix}ilen"), PyArray1::from_vec(py, ilen))?;
+    d.set_item(format!("{prefix}allele"), PyArray1::from_vec(py, alleles))?;
     d.set_item(
         format!("{prefix}str_off"),
-        PyArray1::from_slice(py, &csr.allele_offsets),
+        PyArray1::from_vec(py, allele_offsets),
     )?;
-    d.set_item(
-        format!("{prefix}off"),
-        PyArray1::from_slice(py, &csr.offsets),
-    )?;
+    d.set_item(format!("{prefix}off"), PyArray1::from_vec(py, offsets))?;
     if prefix.is_empty() {
         // Raw bytes per selected field; Python views them in the field's
         // `meta.json` dtype.
-        let vals: Vec<Bound<'py, PyArray1<u8>>> = csr
-            .fields
-            .iter()
-            .map(|(_, v)| PyArray1::from_slice(py, v))
+        let vals: Vec<Bound<'py, PyArray1<u8>>> = fields
+            .into_iter()
+            .map(|(_, v)| PyArray1::from_vec(py, v))
             .collect();
         d.set_item("fields", vals)?;
     }
@@ -1026,9 +1027,10 @@ impl PyContigReader3 {
             })?
             .map_err(read_err)?;
         let d = PyDict::new(py);
-        csr_into_dict(py, &d, "", &out.calls)?;
+        let BatchOut3 { calls, missing: m } = out;
+        csr_into_dict(py, &d, "", calls)?;
         if missing {
-            csr_into_dict(py, &d, "m_", &out.missing)?;
+            csr_into_dict(py, &d, "m_", m)?;
         }
         Ok(d)
     }

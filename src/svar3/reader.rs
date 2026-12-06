@@ -354,7 +354,8 @@ pub struct HapOut<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallsCsr {
     pub offsets: Vec<i64>,
-    pub pos: Vec<u32>,
+    /// 0-based positions as the public i32 dtype (`POS_TYPE`).
+    pub pos: Vec<i32>,
     pub ilen: Vec<i32>,
     pub allele_offsets: Vec<i64>,
     pub alleles: Vec<u8>,
@@ -380,7 +381,7 @@ impl CallsCsr {
     /// slice when no field is selected).
     fn push_cell(&mut self, calls: &[Call], vals: &[Vec<u8>]) {
         for c in calls {
-            self.pos.push(c.pos);
+            self.pos.push(c.pos as i32);
             self.ilen.push(c.ilen);
             self.alleles.extend_from_slice(c.alt.bytes());
             self.allele_offsets.push(self.alleles.len() as i64);
@@ -393,34 +394,98 @@ impl CallsCsr {
     }
 
     /// Concatenate per-thread parts, in order, rebasing their offsets.
-    fn concat(parts: &[CallsCsr], n_cells: usize) -> Self {
+    /// The output columns are allocated once (zeroed lazily by the OS) and
+    /// filled by every part in parallel, each into its own slices.
+    fn concat(parts: Vec<CallsCsr>, n_cells: usize) -> Self {
+        let n_fields = parts.first().map_or(0, |p| p.fields.len());
+        let sizes: Vec<usize> = parts
+            .first()
+            .map(|p| p.fields.iter().map(|&(w, _)| w).collect())
+            .unwrap_or_default();
         let n_calls: usize = parts.iter().map(|p| p.pos.len()).sum();
         let n_bytes: usize = parts.iter().map(|p| p.alleles.len()).sum();
         let mut out = CallsCsr {
-            offsets: Vec::with_capacity(n_cells + 1),
-            pos: Vec::with_capacity(n_calls),
-            ilen: Vec::with_capacity(n_calls),
-            allele_offsets: Vec::with_capacity(n_calls + 1),
-            alleles: Vec::with_capacity(n_bytes),
-            fields: parts
-                .first()
-                .map(|p| p.fields.iter().map(|&(w, _)| (w, Vec::new())).collect())
-                .unwrap_or_default(),
+            offsets: vec![0; n_cells + 1],
+            pos: vec![0; n_calls],
+            ilen: vec![0; n_calls],
+            allele_offsets: vec![0; n_calls + 1],
+            alleles: vec![0; n_bytes],
+            fields: sizes.iter().map(|&w| (w, vec![0; n_calls * w])).collect(),
         };
-        out.offsets.push(0);
-        out.allele_offsets.push(0);
-        for p in parts {
-            let (cb, ab) = (out.pos.len() as i64, out.alleles.len() as i64);
-            out.offsets.extend(p.offsets[1..].iter().map(|&o| o + cb));
-            out.allele_offsets
-                .extend(p.allele_offsets[1..].iter().map(|&o| o + ab));
-            out.pos.extend_from_slice(&p.pos);
-            out.ilen.extend_from_slice(&p.ilen);
-            out.alleles.extend_from_slice(&p.alleles);
-            for ((_, o), (_, v)) in out.fields.iter_mut().zip(&p.fields) {
-                o.extend_from_slice(v);
+        debug_assert_eq!(
+            parts.iter().map(|p| p.offsets.len() - 1).sum::<usize>(),
+            n_cells
+        );
+        // Each part's slices of every column, after the shared first entry
+        // of the offset columns.
+        struct Dst<'a> {
+            cell_base: i64,
+            byte_base: i64,
+            offsets: &'a mut [i64],
+            pos: &'a mut [i32],
+            ilen: &'a mut [i32],
+            allele_offsets: &'a mut [i64],
+            alleles: &'a mut [u8],
+            fields: Vec<&'a mut [u8]>,
+        }
+        let mut dsts: Vec<Dst> = Vec::with_capacity(parts.len());
+        {
+            let mut offsets = &mut out.offsets[1..];
+            let mut pos = &mut out.pos[..];
+            let mut ilen = &mut out.ilen[..];
+            let mut aoff = &mut out.allele_offsets[1..];
+            let mut alleles = &mut out.alleles[..];
+            let mut fields: Vec<&mut [u8]> =
+                out.fields.iter_mut().map(|(_, v)| &mut v[..]).collect();
+            let (mut cb, mut bb) = (0i64, 0i64);
+            for p in &parts {
+                let (nc, nb, ncell) = (p.pos.len(), p.alleles.len(), p.offsets.len() - 1);
+                let (o, r) = std::mem::take(&mut offsets).split_at_mut(ncell);
+                offsets = r;
+                let (ps, r) = std::mem::take(&mut pos).split_at_mut(nc);
+                pos = r;
+                let (il, r) = std::mem::take(&mut ilen).split_at_mut(nc);
+                ilen = r;
+                let (ao, r) = std::mem::take(&mut aoff).split_at_mut(nc);
+                aoff = r;
+                let (al, r) = std::mem::take(&mut alleles).split_at_mut(nb);
+                alleles = r;
+                let mut fs = Vec::with_capacity(n_fields);
+                for (f, w) in fields.iter_mut().zip(&sizes) {
+                    let (x, r) = std::mem::take(f).split_at_mut(nc * w);
+                    *f = r;
+                    fs.push(x);
+                }
+                dsts.push(Dst {
+                    cell_base: cb,
+                    byte_base: bb,
+                    offsets: o,
+                    pos: ps,
+                    ilen: il,
+                    allele_offsets: ao,
+                    alleles: al,
+                    fields: fs,
+                });
+                cb += nc as i64;
+                bb += nb as i64;
             }
         }
+        dsts.into_par_iter()
+            .zip(parts.par_iter())
+            .for_each(|(d, p)| {
+                for (o, &x) in d.offsets.iter_mut().zip(&p.offsets[1..]) {
+                    *o = x + d.cell_base;
+                }
+                for (o, &x) in d.allele_offsets.iter_mut().zip(&p.allele_offsets[1..]) {
+                    *o = x + d.byte_base;
+                }
+                d.pos.copy_from_slice(&p.pos);
+                d.ilen.copy_from_slice(&p.ilen);
+                d.alleles.copy_from_slice(&p.alleles);
+                for (o, (_, v)) in d.fields.into_iter().zip(&p.fields) {
+                    o.copy_from_slice(v);
+                }
+            });
         out
     }
 }
@@ -1617,8 +1682,8 @@ impl ContigReader3 {
         let (calls, missing): (Vec<CallsCsr>, Vec<CallsCsr>) =
             parts.into_iter().map(|p| (p.calls, p.missing)).unzip();
         Ok(BatchOut3 {
-            calls: CallsCsr::concat(&calls, cells.len()),
-            missing: CallsCsr::concat(&missing, cells.len()),
+            calls: CallsCsr::concat(calls, cells.len()),
+            missing: CallsCsr::concat(missing, cells.len()),
         })
     }
 }
@@ -2049,4 +2114,55 @@ fn slab_sites(
         push(idx, &s, SLAB_GAP, m0 + c_lo..m0 + hi, m0 + lo..m0 + hi);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Part `k`: `k % 3` cells (some parts empty), cell `c` with `c` calls;
+    /// one 2-byte field.
+    fn part(k: usize) -> CallsCsr {
+        let mut p = CallsCsr::with_cells(k % 3, &[2]);
+        for c in 0..k % 3 {
+            for i in 0..c {
+                let v = (100 * k + 10 * c + i) as i32;
+                p.pos.push(v);
+                p.ilen.push(-v);
+                p.alleles.extend(std::iter::repeat_n(b'A' + i as u8, i));
+                p.allele_offsets.push(p.alleles.len() as i64);
+                p.fields[0].1.extend_from_slice(&(v as u16).to_le_bytes());
+            }
+            p.offsets.push(p.pos.len() as i64);
+        }
+        p
+    }
+
+    #[test]
+    fn concat_matches_serial() {
+        for n_parts in [0, 1, 2, 7, 40] {
+            let parts: Vec<CallsCsr> = (0..n_parts).map(part).collect();
+            let n_cells: usize = parts.iter().map(|p| p.offsets.len() - 1).sum();
+            let mut want = CallsCsr::with_cells(n_cells, &[2]);
+            for p in &parts {
+                let (cb, ab) = (want.pos.len() as i64, want.alleles.len() as i64);
+                want.offsets.extend(p.offsets[1..].iter().map(|o| o + cb));
+                want.allele_offsets
+                    .extend(p.allele_offsets[1..].iter().map(|o| o + ab));
+                want.pos.extend_from_slice(&p.pos);
+                want.ilen.extend_from_slice(&p.ilen);
+                want.alleles.extend_from_slice(&p.alleles);
+                want.fields[0].1.extend_from_slice(&p.fields[0].1);
+            }
+            let got = CallsCsr::concat(parts, n_cells);
+            assert_eq!(got.offsets, want.offsets, "{n_parts}");
+            assert_eq!(got.pos, want.pos);
+            assert_eq!(got.ilen, want.ilen);
+            assert_eq!(got.allele_offsets, want.allele_offsets);
+            assert_eq!(got.alleles, want.alleles);
+            if n_parts > 0 {
+                assert_eq!(got.fields, want.fields);
+            }
+        }
+    }
 }
