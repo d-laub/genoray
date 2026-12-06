@@ -105,3 +105,7 @@ required-features = ["conversion"]
 [[test]]
 name = "test_svar3_query"
 required-features = ["conversion"]
+
+[[test]]
+name = "test_svar3_ids"
+required-features = ["conversion"]

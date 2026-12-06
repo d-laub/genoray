@@ -444,6 +444,12 @@ impl<'a> SiteList<'a> {
         self.search(from..self.n_rows(), |p, _| p >= pos)
     }
 
+    /// First row in `rows` (clamped to the list) whose position is `>=
+    /// pos`; `rows.end` if none.
+    pub fn lower_bound_in(&self, rows: Range<usize>, pos: u32) -> usize {
+        self.search(rows, |p, _| p >= pos)
+    }
+
     /// Row of the `dup`-th site with `(pos, key)`, searching only `rows`
     /// (which must hold every row at `pos`), if listed.
     pub fn row_of_in(&self, rows: Range<usize>, pos: u32, key: u32, dup: u32) -> Option<usize> {
