@@ -1864,3 +1864,65 @@ than that bias.
   about 4 GB of output. The two output shrinks that could reach 3× are rejected:
   - `str_off` as i32 would overflow past 2 GB of alleles per batch;
   - dropping SNP allele bytes would change the output contract.
+
+## Format evolution and checksums (2026-12-06)
+
+Branch `feat/svar3-format-evo` (from f9f4d16). Spec §6.1 has the rules.
+
+### What changed
+
+- **`meta.json`.** It gains `format_minor` (1) and `features = {required, optional}`.
+  - `format_version` stays the major version, 3.
+  - Readers refuse an unknown required feature and ignore an unknown optional one.
+  - Writers (append) refuse any unknown feature.
+  - All of these errors raise `OSError` at `SparseVar3(path)` / `append` and name the feature.
+  - A store without these keys reads as minor 0 with no features.
+- **Binary headers.**
+  - `SV3C` offset 6 and `SV3SITES` offset 10 become a u16 `flags` field. Bits 0-7 are required; bits 8-15 are optional and allow a trailing extension in whole u64 words.
+  - Both fields were zero before, so existing files read unchanged.
+- **Checksums (optional feature `chunk_checksum`).**
+  - `chunk_crc32.bin` holds one u32 CRC-32 per chunk-index row, parallel to `chunk_len.bin`, with 0 for an empty chunk. It has its own `committed` key.
+  - The chunk bytes are unchanged; `chunks.bin` is byte-identical to the base build's.
+  - Every writer produces the file.
+  - Verification is opt-in: `SparseVar3(path, verify_checksums=True)` / `OpenOptions3`. It runs once per chunk per reader, on the first full validation.
+  - `SparseVar3.verify()` checks every chunk in parallel.
+
+### Checksum choice
+
+Single-thread hash throughput (Xeon 8562Y+, 1 MB / 64 KB / 4 KB buffers):
+
+| Hash | 1 MB | 64 KB | 4 KB |
+|---|---|---|---|
+| `crc32fast` (CRC-32 IEEE, PCLMULQDQ) | 15.6 GB/s | 15.2 GB/s | 14.3 GB/s |
+| `crc32c` | 13.6 GB/s | 12.3 GB/s | 10.0 GB/s |
+| `xxh3_64` | 8.5 GB/s | 8.6 GB/s | 9.2 GB/s |
+
+`crc32fast` is the fastest of the three at every size. It is already in `Cargo.lock` (via `zip`). It also has a portable fallback and detects every burst error of 32 bits or fewer. A 32-bit check is meant to catch storage corruption, not tampering.
+
+### Overhead
+
+Measured on the synthetic kgp corpus (`kgp_s3202.vcf.gz`, chr22, 3202 samples), `tile_size=1e6`, `block_size=1024`, 48 threads on CPUs 64-111. A = base build (f9f4d16), B = this branch; each side ran from its own wheel.
+
+- **Size:**
+  - 85,135,710 → 85,136,465 bytes (+755 B, +0.0009 %).
+  - Of that, 616 B is `chunk_crc32.bin` (154 rows × 4) and the rest is the new `meta.json` keys.
+- **Write (`from_vcf`, wall clock with process start, 6 interleaved rounds):**
+  - A median 3.39 s (3.19-3.85), B median 3.54 s (3.12-4.91).
+  - The ranges overlap. Hashing 85 MB at ~15 GB/s is ~6 ms on one thread, spread over the encode pool.
+  - So the expected cost is under 1 %, below this machine's run-to-run spread.
+- **Read with verify off:** no measurable cost.
+  - Method: `region_counts`, 256 random regions × 3202 samples, fresh object per process; first pass = each chunk validated for the first time, second = memo warm.
+  - Over 10 interleaved rounds crossing build × store, 1 kb medians were 65-75 ms first / 52-57 ms second for every combination.
+  - The spread is ±15 % and there is no consistent direction.
+  - At 100 kb (5 rounds): A 916 / 810 ms, B 954 / 807 ms.
+  - The only per-chunk addition on the hot path is the flags check in the O(1) structural parse.
+- **Read with verify on:** within noise of verify off.
+  - 1 kb first pass 59-60 ms vs 62-65 ms off; 100 kb 890 ms vs 954 ms off.
+  - Each chunk is hashed once per reader, and a 550 KB chunk takes ~35 µs.
+- **`verify()` of the whole store:** 11 ms for 154 chunks / 85 MB (48 threads).
+
+### Notes
+
+- The base build reads the new store unchanged: it ignores `chunk_crc32.bin` and the new keys. This is the "optional feature" case working backwards.
+- The base build would also append to it. Its `meta.json` rewrite drops `features` and the `chunk_crc32.bin` committed key, so the store becomes minor 0 without checksums: still correct, with a stale `chunk_crc32.bin` left on disk. Builds from here on refuse to append to stores with unknown features, so later features cannot be lost this way.
+- Site lists, `ilen_prefix*`, the LUT and the index files are not checksummed. They are validated structurally at open.
