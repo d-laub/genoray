@@ -45,6 +45,11 @@ pub const FORMAT_MINOR: u32 = 1;
 
 /// Optional feature: `chunk_crc32.bin` holds a CRC-32 of every chunk
 /// ([`super::layout`]); stores without it read the same, unverified.
+/// A tool that copies, concatenates, subsets or rewrites a store calls
+/// [`Meta3::check_writable`], then carries (copied chunks) or recomputes
+/// (re-laid-out chunks) the `chunk_crc32.bin` row of every chunk-index row
+/// it writes, with a matching `committed[c].chunk_crc32`; otherwise it drops
+/// this feature (and the key) from the output.
 pub const FEATURE_CHUNK_CHECKSUM: &str = "chunk_checksum";
 /// Required features this build reads.
 pub const KNOWN_REQUIRED: &[&str] = &[];

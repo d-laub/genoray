@@ -122,9 +122,9 @@ class SparseVar3:
         self._verify_checksums = bool(verify_checksums)
         if self._verify_checksums and not self.has_checksums:
             raise ValueError(
-                f"{self.path} has no chunk checksums (written before they were "
-                "added); re-convert it to verify, or open it with "
-                "verify_checksums=False."
+                f"{self.path}: this store has no chunk checksums (feature "
+                "'chunk_checksum' absent); re-convert to add them, or open it "
+                "with verify_checksums=False."
             )
         #: Fields stored in this store, by canonical key (as SVAR2).
         self.available_fields: dict[str, StoredField] = _load_field_manifest(meta)
@@ -163,7 +163,8 @@ class SparseVar3:
     def verify(self) -> dict[str, int]:
         """Check every chunk of every contig against its stored CRC-32.
 
-        Reads the whole store (in parallel per contig); independent of
+        Reads the whole store: contigs one after another, each contig's
+        chunks in parallel. Independent of
         `verify_checksums`. Site lists, `ilen_prefix` files and the index
         files have no checksum (they are structurally validated when a
         contig is opened).
@@ -178,8 +179,8 @@ class SparseVar3:
         """
         if not self.has_checksums:
             raise ValueError(
-                f"{self.path} has no chunk checksums (written before they were "
-                "added); re-convert it to verify it."
+                f"{self.path}: this store has no chunk checksums (feature "
+                "'chunk_checksum' absent); re-convert to add them."
             )
         return {c: int(self._reader(c).verify_checksums()) for c in self.contigs}
 

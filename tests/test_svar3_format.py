@@ -131,6 +131,35 @@ def test_minor_zero_store_reads_without_checksums(store: Path):
         sv.verify()
 
 
+def test_minor_zero_store_appends_without_checksums(tmp_path: Path, store: Path):
+    """Appending to a minor-0 store keeps it minor 0 with no checksums: no
+    `chunk_crc32.bin`, no committed key, no feature."""
+
+    def strip(m):
+        del m["format_minor"]
+        del m["features"]
+        for c in m["committed"].values():
+            del c["chunk_crc32.bin"]
+
+    _edit_meta(store, strip)
+    contigs = json.loads((store / "meta.json").read_text())["contigs"]
+    for c in contigs:
+        (store / c / "chunk_crc32.bin").unlink()
+    sv = SparseVar3(store)
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(_write(tmp_path, "b", B))
+    meta = json.loads((store / "meta.json").read_text())
+    assert meta.get("format_minor", 0) == 0
+    assert meta.get("features", {}).get("optional", []) == []
+    for c in meta["contigs"]:
+        assert "chunk_crc32.bin" not in meta["committed"][c]
+        assert not (store / c / "chunk_crc32.bin").exists()
+    sv = SparseVar3(store)
+    assert not sv.has_checksums
+    assert len(sv.available_samples) > 1
+    _decode_all(sv, "chr1")
+
+
 # --- checksums -----------------------------------------------------------------
 
 
@@ -173,4 +202,23 @@ def test_append_extends_checksums(tmp_path: Path, store: Path):
         lc = meta["committed"][c]
         assert lc["chunk_crc32.bin"] == lc["chunk_len.bin"]
     got = SparseVar3(store, verify_checksums=True).verify()
+    assert got == {c: _n_chunks(store, c) for c in meta["contigs"]}
+
+
+def test_append_truncates_uncommitted_checksum_rows(tmp_path: Path, store: Path):
+    """Rows past the committed length (a crashed append) are truncated by
+    the next append, and the result verifies."""
+    sv = SparseVar3(store)
+    contigs = sv.contigs
+    for c in contigs:
+        with open(store / c / "chunk_crc32.bin", "ab") as f:
+            f.write(b"\xde\xad\xbe\xef" * 3)
+    with pytest.warns(SparseVar3AppendWarning):
+        sv.append(_write(tmp_path, "b", B))
+    meta = json.loads((store / "meta.json").read_text())
+    for c in contigs:
+        lc = meta["committed"][c]
+        assert lc["chunk_crc32.bin"] == lc["chunk_len.bin"]
+        assert (store / c / "chunk_crc32.bin").stat().st_size == lc["chunk_crc32.bin"]
+    got = SparseVar3(store).verify()
     assert got == {c: _n_chunks(store, c) for c in meta["contigs"]}

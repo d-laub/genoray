@@ -40,7 +40,13 @@
 //! as zlib's `crc32`; computed with `crc32fast`) of each chunk's bytes,
 //! 0 for an empty chunk. It is part of the index, not of the chunk, so
 //! chunk bytes are the same with or without it. Readers verify it only on
-//! request ([`crate::svar3::reader::OpenOptions3`]).
+//! request ([`crate::svar3::reader::OpenOptions3`]). Any tool that copies,
+//! concatenates, subsets or rewrites a store must first call
+//! [`crate::svar3::meta::Meta3::check_writable`], then for every chunk-index
+//! row it writes either carry the matching `chunk_crc32.bin` row (copied
+//! chunk bytes) or recompute it (re-laid-out chunks), and set
+//! `committed[c].chunk_crc32` to match; if it cannot, it must drop
+//! `chunk_checksum` from the features and not write the file (key `None`).
 //!
 //! `block_ntiles[b]` is `max tile index + 1` over the tiles the callset
 //! writing block `b` produced on this contig (0 if none): every block of one

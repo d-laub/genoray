@@ -615,6 +615,38 @@ fn chunk_checksums() {
     assert_eq!(err.kind(), ErrorKind::InvalidData);
 }
 
+/// A zeroed `chunk_len` entry hides a chunk (the row reads as empty); with
+/// verification on, its non-zero stored CRC catches that.
+#[test]
+fn chunk_checksum_catches_zeroed_len() {
+    use std::io::ErrorKind;
+    let dir = tempdir().unwrap();
+    let (store, meta) = small_store(dir.path());
+    let p = Paths3::new(&store, CHROM);
+    let mut lens = read_u32s(&p.chunk_len_bin());
+    let row = lens.iter().position(|&l| l > 0).unwrap();
+    lens[row] = 0;
+    let raw: Vec<u8> = lens.iter().flat_map(|l| l.to_le_bytes()).collect();
+    fs::write(p.chunk_len_bin(), raw).unwrap();
+    let verify = OpenOptions3 {
+        verify_checksums: true,
+    };
+
+    // Off: the hidden chunk just reads as empty.
+    let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
+    assert!(plain.site_counts(0, 100).is_ok());
+    // On: the empty row's stored CRC is not 0.
+    let r = ContigReader3::open_with(&store, CHROM, &meta, verify).unwrap();
+    let err = r.site_counts(0, 100).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, ReadError::Corrupt(_)), "{msg}");
+    assert!(msg.contains("checksum mismatch"), "{msg}");
+    assert!(msg.contains("computed 0x00000000"), "{msg}");
+    let err = plain.verify_checksums().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(err.to_string().contains("checksum mismatch"), "{err}");
+}
+
 /// A chunk row reaching past the committed chunks.bin fails `open`, not a
 /// later query.
 #[test]

@@ -356,6 +356,15 @@ notes in `layout.rs`):
     ignored an unknown per-chunk column would leave it short). The error
     names the feature. Rewriting `meta.json` drops unknown keys, which is
     safe only because of this rule.
+  - Any tool that copies, concatenates, subsets or rewrites a store (not
+    only append) must call `Meta3::check_writable` first and keep every
+    known feature's data consistent with the rows it writes. For
+    `chunk_checksum`: for each chunk-index row it copies, carry the
+    matching `chunk_crc32.bin` row (and set `committed[c].chunk_crc32` to
+    the new length), or recompute the CRC for chunks it re-lays out;
+    otherwise drop `chunk_checksum` from the output's features and write
+    no `chunk_crc32.bin` / committed key. A feature whose data was not
+    kept consistent must never be left declared.
   - Every new key or file must come with a feature name; nothing new may
     appear in a store silently.
 - **Minor version.** `format_minor` records the writer's format revision

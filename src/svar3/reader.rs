@@ -882,8 +882,8 @@ impl ContigReader3 {
         if opts.verify_checksums && !has_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "this SVAR3 store has no chunk checksums (no chunk_checksum feature); \
-                 re-convert it with this genoray to verify, or open without verification",
+                "this store has no chunk checksums (feature 'chunk_checksum' absent); \
+                 re-convert to add them, or open without verification",
             ));
         }
         // Mapped whenever present (no page is touched unless verifying).
@@ -1174,8 +1174,8 @@ impl ContigReader3 {
         let Some(crc) = &self.chunk_crc else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "this SVAR3 store has no chunk checksums (no chunk_checksum feature); \
-                 re-convert it with this genoray to verify it",
+                "this store has no chunk checksums (feature 'chunk_checksum' absent); \
+                 re-convert to add them",
             ));
         };
         let crc = crc.get();
@@ -1204,6 +1204,14 @@ impl ContigReader3 {
         let r = row as usize;
         let bytes = self.chunk_bytes(row)?;
         if bytes.is_empty() {
+            // An empty row's stored CRC is 0, so a zeroed `chunk_len` entry
+            // (which would hide a chunk) is caught too. One u32 read; empty
+            // rows have no memo flag to skip it.
+            if self.verify
+                && let Some(crc) = &self.chunk_crc
+            {
+                self.check_crc(crc.get(), row, bytes)?;
+            }
             return Ok(None);
         }
         // Committed bytes never change under a reader (see `Bytes::open`),
