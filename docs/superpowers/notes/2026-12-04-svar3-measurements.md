@@ -1851,3 +1851,70 @@ than that bias.
 - `gvl-vars` (+3-5 %) and `read_bench` bb (-4-5 % q/s) remain slightly
   behind R8 on the final build, at about the run-to-run spread. Neither path
   touches the new site lists or `ilen_prefix`.
+
+## GVL batch site ids (2026-12-06)
+
+`ContigReader3::query_batch_ids` (Python: `PyContigReader3.query_batch_ids`
+/ `query_pairs_ids`, `SparseVar3._decode_pairs_ids`) returns contig-stable
+site ids per `(region, hap)` cell instead of allele copies, for GenVarLoader.
+
+### Id definition and map
+
+- A site's id is its rank in the sorted union, over every callset, of the
+  site-list rows keyed `(pos, class Snp < Indel, key, dup)`. `dup` is the
+  row's ordinal among equal `(pos, key)` rows, so duplicate atoms are
+  distinct ids. Ids are dense and follow decode order. Continuation rows
+  report their original's id.
+- Single callset: no file. The id is the class row plus the other class's
+  rows ordered before it (one bounded lower bound per chunk site, memoized
+  per view).
+- Multi-callset: `{contig}/site_ids/{n_callsets}.bin`, written by the
+  append that makes the store `n` callsets wide. It is a new file per
+  callset count, never rewritten, and recovery removes uncommitted counts.
+  Format (LE): magic `SV3SIDS\0`, u32 version 1, u32 `n_callsets`, u64
+  `n_ids`, u64 × 2n row counts, a u32 forward map per (callset, class, row)
+  padded to 8, then u64 source per id (`row | class << 32 | callset << 33`).
+  `open` mmaps and validates the header, the row counts against the site
+  lists and the exact size, so a bad map fails `open`. Lookups range-check
+  and verify the source round-trips; corrupt entries give `Err`, never a
+  panic.
+- Ids are stable for a committed store, not across appends.
+
+### Speed and output bytes (`usecase_bench gvl-vars`, `ids_ab`)
+
+48 CPUs (64-119), 5 interleaved rounds × 8 batches, batch = 64
+`(region, sample)` rows (2 haps each). Stores were re-converted with this
+build (T = 1 Mb, B = 1024; kgp22 is real 1kGP chr22 with defaults). Times
+are median ms per batch and include the Python dict / Ragged build. Bytes
+are the median output per batch. Forms:
+
+- `alleles`: `_decode_pairs`, giving pos, ilen, ALT bytes and offsets.
+- `ids`: `_decode_pairs_ids`, giving u64 cell offsets and u32 ids.
+- `+subset`: `ids` plus the sorted distinct sites (id, pos, class, key,
+  del_len) and `call_local`.
+
+| store | L | alleles | ids | ids + subset |
+|---|---|---|---|---|
+| kgp (synthetic) | 1 k | 0.46 ms, 3.3 KiB | 0.52 ms, 1.5 KiB | 0.70 ms, 3.8 KiB |
+| kgp | 16 k | 0.49 ms, 38.5 KiB | 0.62 ms, 9.7 KiB | 0.92 ms, 46.0 KiB |
+| kgp | 128 k | 0.67 ms, 303 KiB | 0.98 ms, 70.5 KiB | 1.95 ms, 341 KiB |
+| bb (synthetic, 200 k samples) | 1 k | 0.44 ms, 1.1 KiB | 0.34 ms, 1.0 KiB | 0.36 ms, 1.1 KiB |
+| bb | 16 k | 0.42 ms, 2.2 KiB | 0.35 ms, 1.3 KiB | 0.50 ms, 2.6 KiB |
+| bb | 128 k | 0.46 ms, 11.2 KiB | 0.45 ms, 3.4 KiB | 0.71 ms, 14.4 KiB |
+| kgp22 (real) | 1 k | 0.59 ms, 3.1 KiB | 0.50 ms, 1.5 KiB | 0.64 ms, 3.5 KiB |
+| kgp22 | 16 k | 0.48 ms, 38.9 KiB | 0.51 ms, 9.9 KiB | 0.97 ms, 46.4 KiB |
+| kgp22 | 128 k | 0.74 ms, 300 KiB | 1.16 ms, 70.5 KiB | 2.20 ms, 348 KiB |
+| kgp22, batch 1024 | 16 k | 1.61 ms, 627 KiB | 2.33 ms, 158 KiB | 3.94 ms, 702 KiB |
+
+- Id output is 2-4× smaller than allele output.
+- `ids` costs 0.64-1.3× the allele path's time. It is slower on dense
+  1kGP batches, where each distinct chunk site costs a `(pos, key)` lookup
+  plus a lower bound in the other class's list. Allele decode for SNPs is
+  only a 2-bit code. Batches here are small, so Python overhead is
+  significant.
+- The subset's site columns come from the calls themselves, with no id to
+  row lookup. The first version mapped ids back to rows through the site
+  lists (a merge walk per id); it was 8× slower (16 ms per batch at
+  kgp22 128 k).
+- Equivalence (outside timing): offsets equal `_decode_pairs`', the site
+  positions of ids equal the decoded positions, and the subset round-trips.

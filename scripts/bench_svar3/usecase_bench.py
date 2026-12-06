@@ -18,7 +18,10 @@ The consumers this models are haplotype-major, not random single pairs:
   store-independent numpy run on each store's own decoded calls.
 - `gvl-vars`: the same batches returning the variants only (pos, ilen, ALT
   bytes and, with `--fields`, FORMAT values), mirroring GVL
-  `decode_variants_from_svar2_readbound`.
+  `decode_variants_from_svar2_readbound`. Without `--fields` it also runs
+  `ids_ab`: SVAR3 `_decode_pairs` (allele copies) against
+  `_decode_pairs_ids` (contig-stable site ids, plain and with the batch's
+  site subset), interleaved, with per-batch output bytes.
 - `lai`: a whole-contig scan in windows of `--window-variants` sites (default
   cuevo's reader-campaign chunk, `max(64, 2**30 // (2 * n_samples))`), over all
   haps and random sample subsets, reduced per site to an ALT-call count and a
@@ -560,6 +563,71 @@ def sv2_decode_diag(c: Ctx, sv2f, b, keys=()) -> Flat:
 # --------------------------------------------------------------- scenarios
 
 
+def flat_bytes(f: Flat) -> int:
+    """Output bytes of an allele-copy batch (pos, ilen, ALT bytes, offsets)."""
+    return int(
+        f.pos.nbytes
+        + f.ilen.nbytes
+        + f.allele.nbytes
+        + f.str_off.nbytes
+        + f.row_off.nbytes
+    )
+
+
+def ids_bytes(d: dict) -> int:
+    return int(sum(v.nbytes for v in d.values()))
+
+
+def gvl_ids_ab(c: Ctx, timed_b, f3: Flat) -> dict:
+    """`_decode_pairs` (allele copies) against `_decode_pairs_ids` (site ids;
+    plain and with the batch's site subset), interleaved per round. Checks,
+    outside timing, that ids name the decoded calls' positions and that the
+    subset round-trips."""
+    sv3 = c.sv3
+    table = sv3._site_table(c.contig)
+    s, e, m = timed_b[0]
+    d = sv3._decode_pairs_ids(c.contig, s, e, m, subset=True)
+    if not np.array_equal(d["off"].astype(np.int64), f3.row_off):
+        raise EquivalenceError("ids: cell offsets differ from _decode_pairs")
+    if not np.array_equal(table["pos"][d["site"]].astype(np.int64), f3.pos):
+        raise EquivalenceError("ids: site positions differ from _decode_pairs")
+    if not np.array_equal(d["subset_site_id"][d["call_local"]], d["site"]):
+        raise EquivalenceError("ids: subset/call_local round-trip")
+    forms = {
+        "alleles": lambda b: sv3._decode_pairs(c.contig, *b),
+        "ids": lambda b: sv3._decode_pairs_ids(c.contig, *b),
+        "ids_subset": lambda b: sv3._decode_pairs_ids(c.contig, *b, subset=True),
+    }
+    nbytes: dict[str, list[int]] = {k: [] for k in forms}
+
+    def run(name):
+        def go():
+            tot = 0.0
+            for b in timed_b:
+                dt, r = timed(lambda b=b: forms[name](b))
+                tot += dt
+                nb = (
+                    flat_bytes(flat_from_ragged(r))
+                    if name == "alleles"
+                    else ids_bytes(r)
+                )
+                nbytes[name].append(nb)
+            return tot
+
+        return go
+
+    rounds = interleave({k: run(k) for k in forms}, c.a.rounds)
+    out = {k: {"median_s": med(v), "rounds_s": v} for k, v in rounds.items()}
+    for k in forms:
+        out[k]["median_bytes_per_batch"] = med(nbytes[k])
+    out["ids_speedup"] = out["alleles"]["median_s"] / out["ids"]["median_s"]
+    out["ids_subset_speedup"] = (
+        out["alleles"]["median_s"] / out["ids_subset"]["median_s"]
+    )
+    out["n_site_ids"] = int(table["site_id"].shape[0])
+    return out
+
+
 def scen_gvl(c: Ctx, haps: bool) -> dict:
     """GVL batches; `haps` adds lengths + reconstruction."""
     a = c.a
@@ -701,6 +769,8 @@ def scen_gvl(c: Ctx, haps: bool) -> dict:
             out["speedup_vs_gather_without_key_decode"] = (go + extra) / out["svar3"][
                 "median_s"
             ]
+        if not haps and not keys:
+            out["ids_ab"] = gvl_ids_ab(c, timed_b, f3)
         # cold: one batch each, fresh cache
         cb = make_batches(c, L, 1, a.batch)[0]
         out["cold"] = {}
