@@ -65,6 +65,18 @@ impl LongAlleleTableWriter {
         }
     }
 
+    /// Continue an existing table of `rows` alleles spanning `bytes` bytes:
+    /// the next pushed allele gets row `rows` and starts at byte `bytes`.
+    /// `finalize` then returns `[bytes, end of each new allele ...]` (SVAR3
+    /// append, which appends those after the committed offsets).
+    pub fn with_base(mut self, rows: u32, bytes: u64) -> Self {
+        self.row_index = rows;
+        self.global_offset = bytes as usize;
+        self.alt_offsets.clear();
+        self.alt_offsets.push(bytes);
+        self
+    }
+
     // Pushes a long allele into the buffer and returns the 31-bit pointer (offset)
     // to be stored in Variant Key array.
     #[inline(always)]

@@ -690,6 +690,7 @@ mod tests {
             alt: b"C".to_vec(),
             alt_offsets: vec![0, 1],
             genos,
+            missing: BitGrid3::zeros(0, 0, 0),
             info_staged: Vec::new(),
             format_staged: Vec::new(),
             carriers: None,
@@ -1183,6 +1184,7 @@ mod tests {
                 false, // skip_out_of_scope
                 CheckRef::Error,
                 &[], // fields: no INFO/FORMAT requested
+                false,
             )
         }
     }

@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use rayon::prelude::*;
 
 pub mod bits;
+pub mod svar3;
 
 /// Test-facing re-export of `bits::get_bit` for downstream (gvl-side) test
 /// oracles that reconstruct per-hap presence bitmasks from `BatchResultSplit`.
@@ -107,6 +108,8 @@ pub mod svar1_query;
 // errant import), and streams.rs itself has zero htslib dependency. Gating it broke
 // the query-core build; it stays ungated as shared infra.
 pub mod streams;
+#[cfg(feature = "conversion")]
+pub mod svar2_record_source;
 #[cfg(feature = "conversion")]
 pub mod svar2_slice;
 #[cfg(feature = "conversion")]
@@ -1839,6 +1842,25 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_svar1_conversion_pipeline, m)?)?;
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(index_vcf, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_conversion, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(
+        svar3::py::run_svar3_vcf_list_conversion,
+        m
+    )?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_pgen_conversion, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_svar2_conversion, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_svar1_conversion, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::svar3_remove_store, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::svar3_compose_meta, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::run_svar3_view, m)?)?;
     // Exported so `_svar2.py`'s `from_vcf_list` `max_mem` -> `chunk_size`
     // derivation reads the vcf_list pipeline's actual concurrency constants
     // instead of duplicating them as hardcoded Python literals -- see both
@@ -1857,6 +1879,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "conversion")]
     m.add_class::<PyEventReceiver>()?;
     m.add_class::<crate::py_query::PyContigReader>()?;
+    #[cfg(feature = "conversion")]
+    m.add_class::<svar3::py::PyContigReader3>()?;
     m.add_class::<crate::py_query_ranges::PyRangesQuery>()?;
     m.add_class::<crate::py_svar1_query::PySvar1Reader>()?;
     Ok(())

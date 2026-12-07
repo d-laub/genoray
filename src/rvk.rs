@@ -888,6 +888,7 @@ mod tests {
             alt: alt_buf,
             alt_offsets,
             genos,
+            missing: BitGrid3::zeros(0, 0, 0),
             info_staged: Vec::new(),
             format_staged: Vec::new(),
             carriers: None,

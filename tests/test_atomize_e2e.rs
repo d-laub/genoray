@@ -40,6 +40,7 @@ fn drain_reader(
         false,
         genoray_core::normalize::CheckRef::Error,
         &[],
+        false,
     )
     .unwrap();
     let columns = samples.len() * ploidy;

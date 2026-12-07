@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 337c4630659b6085d2f8cb6522121458df95ea4d2472a45fb1f647468d4ed457 # shrinks to tile = 8, (na, a) = (2, [OwnedRecord { pos: 7, ref_allele: [65], alt: [65, 65, 67, 67, 84, 71, 65, 65, 67, 65, 71, 67, 67, 67], gt: [1, -1, 1, 0] }]), (nb, b) = (1, [OwnedRecord { pos: 20, ref_allele: [84], alt: [67], gt: [0, 1] }, OwnedRecord { pos: 41, ref_allele: [71], alt: [65], gt: [1, 1] }, OwnedRecord { pos: 62, ref_allele: [65], alt: [65, 65, 65, 84, 67, 67], gt: [0, 0] }, OwnedRecord { pos: 75, ref_allele: [65, 84, 84, 71, 71, 84, 67, 67, 65, 84, 71, 65, 84, 67, 67, 84, 65, 65, 67], alt: [65], gt: [-1, -1] }, OwnedRecord { pos: 75, ref_allele: [65, 65, 71, 67, 65, 65, 65, 84, 71, 71, 65, 67, 65, 67, 67, 65, 67], alt: [65], gt: [1, 0] }, OwnedRecord { pos: 77, ref_allele: [71], alt: [65], gt: [-1, 0] }, OwnedRecord { pos: 85, ref_allele: [65, 84, 84, 84, 84, 84, 84, 65, 71, 65, 67, 84, 71, 67, 67], alt: [65], gt: [1, 0] }, OwnedRecord { pos: 102, ref_allele: [65], alt: [65, 84], gt: [-1, -1] }, OwnedRecord { pos: 123, ref_allele: [71], alt: [71, 84, 71, 65, 71, 71, 67, 65, 71, 71, 84, 84, 65, 71, 71, 71, 65, 71, 67, 65, 67, 84, 84, 67], gt: [1, 0] }]), regions = [(83, 219), (247, 394), (6, 60), (0, 4294967295)]

@@ -227,6 +227,18 @@ pub fn decode_alt_inline(payload: u32) -> Vec<u8> {
     decoded
 }
 
+/// Allocation-free [`decode_alt_inline`]: writes the ALT bases into `out` and
+/// returns their count. A corrupt `ilen` field (> 12) is clamped to 13 bases.
+#[inline]
+pub fn decode_alt_inline_into(payload: u32, out: &mut [u8; MAX_INLINE_ALT_LEN]) -> usize {
+    let alt_len = ((payload >> ILEN_SHIFT) as usize + 1).min(MAX_INLINE_ALT_LEN);
+    for (i, b) in out.iter_mut().enumerate().take(alt_len) {
+        let shift = PAYLOAD_TOP_SHIFT as usize - (i * 2);
+        *b = BASES[((payload >> shift) & 3) as usize];
+    }
+    alt_len
+}
+
 /// Discriminated form of a 32-bit indel key. Mirrors the encode lanes:
 /// bit 0 = lookup flag, bit 31 (of a non-lookup key) = pure-DEL flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +350,15 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn decode_alt_inline_into_matches_decode_alt_inline(dna in "[ACGT]{1,13}") {
+            let key = encode_alt_inline(dna.as_bytes(), dna.len() as u32 - 1);
+            let mut buf = [0u8; MAX_INLINE_ALT_LEN];
+            let n = decode_alt_inline_into(key, &mut buf);
+            prop_assert_eq!(&buf[..n], &decode_alt_inline(key)[..]);
+            prop_assert_eq!(&buf[..n], dna.as_bytes());
+        }
 
         #[test]
         fn snp_pack_unpack_round_trips(codes in proptest::collection::vec(0u8..4, 0..100)) {

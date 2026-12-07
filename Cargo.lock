@@ -411,6 +411,7 @@ name = "genoray"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "crc32fast",
  "crossbeam-channel",
  "dhat",
  "half",
@@ -423,6 +424,7 @@ dependencies = [
  "pyo3",
  "rayon",
  "rust-htslib",
+ "serde",
  "serde_json",
  "svar2-codec",
  "tempfile",
