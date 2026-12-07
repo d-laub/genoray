@@ -1852,6 +1852,144 @@ than that bias.
   behind R8 on the final build, at about the run-to-run spread. Neither path
   touches the new site lists or `ilen_prefix`.
 
+## GVL batch site ids (2026-12-06)
+
+`ContigReader3::query_batch_ids` (Python: `PyContigReader3.query_batch_ids`
+/ `query_pairs_ids`, `SparseVar3._decode_pairs_ids`) returns contig-stable
+site ids per `(region, hap)` cell instead of allele copies, for GenVarLoader.
+
+### Id definition and map
+
+- A site's id is its rank in the sorted union, over every callset, of the
+  site-list rows keyed `(pos, class Snp < Indel, key, dup)`. `dup` is the
+  row's ordinal among equal `(pos, key)` rows, so duplicate atoms are
+  distinct ids. Ids are dense and follow decode order. Continuation rows
+  report their original's id.
+- Single callset: no file. The id is the class row plus the other class's
+  rows ordered before it (one bounded lower bound per chunk site, memoized
+  per view).
+- Multi-callset: `{contig}/site_ids/{n_callsets}.bin`, written by the
+  append that makes the store `n` callsets wide (on every contig, including
+  ones the new callset lacks). The writer mmaps the site lists and streams
+  the map (one heap merge, a 64 KiB buffer per section, header last), at
+  most `concurrent_contigs` contigs at once. It is a new file per callset
+  count, never rewritten. Once the new `meta.json` is committed the older
+  maps are deleted (best effort), and recovery keeps only the committed
+  count's map, removing uncommitted maps, stray files and directories. A
+  reader with an older map mmapped keeps reading it (on POSIX an unlinked
+  file lives until its last mapping goes). A reader opened from an older
+  `meta.json` after the deletion opens with no map (`NotFound`, even
+  mid-open, counts as absent): its id queries return `Err` and its other
+  queries work, so a reader opened before an append must reopen to query
+  ids. Cleanup unlinks symlinks and never follows them.
+  Format (LE): magic `SV3SIDS\0`, u32 version 1, u32 `n_callsets`, u64
+  `n_ids`, u64 × 2n row counts, a u32 forward map per (callset, class, row)
+  padded to 8, then u64 source per id (`row | class << 32 | callset << 33`).
+  `open` mmaps and validates the header, the row counts against the site
+  lists and the exact size, so a bad map fails `open`. Lookups range-check
+  and verify the source round-trips; each mapped id's source must also be
+  the same site (same row in the same callset, else same class, pos and
+  key and duplicate ordinal), so a wrong but in-range forward entry, even
+  one naming a sibling duplicate atom, is `Err`, never a silently wrong id
+  or a panic.
+- Peak RSS of map writing (kgp chr22 site lists, 22 contigs): 417 MiB
+  before streaming, 2 MiB after (2 callsets); 1171 MiB before, 12 MiB
+  after (8 callsets), at `concurrent_contigs = 1`.
+- Ids are stable for a committed store, not across appends.
+
+### Speed and output bytes (`usecase_bench gvl-vars`, `ids_ab`)
+
+48 CPUs (64-119), 5 interleaved rounds × 8 batches, batch = 64
+`(region, sample)` rows (2 haps each). Stores were re-converted with this
+build (T = 1 Mb, B = 1024; kgp22 is real 1kGP chr22 with defaults). Times
+are median ms per batch and include the Python dict / Ragged build. Bytes
+are the median output per batch. Forms:
+
+- `alleles`: `_decode_pairs`, giving pos, ilen, ALT bytes and offsets.
+- `ids`: `_decode_pairs_ids`, giving u64 cell offsets and u32 ids.
+- `+subset`: `ids` plus the sorted distinct sites (id, pos, class, key,
+  del_len) and `call_local`.
+
+| store | L | alleles | ids | ids + subset |
+|---|---|---|---|---|
+| kgp (synthetic) | 1 k | 0.46 ms, 3.3 KiB | 0.52 ms, 1.5 KiB | 0.70 ms, 3.8 KiB |
+| kgp | 16 k | 0.49 ms, 38.5 KiB | 0.62 ms, 9.7 KiB | 0.92 ms, 46.0 KiB |
+| kgp | 128 k | 0.67 ms, 303 KiB | 0.98 ms, 70.5 KiB | 1.95 ms, 341 KiB |
+| bb (synthetic, 200 k samples) | 1 k | 0.44 ms, 1.1 KiB | 0.34 ms, 1.0 KiB | 0.36 ms, 1.1 KiB |
+| bb | 16 k | 0.42 ms, 2.2 KiB | 0.35 ms, 1.3 KiB | 0.50 ms, 2.6 KiB |
+| bb | 128 k | 0.46 ms, 11.2 KiB | 0.45 ms, 3.4 KiB | 0.71 ms, 14.4 KiB |
+| kgp22 (real) | 1 k | 0.59 ms, 3.1 KiB | 0.50 ms, 1.5 KiB | 0.64 ms, 3.5 KiB |
+| kgp22 | 16 k | 0.48 ms, 38.9 KiB | 0.51 ms, 9.9 KiB | 0.97 ms, 46.4 KiB |
+| kgp22 | 128 k | 0.74 ms, 300 KiB | 1.16 ms, 70.5 KiB | 2.20 ms, 348 KiB |
+| kgp22, batch 1024 | 16 k | 1.61 ms, 627 KiB | 2.33 ms, 158 KiB | 3.94 ms, 702 KiB |
+
+- Id output is 2-4× smaller than allele output.
+- `ids` costs 0.64-1.3× the allele path's time. It is slower on dense
+  1kGP batches, where each distinct chunk site costs a `(pos, key)` lookup
+  plus a lower bound in the other class's list. Allele decode for SNPs is
+  only a 2-bit code. Batches here are small, so Python overhead is
+  significant.
+- The subset's site columns come from the calls themselves, with no id to
+  row lookup. The first version mapped ids back to rows through the site
+  lists (a merge walk per id); it was 8× slower (16 ms per batch at
+  kgp22 128 k).
+- Equivalence (outside timing): offsets equal `_decode_pairs`', the site
+  positions of ids equal the decoded positions, and the subset round-trips.
+
+### Feature `site_ids_map` and forward-merge id assignment (2026-12-06)
+
+- **Feature.** The map is declared as optional feature `site_ids_map`
+  (format_minor 2). Every new store declares it, single-callset ones
+  included, so a build that does not know the map refuses to append (§6.1)
+  instead of making a multi-callset store without one. Every append writes
+  the map and declares the feature, also on a minor-0 store (its
+  `format_minor` is kept). A reader uses a map only when the feature is
+  declared; a multi-callset store without it reads normally, and its id
+  queries return the "re-convert" error. `write_view` keeping several
+  callsets writes the map from the view's site lists;
+  `subset_contigs` / `split_by_contig` / `concat` copy `site_ids/` with the
+  contig and require identical features.
+- **Id assignment.** The per-site `(pos, key)` bisection is replaced by a
+  forward merge. Each chunk memo keeps, per class, a cursor into the
+  callset's site list (`RowCursor::seek_ge`: single steps for short gaps,
+  block heads plus Elias-Fano high bits for long ones). A hap's calls
+  arrive in `(pos, key)` order, so the cursor only moves forward and
+  restarts at the tile's first row for the next hap. Single-callset ids
+  count the other class's rows with a second cursor; multi-callset stores
+  translate the row through the map, with the same source checks.
+  Continuation rows and any miss fall back to the old lookup (same ids,
+  same errors). No format change.
+- A first attempt swept every kept site of the region once per chunk. With
+  2 haps per region (the gvl-vars shape) it resolved ~6.5× more sites than
+  were called, and was slower than the bisection on kgp22 128 k (2.27 vs
+  1.54 ms). Resolving only called sites with persistent cursors fixed
+  that.
+
+Interleaved A/B against 1677af9: 4 rounds, alternating process order,
+each run `--rounds 3 --n-batches 8 --cpus 48` (CPUs 64-119). The value is
+the median over rounds of `ids_ab` ms per batch, batch = 64 rows. Stores
+were re-converted with this build: synthetic kgp/bb, and real kgp22 from
+`real/`.
+
+| store | L | alleles (base / new) | ids (base → new) | ids + subset (base → new) |
+|---|---|---|---|---|
+| kgp | 16 k | 0.49 / 0.49 | 0.60 → 0.51 | 1.00 → 1.01 |
+| bb | 16 k | 0.39 / 0.47 | 0.40 → 0.42 | 0.53 → 0.54 |
+| kgp22 (real) | 128 k | 0.69 / 0.81 | 1.12 → 1.03 | 2.37 → 1.97 |
+
+Single thread, kgp22 128 k, 64 regions (`_decode_pairs*`, with Python):
+
+| haps per region | alleles | ids base → new | ids + subset base → new |
+|---|---|---|---|
+| 2 | 1.7 ms | 12.9 → 4.7 ms | 14.3 → 5.9 ms |
+| 128 | 129-134 ms | 294 → 149 ms | 397 → 229 ms |
+
+- Id work drops 2-2.8× single-threaded. At 48 threads and 64-row batches,
+  Python and pool overhead dominate: kgp22 ids go 1.12 → 1.03 ms, against
+  0.69-0.81 ms for allele copies. **The target, ids ≤ allele copies on
+  kgp22, is not met in the gvl-vars bench.** It is met within ~12 % at 128
+  haps per region single-threaded. bb (0.4 ms either way) is noise-level.
+
 ## Accepted targets (maintainer decision, 2026-12-06)
 
 - **Cold pages:** ≤3 pages per occupied tile is met at biobank width (1.6 at

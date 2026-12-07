@@ -23,7 +23,8 @@ use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
 use crate::svar3::reader::{
-    BatchOut3, CallsCsr, ContigReader3, OpenOptions3, Overlap, ReadError, SlabLayout,
+    BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, OpenOptions3, Overlap, ReadError,
+    SiteTable, SlabLayout,
 };
 use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
 
@@ -1048,11 +1049,13 @@ fn missingness_unknown(py: Python<'_>, msg: &str) -> PyErr {
 }
 
 /// A reader error as a Python exception: corruption is
-/// `OSError("store is corrupt: ...")`, a field/meta mismatch `ValueError`.
+/// `OSError("store is corrupt: ...")`, missing optional data (e.g. no
+/// site-id map) a plain `OSError`, a field/meta mismatch `ValueError`.
 fn read_err(e: ReadError) -> PyErr {
     match e {
         ReadError::Corrupt(m) => PyIOError::new_err(format!("store is corrupt: {m}")),
         ReadError::Field(f) => PyValueError::new_err(f.to_string()),
+        ReadError::Unsupported(m) => PyIOError::new_err(m),
     }
 }
 
@@ -1066,6 +1069,7 @@ pub struct PyContigReader3 {
     inner: ContigReader3,
     ploidy: u32,
     missingness: Missingness,
+    n_callsets: usize,
 }
 
 fn csr_into_dict<'py>(
@@ -1223,6 +1227,7 @@ impl PyContigReader3 {
             inner,
             ploidy: meta.ploidy,
             missingness: meta.missingness,
+            n_callsets: meta.callsets.len(),
         })
     }
 
@@ -1489,6 +1494,213 @@ impl PyContigReader3 {
             .detach(|| guard(|| self.inner.region_ilen_batch(&cells, &regions)))?
             .map_err(read_err)?;
         Ok(PyArray1::from_vec(py, out))
+    }
+}
+
+/// `BatchIds` as a dict of numpy arrays (no copies): `off` (u64), `site`
+/// (u32), `m_off` / `m_site` with `missing`, and with `subset` the
+/// `subset_*` columns, `call_local` and `m_local`.
+fn ids_into_dict<'py>(
+    py: Python<'py>,
+    out: BatchIds,
+    missing: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let BatchIds {
+        cell_offsets,
+        call_site,
+        missing_offsets,
+        missing_site,
+        subset,
+    } = out;
+    d.set_item("off", PyArray1::from_vec(py, cell_offsets))?;
+    d.set_item("site", PyArray1::from_vec(py, call_site))?;
+    if missing {
+        d.set_item("m_off", PyArray1::from_vec(py, missing_offsets))?;
+        d.set_item("m_site", PyArray1::from_vec(py, missing_site))?;
+    }
+    if let Some(s) = subset {
+        site_table_into_dict(py, &d, "subset_", s.sites)?;
+        d.set_item("call_local", PyArray1::from_vec(py, s.call_local))?;
+        if missing {
+            d.set_item("m_local", PyArray1::from_vec(py, s.missing_local))?;
+        }
+    }
+    Ok(d)
+}
+
+fn site_table_into_dict<'py>(
+    py: Python<'py>,
+    d: &Bound<'py, PyDict>,
+    prefix: &str,
+    t: SiteTable,
+) -> PyResult<()> {
+    d.set_item(
+        format!("{prefix}site_id"),
+        PyArray1::from_vec(py, t.site_id),
+    )?;
+    d.set_item(format!("{prefix}pos"), PyArray1::from_vec(py, t.pos))?;
+    d.set_item(format!("{prefix}class"), PyArray1::from_vec(py, t.class))?;
+    d.set_item(format!("{prefix}key"), PyArray1::from_vec(py, t.key))?;
+    d.set_item(
+        format!("{prefix}del_len"),
+        PyArray1::from_vec(py, t.del_len),
+    )?;
+    Ok(())
+}
+
+impl PyContigReader3 {
+    fn run_ids<'py>(
+        &self,
+        py: Python<'py>,
+        cells: Vec<(u32, u32)>,
+        regions: Vec<(u32, u32)>,
+        q: IdsQuery,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if q.want_missing && self.missingness != Missingness::Recorded {
+            return Err(missingness_unknown(
+                py,
+                "missing=True needs a store whose missingness is 'recorded'; this \
+                 store's is 'unknown' (no-calls were never stored)",
+            ));
+        }
+        let out = py
+            .detach(|| guard(|| self.inner.query_batch_ids(&cells, &regions, q)))?
+            .map_err(read_err)?;
+        ids_into_dict(py, out, q.want_missing)
+    }
+}
+
+#[pymethods]
+impl PyContigReader3 {
+    /// Contig-stable site ids (`ContigReader3::query_batch_ids`) of every
+    /// requested hap's calls in every region, cells region-major as
+    /// `decode_batch`. Returns a dict: `off` (u64, n_cells + 1) and `site`
+    /// (u32 ids, calls in `decode_batch` order); with `missing`, `m_off` /
+    /// `m_site`; with `subset`, the batch's distinct sites (`subset_site_id`
+    /// ascending, `subset_pos`, `subset_class` 0 SNP / 1 indel, `subset_key`,
+    /// `subset_del_len`) and `call_local` / `m_local`, each call's index into
+    /// them. Releases the GIL.
+    #[pyo3(signature = (regions, haps=None, missing=false, overlap="variant", subset=false, sort_cells=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_batch_ids<'py>(
+        &self,
+        py: Python<'py>,
+        regions: Vec<(u32, u32)>,
+        haps: Option<Vec<u32>>,
+        missing: bool,
+        overlap: &str,
+        subset: bool,
+        sort_cells: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let overlap = parse_overlap(overlap)?;
+        let cells = self.cells(regions.len(), haps)?;
+        let q = IdsQuery {
+            want_missing: missing,
+            overlap,
+            subset,
+            sort_cells,
+        };
+        self.run_ids(py, cells, regions, q)
+    }
+
+    /// `query_batch_ids` over `(region i, sample i)` pairs, cells
+    /// `i * ploidy + p` as `decode_pairs` (the GenVarLoader batch shape).
+    #[pyo3(signature = (starts, ends, samples, missing=false, subset=false, sort_cells=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn query_pairs_ids<'py>(
+        &self,
+        py: Python<'py>,
+        starts: Vec<u32>,
+        ends: Vec<u32>,
+        samples: Vec<u32>,
+        missing: bool,
+        subset: bool,
+        sort_cells: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (cells, regions) = self.pair_cells(starts, ends, samples)?;
+        let q = IdsQuery {
+            want_missing: missing,
+            overlap: Overlap::Variant,
+            subset,
+            sort_cells,
+        };
+        self.run_ids(py, cells, regions, q)
+    }
+
+    /// Number of site ids on this contig (the union of every callset's
+    /// site list).
+    fn n_site_ids(&self) -> PyResult<u64> {
+        guard(|| self.inner.n_site_ids())?.map_err(read_err)
+    }
+
+    /// Site table for ids `[start, end)` (`end` defaults to `n_site_ids`):
+    /// dict of `site_id`, `pos`, `class`, `key`, `del_len`.
+    #[pyo3(signature = (start=0, end=None))]
+    fn site_table<'py>(
+        &self,
+        py: Python<'py>,
+        start: u64,
+        end: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let n = guard(|| self.inner.n_site_ids())?.map_err(read_err)?;
+        let end = end.unwrap_or(n);
+        if end > n || start > end {
+            return Err(PyValueError::new_err(format!(
+                "site id range [{start}, {end}) is outside [0, {n})"
+            )));
+        }
+        let t = py
+            .detach(|| guard(|| self.inner.site_table(start..end)))?
+            .map_err(read_err)?;
+        let d = PyDict::new(py);
+        site_table_into_dict(py, &d, "", t)?;
+        Ok(d)
+    }
+
+    /// INFO row of site `id` in callset `callset`'s `info/*.bin` files, or
+    /// `None` if that callset does not list the site.
+    fn site_info_row(&self, callset: usize, id: u32) -> PyResult<Option<usize>> {
+        let n = self.n_callsets;
+        if callset >= n {
+            return Err(PyValueError::new_err(format!(
+                "callset {callset} out of range (store has {n})"
+            )));
+        }
+        guard(|| self.inner.site_info_row(callset, id))?.map_err(read_err)
+    }
+
+    /// Callset index of global hap `hap`.
+    fn hap_callset(&self, hap: u32) -> PyResult<usize> {
+        self.check_hap(hap)?;
+        Ok(self.inner.hap_callset(hap))
+    }
+
+    /// The long-allele LUT as `(alleles u8, offsets u64)` copies (the Rust
+    /// API, `ContigReader3::long_allele_lut`, is zero-copy). Offsets are
+    /// validated first (monotone, starting at 0, within the alleles):
+    /// corrupt ones raise `OSError`.
+    #[allow(clippy::type_complexity)]
+    fn long_allele_lut<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<u64>>)> {
+        let v = guard(|| self.inner.long_allele_lut())?.map_err(read_err)?;
+        let offs: Vec<u64> = (0..=v.n_rows())
+            .map_while(|i| v.offset(i))
+            .take(v.offsets_le.len() / 8)
+            .collect();
+        Ok((
+            PyArray1::from_slice(py, v.alleles),
+            PyArray1::from_vec(py, offs),
+        ))
+    }
+
+    /// `MADV_RANDOM` (or back to normal) on this contig's `chunks.bin`.
+    fn advise_random(&self, random: bool) -> PyResult<()> {
+        self.inner
+            .advise_chunks_random(random)
+            .map_err(|e| PyIOError::new_err(e.to_string()))
     }
 }
 

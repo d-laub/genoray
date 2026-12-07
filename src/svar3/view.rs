@@ -49,6 +49,12 @@
 //! Samples are grouped by source callset (callsets in store order, samples
 //! in the caller's order within one), since a callset's blocks are
 //! contiguous. Callsets with no kept sample are dropped.
+//!
+//! A view that keeps several callsets gets each contig's site-id map
+//! (`site_ids/{n}.bin`, [`super::site_ids`]), written from the view's site
+//! lists by the append-time writer; the view declares `site_ids_map` as
+//! every new store does. Ids are those of the view (the union of its
+//! callsets' selected sites), not the source's.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -71,7 +77,7 @@ use super::sitelist;
 use super::tile::{HapSet, SiteFormat, Tile, Tiler};
 use super::write::{
     ChunkWriter, FormatSpec, IlenPrefix, StoreLock, committed_lens, create_dir, io_err,
-    read_prefix, write_synced,
+    read_prefix, write_site_ids, write_synced,
 };
 
 /// Comparison of a [`CallFilter3`].
@@ -1049,6 +1055,10 @@ fn view_contig(
             sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
         }
         base = committed_lens(&paths, ip_on, cx.meta.has_chunk_checksum())?;
+    }
+    // Several callsets: the contig's site-id map, from the view's lists.
+    if cx.callsets.len() > 1 {
+        write_site_ids(cx.out, contig, cx.callsets.len())?;
     }
     for dir in [
         paths.contig_dir().join("callsets"),

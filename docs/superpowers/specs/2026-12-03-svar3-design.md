@@ -380,15 +380,20 @@ notes in `layout.rs`):
     matching `chunk_crc32.bin` row (and set `committed[c].chunk_crc32` to
     the new length), or recompute the CRC for chunks it re-lays out;
     otherwise drop `chunk_checksum` from the output's features and write
-    no `chunk_crc32.bin` / committed key. A feature whose data was not
-    kept consistent must never be left declared.
+    no `chunk_crc32.bin` / committed key. For `site_ids_map`: write
+    `{contig}/site_ids/{n}.bin` for the output's callset count `n` (when
+    `n > 1`) from the output's site lists; a byte copy of the map is valid
+    only when every callset and its site lists are copied unchanged;
+    otherwise drop `site_ids_map` and write no `site_ids/`. A feature whose
+    data was not kept consistent must never be left declared.
   - Every new key or file must come with a feature name; nothing new may
     appear in a store silently.
 - **Minor version.** `format_minor` records the writer's format revision
-  (0 = no features; 1 = `chunk_checksum`). It is informational: readers
-  never gate on it, features do. An absent `format_minor` / `features` is
-  minor 0 with no features, so stores written before this section still
-  read (and append, without checksums).
+  (0 = no features; 1 = `chunk_checksum`; 2 = `site_ids_map`). It is
+  informational: readers never gate on it, features do, and an append
+  keeps the store's value. An absent `format_minor` / `features` is minor 0
+  with no features, so stores written before this section still read (and
+  append, without checksums).
 - **Binary files.** `SV3C` chunks and `SV3SITES` site lists carry a u16
   codec version (a major: other values are refused) and a u16 `flags`
   field: bits 0-7 required (an unknown set bit is refused), bits 8-15
@@ -416,6 +421,19 @@ first full validation, and a mismatch names contig, block and tile.
 `ilen_prefix*` and the index files have no checksum (they are validated
 structurally when a contig is opened).
 
+`site_ids_map` (optional, minor 2): `{contig}/site_ids/{n}.bin` is the
+site-id map of a store with `n > 1` callsets (the union of every callset's
+site list as contig-stable site ids; format in `src/svar3/site_ids.rs`),
+written by the append that made the store `n` wide. Every new store
+declares it, single-callset ones included (they have no map yet): the
+feature means "this store's writers keep the map", so a build that does not
+know it refuses to append instead of producing a multi-callset store
+without a map. Every append writes the map for its new callset count and
+declares the feature, also on a store that lacked it (the map is rebuilt
+from all site lists, so nothing older is needed). Readers use a map only
+when the feature is declared: on a multi-callset store without it, site-id
+queries fail with a "re-convert" error and every other read works.
+
 ## 7. Write path
 
 Reuse readers, normalization, atomization and `chunk_assembler`. Change
@@ -436,10 +454,12 @@ Conversions: `from_vcf`, `from_vcf_list`, `from_pgen`, `from_svar2`,
 
 - `subset_contigs`, `split_by_contig`, `concat` copy whole contig
   directories byte for byte and commit a new `meta.json` (6.1 applies: copied
-  `chunk_crc32.bin` rows are carried, and `concat` sources must agree on
-  features).
+  `chunk_crc32.bin` rows are carried, a contig's `site_ids/` is copied
+  with its directory, and `concat` sources must agree on features).
 - `write_view(regions, samples, fields)` re-tiles a subset through the
-  normal writer (fresh layout, recomputed checksums):
+  normal writer (fresh layout, recomputed checksums; a view keeping more
+  than one callset gets each contig's site-id map, written from the view's
+  site lists by the append-time writer, so its ids are the view's own):
   - **Samples are grouped by callset**: callsets keep store order, kept
     samples the caller's order within a callset; a callset with no kept
     sample is dropped. Each view callset lists exactly the source callset's

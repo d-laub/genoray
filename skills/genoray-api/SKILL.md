@@ -1611,7 +1611,10 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     `append` (`ValueError`, raised before the append warning): an append
     would change both. With `mode="hardlink"` both stores refuse; with
     `mode="symlink"` only the output (the store holding the symlinks) does,
-    so appending to the source silently changes the linked output too.
+    so appending to the source silently changes the linked output too. That
+    append also deletes the source's superseded site-id map
+    (`site_ids/{n}.bin`) through the shared directories, so site-id queries
+    on the linked output then fail; re-copy it, or use `mode="copy"`.
     Sources are validated before anything is written, but with
     `overwrite=True` the old `output` is deleted first, so a failure while
     copying leaves **no store** at `output` (no `meta.json`); with

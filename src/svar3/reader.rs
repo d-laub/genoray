@@ -112,6 +112,31 @@
 //! lower bound per marker for SNPs, a merge-join of markers and indel rows
 //! for indels), once per call; skipped for single-callset stores.
 //!
+//! # Site ids ([`ContigReader3::query_batch_ids`], GenVarLoader)
+//!
+//! A site's id is its rank in the sorted union, over every callset, of the
+//! callset site lists' `(pos, class Snp < Indel, key, dup)` rows (`dup`:
+//! the row's ordinal among equal `(pos, key)` rows of its list, so
+//! duplicate atoms are distinct sites). Ids are dense, follow decode order,
+//! and are the same from every callset's haps; continuation rows report
+//! their original's id. Single-callset stores compute them from the two
+//! site lists (`class row + rows of the other class before it`).
+//! Multi-callset stores read `site_ids/{n_callsets}.bin` (written by the
+//! append that made the store `n_callsets` wide; format in
+//! [`super::site_ids`]), mmapped and validated at `open`, only when
+//! `meta.json` declares the `site_ids_map` feature: a map that fails
+//! validation fails `open`; a missing one, or a store without the feature
+//! (appended by a build that did not keep maps), fails only id queries. Ids are
+//! stable for a committed store, not across appends (an append can insert
+//! sites). [`ContigReader3::query_batch_ids`] returns per-cell id CSRs (and
+//! optionally the batch's sorted distinct sites plus each call's index into
+//! them) without copying alleles; [`ContigReader3::site_table`] /
+//! [`ContigReader3::site_columns`] give `(pos, class, key, del_len)` per id
+//! and [`ContigReader3::long_allele_lut`] the zero-copy LUT to decode keys.
+//! It processes cells sorted by `(tile, block, hap)` and scatters results
+//! back, so cell order never changes the output.
+//!
+
 //! # Errors
 //!
 //! `open` returns `io::Error` for a missing contig, unreadable files, a
@@ -155,8 +180,9 @@ use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::layout::Paths3;
 use super::meta::Meta3;
+use super::site_ids::SiteIdLayout;
 use super::site_table::SbCursor;
-use super::sitelist::{SiteList, SiteListLayout};
+use super::sitelist::{RowCursor, SiteList, SiteListLayout};
 use crate::field::FieldCategory;
 use crate::field_finalize::{ResolvedField, encode};
 
@@ -276,23 +302,48 @@ struct FieldAt {
     loc: CallLoc,
 }
 
-/// INFO rows of one chunk's sites, memoized across the haps of its block
-/// read in one task (each site's callset row is looked up once).
+/// Callset rows (and site ids) of one chunk's sites, memoized across the
+/// haps of its block read in one task (each site's callset row is looked
+/// up once).
 #[derive(Debug, Default)]
-struct InfoMemo {
-    /// Per chunk site: its INFO row + 1 (0 = not looked up yet).
+struct InfoMemo<'a> {
+    /// Per chunk site: its callset class row + 1 (0 = not looked up yet).
     rows: Vec<u64>,
+    /// Per chunk site: its site id + 1 (0 = not looked up yet).
+    ids: Vec<u64>,
     /// Per class: the callset rows at positions inside the chunk's tile,
     /// which hold every non-continuation site of the chunk (found on first
     /// need).
     tile_rows: Option<[Range<usize>; 2]>,
+    /// Per class: merge cursors for ids ([`InfoMemo::site_id_merge`]).
+    cursors: [Option<IdCursors<'a>>; 2],
 }
 
-impl InfoMemo {
-    /// INFO row of chunk site `idx` (`s`, reported at `pos`, in the tile
-    /// `[ts, ts + tile_size)`), if `callset` lists it.
+impl<'a> InfoMemo<'a> {
+    /// Per class: the callset rows at positions inside the tile `[ts, ts +
+    /// tile_size)`.
+    fn tile_rows(&mut self, callset: &CallsetSites, ts: u64, tile_size: u32) -> &[Range<usize>; 2] {
+        self.tile_rows.get_or_insert_with(|| {
+            let lo = u32::try_from(ts).unwrap_or(u32::MAX);
+            let hi = u32::try_from(ts + tile_size as u64).unwrap_or(u32::MAX);
+            [Class::Snp, Class::Indel].map(|c| {
+                let l = callset.list(c);
+                let a = l.lower_bound(0, lo);
+                // The last tile ends past u32: every row from `a` on.
+                let b = if ts + tile_size as u64 > u32::MAX as u64 {
+                    l.n_rows()
+                } else {
+                    l.lower_bound(a, hi)
+                };
+                a..b
+            })
+        })
+    }
+
+    /// Row of chunk site `idx` (`s`, reported at `pos`, in the tile `[ts,
+    /// ts + tile_size)`) in its class's list of `callset`, if listed.
     #[allow(clippy::too_many_arguments)]
-    fn row(
+    fn class_row(
         &mut self,
         callset: &CallsetSites,
         n_sites: u32,
@@ -305,39 +356,199 @@ impl InfoMemo {
         if self.rows.len() != n_sites as usize {
             self.rows = vec![0; n_sites as usize];
         }
-        let slot = self.rows.get_mut(idx as usize)?;
-        if *slot != 0 {
-            return Some((*slot - 1) as usize);
+        let slot = *self.rows.get(idx as usize)?;
+        if slot != 0 {
+            return Some((slot - 1) as usize);
         }
         let list = callset.list(s.class);
         let r = if s.cont_start.is_none() {
             // Positions in the tile: search only the tile's rows.
-            let tr = self.tile_rows.get_or_insert_with(|| {
-                let lo = u32::try_from(ts).unwrap_or(u32::MAX);
-                let hi = u32::try_from(ts + tile_size as u64).unwrap_or(u32::MAX);
-                [Class::Snp, Class::Indel].map(|c| {
-                    let l = callset.list(c);
-                    let a = l.lower_bound(0, lo);
-                    // The last tile ends past u32: every row from `a` on.
-                    let b = if ts + tile_size as u64 > u32::MAX as u64 {
-                        l.n_rows()
-                    } else {
-                        l.lower_bound(a, hi)
-                    };
-                    a..b
-                })
-            });
-            list.row_of_in(tr[s.class as usize].clone(), pos, s.key, s.dup)
+            let tr = self.tile_rows(callset, ts, tile_size)[s.class as usize].clone();
+            list.row_of_in(tr, pos, s.key, s.dup)
         } else {
             list.row_of(pos, s.key, s.dup)
         }?;
-        let row = match s.class {
+        self.rows[idx as usize] = r as u64 + 1;
+        Some(r)
+    }
+
+    /// INFO row of chunk site `idx` (as [`Self::class_row`]): the callset's
+    /// SNP rows, then its indel rows.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &mut self,
+        callset: &CallsetSites,
+        n_sites: u32,
+        idx: u32,
+        s: &SiteOut,
+        pos: u32,
+        ts: u64,
+        tile_size: u32,
+    ) -> Option<usize> {
+        let r = self.class_row(callset, n_sites, idx, s, pos, ts, tile_size)?;
+        Some(match s.class {
             Class::Snp => r,
             Class::Indel => callset.n_rows(Class::Snp) + r,
-        };
-        *slot = row as u64 + 1;
-        Some(row)
+        })
     }
+
+    /// Site id ([`super::site_ids`]) of chunk site `idx` of a chunk of a
+    /// block of callset `cs` (as [`Self::class_row`]).
+    #[allow(clippy::too_many_arguments)]
+    fn site_id(
+        &mut self,
+        reader: &ContigReader3,
+        cs: usize,
+        n_sites: u32,
+        idx: u32,
+        s: &SiteOut,
+        pos: u32,
+        ts: u64,
+        tile_size: u32,
+    ) -> Result<u32, ReadError> {
+        if self.ids.len() != n_sites as usize {
+            self.ids = vec![0; n_sites as usize];
+        }
+        if let Some(&slot) = self.ids.get(idx as usize)
+            && slot != 0
+        {
+            return Ok((slot - 1) as u32);
+        }
+        let callset = &reader.callsets[cs];
+        let row = self
+            .class_row(callset, n_sites, idx, s, pos, ts, tile_size)
+            .ok_or_else(|| {
+                ReadError::Corrupt(format!(
+                    "SVAR3 site (pos {pos}, key {}) of a chunk is not in callset {cs}'s site \
+                     list",
+                    s.key
+                ))
+            })?;
+        // A site in the tile has the other class's rows before the tile
+        // before it and those after the tile after it: search the tile's.
+        let other = match s.class {
+            Class::Snp => Class::Indel,
+            Class::Indel => Class::Snp,
+        };
+        let hint = if s.cont_start.is_none() {
+            self.tile_rows(callset, ts, tile_size)[other as usize].clone()
+        } else {
+            0..callset.n_rows(other)
+        };
+        let id = reader.id_of_row(cs, s.class, row, pos, s.key, hint)?;
+        if let Some(slot) = self.ids.get_mut(idx as usize) {
+            *slot = id as u64 + 1;
+        }
+        Ok(id)
+    }
+
+    /// Site id of chunk site `idx` (as [`Self::site_id`], same ids and
+    /// errors), found by a forward merge instead of a lookup: a hap's calls
+    /// arrive in ascending `(pos, key)` order within a class, as the
+    /// callset's site list is sorted, so a per-class [`RowCursor`] kept here
+    /// moves forward to each call's row ([`RowCursor::seek_ge`]: steps for
+    /// short gaps, block heads and the Elias-Fano high bits for long ones),
+    /// and restarts at the tile's first row when a later hap's walk starts
+    /// over. A single-callset store's id also counts the other class's rows
+    /// before the site: a second cursor, moved the same way. A multi-callset
+    /// store maps the row through its site-id map (with the same source
+    /// checks). Continuation rows, and a site not where the merge expects
+    /// it, go through [`Self::site_id`]. Each chunk site is resolved once
+    /// per memo; the other haps of the block reuse it.
+    #[allow(clippy::too_many_arguments)]
+    fn site_id_merge(
+        &mut self,
+        reader: &'a ContigReader3,
+        cs: usize,
+        n_sites: u32,
+        idx: u32,
+        s: &SiteOut,
+        pos: u32,
+        ts: u64,
+        tile_size: u32,
+    ) -> Result<u32, ReadError> {
+        if self.ids.len() != n_sites as usize {
+            self.ids = vec![0; n_sites as usize];
+        }
+        if let Some(&slot) = self.ids.get(idx as usize)
+            && slot != 0
+        {
+            return Ok((slot - 1) as u32);
+        }
+        if s.cont_start.is_some() {
+            // The original is in an earlier tile: one lookup.
+            return self.site_id(reader, cs, n_sites, idx, s, pos, ts, tile_size);
+        }
+        let callset = &reader.callsets[cs];
+        let tr = self.tile_rows(callset, ts, tile_size).clone();
+        let class = s.class;
+        let other = match class {
+            Class::Snp => Class::Indel,
+            Class::Indel => Class::Snp,
+        };
+        let (list, olist) = (callset.list(class), callset.list(other));
+        let (rows, orows) = (tr[class as usize].clone(), tr[other as usize].clone());
+        let c = self.cursors[class as usize].get_or_insert_with(|| IdCursors {
+            lc: list.cursor(rows.start),
+            last: (0, 0),
+            oc: olist.cursor(orows.start),
+            olast: 0,
+        });
+        if (pos, s.key) < c.last {
+            c.lc.seek(rows.start);
+        }
+        c.last = (pos, s.key);
+        let lc = &mut c.lc;
+        lc.seek_ge(pos, rows.end);
+        while lc.row() < rows.end && lc.pos() == pos && lc.key() < s.key {
+            lc.advance();
+        }
+        let row = lc.row() + s.dup as usize;
+        let found = lc.row() < rows.end
+            && lc.pos() == pos
+            && lc.key() == s.key
+            && (s.dup == 0
+                || (row < rows.end && list.pos_at(row) == pos && list.key_at(row) == s.key));
+        if !found {
+            return self.site_id(reader, cs, n_sites, idx, s, pos, ts, tile_size);
+        }
+        let id = if reader.site_ids.is_none() {
+            // Other-class rows before the site: indels at `< pos` for a
+            // SNP, SNPs at `<= pos` for an indel.
+            let bound = match class {
+                Class::Snp => Some(pos),
+                Class::Indel => pos.checked_add(1),
+            };
+            let before = match bound {
+                Some(p) => {
+                    if p < c.olast {
+                        c.oc.seek(orows.start);
+                    }
+                    c.olast = p;
+                    c.oc.seek_ge(p, orows.end);
+                    c.oc.row().min(orows.end)
+                }
+                None => callset.n_rows(Class::Snp),
+            };
+            u32::try_from(row + before)
+                .map_err(|_| ReadError::Corrupt("more than 2^32 sites on a contig".into()))?
+        } else {
+            reader.map_id(cs, class, row, pos, s.key)?
+        };
+        self.ids[idx as usize] = id as u64 + 1;
+        Ok(id)
+    }
+}
+
+/// [`InfoMemo::site_id_merge`]'s cursors for one class of one chunk: into
+/// the class's site list (at the lower bound of target `last`) and the
+/// other class's (at the lower bound of position `olast`).
+#[derive(Debug, Clone)]
+struct IdCursors<'a> {
+    lc: RowCursor<'a>,
+    last: (u32, u32),
+    oc: RowCursor<'a>,
+    olast: u32,
 }
 
 /// Small per-task cache of parsed chunks, so the haps of one block read in
@@ -349,7 +560,7 @@ struct ViewCache<'a> {
     owner: usize,
     /// Chunk row, view, FORMAT columns (parsed on first need), INFO rows
     /// found so far.
-    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>, InfoMemo)>,
+    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>, InfoMemo<'a>)>,
 }
 
 /// Reusable per-hap output (and scratch): [`ContigReader3::query_hap`] clears
@@ -361,6 +572,10 @@ pub struct HapOut<'a> {
     /// Per selected field: values of `calls` in read order (before the
     /// sort), `itemsize` bytes each; call `c`'s are at `c.fidx`.
     pub field_vals: Vec<Vec<u8>>,
+    /// Site ids of `calls` / `missing` in read order (id queries only);
+    /// call `c`'s is at `c.fidx`.
+    call_ids: Vec<u32>,
+    missing_ids: Vec<u32>,
     views: ViewCache<'a>,
 }
 
@@ -641,6 +856,9 @@ pub enum ReadError {
     Corrupt(String),
     /// A field read met files that disagree with `meta.json`.
     Field(FieldReadError),
+    /// The store lacks data a query needs (not corruption): e.g. site ids
+    /// on a multi-callset store with no declared site-id map.
+    Unsupported(String),
 }
 
 impl ReadError {
@@ -652,7 +870,7 @@ impl ReadError {
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Corrupt(m) => f.write_str(m),
+            Self::Corrupt(m) | Self::Unsupported(m) => f.write_str(m),
             Self::Field(e) => e.fmt(f),
         }
     }
@@ -773,6 +991,13 @@ pub struct ContigReader3 {
     /// (`ChunkView::run_has_trusted`). Memory is one pointer per row plus
     /// `n_haps / 8` bytes per row a slab has touched.
     hap_validated: Vec<OnceLock<Box<[AtomicU64]>>>,
+    /// Multi-callset stores: the site-id map for the store's callset count
+    /// (`site_ids/{n}.bin`, [`super::site_ids`]), if written.
+    site_ids: Option<(Bytes, SiteIdLayout)>,
+    /// Multi-callset store without the `site_ids_map` feature whose map
+    /// file exists anyway (appended by a build that wrote maps before the
+    /// feature was declared): never used, only named in the id error.
+    site_ids_undeclared: bool,
 }
 
 /// One selected field, resolved for a query.
@@ -792,6 +1017,9 @@ struct How {
     overlap: Overlap,
     /// Decode ALT bytes (`false`: `Call::alt` is empty, `ilen` still set).
     alleles: bool,
+    /// Look up each call's site id into `HapOut::{call,missing}_ids`
+    /// (`Call::fidx` indexes them; no fields then).
+    ids: bool,
 }
 
 /// Is a site at `pos` deleting `del_len` bases in `[qs, qe)` under `overlap`?
@@ -1015,7 +1243,33 @@ impl ContigReader3 {
                 max_del: OnceLock::new(),
             });
         }
+        let site_ids = if callsets.len() > 1 && meta.has_site_ids_map() {
+            let path = p.site_ids_bin(callsets.len());
+            // NotFound from either call is an absent map (only id queries
+            // fail): an append may delete this count's map between them
+            // once it commits a wider meta.json.
+            match std::fs::metadata(&path).and_then(|m| Bytes::open(&path, m.len())) {
+                Ok(b) => {
+                    let want: Vec<[usize; 2]> = callsets
+                        .iter()
+                        .map(|c| [c.n_rows(Class::Snp), c.n_rows(Class::Indel)])
+                        .collect();
+                    let l = SiteIdLayout::parse(b.get(), &want)
+                        .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+                    Some((b, l))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let site_ids_undeclared = callsets.len() > 1
+            && !meta.has_site_ids_map()
+            && p.site_ids_bin(callsets.len()).exists();
         Ok(ContigReader3 {
+            site_ids,
+            site_ids_undeclared,
             contig: contig.to_string(),
             callsets,
             chunks,
@@ -1373,6 +1627,7 @@ impl ContigReader3 {
             want_missing,
             overlap: Overlap::Variant,
             alleles: true,
+            ids: false,
         };
         self.query_hap_sel(hap, qs, qe, how, &sel, out)
     }
@@ -1391,6 +1646,7 @@ impl ContigReader3 {
             want_missing,
             overlap,
             alleles: true,
+            ids: false,
         };
         self.query_hap_sel(hap, qs, qe, how, &[], out)
     }
@@ -1425,6 +1681,7 @@ impl ContigReader3 {
             want_missing: false,
             overlap: Overlap::Variant,
             alleles: false,
+            ids: false,
         };
         self.query_hap_sel(hap, qs, qe, how, &[], out)?;
         let (qs, qe) = (qs as i64, qe as i64);
@@ -1488,9 +1745,12 @@ impl ContigReader3 {
             want_missing,
             overlap,
             alleles,
+            ids: _,
         } = how;
         out.calls.clear();
         out.missing.clear();
+        out.call_ids.clear();
+        out.missing_ids.clear();
         out.field_vals.resize_with(sel.len(), Vec::new);
         for v in &mut out.field_vals {
             v.clear();
@@ -1506,7 +1766,8 @@ impl ContigReader3 {
         if qs > qe || nt == 0 {
             return Ok(());
         }
-        let callset = &self.callsets[self.block_callset[b] as usize];
+        let cs_idx = self.block_callset[b] as usize;
+        let callset = &self.callsets[cs_idx];
         let want_info = sel.iter().any(|s| s.fmt.is_none());
         let n_fmt_want = sel.iter().filter_map(|s| s.fmt).max().map_or(0, |f| f + 1);
         // An empty region `[qs, qs)` still matches deletions strictly
@@ -1598,9 +1859,13 @@ impl ContigReader3 {
                     // The range's start sub-block, for the walk's dense rank.
                     let seed = sbc;
                     let is_call = kind == CallKind::Carrier;
-                    let (dst, vals) = match kind {
-                        CallKind::Carrier => (&mut out.calls, &mut out.field_vals),
-                        CallKind::Missing => (&mut out.missing, &mut out.field_vals),
+                    let (dst, vals, id_dst) = match kind {
+                        CallKind::Carrier => {
+                            (&mut out.calls, &mut out.field_vals, &mut out.call_ids)
+                        }
+                        CallKind::Missing => {
+                            (&mut out.missing, &mut out.field_vals, &mut out.missing_ids)
+                        }
                     };
                     let mut err: Option<ReadError> = None;
                     let mut on_call = |idx: u32, loc: CallLoc| {
@@ -1622,7 +1887,20 @@ impl ContigReader3 {
                                     return;
                                 }
                             };
-                            let fidx = if is_call && !sel.is_empty() {
+                            let fidx = if how.ids {
+                                match memo
+                                    .site_id_merge(self, cs_idx, n_sites, idx, &s, pos, ts, t_size)
+                                {
+                                    Ok(id) => {
+                                        id_dst.push(id);
+                                        id_dst.len() as u32 - 1
+                                    }
+                                    Err(e) => {
+                                        err = Some(e);
+                                        return;
+                                    }
+                                }
+                            } else if is_call && !sel.is_empty() {
                                 let fidx = dst.len() as u32;
                                 let info_row = if want_info {
                                     memo.row(callset, n_sites, idx, &s, pos, ts, t_size)
@@ -1888,6 +2166,7 @@ impl ContigReader3 {
             want_missing,
             overlap,
             alleles: true,
+            ids: false,
         };
         let sel = self.selection(fields);
         let sizes: Vec<usize> = sel.iter().map(|s| s.itemsize).collect();
@@ -1917,6 +2196,679 @@ impl ContigReader3 {
         Ok(BatchOut3 {
             calls: CallsCsr::concat(calls, cells.len()),
             missing: CallsCsr::concat(missing, cells.len()),
+        })
+    }
+}
+
+// ------------------------------------------------------------ site ids
+
+/// Options of [`ContigReader3::query_batch_ids`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdsQuery {
+    /// Also return the no-call atoms of each cell ([`BatchIds::missing_site`]).
+    pub want_missing: bool,
+    pub overlap: Overlap,
+    /// Also return [`BatchIds::subset`]: the batch's distinct sites and each
+    /// call's index among them.
+    pub subset: bool,
+    /// Read the cells in `(tile of the region start, hap)` order (so cells
+    /// sharing a chunk are read together, and chunks in file order), then
+    /// scatter the results back to caller order. Output is identical either
+    /// way. Default `true`.
+    pub sort_cells: bool,
+}
+
+impl Default for IdsQuery {
+    fn default() -> Self {
+        IdsQuery {
+            want_missing: false,
+            overlap: Overlap::Variant,
+            subset: false,
+            sort_cells: true,
+        }
+    }
+}
+
+/// Site columns by site id ([`super::site_ids`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteTable {
+    pub site_id: Vec<u32>,
+    /// 0-based POS (an indel's anchor base).
+    pub pos: Vec<u32>,
+    /// 0 SNP, 1 indel.
+    pub class: Vec<u8>,
+    /// SNP: 2-bit code; indel: svar2 u32 key.
+    pub key: Vec<u32>,
+    /// Reference bases an indel deletes after its anchor (0 for SNPs and
+    /// insertions).
+    pub del_len: Vec<u32>,
+}
+
+impl SiteTable {
+    fn with_capacity(n: usize) -> Self {
+        SiteTable {
+            site_id: Vec::with_capacity(n),
+            pos: Vec::with_capacity(n),
+            class: Vec::with_capacity(n),
+            key: Vec::with_capacity(n),
+            del_len: Vec::with_capacity(n),
+        }
+    }
+
+    fn push(&mut self, id: u32, pos: u32, class: Class, key: u32) {
+        self.site_id.push(id);
+        self.pos.push(pos);
+        self.class.push(class as u8);
+        self.key.push(key);
+        self.del_len.push(match class {
+            Class::Snp => 0,
+            Class::Indel => svar2_codec::deletion_len(key),
+        });
+    }
+}
+
+/// The distinct sites of a [`BatchIds`] (`subset = true`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteSubset {
+    /// The sites referenced by any call or no-call of the batch, ascending
+    /// by id.
+    pub sites: SiteTable,
+    /// Per call: index of its site in `sites` (`sites.site_id[call_local[j]]
+    /// == call_site[j]`).
+    pub call_local: Vec<u32>,
+    /// The same for `missing_site`.
+    pub missing_local: Vec<u32>,
+}
+
+/// Result of [`ContigReader3::query_batch_ids`]: per cell (caller order),
+/// the site ids of its calls, in the order [`ContigReader3::query_batch`]
+/// returns them (by `(pos, class, key)`). No allele bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchIds {
+    /// `n_cells + 1`: cell `i`'s calls are `call_site[off[i]..off[i + 1]]`.
+    pub cell_offsets: Vec<u64>,
+    pub call_site: Vec<u32>,
+    /// The same for no-call atoms; `n_cells + 1` zeros unless `want_missing`.
+    pub missing_offsets: Vec<u64>,
+    pub missing_site: Vec<u32>,
+    pub subset: Option<SiteSubset>,
+}
+
+/// Ordinal of `row` among the equal `(pos, key)` rows before it in `l`
+/// (duplicate atoms; almost always 0, so the walk is short).
+fn dup_of(l: SiteList<'_>, row: usize) -> usize {
+    let (pos, key) = (l.pos_at(row), l.key_at(row));
+    (0..row)
+        .rev()
+        .take_while(|&r| l.pos_at(r) == pos && l.key_at(r) == key)
+        .count()
+}
+
+/// Zero-copy view of a contig's long-allele LUT: allele `i` is
+/// `alleles[offset(i)..offset(i + 1)]` (indel keys with bit 0 set name row
+/// `key >> 1`). From [`ContigReader3::long_allele_lut`], which checks that
+/// the offsets are whole u64s, start at 0, never decrease and end within
+/// `alleles`, so every `offset` / `get` of a view it returns is in bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct LutView<'a> {
+    /// `long_alleles.bin`, as mmapped.
+    pub alleles: &'a [u8],
+    /// `long_allele_offsets.bin` as mmapped: `n_rows + 1` u64 LE (empty
+    /// when the contig has no LUT).
+    pub offsets_le: &'a [u8],
+}
+
+impl<'a> LutView<'a> {
+    /// Long alleles in the LUT.
+    pub fn n_rows(&self) -> usize {
+        (self.offsets_le.len() / 8).saturating_sub(1)
+    }
+
+    /// Offset `i`; `None` past `n_rows()` (or past the offsets file).
+    pub fn offset(&self, i: usize) -> Option<u64> {
+        let b = self.offsets_le.get(8 * i..8 * i + 8)?;
+        Some(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    /// Allele `i`; `None` if `i >= n_rows()` or its offsets do not name a
+    /// range of `alleles`.
+    pub fn get(&self, i: usize) -> Option<&'a [u8]> {
+        if i >= self.n_rows() {
+            return None;
+        }
+        let (a, b) = (self.offset(i)?, self.offset(i + 1)?);
+        self.alleles
+            .get(usize::try_from(a).ok()?..usize::try_from(b).ok()?)
+    }
+
+    /// The checks [`ContigReader3::long_allele_lut`] makes, O(n_rows).
+    fn validate(&self) -> Result<(), String> {
+        let o = self.offsets_le;
+        if !o.len().is_multiple_of(8) {
+            return Err(format!("LUT offsets are {} bytes, not whole u64s", o.len()));
+        }
+        if o.is_empty() {
+            return if self.alleles.is_empty() {
+                Ok(())
+            } else {
+                Err("LUT has alleles but no offsets".into())
+            };
+        }
+        let mut prev = 0u64;
+        for i in 0..o.len() / 8 {
+            let v = rd_u64(o, i);
+            if (i == 0 && v != 0) || v < prev {
+                return Err(format!("LUT offset {i} ({v}) is out of order"));
+            }
+            prev = v;
+        }
+        if prev > self.alleles.len() as u64 {
+            return Err(format!(
+                "LUT offsets end at {prev}, past the {} allele bytes",
+                self.alleles.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One part of [`ContigReader3::query_batch_ids`]: its cells (caller
+/// indices, in read order) and their outputs.
+#[derive(Default)]
+struct IdsPart {
+    cells: Vec<u32>,
+    lens: Vec<u32>,
+    ids: Vec<u32>,
+    m_lens: Vec<u32>,
+    m_ids: Vec<u32>,
+    /// With `subset`: the distinct sites of `ids` and `m_ids`, as `(id,
+    /// pos, class, key)` taken from the calls themselves, sorted by id.
+    uniq: Vec<(u32, u32, Class, u32)>,
+}
+
+/// Output buffer written by tasks at disjoint ranges.
+#[derive(Clone, Copy)]
+struct ScatterOut {
+    ptr: *mut u32,
+    len: usize,
+}
+
+// SAFETY: every cell's destination range is disjoint from every other's
+// (offsets are a prefix sum over distinct cells), and the buffer outlives
+// the tasks (`scatter` holds `&mut` until they join).
+unsafe impl Send for ScatterOut {}
+unsafe impl Sync for ScatterOut {}
+
+impl ScatterOut {
+    #[inline]
+    fn put(&self, at: usize, src: &[u32]) {
+        assert!(at + src.len() <= self.len, "scatter out of range");
+        // SAFETY: in bounds (checked); disjoint per cell (above).
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(at), src.len()) }
+    }
+}
+
+/// Offsets (caller order) and values of one CSR from the parts.
+fn scatter_ids(
+    parts: &[IdsPart],
+    n_cells: usize,
+    sel: impl Fn(&IdsPart) -> (&[u32], &[u32]) + Sync,
+) -> (Vec<u64>, Vec<u32>) {
+    let mut offsets = vec![0u64; n_cells + 1];
+    for p in parts {
+        let (lens, _) = sel(p);
+        for (&i, &l) in p.cells.iter().zip(lens) {
+            offsets[i as usize + 1] = l as u64;
+        }
+    }
+    for i in 0..n_cells {
+        offsets[i + 1] += offsets[i];
+    }
+    let mut out = vec![0u32; offsets[n_cells] as usize];
+    let dst = ScatterOut {
+        ptr: out.as_mut_ptr(),
+        len: out.len(),
+    };
+    let fill = |p: &IdsPart| {
+        let (lens, ids) = sel(p);
+        let mut at = 0usize;
+        for (&i, &l) in p.cells.iter().zip(lens) {
+            let l = l as usize;
+            dst.put(offsets[i as usize] as usize, &ids[at..at + l]);
+            at += l;
+        }
+    };
+    if out.len() < CONCAT_PAR_MIN_BYTES / 4 {
+        parts.iter().for_each(fill);
+    } else {
+        parts.par_iter().for_each(fill);
+    }
+    (offsets, out)
+}
+
+/// Single-callset id cursor: merged index `k = s + i` with `s` SNP and `i`
+/// indel rows before it.
+#[derive(Debug, Clone, Copy)]
+struct IdCursor {
+    s: usize,
+    i: usize,
+}
+
+impl ContigReader3 {
+    /// Site id of `cs`'s `class` row `row` (at `pos`): from the map of a
+    /// multi-callset store, else the row plus the other class's rows ordered
+    /// before it (one lower bound over `hint`, other-class rows known to
+    /// hold the answer: it is in `hint.start..=hint.end`).
+    ///
+    /// A map's id is checked against its source row: the source must be a
+    /// row of the same class at the same `(pos, key)` (the same row when it
+    /// is in `cs`), so an in-range but wrong forward entry is an error, not
+    /// a silently wrong id. Across callsets the duplicate ordinal must
+    /// match too, so a sibling duplicate atom's id is caught.
+    #[allow(clippy::too_many_arguments)]
+    fn id_of_row(
+        &self,
+        cs: usize,
+        class: Class,
+        row: usize,
+        pos: u32,
+        key: u32,
+        hint: Range<usize>,
+    ) -> Result<u32, ReadError> {
+        if self.site_ids.is_some() {
+            return self.map_id(cs, class, row, pos, key);
+        }
+        self.require_site_ids()?;
+        let c = &self.callsets[cs];
+        let before = match class {
+            Class::Snp => c.list(Class::Indel).lower_bound_in(hint, pos),
+            Class::Indel => match pos.checked_add(1) {
+                Some(p) => c.list(Class::Snp).lower_bound_in(hint, p),
+                None => c.n_rows(Class::Snp),
+            },
+        };
+        u32::try_from(row + before)
+            .map_err(|_| ReadError::Corrupt("more than 2^32 sites on a contig".into()))
+    }
+
+    /// Site id of `cs`'s `class` row `row` (at `(pos, key)`) from the map of
+    /// a multi-callset store, its source checked as [`Self::id_of_row`]
+    /// says. Panics without a map.
+    fn map_id(
+        &self,
+        cs: usize,
+        class: Class,
+        row: usize,
+        pos: u32,
+        key: u32,
+    ) -> Result<u32, ReadError> {
+        let (b, l) = self.site_ids.as_ref().expect("map_id needs a site-id map");
+        let b = b.get();
+        let bad = || {
+            ReadError::Corrupt(format!(
+                "SVAR3 site-id map has no valid id for callset {cs} {class:?} row {row}"
+            ))
+        };
+        let id = l.id_of(b, cs, class, row).ok_or_else(bad)?;
+        let (c0, class0, row0) = l.source(b, id).ok_or_else(bad)?;
+        let same = class0 == class
+            && if c0 == cs {
+                row0 == row
+            } else {
+                let src = self.callsets.get(c0).map(|c| c.list(class));
+                src.is_some_and(|li| {
+                    row0 < li.n_rows()
+                        && li.pos_at(row0) == pos
+                        && li.key_at(row0) == key
+                        && dup_of(li, row0) == dup_of(self.callsets[cs].list(class), row)
+                })
+            };
+        if !same {
+            return Err(bad());
+        }
+        Ok(id)
+    }
+
+    /// `Err` for a multi-callset store without its site-id map, or without
+    /// the `site_ids_map` feature (appended by a build that did not keep
+    /// maps: re-convert, or append with this build).
+    fn require_site_ids(&self) -> Result<(), ReadError> {
+        if self.callsets.len() > 1 && self.site_ids.is_none() {
+            let n = self.callsets.len();
+            return Err(ReadError::Unsupported(if self.site_ids_undeclared {
+                format!(
+                    "this multi-callset SVAR3 store has site_ids/{n}.bin but does not declare \
+                     feature site_ids_map, so the map is not trusted; appending with this \
+                     genoray, or re-converting, adds it"
+                )
+            } else {
+                format!(
+                    "this multi-callset SVAR3 store has no site-id map (site_ids/{n}.bin, \
+                     feature site_ids_map; written by append); appending with this genoray, \
+                     or re-converting, adds it"
+                )
+            }));
+        }
+        Ok(())
+    }
+
+    /// Number of site ids on this contig ([`super::site_ids`]): the size of
+    /// the union of every callset's site list. `Err` for a multi-callset
+    /// store without its site-id map.
+    pub fn n_site_ids(&self) -> Result<u64, ReadError> {
+        self.require_site_ids()?;
+        Ok(match (&self.site_ids, self.callsets.first()) {
+            (Some((_, l)), _) => l.n_ids(),
+            (None, Some(c)) => (c.n_rows(Class::Snp) + c.n_rows(Class::Indel)) as u64,
+            (None, None) => 0,
+        })
+    }
+
+    /// Callset (index into `meta.callsets`) of global hap `hap`. Panics if
+    /// `hap >= n_haps()`.
+    pub fn hap_callset(&self, hap: u32) -> usize {
+        self.block_callset[self.locate(hap).0] as usize
+    }
+
+    /// Single-callset store: cursor at merged index `k` (`k <= n_ids`).
+    fn id_cursor(&self, k: usize) -> IdCursor {
+        let c = &self.callsets[0];
+        let (snp, ind) = (c.list(Class::Snp), c.list(Class::Indel));
+        // SNP rows whose merged index `s + #indel rows with POS < pos(s)` is
+        // below `k` (monotone in s).
+        let (mut lo, mut hi) = (0usize, snp.n_rows().min(k));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if mid + ind.lower_bound(0, snp.pos_at(mid)) < k {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        IdCursor { s: lo, i: k - lo }
+    }
+
+    /// Single-callset store: the `(class, row)` at cursor `cur`, then step
+    /// past it. `None` past the end.
+    fn id_cursor_take(&self, cur: &mut IdCursor) -> Option<(Class, usize)> {
+        let c = &self.callsets[0];
+        let (snp, ind) = (c.list(Class::Snp), c.list(Class::Indel));
+        let (ns, ni) = (snp.n_rows(), ind.n_rows());
+        let take_snp = cur.s < ns && (cur.i >= ni || snp.pos_at(cur.s) <= ind.pos_at(cur.i));
+        if take_snp {
+            cur.s += 1;
+            Some((Class::Snp, cur.s - 1))
+        } else if cur.i < ni {
+            cur.i += 1;
+            Some((Class::Indel, cur.i - 1))
+        } else {
+            None
+        }
+    }
+
+    /// `(callset, class, row)` of every id of `ids` (any order), in order:
+    /// a row of the first callset listing the site.
+    fn rows_of_ids(
+        &self,
+        ids: impl IntoIterator<Item = u32>,
+        mut f: impl FnMut(u32, usize, Class, usize),
+    ) -> Result<(), ReadError> {
+        self.require_site_ids()?;
+        let n = self.n_site_ids()?;
+        if let Some((b, l)) = &self.site_ids {
+            for id in ids {
+                let (cs, class, row) = l.source(b.get(), id).ok_or_else(|| {
+                    ReadError::Corrupt(format!("SVAR3 site id {id} has no valid source row"))
+                })?;
+                f(id, cs, class, row);
+            }
+            return Ok(());
+        }
+        // Walk forward from the last id while the gap is short; seek
+        // otherwise.
+        const WALK: u32 = 64;
+        let mut cur: Option<(u32, IdCursor)> = None;
+        for id in ids {
+            if id as u64 >= n {
+                return Err(ReadError::Corrupt(format!(
+                    "site id {id} out of range (contig has {n})"
+                )));
+            }
+            let mut c = match cur {
+                Some((k, c)) if id >= k && id - k <= WALK => {
+                    let mut c = c;
+                    for _ in k..id {
+                        self.id_cursor_take(&mut c);
+                    }
+                    c
+                }
+                _ => self.id_cursor(id as usize),
+            };
+            let (class, row) = self
+                .id_cursor_take(&mut c)
+                .ok_or_else(|| ReadError::Corrupt(format!("site id {id} is past the lists")))?;
+            f(id, 0, class, row);
+            cur = Some((id + 1, c));
+        }
+        Ok(())
+    }
+
+    /// Site columns of `ids` (site ids, any order; ascending is fastest), in
+    /// order. `Err` for an id `>= n_site_ids()` or a corrupt map.
+    pub fn site_columns(&self, ids: &[u32]) -> Result<SiteTable, ReadError> {
+        let mut out = SiteTable::with_capacity(ids.len());
+        self.rows_of_ids(ids.iter().copied(), |id, cs, class, row| {
+            let l = self.callsets[cs].list(class);
+            out.push(id, l.pos_at(row), class, l.key_at(row));
+        })?;
+        Ok(out)
+    }
+
+    /// The contig's site table for ids `ids` (e.g. `0..n_site_ids()` for
+    /// the whole contig, for one-time GPU residency; `u64` so the full
+    /// range of 2^32 ids is expressible). `Err` if the range reaches past
+    /// `n_site_ids()`.
+    pub fn site_table(&self, ids: Range<u64>) -> Result<SiteTable, ReadError> {
+        let n = self.n_site_ids()?;
+        if ids.end > n {
+            return Err(ReadError::Corrupt(format!(
+                "site id range {ids:?} reaches past the contig's {n} ids"
+            )));
+        }
+        let len = ids.end.saturating_sub(ids.start) as usize;
+        let mut out = SiteTable::with_capacity(len);
+        // Ids are < n <= 2^32, so they fit u32.
+        self.rows_of_ids(ids.map(|i| i as u32), |id, cs, class, row| {
+            let l = self.callsets[cs].list(class);
+            out.push(id, l.pos_at(row), class, l.key_at(row));
+        })?;
+        Ok(out)
+    }
+
+    /// INFO row (in `callsets/{callset}/info/*.bin`: SNP rows, then indel
+    /// rows) of site `id`, or `None` if `callset` does not list the site.
+    /// Panics if `callset` is out of range.
+    pub fn site_info_row(&self, callset: usize, id: u32) -> Result<Option<usize>, ReadError> {
+        assert!(
+            callset < self.callsets.len(),
+            "callset {callset} out of range"
+        );
+        let mut src = None;
+        self.rows_of_ids([id], |_, cs, class, row| src = Some((cs, class, row)))?;
+        let (cs, class, row) = src.expect("one id looked up");
+        let row = if cs == callset {
+            Some(row)
+        } else {
+            let (b, l) = self.site_ids.as_ref().expect("multi-callset: map checked");
+            l.row_with_id(b.get(), callset, class, id)
+        };
+        Ok(row.map(|r| match class {
+            Class::Snp => r,
+            Class::Indel => self.callsets[callset].n_rows(Class::Snp) + r,
+        }))
+    }
+
+    /// The contig's long-allele LUT, zero-copy (for a one-time upload).
+    /// Validates the offsets (O(LUT rows), see [`LutView`]): corrupt ones
+    /// give [`ReadError::Corrupt`].
+    pub fn long_allele_lut(&self) -> Result<LutView<'_>, ReadError> {
+        let v = LutView {
+            alleles: self.lut.get(),
+            offsets_le: self.lut_offsets.get(),
+        };
+        v.validate()
+            .map_err(|e| ReadError::Corrupt(format!("SVAR3 long-allele LUT: {e}")))?;
+        Ok(v)
+    }
+
+    /// Advise the kernel that `chunks.bin` is read at random
+    /// (`MADV_RANDOM`: no readahead, for cold scattered batches) or, with
+    /// `random = false`, sequentially-normal again. A no-op off Unix or for
+    /// an empty file.
+    pub fn advise_chunks_random(&self, random: bool) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(m) = &self.chunks.map {
+            let a = if random {
+                memmap2::Advice::Random
+            } else {
+                memmap2::Advice::Normal
+            };
+            m.advise(a)?;
+        }
+        #[cfg(not(unix))]
+        let _ = random;
+        Ok(())
+    }
+
+    /// Site ids of every `(region, hap)` cell's calls (and, with
+    /// `want_missing`, no-call atoms), in parallel, results in cell order
+    /// ([`BatchIds`]). The calls and their order are exactly
+    /// [`Self::query_batch_overlap`]'s with the same overlap; no allele
+    /// bytes are read. Panics on a region index or hap out of range;
+    /// corrupt store bytes (or a multi-callset store without its site-id
+    /// map) give [`ReadError::Corrupt`].
+    pub fn query_batch_ids(
+        &self,
+        cells: &[(u32, u32)],
+        regions: &[(u32, u32)],
+        q: IdsQuery,
+    ) -> Result<BatchIds, ReadError> {
+        self.require_site_ids()?;
+        let how = How {
+            want_missing: q.want_missing,
+            overlap: q.overlap,
+            alleles: false,
+            ids: true,
+        };
+        let n = cells.len();
+        let order: Vec<u32> = if q.sort_cells {
+            let t_size = self.tile_size;
+            // chunks.bin file order: chunk rows are block-major (`row =
+            // block_row_start[b] + t`), so sort by (block, tile, hap).
+            let mut keyed: Vec<(u64, u32, u32)> = cells
+                .par_iter()
+                .enumerate()
+                .map(|(i, &(r, h))| {
+                    let t = regions[r as usize].0 / t_size;
+                    let b = self.locate(h).0 as u64;
+                    ((b << 32) | t as u64, h, i as u32)
+                })
+                .collect();
+            keyed.par_sort_unstable();
+            keyed.into_iter().map(|(_, _, i)| i).collect()
+        } else {
+            (0..n as u32).collect()
+        };
+        let per_task = n.div_ceil(rayon::current_num_threads() * 4).max(1);
+        let parts: Vec<IdsPart> = order
+            .par_chunks(per_task)
+            .map(|chunk| -> Result<IdsPart, ReadError> {
+                let mut scratch = HapOut::default();
+                let mut p = IdsPart {
+                    cells: chunk.to_vec(),
+                    lens: Vec::with_capacity(chunk.len()),
+                    ..IdsPart::default()
+                };
+                for &i in chunk {
+                    let (r, hap) = cells[i as usize];
+                    let (qs, qe) = regions[r as usize];
+                    self.query_hap_sel(hap, qs, qe, how, &[], &mut scratch)?;
+                    if q.subset {
+                        let site = |c: &Call<'_>, ids: &[u32]| {
+                            (ids[c.fidx as usize], c.pos, c.class, c.key)
+                        };
+                        p.uniq
+                            .extend(scratch.calls.iter().map(|c| site(c, &scratch.call_ids)));
+                        p.uniq.extend(
+                            scratch
+                                .missing
+                                .iter()
+                                .map(|c| site(c, &scratch.missing_ids)),
+                        );
+                    }
+                    p.lens.push(scratch.calls.len() as u32);
+                    p.ids.extend(
+                        scratch
+                            .calls
+                            .iter()
+                            .map(|c| scratch.call_ids[c.fidx as usize]),
+                    );
+                    if q.want_missing {
+                        p.m_lens.push(scratch.missing.len() as u32);
+                        p.m_ids.extend(
+                            scratch
+                                .missing
+                                .iter()
+                                .map(|c| scratch.missing_ids[c.fidx as usize]),
+                        );
+                    }
+                }
+                if q.subset {
+                    p.uniq.sort_unstable_by_key(|u| u.0);
+                    p.uniq.dedup_by_key(|u| u.0);
+                }
+                Ok(p)
+            })
+            .collect::<Result<_, _>>()?;
+        let (cell_offsets, call_site) = scatter_ids(&parts, n, |p| (&p.lens, &p.ids));
+        let (missing_offsets, missing_site) = if q.want_missing {
+            scatter_ids(&parts, n, |p| (&p.m_lens, &p.m_ids))
+        } else {
+            (vec![0; n + 1], Vec::new())
+        };
+        let subset = if q.subset {
+            // An id names one site, so the calls' `(pos, class, key)` are
+            // its site-table columns: no id -> row lookup needed.
+            let mut uniq: Vec<(u32, u32, Class, u32)> =
+                parts.iter().flat_map(|p| p.uniq.iter().copied()).collect();
+            drop(parts);
+            uniq.par_sort_unstable_by_key(|u| u.0);
+            uniq.dedup_by_key(|u| u.0);
+            let mut sites = SiteTable::with_capacity(uniq.len());
+            for &(id, pos, class, key) in &uniq {
+                sites.push(id, pos, class, key);
+            }
+            drop(uniq);
+            let ids = &sites.site_id;
+            let local = |v: &[u32]| -> Vec<u32> {
+                v.par_iter()
+                    .map(|id| ids.binary_search(id).expect("every id is in the subset") as u32)
+                    .collect()
+            };
+            Some(SiteSubset {
+                call_local: local(&call_site),
+                missing_local: local(&missing_site),
+                sites,
+            })
+        } else {
+            None
+        };
+        Ok(BatchIds {
+            cell_offsets,
+            call_site,
+            missing_offsets,
+            missing_site,
+            subset,
         })
     }
 }

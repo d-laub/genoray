@@ -16,6 +16,7 @@
 //!     ├── ilen_prefix_dir.bin         # optional, 16 B per ilen_prefix row
 //!     ├── callsets/{i}/{snp,indel}/sites.bin      # compact (pos, key) list (decision 12; svar3::sitelist)
 //!     ├── callsets/{i}/info/{name}.bin             # INFO: SNP rows then indel rows, resolved dtype
+//!     ├── site_ids/{n}.bin            # multi-callset stores: site-id map for n callsets (svar3::site_ids; feature `site_ids_map`)
 //!     └── indel/
 //!         ├── long_alleles.bin        # LUT bytes, append-only
 //!         └── long_allele_offsets.bin # u64 LE, append-only (ruling R4)
@@ -205,6 +206,18 @@ impl Paths3 {
         self.callset_class_dir(callset, class).join("sites.bin")
     }
 
+    /// `site_ids/`: the site-id maps of a multi-callset store.
+    pub fn site_ids_dir(&self) -> PathBuf {
+        self.contig_dir.join("site_ids")
+    }
+
+    /// `site_ids/{n}.bin`: the site-id map ([`crate::svar3::site_ids`]) of
+    /// the store with `n_callsets` callsets, written by the append that
+    /// made it (`n_callsets >= 2`).
+    pub fn site_ids_bin(&self, n_callsets: usize) -> PathBuf {
+        self.site_ids_dir().join(format!("{n_callsets}.bin"))
+    }
+
     /// `callsets/{i}/info/{name}.bin`: one INFO value per callset site (SNP
     /// rows, then indel rows), in the field's resolved `meta.json` dtype.
     pub fn callset_info_bin(&self, callset: usize, name: &str) -> PathBuf {
@@ -247,6 +260,7 @@ mod tests {
             p.callset_info_bin(0, "AF"),
             Path::new("/s/chr1/callsets/0/info/AF.bin")
         );
+        assert_eq!(p.site_ids_bin(2), Path::new("/s/chr1/site_ids/2.bin"));
         assert_eq!(meta_json(Path::new("/s")), Path::new("/s/meta.json"));
     }
 }

@@ -745,6 +745,45 @@ class SparseVar3:
             return calls
         return calls, self._to_ragged(d, "m_", shape)
 
+    def _decode_pairs_ids(
+        self,
+        contig: str,
+        starts: Any,
+        ends: Any,
+        samples: Any,
+        *,
+        missing: bool = False,
+        subset: bool = False,
+    ) -> dict[str, Any]:
+        """Contig-stable site ids of `_decode_pairs`' calls (GenVarLoader).
+
+        Returns the reader's dict: `off` (u64, `N * ploidy + 1`) and `site`
+        (u32 ids, `_decode_pairs` call order); with `missing`, `m_off` /
+        `m_site`; with `subset`, the distinct sites (`subset_site_id`,
+        `subset_pos`, `subset_class`, `subset_key`, `subset_del_len`) and
+        `call_local` / `m_local`. Ids index `_site_table(contig)`.
+        """
+        if missing:
+            self._require_recorded("_decode_pairs_ids(missing=True)")
+        s = np.atleast_1d(np.asarray(starts)).tolist()
+        e = np.atleast_1d(np.asarray(ends)).tolist()
+        reg = _validate_regions(zip(s, e))
+        idx = self._sample_indices(np.atleast_1d(np.asarray(samples)).tolist())
+        if len(idx) != len(reg):
+            raise ValueError("starts, ends and samples must have the same length")
+        return self._reader(contig).query_pairs_ids(
+            [r[0] for r in reg], [r[1] for r in reg], idx, missing, subset
+        )
+
+    def _site_table(
+        self, contig: str, start: int = 0, end: int | None = None
+    ) -> dict[str, Any]:
+        """Site columns of site ids `[start, end)` on `contig`.
+
+        Keys: `site_id`, `pos`, `class` (0 SNP, 1 indel), `key`, `del_len`.
+        """
+        return self._reader(contig).site_table(start, end)
+
     def _region_ilen_pairs(
         self, contig: str, starts: Any, ends: Any, samples: Any
     ) -> np.ndarray:
@@ -1474,7 +1513,12 @@ class SparseVar3:
             mode: `"copy"` (default), `"hardlink"`, `"symlink"` or `"move"`
                 (moves the directories out of this store, which can no longer
                 read them). A store sharing contig directories with another
-                (`"hardlink"`/`"symlink"`) refuses `append`.
+                (`"hardlink"`/`"symlink"`) refuses `append`. A `"symlink"`
+                output's source does not: appending to the source changes
+                the output too, and deletes the superseded site-id map
+                (`site_ids/{n}.bin`) through the shared directories, so the
+                output's site-id queries then fail. Re-copy it, or use
+                `"copy"`.
             overwrite: Replace an existing `output`.
 
         Raises:
