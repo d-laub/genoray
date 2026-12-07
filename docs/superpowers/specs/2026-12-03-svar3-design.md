@@ -139,8 +139,10 @@ A list **may** still hold sites with zero calls (no carrier and no missing
 haplotype anywhere in the callset): `write_view` (7.1) by default keeps
 every site the source callset listed, even when none of the kept samples
 carries it, so that hom-ref stays hom-ref and does not become unknown.
-Readers must accept such sites; conversion never writes them, nor does
-`write_view(drop_empty_sites=True)`.
+Readers must accept such sites. Conversion never writes them. With one
+callset, `write_view(drop_empty_sites=True)` writes none either. With
+several callsets, it still writes a zero-call site when another view
+callset has a call there, or when some view callset does not list it.
 
 The callset site list gives three states for a (site, haplotype) pair:
 

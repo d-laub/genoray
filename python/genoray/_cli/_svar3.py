@@ -641,17 +641,27 @@ def _parse_call_filter(expr: str, *, keep_missing: bool) -> Any:
 
     from genoray import CallFilter
 
-    m = re.fullmatch(r"\s*(.+?)\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*", expr)
+    import math
+
+    m = re.fullmatch(r"\s*([^<>=!\s]+)\s*([<>=!]+)\s*(\S+)\s*", expr)
     if m is None:
         raise ValueError(
             f"--call-filter must be FIELD OP VALUE with OP one of < <= > >= == !=, "
             f"e.g. 'DP>=10'; got {expr!r}"
         )
     field, op, value = m.groups()
+    if op not in ("<", "<=", ">", ">=", "==", "!="):
+        raise ValueError(
+            f"--call-filter operator {op!r} is not one of < <= > >= == !=; got {expr!r}"
+        )
+    if field.upper().startswith("FORMAT/"):
+        field = field[len("FORMAT/") :]
     try:
         threshold = float(value)
     except ValueError:
         raise ValueError(f"--call-filter value {value!r} is not a number") from None
+    if not math.isfinite(threshold):
+        raise ValueError(f"--call-filter value {value!r} must be finite")
     return CallFilter(field, op, threshold, keep_missing=keep_missing)
 
 

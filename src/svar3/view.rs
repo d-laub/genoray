@@ -579,15 +579,11 @@ fn tile_spans(atoms: &[Atom], tile_size: u32) -> Vec<(u32, Range<usize>)> {
     out
 }
 
-/// Read tile `t` of callset `vc` for `tile_atoms`: one [`BlockCalls`] per
-/// planned source block (in parallel over blocks).
-fn read_tile(
-    tcx: &TileCx,
-    vc: &ViewCallset,
-    pool: &rayon::ThreadPool,
-    t: u32,
-    tile_atoms: &[Atom],
-) -> Result<Vec<BlockCalls>, ConversionError> {
+/// Callset list rows inside tile `t` (per class) and `tile_atoms` grouped
+/// by class as `(list row, atom index)`, for [`read_block`].
+type TilePrep = ([Range<usize>; 2], [Vec<(u32, u32)>; 2]);
+
+fn prep_tile(tcx: &TileCx, t: u32, tile_atoms: &[Atom]) -> TilePrep {
     let tile_size = tcx.reader.tile_size();
     let ts = t as u64 * tile_size as u64;
     let lists = [Class::Snp, Class::Indel].map(|c| tcx.reader.callset_sites(tcx.src_cs, c));
@@ -599,6 +595,19 @@ fn read_tile(
     for (i, a) in tile_atoms.iter().enumerate() {
         by_class[a.class as usize].push((a.row, i as u32));
     }
+    (trows, by_class)
+}
+
+/// Read tile `t` of callset `vc` for `tile_atoms`: one [`BlockCalls`] per
+/// planned source block (in parallel over blocks).
+fn read_tile(
+    tcx: &TileCx,
+    vc: &ViewCallset,
+    pool: &rayon::ThreadPool,
+    t: u32,
+    tile_atoms: &[Atom],
+) -> Result<Vec<BlockCalls>, ConversionError> {
+    let (trows, by_class) = prep_tile(tcx, t, tile_atoms);
     pool.install(|| {
         vc.plan
             .par_iter()
@@ -610,8 +619,107 @@ fn read_tile(
 /// Site identity across callsets, as the readers union them.
 type SiteKey = (u32, u8, u32);
 
+/// Every view callset's atoms and their union site ids.
+type Preselected = (Vec<Vec<Atom>>, Vec<Vec<u32>>);
+
 fn site_key(a: &Atom) -> SiteKey {
     (a.pos, a.class as u8, a.key)
+}
+
+/// The sites of every callset's `selected` atoms, unioned by [`SiteKey`]:
+/// each atom's index into the sorted union, and whether every callset
+/// lists the site. Sorting, no hashing.
+fn union_ids(selected: &[Vec<Atom>]) -> (Vec<Vec<u32>>, Vec<bool>) {
+    let mut union: Vec<SiteKey> = selected.iter().flatten().map(site_key).collect();
+    union.sort_unstable();
+    union.dedup();
+    let ids: Vec<Vec<u32>> = selected
+        .iter()
+        .map(|atoms| {
+            atoms
+                .iter()
+                .map(|a| union.binary_search(&site_key(a)).expect("key in union") as u32)
+                .collect()
+        })
+        .collect();
+    // Callsets listing each site (a callset's duplicate rows count once).
+    let mut n_list = vec![0u32; union.len()];
+    let mut stamp = vec![u32::MAX; union.len()];
+    for (c, ids) in ids.iter().enumerate() {
+        for &u in ids {
+            if stamp[u as usize] != c as u32 {
+                stamp[u as usize] = c as u32;
+                n_list[u as usize] += 1;
+            }
+        }
+    }
+    let all = n_list.iter().map(|&n| n as usize == selected.len()).collect();
+    (ids, all)
+}
+
+/// Pre-pass of `drop_empty_sites` over callset `vc`: mark `live` every site
+/// of `atoms` (union ids `ids`) not yet live at which a kept hap has a
+/// carrier or (`tcx.want_missing`) a missing call. Only tiles holding such
+/// sites are read, in parallel over `(tile, block)` pairs.
+#[allow(clippy::too_many_arguments)]
+fn prepass_callset(
+    tcx: &TileCx,
+    vc: &ViewCallset,
+    pool: &rayon::ThreadPool,
+    sink: &EventSink,
+    contig: &str,
+    atoms: &[Atom],
+    ids: &[u32],
+    live: &mut [bool],
+) -> Result<(), ConversionError> {
+    let (todo, todo_ids): (Vec<Atom>, Vec<u32>) = atoms
+        .iter()
+        .zip(ids)
+        .filter(|(_, u)| !live[**u as usize])
+        .map(|(a, &u)| (*a, u))
+        .unzip();
+    let tile_size = tcx.reader.tile_size();
+    let tiles: Vec<(u32, Range<usize>, TilePrep)> = tile_spans(&todo, tile_size)
+        .into_iter()
+        .map(|(t, span)| {
+            let prep = prep_tile(tcx, t, &todo[span.clone()]);
+            (t, span, prep)
+        })
+        .collect();
+    let pairs: Vec<(usize, usize)> = (0..tiles.len())
+        .flat_map(|i| (0..vc.plan.len()).map(move |b| (i, b)))
+        .collect();
+    let hit: Vec<u32> = pool.install(|| {
+        pairs
+            .par_iter()
+            .map(|&(i, pb)| {
+                let (t, span, (trows, by_class)) = &tiles[i];
+                let (b, haps) = &vc.plan[pb];
+                let part = read_block(tcx, *b, haps, *t, &todo[span.clone()], trows, by_class)?;
+                let mut out: Vec<u32> = part
+                    .carriers
+                    .iter()
+                    .chain(&part.missing)
+                    .map(|&(a, _)| todo_ids[span.start + a as usize])
+                    .collect();
+                out.sort_unstable();
+                out.dedup();
+                Ok(out)
+            })
+            .try_fold(Vec::new, |mut acc, r: Result<Vec<u32>, ConversionError>| {
+                acc.extend(r?);
+                Ok::<_, ConversionError>(acc)
+            })
+            .try_reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                Ok(a)
+            })
+    })?;
+    for u in hit {
+        live[u as usize] = true;
+    }
+    sink.tick(contig, todo.len() as u64);
+    Ok(())
 }
 
 /// Everything one contig's view write needs.
@@ -692,35 +800,26 @@ fn view_contig(
             f,
         )
     });
-    // Every view callset's selected rows and atoms (O(selected sites)).
-    let selected: Vec<Vec<Atom>> = cx
-        .callsets
-        .iter()
-        .map(|vc| callset_atoms(&reader, contig, vc.src, regions, cx.params.overlap))
-        .collect::<Result<_, _>>()?;
     let drop_empty = cx.params.drop_empty_sites;
-    // Sites with a carrier or missing call in some kept hap. Callsets 1..
-    // fill it in a pre-pass; callset 0 decides inline and adds its own.
-    let mut live: HashSet<SiteKey> = HashSet::new();
-    if drop_empty && cx.callsets.len() > 1 {
-        // A site some view callset does not list reads as unknown for that
-        // callset's haps; dropping it everywhere would turn that into
-        // reference. Such sites are never dropped.
-        let mut n_listing: std::collections::HashMap<SiteKey, usize> =
-            std::collections::HashMap::new();
-        for atoms in &selected {
-            let keys: HashSet<SiteKey> = atoms.iter().map(site_key).collect();
-            for k in keys {
-                *n_listing.entry(k).or_default() += 1;
-            }
-        }
-        live.extend(
-            n_listing
-                .into_iter()
-                .filter(|&(_, n)| n < cx.callsets.len())
-                .map(|(k, _)| k),
-        );
-        for (vc, atoms) in cx.callsets.iter().zip(&selected).skip(1) {
+    let multi_drop = drop_empty && cx.callsets.len() > 1;
+    // Several callsets and drop_empty_sites: every callset's atoms up front
+    // (O(selected sites)), each atom's union site id, and a live flag per
+    // site: set for sites some callset does not list (unknown for its
+    // haps; dropping one would turn that into reference), then by a
+    // pre-pass over callsets 1.. for sites with a carrier or missing call.
+    // Callset 0 decides inline and marks its own. Otherwise atoms are
+    // built one callset at a time, as without the option.
+    let mut pre: Option<Preselected> = None;
+    let mut live: Vec<bool> = Vec::new();
+    if multi_drop {
+        let selected: Vec<Vec<Atom>> = cx
+            .callsets
+            .iter()
+            .map(|vc| callset_atoms(&reader, contig, vc.src, regions, cx.params.overlap))
+            .collect::<Result<_, _>>()?;
+        let (ids, all_list) = union_ids(&selected);
+        live = all_list.into_iter().map(|all| !all).collect();
+        for (c, vc) in cx.callsets.iter().enumerate().skip(1) {
             let tcx = TileCx {
                 reader: &reader,
                 src_cs: vc.src,
@@ -728,18 +827,29 @@ fn view_contig(
                 filter,
                 want_missing: recorded,
             };
-            for (t, span) in tile_spans(atoms, tile_size) {
-                let tile_atoms = &atoms[span];
-                for part in read_tile(&tcx, vc, cx.pool, t, tile_atoms)? {
-                    for &(a, _) in part.carriers.iter().chain(&part.missing) {
-                        live.insert(site_key(&tile_atoms[a as usize]));
-                    }
-                }
-            }
+            prepass_callset(
+                &tcx,
+                vc,
+                cx.pool,
+                cx.sink,
+                contig,
+                &selected[c],
+                &ids[c],
+                &mut live,
+            )?;
         }
+        pre = Some((selected, ids));
     }
     let mut n_sites = 0u64;
-    for (j, (vc, atoms)) in cx.callsets.iter().zip(&selected).enumerate() {
+    for (j, vc) in cx.callsets.iter().enumerate() {
+        let owned;
+        let (atoms, ids): (&[Atom], &[u32]) = match &pre {
+            Some((sel, ids)) => (&sel[j], &ids[j]),
+            None => {
+                owned = callset_atoms(&reader, contig, vc.src, regions, cx.params.overlap)?;
+                (&owned, &[])
+            }
+        };
         for class in [Class::Snp, Class::Indel] {
             create_dir(&paths.callset_class_dir(j, class))?;
         }
@@ -779,6 +889,7 @@ fn view_contig(
         };
         let n_fmt = fmt_cols.len();
         for (t, span) in tile_spans(atoms, tile_size) {
+            let tile_ids = if ids.is_empty() { &[][..] } else { &ids[span.clone()] };
             let tile_atoms = &atoms[span];
             let parts = read_tile(&tcx, vc, cx.pool, t, tile_atoms)?;
             // Per atom: (view hap, part, carrier index) and missing haps.
@@ -796,10 +907,16 @@ fn view_contig(
                 let mut c = std::mem::take(&mut car[i]);
                 let mut m = std::mem::take(&mut mis[i]);
                 if drop_empty {
-                    let k = site_key(a);
-                    if !c.is_empty() || !m.is_empty() {
-                        live.insert(k);
-                    } else if !live.contains(&k) {
+                    let called = !c.is_empty() || !m.is_empty();
+                    if multi_drop {
+                        let u = tile_ids[i] as usize;
+                        // Callsets 1.. were pre-passed; callset 0 adds its own.
+                        if called {
+                            live[u] = true;
+                        } else if !live[u] {
+                            continue;
+                        }
+                    } else if !called {
                         continue;
                     }
                 }

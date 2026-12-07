@@ -181,7 +181,8 @@ def test_view_svar3_cli_call_filter_drop_empty(tmp_path, store):
     args = ["-r", "chr1:1-1000", "-s", "A,B", "--call-filter", "DP>=11"]
     r = _run([*base, tmp_path / "k.svar3", *args])
     assert r.returncode == 0, r.stderr
-    r = _run([*base, tmp_path / "d.svar3", *args, "--drop-empty-sites"])
+    fmt_args = [*args[:-1], "FORMAT/DP>=11"]
+    r = _run([*base, tmp_path / "d.svar3", *fmt_args, "--drop-empty-sites"])
     assert r.returncode == 0, r.stderr
     k = SparseVar3(tmp_path / "k.svar3").call_rate("chr1", [(0, 1000)])
     d = SparseVar3(tmp_path / "d.svar3").call_rate("chr1", [(0, 1000)])
@@ -203,7 +204,11 @@ def test_view_svar3_cli_call_filter_drop_empty(tmp_path, store):
     assert bd["n_missing"].to_list() == [0, 2]
     r = _run([*base, tmp_path / "x.svar3", "-s", "A", "--call-filter", "DP>>1"])
     assert r.returncode != 0
-    assert "is not a number" in r.stderr
+    assert "operator '>>'" in r.stderr
+    for bad, msg in (("DP>=nan", "must be finite"), ("DP<inf", "must be finite")):
+        r = _run([*base, tmp_path / "x.svar3", "-s", "A", "--call-filter", bad])
+        assert r.returncode != 0
+        assert msg in r.stderr
     r = _run(["view", "svar3", "--help"])
     assert "--drop-empty-sites" in r.stdout and "MISSING" in r.stdout
 

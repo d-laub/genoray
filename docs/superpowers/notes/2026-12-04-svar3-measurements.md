@@ -2054,10 +2054,27 @@ median of the last three. Script: `tmp/opsbench/drop.py`.
   unknown for the other callset's haplotypes, so it stays. A rule without
   that exception would have left 417,239 sites, but it turned those unknown
   cells into REF in `dense_slab`.
-- **Two-callset cost.** Dropping is about 50 % slower than keeping on a whole
-  contig. Three things add to it:
-  - the pre-pass over callset 1's chunks, which now reads missing runs too;
-  - a hash map of every selected site's `(pos, class, key)`, about 2 M
-    entries;
-  - writing more sites than in the one-callset case.
-  This has not been profiled.
+- **Two-callset cost, first version.** Dropping was about 50 % slower than
+  keeping on a whole contig (3.21 s against 2.12 s). The pre-pass read every
+  selected site of callset 1, tile by tile, and kept a SipHash map of every
+  site's `(pos, class, key)`, about 2 M entries.
+- **Two-callset cost, reworked pre-pass.** Three changes:
+  - the pre-pass reads only sites every view callset lists (the rest are
+    already kept), and skips tiles without one;
+  - it runs in parallel over `(tile, block)` pairs;
+  - sites are matched by a sorted union of keys and a flag per site,
+    without hashing.
+  A rerun in one process (load average 51):
+
+  | Query | keep | drop |
+  |---|---|---|
+  | 1 Mb | 0.190 s | 0.155 s |
+  | chr22 | 2.79 s | 2.67 s |
+
+  Dropping is now no slower than keeping. The keep times are higher than in
+  the table above because the host load was higher. Output sizes and site
+  counts are unchanged. The fourth option, inlining the callset with the
+  most kept haplotypes, was not needed.
+- **Memory.** Every callset's selected atoms are held at once only with
+  `drop_empty_sites` and more than one callset. Otherwise atoms are built one
+  callset at a time, as before.
