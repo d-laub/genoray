@@ -1,3 +1,86 @@
+## 6.2.0 (2026-12-07)
+
+### Feat
+
+- **svar3**: write_view drop_empty_sites and explicit call_filter docs
+- **svar3**: write the site-id map for multi-callset write_view outputs
+- **svar3**: store operations and SVAR3 CLI
+- **svar3**: re-tiling write_view and meta composition in Rust
+- **svar3**: declare the site-id map as optional feature site_ids_map
+- **svar3**: format features and per-chunk CRC-32 checksums
+- **svar3**: expose site-id batch query to Python (private)
+- **svar3**: add query_batch_ids returning contig-stable site ids
+- **svar3**: write per-contig site-id maps on append
+- **svar3**: add native dense marker slab reader (SparseVar3.dense_slab)
+- **svar3**: add _region_ilen_pairs for GVL's (region, sample) batches
+- **svar3**: haplotype selection, region_ilen and regions_overlap
+- **svar3**: merge_overlapping on every SVAR3 writer and append
+- **svar3**: optional ilen_prefix sidecar
+- **svar3**: convert SVAR1/SVAR2 with missingness unknown
+- **svar3**: append new callsets as new blocks
+- **svar3**: from_vcf_list and from_pgen
+- **svar3**: INFO per callset and FORMAT per chunk
+- **svar3**: call_rate from stored per-chunk counts
+- **svar3**: SparseVar3 read API with decode(missing=...)
+- **svar3**: mmap read core with in-tile lookback and continuation dedup
+- **svar3**: contig writer, meta.json v3, SparseVar3.from_vcf
+- **svar3**: tiler with callset site list and cross-tile deletion copies
+- **svar3**: chunk codec with per-site sparse/dense routing
+- **chunk-assembler**: optional per-record missing mask
+- **svar3**: FOR bit-packing primitives
+
+### Fix
+
+- **svar**: pair query bounds with their ranges in _find_starts_ends_with_length
+- **svar3**: drop_empty_sites drops only sites hom-ref for every kept hap
+- **svar3**: clearer missing site-id map error and review follow-ups
+- **svar3**: harden store ops against corrupt input
+- **svar3**: store ops follow the format-feature rule (spec 6.1)
+- **svar3**: check empty rows' checksums and state the store-tool rule
+- **svar3**: absent-map race, symlink-safe cleanup, dup-aware id check
+- **svar3**: verify site-id map sources and harden id reads
+- **svar3**: stream site-id maps and keep only the committed one
+- **svar3**: INFO of duplicate atoms reads its own callset row
+- **svar3**: dense_slab input checks and multi-callset docs
+- **svar3**: dense_slab reads other-callset sites as MISSING and validates sparse probes
+- **svar3**: reject bare-tuple haplotypes=, reword selection I/O claim, pin SNP/DEL order
+- **svar3**: validate each hap's sparse list as it is read
+- **svar2**: clamp negative region starts to 0 and reject end < start
+- **svar3**: single-writer store lock; corrupt stores and unknown missingness raise
+- **svar3-bench**: verify SVAR2/SVAR3 equivalence; per-occupied-tile pages
+- **svar3**: align pgen dosage order on append; exercise crash recovery
+- **svar3**: exact rank validation in chunk parse; reader field errors
+- **svar3**: validate chunk index at open; tie-order oracle
+- **svar3**: bound live contigs in writer; overwrite after validation
+- **svar3**: indel-only lookback and chunk parse hardening
+
+### Refactor
+
+- **svar3**: use clamp_regions for region validation
+- **orchestrator**: extract spawn_reader for reuse by svar3
+
+### Perf
+
+- **svar3**: faster drop_empty_sites pre-pass; tighten view CLI filter
+- **svar3**: resolve batch site ids by forward merge cursors
+- **svar3**: append small batch outputs on the calling thread
+- **svar3**: step sub-block cursors forward and merge call runs
+- **svar3**: assemble batch output in parallel, hand Vecs to numpy
+- **svar3**: pack ilen_prefix rows (frame of reference + bit width)
+- **svar3**: compact callset site lists (sites.bin)
+- **svar3**: seed the sub-block cursor from first_ge
+- **svar3**: sub-block cursor for site-row decode
+- **svar3**: slimmer site records (no cs_row, sub-block-relative pos, optional flags)
+- **svar3**: decode a site record from one 128-bit window
+- **svar3**: row-major chunk site table (ruling R8)
+- **svar3**: memoize dense_slab sparse-list validation per (row, hap)
+- **svar3**: store each hap's hap_index entries as one record
+- **svar3**: skip the dense-rank popcount on genotype-only reads
+- **svar3**: bit-pack hap runs and store FORMAT values only for carriers
+- **svar3**: validate each chunk fully once per reader
+- **svar3**: validate hap runs lazily, on read, with a Result error channel
+- **svar3**: read benchmark, size report, default sweep
+
 ## 6.1.0 (2026-11-08)
 
 ### Feat

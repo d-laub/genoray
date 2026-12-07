@@ -1,6 +1,6 @@
 [project]
 name = "genoray"
-version = "6.1.0"
+version = "6.2.0"
 description = "Add your description here"
 authors = [{ name = "David Laub", email = "dlaub@ucsd.edu" }]
 readme = "README.md"
