@@ -1229,7 +1229,8 @@ sv.write_view(
 - **`SparseVar3.write_view(call_filter=)` does not behave like this.** On a
   `"recorded"` SVAR3 store a failing call becomes a MISSING call (lowering
   `call_rate`), and on an `"unknown"` one it is dropped; in both the site
-  stays listed even with no carrier left, unless `drop_empty_sites=True`. See
+  stays listed even with no carrier left, unless `drop_empty_sites=True`
+  (which drops only sites hom-ref for every kept haplotype). See
   the SparseVar3 store operations.
 
 ### Merge and split by contig
@@ -1654,20 +1655,24 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     - on an `"unknown"` store (cannot record a no-call) is **dropped**: the
       haplotype reads as reference there.
     Either way the site stays listed, even with no carrier left, unless
-    `drop_empty_sites=True`.
+    `drop_empty_sites=True` (a call made MISSING still keeps the site; one
+    dropped on an `"unknown"` store does not).
 
     **`drop_empty_sites=True`** (default `False`) drops, after `call_filter`,
     every site at which no kept haplotype of **any** callset of the view has an
-    ALT call (sites with only missing calls left count as empty). The site
-    leaves every callset's list together (a site one callset lists and another
-    does not would read as unknown for the other's haplotypes), with its INFO
-    rows. Dropped sites are **absent, not hom-ref**: `call_rate` no longer
-    reports them, and the no-calls of a missing-only site are gone from
-    `decode(missing=True)`, `call_rate` and `dense_slab` (`SLAB_REF` there, as
-    at any unlisted position). Sites that stay are unchanged, so `decode`,
-    `region_counts`, fields, `ilen_prefix` and `call_rate` at them equal the
-    `drop_empty_sites=False` view's. With several callsets it costs one extra
-    carrier-only pass over the chunks of every callset but the first. Raises `ValueError` (unknown
+    ALT call **or a MISSING call**: exactly the sites that are hom-ref for
+    every kept haplotype (on an `"unknown"` store only ALT calls count). A
+    site that some callset of the view does not list is never dropped (it is
+    unknown for that callset's haplotypes; dropping it would read as
+    reference). The site leaves every callset's list together (a site one callset lists and
+    another does not would read as unknown for the other's haplotypes), with
+    its INFO rows. This is lossless for genotypes: `decode` (with
+    `missing=True`), `region_counts`, fields, `ilen_prefix` and `dense_slab`
+    (`SLAB_REF`, as at any unlisted position) equal the
+    `drop_empty_sites=False` view's. Only `call_rate` changes: a dropped site
+    is **absent** rather than reported as fully called; at the remaining sites
+    it is unchanged. With several callsets it costs one extra pass (calls
+    only) over the chunks of every callset but the first. Raises `ValueError` (unknown
     sample/field/contig, no sample, non-FORMAT filter field, `output` is the
     source, inconsistent source `meta.json`), `OSError` (unknown format
     feature, unreadable `meta.json`), `ValueError` or `OSError` for corrupt

@@ -1600,21 +1600,26 @@ class SparseVar3:
           **dropped** and the haplotype reads as reference (hom-ref) there.
 
         Either way the site stays listed even if no carrier is left, unless
-        `drop_empty_sites=True`.
+        `drop_empty_sites=True` (a filtered call that became missing still
+        keeps the site; one dropped on an `"unknown"` store does not).
 
         **`drop_empty_sites=True`** drops, after `call_filter`, every site at
         which no kept haplotype of any callset of the view has an ALT call
-        (a site with only missing calls left counts as empty). A dropped site
-        is removed from every callset of the view together, with its INFO
-        rows, so it is **absent, not hom-ref**: `call_rate` no longer reports
-        it (rather than reporting it as fully called), and the no-calls of a
-        missing-only site are gone from `decode(missing=True)`, `call_rate`
-        and `dense_slab` (whose cells there read `SLAB_REF`, as at any
-        position no callset lists). Sites that stay are untouched, so
-        `decode`, `region_counts`, fields and `call_rate` at them equal this
-        store's restricted to the view. With
-        several callsets this costs one extra carrier-only pass over the
-        chunks of every callset but the first.
+        **or a missing call**: exactly the sites that are hom-ref for every
+        kept haplotype. (An `"unknown"` store has no missing calls, so there
+        only ALT calls count.) A site that some callset of the view does not
+        list is never dropped: it is unknown for that callset's haplotypes,
+        and dropping it would make it read as reference. A dropped site is
+        removed from every callset of the view together, with its INFO
+        rows. Reading it as unlisted is
+        lossless: `decode`, `region_counts`, fields, `ilen_prefix` and
+        `dense_slab` (`SLAB_REF`, as at any position no callset lists) are
+        unchanged. Only `call_rate` differs: the site is **absent**, where the
+        default view reports it as fully called. Sites that stay are
+        untouched, so `call_rate` at them equals this store's restricted to
+        the view. With several callsets this costs one extra pass (calls
+        only, no FORMAT values) over the chunks of every callset but the
+        first.
 
         Args:
             regions: Region string, `(chrom, start, end)` tuple, BED path or a
@@ -1637,11 +1642,12 @@ class SparseVar3:
                 `"unknown"` store it is dropped and reads as reference. Per
                 haplotype; the site stays listed unless `drop_empty_sites`.
                 See the call_filter paragraph above.
-            drop_empty_sites: Drop the sites with no ALT call left among the
-                kept haplotypes of every callset (after `call_filter`;
-                missing-only sites count as empty). Default `False` keeps
-                them listed. Dropped sites are absent from the view, not
-                hom-ref.
+            drop_empty_sites: Drop the sites with no ALT and no missing
+                call among the kept haplotypes of every callset (after
+                `call_filter`), i.e. hom-ref for all of them, and listed by
+                every callset of the view. Default `False`
+                keeps them listed. Lossless except for `call_rate`, which no
+                longer reports them.
             overwrite: Replace an existing `output`.
             threads: Threads that read source blocks (default: all CPUs).
             progress: Render per-contig progress.

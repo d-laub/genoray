@@ -30,14 +30,21 @@
 //! True)` against the source restricted to the same samples.
 //!
 //! With [`ViewParams::drop_empty_sites`], a selected site is instead
-//! dropped when no kept haplotype of **any** view callset carries it after
-//! `call_filter` (missing-only sites count as empty). It leaves every
-//! callset's list together, never one list alone: a site listed in one
-//! callset but not another reads as unknown for the other's haps, not
-//! hom-ref. Sites are matched across callsets by `(pos, class, key)`, as
-//! the readers union them. With several callsets this takes a carrier-only
-//! pre-pass over the chunks of callsets `1..` (callset 0 decides inline);
-//! the set of live sites is O(selected sites of the contig).
+//! dropped when no kept haplotype of **any** view callset has a carrier or
+//! a missing call at it after `call_filter`: exactly the sites that are
+//! hom-ref for every kept hap, so reading them as unlisted (reference) is
+//! lossless; only `call_rate` changes (the site is absent). A call the
+//! filter makes missing (recorded store) keeps the site. The site leaves
+//! every callset's list together, never one list alone: a site listed in
+//! one callset but not another reads as unknown for the other's haps, not
+//! hom-ref. For the same reason a site that some view callset does not
+//! list is never dropped: its haps read it as unknown, and dropping it
+//! would make that reference. Sites are matched across callsets by
+//! `(pos, class, key)`, as the readers union them. With several callsets
+//! this takes a pre-pass
+//! (carrier and missing calls, no FORMAT values) over the chunks of
+//! callsets `1..` (callset 0 decides inline); the set of live sites is
+//! O(selected sites of the contig).
 //!
 //! Samples are grouped by source callset (callsets in store order, samples
 //! in the caller's order within one), since a callset's blocks are
@@ -136,9 +143,10 @@ pub struct ViewParams {
     pub fields: Vec<usize>,
     pub call_filter: Option<CallFilter3>,
     /// Drop every selected site at which no kept haplotype of any view
-    /// callset has a carrier call left (after `call_filter`), from every
-    /// callset's list together (`drop_empty_sites`). `false` (default):
-    /// keep them listed.
+    /// callset has a carrier or missing call (after `call_filter`), i.e. is
+    /// hom-ref for every kept hap, from every callset's list together
+    /// (`drop_empty_sites`), unless some view callset does not list it
+    /// (unknown for its haps). `false` (default): keep them listed.
     pub drop_empty_sites: bool,
     pub threads: usize,
 }
@@ -691,22 +699,39 @@ fn view_contig(
         .map(|vc| callset_atoms(&reader, contig, vc.src, regions, cx.params.overlap))
         .collect::<Result<_, _>>()?;
     let drop_empty = cx.params.drop_empty_sites;
-    // Sites with a carrier in some kept hap. Callsets 1.. fill it in a
-    // carrier-only pre-pass; callset 0 decides inline and adds its own.
+    // Sites with a carrier or missing call in some kept hap. Callsets 1..
+    // fill it in a pre-pass; callset 0 decides inline and adds its own.
     let mut live: HashSet<SiteKey> = HashSet::new();
     if drop_empty && cx.callsets.len() > 1 {
+        // A site some view callset does not list reads as unknown for that
+        // callset's haps; dropping it everywhere would turn that into
+        // reference. Such sites are never dropped.
+        let mut n_listing: std::collections::HashMap<SiteKey, usize> =
+            std::collections::HashMap::new();
+        for atoms in &selected {
+            let keys: HashSet<SiteKey> = atoms.iter().map(site_key).collect();
+            for k in keys {
+                *n_listing.entry(k).or_default() += 1;
+            }
+        }
+        live.extend(
+            n_listing
+                .into_iter()
+                .filter(|&(_, n)| n < cx.callsets.len())
+                .map(|(k, _)| k),
+        );
         for (vc, atoms) in cx.callsets.iter().zip(&selected).skip(1) {
             let tcx = TileCx {
                 reader: &reader,
                 src_cs: vc.src,
                 fmt_cols: &[],
                 filter,
-                want_missing: false,
+                want_missing: recorded,
             };
             for (t, span) in tile_spans(atoms, tile_size) {
                 let tile_atoms = &atoms[span];
                 for part in read_tile(&tcx, vc, cx.pool, t, tile_atoms)? {
-                    for &(a, _) in &part.carriers {
+                    for &(a, _) in part.carriers.iter().chain(&part.missing) {
                         live.insert(site_key(&tile_atoms[a as usize]));
                     }
                 }
@@ -769,9 +794,10 @@ fn view_contig(
             }
             for (i, a) in tile_atoms.iter().enumerate() {
                 let mut c = std::mem::take(&mut car[i]);
+                let mut m = std::mem::take(&mut mis[i]);
                 if drop_empty {
                     let k = site_key(a);
-                    if !c.is_empty() {
+                    if !c.is_empty() || !m.is_empty() {
                         live.insert(k);
                     } else if !live.contains(&k) {
                         continue;
@@ -779,7 +805,6 @@ fn view_contig(
                 }
                 kept[a.class as usize].push(a.row);
                 c.sort_unstable();
-                let mut m = std::mem::take(&mut mis[i]);
                 m.sort_unstable();
                 m.dedup();
                 let mut format = SiteFormat::default();

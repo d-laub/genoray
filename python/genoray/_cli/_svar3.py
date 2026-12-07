@@ -560,7 +560,8 @@ def view_svar3(
     required; the omitted side means all samples or whole contigs. The view
     keeps the store's tile/block size, missingness and callset structure.
     By default a site with no carrier left among the kept samples stays
-    listed (hom-ref or missing for them); --drop-empty-sites removes it.
+    listed (hom-ref or missing for them); --drop-empty-sites removes the
+    sites that are hom-ref for every kept sample.
 
     --call-filter does NOT drop failing calls as the SVAR2 ``view`` does: on a
     store with recorded missingness a failing call becomes MISSING (the site
@@ -589,9 +590,10 @@ def view_svar3(
         call_filter_drop_missing: Filter calls whose --call-filter field
             value is missing (default: keep them).
         drop_empty_sites: Drop every site at which no kept haplotype of any
-            callset has an ALT call left (after --call-filter; missing-only
-            sites count as empty). Dropped sites are absent from the view,
-            not hom-ref: call rate no longer reports them. Default: keep.
+            callset has an ALT or MISSING call (after --call-filter), i.e.
+            hom-ref for all kept samples (and listed by every callset).
+            Lossless for genotypes; call rate
+            no longer reports the dropped sites. Default: keep.
         overwrite: Replace an existing output directory.
         threads: Threads (default: all CPUs).
         progress: Show per-contig progress.

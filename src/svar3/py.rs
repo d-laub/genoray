@@ -901,8 +901,8 @@ type PyCallFilter = (usize, String, f64, bool, Option<Vec<u32>>);
 /// contig spellings; `samples` and `fields` index the source's samples and
 /// `meta.fields` (fields ascending). `call_filter` is `(field, op,
 /// threshold, keep_missing, scope)` with `scope` source sample indices or
-/// `None` for all. `drop_empty_sites`: drop the sites no kept haplotype
-/// carries after the filter (`ViewParams::drop_empty_sites`).
+/// `None` for all. `drop_empty_sites`: drop the sites hom-ref for every
+/// kept haplotype after the filter (`ViewParams::drop_empty_sites`).
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (*, source_dir, output_dir, contigs, regions, regions_overlap, samples, fields, call_filter=None, drop_empty_sites=false, threads=None, log_level="info".to_string(), receiver=None))]

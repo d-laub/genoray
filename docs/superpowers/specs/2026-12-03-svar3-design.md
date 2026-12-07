@@ -452,18 +452,21 @@ Conversions: `from_vcf`, `from_vcf_list`, `from_pgen`, `from_svar2`,
     "recorded"` (the site stays listed; its `call_rate` drops by one
     haplotype per filtered call), or drops the call (reads hom-ref) when
     `"unknown"`. The site stays listed even with no carrier left, unless
-    `drop_empty_sites`.
+    `drop_empty_sites` (a call made missing keeps the site).
   - **`drop_empty_sites`** (default off) drops, after `call_filter`, every
-    site at which no kept haplotype of any view callset has an ALT call
-    (missing-only sites count as empty), from every callset's list together
-    (sites match across callsets by `(pos, class, key)`); per-callset
-    dropping would turn the other callsets' hom-ref into unknown (5.2).
-    Continuation rows follow their site; INFO rows of dropped sites are not
-    copied; `ilen_prefix` is unchanged. Dropped sites are absent, not
-    hom-ref: `call_rate` omits them, and the no-calls of a missing-only site
-    are lost. With several callsets a carrier-only pre-pass over the chunks
-    of callsets 1.. decides (callset 0 inline); memory stays O(selected
-    sites of a contig).
+    site at which no kept haplotype of any view callset has an ALT call or
+    a missing call (on `"unknown"` stores only ALT calls exist), i.e. the
+    sites hom-ref for every kept haplotype, from every callset's list
+    together (sites match across callsets by `(pos, class, key)`);
+    per-callset dropping would turn the other callsets' hom-ref into
+    unknown (5.2), and a site some view callset does not list is never
+    dropped (dropping it would turn that callset's unknown into reference).
+    Continuation rows follow their site; INFO rows of
+    dropped sites are not copied; `ilen_prefix` is unchanged. Reading a
+    dropped site as unlisted (reference) is lossless; only `call_rate`
+    changes, omitting it. With several callsets a pre-pass (carrier and
+    missing calls, no FORMAT values) over the chunks of callsets 1..
+    decides (callset 0 inline); memory stays O(selected sites of a contig).
   - Tile size, block size, missingness, `ilen_prefix` and field dtypes are
     kept; the long-allele LUT is copied so keys stay valid.
   - Memory grows with one contig's selected sites, as conversion.

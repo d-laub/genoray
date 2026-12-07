@@ -2024,31 +2024,40 @@ decoded.
 
 ### write_view drop_empty_sites (2026-12-07)
 
-On `1c20004` plus `drop_empty_sites`. `taskset -c 0-55`, `threads=48`, host
-load average 48–60 on 120 cores (±15 %). Warm: four calls in one process,
+On `1c20004` plus `drop_empty_sites`. A site is dropped only if every kept
+haplotype is hom-ref there (no ALT call and no missing call, after
+`call_filter`) and every callset of the view lists it. `taskset -c 0-55`,
+`threads=48`, host load average 52–58 on 120 cores (±15 %; the whole-contig
+keep times ran 1.3–1.9 s across runs). Warm: four calls in one process,
 median of the last three. Script: `tmp/opsbench/drop.py`.
 
 - **Stores:**
   - one callset: real kgp22 (`opsbench/kgp22.svar3`, from the section above);
   - two callsets: real kgp22 with the first 1,601 samples converted and the
-    other 1,601 appended (`opsbench/app22.svar3`; 10.7 s + 15.3 s).
+    other 1,601 appended (`opsbench/app22.svar3`; 10.7 s + 15.3 s). Each
+    callset lists only the sites its own half carries.
 - **Samples:** 100, seed 0 (two callsets: 50 from each).
 - **Sites:** rows `call_rate(regions_overlap="pos")` reports.
 
 | Store | Query | keep: time / size / sites | drop: time / size / sites |
 |---|---|---|---|
-| 1 callset | 1 Mb | 0.140 s / 428 KB / 23,502 | 0.133 s / 351 KB / 8,789 |
-| 1 callset | chr22 | 1.32 s / 10.5 MB / 1,065,095 | 1.11 s / 7.1 MB / 410,655 |
-| 2 callsets | 1 Mb | 0.152 s / 509 KB / 23,502 | 0.151 s / 400 KB / 8,748 |
-| 2 callsets | chr22 | 1.88 s / 14.1 MB / 1,065,095 | 2.02 s / 9.3 MB / 417,239 |
+| 1 callset | 1 Mb | 0.152 s / 428 KB / 23,502 | 0.152 s / 351 KB / 8,789 |
+| 1 callset | chr22 | 1.79 s / 10.5 MB / 1,065,095 | 1.09 s / 7.1 MB / 410,655 |
+| 2 callsets | 1 Mb | 0.170 s / 509 KB / 23,502 | 0.189 s / 440 KB / 17,132 |
+| 2 callsets | chr22 | 2.12 s / 14.1 MB / 1,065,095 | 3.21 s / 11.0 MB / 769,738 |
 
-- With one callset, dropping is inline and slightly faster than keeping,
-  because it writes 61 % fewer sites.
-- With two callsets, the carrier-only pre-pass over callset 1's chunks costs
-  about 7 % on a whole contig, which is inside the noise. It makes no
-  difference at 1 Mb.
-- The single-callset drop view's 410,655 sites match `from_svar2`'s 410,657
-  for the same samples (section above) to within 2 rows.
-- The output is 18–34 % smaller. Site lists shrink 2.6×, but chunks shrink
-  less, because zero-carrier sites cost only site-table rows and anchor
-  rows.
+- **One callset.** 1kGP has no missing calls, so the counts match the rule
+  that ignored missing calls: 410,655 sites, against `from_svar2`'s 410,657
+  for the same samples (section above). Dropping happens inline and writes
+  61 % fewer sites, so it is no slower than keeping.
+- **Two callsets.** Fewer sites drop: a site listed by only one callset is
+  unknown for the other callset's haplotypes, so it stays. A rule without
+  that exception would have left 417,239 sites, but it turned those unknown
+  cells into REF in `dense_slab`.
+- **Two-callset cost.** Dropping is about 50 % slower than keeping on a whole
+  contig. Three things add to it:
+  - the pre-pass over callset 1's chunks, which now reads missing runs too;
+  - a hash map of every selected site's `(pos, class, key)`, about 2 M
+    entries;
+  - writing more sites than in the one-callset case.
+  This has not been profiled.
