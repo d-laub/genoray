@@ -121,7 +121,9 @@ def unknown(tmp_path_factory: pytest.TempPathFactory, vcfs) -> SparseVar3:
         info_fields=["AC", "AF"],
         format_fields=["DP", "GQ"],
     )
-    SparseVar3.from_svar2(tmp / "u.svar3", tmp / "s.svar2", tile_size=TILE, block_size=BLOCK)
+    SparseVar3.from_svar2(
+        tmp / "u.svar3", tmp / "s.svar2", tile_size=TILE, block_size=BLOCK
+    )
     sv = SparseVar3(tmp / "u.svar3")
     assert sv.missingness == "unknown"
     return SparseVar3(sv.path, fields=list(sv.available_fields))
@@ -155,7 +157,9 @@ def _cells(rag, fields: list[str]) -> list[list[tuple]]:
 def _decode(sv: SparseVar3, contig, regs, overlap, samples=None, fields=()):
     sv = sv.with_fields(list(fields))
     missing = sv.missingness == "recorded"
-    got = sv.decode(contig, regs, samples=samples, missing=missing, regions_overlap=overlap)
+    got = sv.decode(
+        contig, regs, samples=samples, missing=missing, regions_overlap=overlap
+    )
     if missing:
         calls, miss = got
         return _cells(calls, list(fields)), _cells(miss, [])
@@ -192,7 +196,9 @@ def _assert_view_equal(
                 src, contig, q, overlap, samples=samples, fields=fields
             )
             got = view.region_counts(contig, q, regions_overlap=overlap)
-            want = src.region_counts(contig, q, samples=samples, regions_overlap=overlap)
+            want = src.region_counts(
+                contig, q, samples=samples, regions_overlap=overlap
+            )
             assert np.array_equal(np.asarray(got), np.asarray(want))
         if src.missingness != "recorded" or not check_call_rate:
             continue
@@ -265,9 +271,7 @@ def test_view_keeps_zero_carrier_sites(tmp_path, single):
     view = SparseVar3(out)
     df = view.call_rate("chr1", REGIONS["chr1"], regions_overlap="pos")
     calls, _ = view.decode("chr1", REGIONS["chr1"], missing=True, regions_overlap="pos")
-    carried = {
-        (p, il, a) for cell in _cells(calls, []) for p, il, a in cell
-    }
+    carried = {(p, il, a) for cell in _cells(calls, []) for p, il, a in cell}
     listed = {(r["pos"], r["ilen"], r["allele"]) for r in df.iter_rows(named=True)}
     assert listed - carried, "expected listed sites with no carrier in the view"
     assert (df["n_listed"] == 2).all()
@@ -289,11 +293,14 @@ def test_view_subset_fields(tmp_path, single):
 
 @pytest.mark.parametrize("overlap", ["pos", "variant"])
 @pytest.mark.parametrize(
-    "samples", [["t2", "s1", "t0"], ["s3", "s0"], ["t1"], SAMPLES[:4] + ["t0", "t1", "t2"]]
+    "samples",
+    [["t2", "s1", "t0"], ["s3", "s0"], ["t1"], SAMPLES[:4] + ["t0", "t1", "t2"]],
 )
 def test_view_appended_equivalent(tmp_path, vcfs, appended, overlap, samples):
     out = tmp_path / "v.svar3"
-    appended.write_view(_bed(REGIONS), samples, out, fields=FIELDS, regions_overlap=overlap)
+    appended.write_view(
+        _bed(REGIONS), samples, out, fields=FIELDS, regions_overlap=overlap
+    )
     view = SparseVar3(out, fields=FIELDS)
     # Grouped by callset (store order), caller order within one.
     a = [s for s in samples if s.startswith("s")]
@@ -303,7 +310,10 @@ def test_view_appended_equivalent(tmp_path, vcfs, appended, overlap, samples):
     assert len(meta["callsets"]) == bool(a) + bool(b)
     # Which sites each callset lists, from the callsets written alone.
     listing: dict[str, dict] = {}
-    for name, vcf, cs in (("a", vcfs["a"], SAMPLES[:4]), ("b", vcfs["b"], ["t0", "t1", "t2"])):
+    for name, vcf, cs in (
+        ("a", vcfs["a"], SAMPLES[:4]),
+        ("b", vcfs["b"], ["t0", "t1", "t2"]),
+    ):
         alone = _write3(tmp_path / f"{name}.svar3", vcf)
         for contig, regs in REGIONS.items():
             df = alone.call_rate(contig, regs, regions_overlap=overlap)
@@ -332,7 +342,9 @@ def test_view_whole_store_round_trip(tmp_path, single):
     regions = {c: [(0, 10_000)] for c in single.contigs}
     _assert_view_equal(single, view, regions, "pos", FIELDS)
     for c in single.contigs:
-        assert view.call_rate(c, [(0, 10_000)]).equals(single.call_rate(c, [(0, 10_000)]))
+        assert view.call_rate(c, [(0, 10_000)]).equals(
+            single.call_rate(c, [(0, 10_000)])
+        )
         tiles = list(range(16))
         assert np.array_equal(view.ilen_prefix(c, tiles), single.ilen_prefix(c, tiles))
 
@@ -340,13 +352,17 @@ def test_view_whole_store_round_trip(tmp_path, single):
 @pytest.mark.parametrize("keep_missing", [True, False])
 def test_view_call_filter(tmp_path, single, keep_missing):
     samples = ["s0", "s1", "s2", "s5"]
-    cf = CallFilter("GQ", ">=", 20.25, samples=["s0", "s1", "s5"], keep_missing=keep_missing)
+    cf = CallFilter(
+        "GQ", ">=", 20.25, samples=["s0", "s1", "s5"], keep_missing=keep_missing
+    )
     out = tmp_path / "v.svar3"
     single.write_view(_bed(REGIONS), samples, out, fields=["GQ"], call_filter=cf)
     view = SparseVar3(out, fields=["GQ"])
     src = single.with_fields(["GQ"])
     for contig, regs in REGIONS.items():
-        calls, miss = src.decode(contig, regs, samples=samples, missing=True, regions_overlap="pos")
+        calls, miss = src.decode(
+            contig, regs, samples=samples, missing=True, regions_overlap="pos"
+        )
         vcalls, vmiss = view.decode(contig, regs, missing=True, regions_overlap="pos")
         want_calls, want_miss = [], []
         for i, (cell, mcell) in enumerate(zip(_cells(calls, ["GQ"]), _cells(miss, []))):
@@ -372,7 +388,9 @@ def test_view_errors(tmp_path, single):
     with pytest.raises(ValueError, match="Fields not found"):
         single.write_view(_bed(REGIONS), ["s0"], out, fields=["XX"])
     with pytest.raises(ValueError, match="FORMAT"):
-        single.write_view(_bed(REGIONS), ["s0"], out, call_filter=CallFilter("AC", ">", 1))
+        single.write_view(
+            _bed(REGIONS), ["s0"], out, call_filter=CallFilter("AC", ">", 1)
+        )
     with pytest.raises(ValueError, match="regions_overlap"):
         single.write_view(_bed(REGIONS), ["s0"], out, regions_overlap="record")
     with pytest.raises(ValueError, match="in place"):
@@ -433,7 +451,9 @@ def test_view_corrupt_meta_raises(tmp_path, single):
         edit(m)
         (src / "meta.json").write_text(json.dumps(m))
         with pytest.raises((ValueError, OSError)) as e:
-            SparseVar3(src).write_view([("chr1", 0, 10_000)], SAMPLES, tmp_path / "v.svar3")
+            SparseVar3(src).write_view(
+                [("chr1", 0, 10_000)], SAMPLES, tmp_path / "v.svar3"
+            )
         assert isinstance(e.value, err), e.value
 
 
@@ -838,7 +858,11 @@ def test_view_drop_empty_missing_only_and_filter(tmp_path):
         bld.record("chr1", pos, ref="A", alt=[Seq("C")], gt=gt, DP=dp)
     vcf = bld.write(tmp_path / "m.vcf.gz", bgzip=True, index=True)
     SparseVar3.from_vcf(
-        tmp_path / "m.svar3", vcf, tile_size=TILE, block_size=BLOCK, format_fields=["DP"]
+        tmp_path / "m.svar3",
+        vcf,
+        tile_size=TILE,
+        block_size=BLOCK,
+        format_fields=["DP"],
     )
     src = SparseVar3(tmp_path / "m.svar3")
     regions = {"chr1": [(0, 100)]}
@@ -883,7 +907,9 @@ def test_view_drop_empty_unknown_call_filter(tmp_path, unknown):
     plain.mkdir()
     _, d0 = _view_pair(unknown, plain, REGIONS, samples, "pos", fields)
     cf = CallFilter("GQ", ">=", 99.0)
-    keep, drop = _view_pair(unknown, tmp_path, REGIONS, samples, "pos", fields, call_filter=cf)
+    keep, drop = _view_pair(
+        unknown, tmp_path, REGIONS, samples, "pos", fields, call_filter=cf
+    )
     _assert_dropped_equal(keep, drop, REGIONS, "pos", fields)
     assert _dir_bytes(drop.path / "chr1") < _dir_bytes(keep.path / "chr1")
     for contig in REGIONS:

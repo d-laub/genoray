@@ -1272,7 +1272,7 @@ class SparseVar3:
         if region_ranges and not keep:
             raise ValueError(f"No variants found in requested regions for {source}.")
         contigs = [contigs[i] for i in keep]
-        cols = list(zip(*[per_contig[i] for i in keep])) or [[]] * 7
+        cols = list(zip(*[per_contig[i] for i in keep])) or [()] * 7
         starts, lens, pos_pc, rb_pc, ro_pc, ab_pc, ao_pc = (list(c) for c in cols)
         chunk_size = _auto_chunk_size(
             len(selected), ploidy, n_format_fields=len(format_tuples)
@@ -1684,14 +1684,16 @@ class SparseVar3:
         if not names:
             raise ValueError("write_view requires at least one sample")
         sample_idx = self._sample_indices(names)
-        keys = [] if fields is None else list(dict.fromkeys(fields))
+        keys: list[str] = [] if fields is None else list(dict.fromkeys(fields))
         unknown = [k for k in keys if k not in self.available_fields]
         if unknown:
             raise ValueError(
                 f"Fields not found in store: {unknown}; available fields: "
                 f"{sorted(self.available_fields)}"
             )
-        order = {(e["name"], e["category"]): i for i, e in enumerate(self._meta["fields"])}
+        order = {
+            (e["name"], e["category"]): i for i, e in enumerate(self._meta["fields"])
+        }
         field_idx = sorted(
             order[(self.available_fields[k].name, self.available_fields[k].category)]
             for k in keys
@@ -1711,9 +1713,7 @@ class SparseVar3:
                 )
             scope = None
             if call_filter.samples is not None:
-                missing = [
-                    s for s in call_filter.samples if s not in self._sample_idx
-                ]
+                missing = [s for s in call_filter.samples if s not in self._sample_idx]
                 if missing:
                     raise ValueError(
                         f"call_filter.samples names {len(missing)} sample(s) not in "
@@ -1795,9 +1795,12 @@ def _shared_contig_dirs(store: Path, contigs: Sequence[str]) -> list[str]:
 def _compose_store(
     out: Path, parts: list[tuple[Path, list[str]]], mode: Mode, overwrite: bool
 ) -> None:
-    """Write a store made of `parts` (`(store, contigs)`): validate, copy or
-    link each contig directory as is, then commit the combined `meta.json`
-    (built and validated in Rust from the sources' `meta.json`)."""
+    """Write a store made of `parts` (`(store, contigs)`).
+
+    Validate, copy or link each contig directory as is, then commit the
+    combined `meta.json` (built and validated in Rust from the sources'
+    `meta.json`).
+    """
     if mode not in ("copy", "hardlink", "symlink", "move"):
         raise ValueError(f"unknown mode {mode!r}")
     if not any(cs for _, cs in parts):

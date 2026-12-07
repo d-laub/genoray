@@ -2111,7 +2111,7 @@ def _open_pgen_readers(
     source: Path,
     contigs: list[str],
     all_psam_samples: list[str],
-    allele_idx_offsets: object,
+    allele_idx_offsets: NDArray[np.uintp],
     subset_idx: "NDArray[np.uint32] | None",
     dosage_specs: "list[DosageField]",
 ) -> tuple[list[list[object]], list[list[list[object]]]]:

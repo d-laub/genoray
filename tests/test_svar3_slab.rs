@@ -379,7 +379,7 @@ fn corrupt_hap_run_is_err() {
             assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
         }
         reader
-            .dense_slab(&pos, None, &[2, 3], SlabLayout::Hap, &mut vec![0u8; 8])
+            .dense_slab(&pos, None, &[2, 3], SlabLayout::Hap, &mut [0u8; 8])
             .unwrap();
     }
 }

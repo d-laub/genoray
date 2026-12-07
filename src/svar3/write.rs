@@ -2232,7 +2232,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bcf = tmp.path().join("in.bcf");
         // (pos, REF, ALT, haps, AC). Blocks are 2 haps (one sample) each.
-        let recs: [(i64, &[u8], &[u8], [i32; 6], i32); 6] = [
+        type Rec<'a> = (i64, &'a [u8], &'a [u8], [i32; 6], i32);
+        let recs: [Rec; 6] = [
             (3, b"A", b"C", [1, 0, 0, 0, 0, 0], 11),
             (3, b"A", b"C", [0, 1, 0, 0, 0, 0], 12),
             (6, b"G", b"T", [0, 0, 1, 0, 0, 0], 21),
