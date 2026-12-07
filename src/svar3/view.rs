@@ -188,7 +188,10 @@ fn plan_callsets(meta: &Meta3, samples: &[u32]) -> Result<Vec<ViewCallset>, Conv
             )));
         }
         if !seen.insert(s) {
-            return Err(input(format!("sample {} repeated", meta.samples[s as usize])));
+            return Err(input(format!(
+                "sample {} repeated",
+                meta.samples[s as usize]
+            )));
         }
     }
     // Block of each global hap: cumulative block ends.
@@ -206,16 +209,26 @@ fn plan_callsets(meta: &Meta3, samples: &[u32]) -> Result<Vec<ViewCallset>, Conv
     }
     // Each callset owns blocks first_block..first_block + n_blocks.
     for (c, cs) in meta.callsets.iter().enumerate() {
-        let (lo, hi) = (cs.first_block as usize, (cs.first_block + cs.n_blocks) as usize);
-        if hi > meta.blocks.len() || meta.blocks[lo..hi].iter().any(|b| b.callset as usize != c)
-        {
+        let (lo, hi) = (
+            cs.first_block as usize,
+            (cs.first_block + cs.n_blocks) as usize,
+        );
+        if hi > meta.blocks.len() || meta.blocks[lo..hi].iter().any(|b| b.callset as usize != c) {
             return Err(input(format!(
                 "meta.json callset {c} (blocks {lo}..{hi}) disagrees with blocks[].callset"
             )));
         }
     }
-    if meta.callsets.iter().map(|c| c.n_blocks as usize).sum::<usize>() != meta.blocks.len() {
-        return Err(input("meta.json callsets do not cover every block exactly once"));
+    if meta
+        .callsets
+        .iter()
+        .map(|c| c.n_blocks as usize)
+        .sum::<usize>()
+        != meta.blocks.len()
+    {
+        return Err(input(
+            "meta.json callsets do not cover every block exactly once",
+        ));
     }
     let block_of = |hap: u32| ends.partition_point(|&e| e <= hap);
     let mut by_cs: Vec<Vec<u32>> = vec![Vec::new(); meta.callsets.len()];
@@ -659,7 +672,10 @@ fn union_ids(selected: &[Vec<Atom>]) -> (Vec<Vec<u32>>, Vec<bool>) {
             }
         }
     }
-    let all = n_list.iter().map(|&n| n as usize == selected.len()).collect();
+    let all = n_list
+        .iter()
+        .map(|&n| n as usize == selected.len())
+        .collect();
     (ids, all)
 }
 
@@ -760,7 +776,11 @@ fn view_contig(
     create_dir(paths.contig_dir())?;
     create_dir(&paths.indel_dir())?;
     // The LUT, byte for byte: every source key stays valid in the view.
-    copy_prefix(&sp.long_alleles_bin(), &paths.long_alleles_bin(), sc.long_alleles)?;
+    copy_prefix(
+        &sp.long_alleles_bin(),
+        &paths.long_alleles_bin(),
+        sc.long_alleles,
+    )?;
     copy_prefix(
         &sp.long_allele_offsets_bin(),
         &paths.long_allele_offsets_bin(),
@@ -895,7 +915,11 @@ fn view_contig(
         };
         let n_fmt = fmt_cols.len();
         for (t, span) in tile_spans(atoms, tile_size) {
-            let tile_ids = if ids.is_empty() { &[][..] } else { &ids[span.clone()] };
+            let tile_ids = if ids.is_empty() {
+                &[][..]
+            } else {
+                &ids[span.clone()]
+            };
             let tile_atoms = &atoms[span];
             let parts = read_tile(&tcx, vc, cx.pool, t, tile_atoms)?;
             // Per atom: (view hap, part, carrier index) and missing haps.
@@ -952,7 +976,8 @@ fn view_contig(
                     .0;
                 let carriers = HapSet::from_sorted(c.into_iter().map(|x| x.0).collect(), n_haps);
                 let missing = HapSet::from_sorted(m, n_haps);
-                for tile in tiler.push_keyed(a.pos, a.class, a.key, ilen, carriers, missing, format) {
+                for tile in tiler.push_keyed(a.pos, a.class, a.key, ilen, carriers, missing, format)
+                {
                     write(&tile, &mut cw, &mut ip)?;
                 }
             }
@@ -1218,7 +1243,8 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
         )))?;
         // Copied files keep the source's features; refuse ones this build
         // cannot vouch for.
-        m.check_writable().map_err(io_err(format!("{}", store.display())))?;
+        m.check_writable()
+            .map_err(io_err(format!("{}", store.display())))?;
         let s = structure_of(&m)?;
         minor = minor.max(m.format_minor);
         for c in wanted {

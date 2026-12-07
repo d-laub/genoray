@@ -75,7 +75,9 @@ def test_write_svar3_vcf(store, vcf):
     assert sorted(sv.available_fields) == ["AF", "DP"]
     meta = json.loads((store / "meta.json").read_text())
     assert meta["ilen_prefix"] is True
-    ref = SparseVar3.from_vcf(store.parent / "api.svar3", vcf, tile_size=100, block_size=2)
+    ref = SparseVar3.from_vcf(
+        store.parent / "api.svar3", vcf, tile_size=100, block_size=2
+    )
     assert ref == 0
     for c in ("chr1", "chr2"):
         assert _calls(store, c) == _calls(store.parent / "api.svar3", c)
@@ -116,7 +118,9 @@ def test_write_svar3_pgen(tmp_path):
         capture_output=True,
     )
     out = tmp_path / "p.svar3"
-    r = _run(["write", "svar3", "pgen", tmp_path / "b.pgen", out, "--dosages", "DS=self"])
+    r = _run(
+        ["write", "svar3", "pgen", tmp_path / "b.pgen", out, "--dosages", "DS=self"]
+    )
     assert r.returncode == 0, r.stderr
     sv = SparseVar3(out)
     assert sv.available_samples == ["sample1", "sample2"]
@@ -136,7 +140,9 @@ def test_write_svar3_from_svar2_and_svar1(tmp_path, vcf, tiny_svar):
     out1 = tmp_path / "from1.svar3"
     r = _run(["write", "svar3", "svar1", tiny_svar, out1])
     assert r.returncode == 0, r.stderr
-    assert SparseVar3(out1).available_samples == list(SparseVar(tiny_svar).available_samples)
+    assert SparseVar3(out1).available_samples == list(
+        SparseVar(tiny_svar).available_samples
+    )
 
 
 def test_append_cli(tmp_path, vcf):
@@ -162,7 +168,9 @@ def test_view_svar3_cli(tmp_path, store):
     assert v.contigs == ["chr1"]
     src = SparseVar3(store, fields=["DP"])
     got = v.decode("chr1", [(0, 100)], missing=True, regions_overlap="pos")
-    want = src.decode("chr1", [(0, 100)], samples=["C", "A"], missing=True, regions_overlap="pos")
+    want = src.decode(
+        "chr1", [(0, 100)], samples=["C", "A"], missing=True, regions_overlap="pos"
+    )
     for g, w in zip(got, want):
         assert np.asarray(g["pos"].data).tolist() == np.asarray(w["pos"].data).tolist()
     # Samples only: every contig, whole.
@@ -194,7 +202,15 @@ def test_view_svar3_cli_call_filter_drop_empty(tmp_path, store):
     # B alone: hom-ref at 149 (dropped); missing-only at 19 (kept).
     r = _run([*base, tmp_path / "b.svar3", "-r", "chr1:1-1000", "-s", "B"])
     r2 = _run(
-        [*base, tmp_path / "bd.svar3", "-r", "chr1:1-1000", "-s", "B", "--drop-empty-sites"]
+        [
+            *base,
+            tmp_path / "bd.svar3",
+            "-r",
+            "chr1:1-1000",
+            "-s",
+            "B",
+            "--drop-empty-sites",
+        ]
     )
     assert r.returncode == 0 and r2.returncode == 0, r.stderr + r2.stderr
     b = SparseVar3(tmp_path / "b.svar3").call_rate("chr1", [(0, 1000)])

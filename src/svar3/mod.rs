@@ -13,6 +13,6 @@ pub mod sitelist;
 #[cfg(feature = "conversion")]
 pub mod tile;
 #[cfg(feature = "conversion")]
-pub mod write;
-#[cfg(feature = "conversion")]
 pub mod view;
+#[cfg(feature = "conversion")]
+pub mod write;

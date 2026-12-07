@@ -370,13 +370,8 @@ def _find_starts_ends_with_length(
         out: Output array to write to. If None, a new array will be created.
 
     Notes:
-        Correctness requires that ``argsort(q_starts) == argsort(var_ranges[:, 0])``,
-        i.e. that the per-range query positions and variant-index ranges are
-        co-monotone in input order. This holds whenever ``var_ranges`` is derived
-        from ``(q_starts, q_ends)`` (e.g. via ``SparseVar.var_ranges``). The
-        function sorts ``var_ranges`` internally but indexes ``q_starts`` /
-        ``q_ends`` by the same sorted position, so violating this invariant will
-        produce results aligned to the wrong query.
+        Rows are independent: row ``r`` uses only ``q_starts[r]``, ``q_ends[r]``
+        and ``var_ranges[r]``, so regions may be in any order.
 
     Returns:
         Shape: (2 ranges samples ploidy). The first column is the start index of the variant
@@ -386,9 +381,6 @@ def _find_starts_ends_with_length(
     n_samples = len(sample_idxs)
     if out is None:
         out = np.empty((2, n_ranges, n_samples, ploidy), dtype=OFFSET_TYPE)
-
-    sorter = np.argsort(var_ranges[:, 0])
-    var_ranges = var_ranges[sorter]
 
     for s in nb.prange(n_samples):  # type: ignore[not-iterable]
         for p in nb.prange(ploidy):  # type: ignore[not-iterable]
@@ -428,8 +420,5 @@ def _find_starts_ends_with_length(
                     q_ends[r],
                 )
                 out[1, r, s, p] = start_idx + o_s + n_keep
-
-    unsorter = np.argsort(sorter)
-    out[:] = out[:, unsorter]
 
     return out

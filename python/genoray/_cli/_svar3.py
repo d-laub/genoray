@@ -1,5 +1,7 @@
-"""SVAR3 commands: `write svar3 {vcf,vcf-list,pgen,svar1,svar2}`, `view svar3`
-and `append`. `concat` and `split` (in `__main__`) detect SVAR3 stores.
+"""SVAR3 commands: `write svar3`, `view svar3` and `append`.
+
+`write svar3` takes {vcf,vcf-list,pgen,svar1,svar2}. `concat` and `split`
+(in `__main__`) detect SVAR3 stores.
 
 Options mirror the `SparseVar3.from_*` / `append` / `write_view` keywords;
 region, sample and field flags are spelled as the SVAR2 commands'.
@@ -527,7 +529,10 @@ def append(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SparseVar3AppendWarning)
         sv.append(
-            source, reference, source_type=source_type.replace("-", "_"), **kw
+            source,
+            reference,
+            source_type="vcf_list" if source_type == "vcf-list" else source_type,
+            **kw,
         )
 
 
@@ -601,7 +606,12 @@ def view_svar3(
     """
     from genoray import SparseVar3
 
-    if regions is None and regions_file is None and samples is None and samples_file is None:
+    if (
+        regions is None
+        and regions_file is None
+        and samples is None
+        and samples_file is None
+    ):
         raise ValueError(
             "at least one of --regions/--regions-file or --samples/--samples-file is required"
         )
