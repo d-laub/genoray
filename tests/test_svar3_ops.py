@@ -644,3 +644,195 @@ def test_view_ilen_prefix_multi_callset(tmp_path, vcfs):
         want = src.ilen_prefix(c, tiles, samples=view.available_samples)
         assert np.array_equal(got, want)
         assert np.abs(want).sum() > 0
+
+
+# ------------------------------------------------- write_view drop_empty_sites
+
+
+def _live_sites(view: SparseVar3, contig: str) -> set:
+    """`(pos, ilen, allele)` of every site with a call among `view`'s haps."""
+    got = view.with_fields([]).decode(
+        contig,
+        [(0, 10_000)],
+        missing=view.missingness == "recorded",
+        regions_overlap="variant",
+    )
+    calls = got[0] if view.missingness == "recorded" else got
+    return {x for cell in _cells(calls, []) for x in cell}
+
+
+def _listed_sites(view: SparseVar3, contig: str) -> set:
+    """`(pos, ilen, allele)` of every site some callset of `view` lists."""
+    if view.missingness != "recorded":
+        return _live_sites(view, contig)
+    df = view.call_rate(contig, [(0, 10_000)], regions_overlap="pos")
+    return {(r["pos"], r["ilen"], r["allele"]) for r in df.iter_rows(named=True)}
+
+
+def _assert_dropped_equal(
+    keep: SparseVar3,
+    drop: SparseVar3,
+    regions: dict[str, list[tuple[int, int]]],
+    overlap: str,
+    fields: list[str],
+) -> int:
+    """`drop` is `keep` with its zero-carrier sites removed. Returns the
+    number of sites dropped."""
+    assert drop.available_samples == keep.available_samples
+    assert drop.contigs == keep.contigs
+    n_dropped = 0
+    for contig, regs in regions.items():
+        live = _live_sites(keep, contig)
+        assert _listed_sites(drop, contig) == live
+        n_dropped += len(_listed_sites(keep, contig) - live)
+        queries = [regs] + [[(s, s + (e - s) // 2)] for s, e in regs if e - s > 1]
+        for q in queries:
+            kc, km = _decode(keep, contig, q, overlap, fields=fields)
+            dc, dm = _decode(drop, contig, q, overlap, fields=fields)
+            assert dc == kc
+            if km is not None:
+                assert dm == [[x for x in cell if x in live] for cell in km]
+            assert np.array_equal(
+                np.asarray(drop.region_counts(contig, q, regions_overlap=overlap)),
+                np.asarray(keep.region_counts(contig, q, regions_overlap=overlap)),
+            )
+        if keep.missingness == "recorded":
+            kr = _sites(keep.call_rate(contig, regs, regions_overlap=overlap))
+            dr = _sites(drop.call_rate(contig, regs, regions_overlap=overlap))
+            assert dr == {k: v for k, v in kr.items() if k[1:] in live}
+        meta = json.loads((keep.path / "meta.json").read_text())
+        if meta["ilen_prefix"]:
+            tiles = list(range(16))
+            assert np.array_equal(
+                drop.ilen_prefix(contig, tiles), keep.ilen_prefix(contig, tiles)
+            )
+    return n_dropped
+
+
+def _view_pair(src, tmp_path, regions, samples, overlap="pos", fields=(), **kw):
+    for name, d in (("keep", False), ("drop", True)):
+        src.write_view(
+            _bed(regions),
+            samples,
+            tmp_path / f"{name}.svar3",
+            fields=list(fields),
+            regions_overlap=overlap,
+            drop_empty_sites=d,
+            **kw,
+        )
+    return (
+        SparseVar3(tmp_path / "keep.svar3", fields=list(fields)),
+        SparseVar3(tmp_path / "drop.svar3", fields=list(fields)),
+    )
+
+
+@pytest.mark.parametrize("overlap", ["pos", "variant"])
+@pytest.mark.parametrize("samples", [["s6"], ["s5", "s1", "s3"]])
+def test_view_drop_empty_single(tmp_path, single, overlap, samples):
+    keep, drop = _view_pair(single, tmp_path, REGIONS, samples, overlap, FIELDS)
+    assert _assert_dropped_equal(keep, drop, REGIONS, overlap, FIELDS) > 0
+    # The keep view is the source restricted (tested above), so call_rate at
+    # the drop view's sites is the source's for the kept samples.
+    for contig, regs in REGIONS.items():
+        src = _sites(single.call_rate(contig, regs, regions_overlap=overlap))
+        got = _sites(drop.call_rate(contig, regs, regions_overlap=overlap))
+        assert set(got) <= set(src)
+        for k, (nl, _) in got.items():
+            assert src[k][0] == len(SAMPLES) * 2
+            assert nl == len(samples) * 2
+
+
+@pytest.mark.parametrize("samples", [["t2", "s1", "t0"], ["s3"], ["s0", "t1"]])
+def test_view_drop_empty_multi_callset(tmp_path, appended, samples):
+    keep, drop = _view_pair(appended, tmp_path, REGIONS, samples, "pos", FIELDS)
+    assert _assert_dropped_equal(keep, drop, REGIONS, "pos", FIELDS) > 0
+
+
+def test_view_drop_empty_keeps_site_in_both_callsets(tmp_path, appended):
+    """A site carried only by callset 2's kept samples stays listed in
+    callset 1 too (hom-ref there, not unknown)."""
+    samples = ["s0", "t0", "t1", "t2"]
+    n_s = len(samples)
+    keep, drop = _view_pair(appended, tmp_path, REGIONS, samples, "pos")
+    found = 0
+    for contig, regs in REGIONS.items():
+        calls, _ = keep.decode(contig, regs, missing=True, regions_overlap="pos")
+        cells = _cells(calls, [])
+        # Cells: (region, sample, ploid), ploidy 2; sample 0 is s0.
+        in_s0 = {x for i, c in enumerate(cells) if (i // 2) % n_s == 0 for x in c}
+        in_t = {x for i, c in enumerate(cells) if (i // 2) % n_s != 0 for x in c}
+        kr = keep.call_rate(contig, regs, regions_overlap="pos")
+        both = {
+            (r["pos"], r["ilen"], r["allele"])
+            for r in kr.iter_rows(named=True)
+            if r["n_listed"] == 2 * n_s
+        }
+        dr = drop.call_rate(contig, regs, regions_overlap="pos")
+        n_listed = {
+            (r["pos"], r["ilen"], r["allele"]): r["n_listed"]
+            for r in dr.iter_rows(named=True)
+        }
+        for site in (in_t - in_s0) & both:
+            assert n_listed[site] == 2 * n_s
+            found += 1
+    assert found > 0
+
+
+def test_view_drop_empty_missing_only_and_filter(tmp_path):
+    """Missing-only sites are dropped; call_filter turns carriers into
+    missing calls first, and a site left with only those is dropped."""
+    bld = (
+        VcfBuilder(samples=["a", "b", "c"], contigs=[("chr1", None)])
+        .fmt("GT")
+        .fmt("DP", Number.ONE, Type.INTEGER)
+    )
+    rows = {
+        10: (["0|1", "0|0", "1|1"], [30, 30, 30]),  # carried by a
+        20: (["./.", "0|0", "1|1"], [30, 30, 30]),  # missing-only for a, b
+        30: (["0|0", "0|0", "0|1"], [30, 30, 30]),  # zero-call for a, b
+        40: (["0|1", "1|0", "0|0"], [5, 5, 30]),  # both filtered to missing
+        50: (["0|1", "0|0", "0|0"], [5, 30, 30]),  # a filtered, b hom-ref
+        60: (["1|1", "0|0", "0|0"], [50, 5, 30]),  # a passes
+    }
+    for pos, (gt, dp) in rows.items():
+        bld.record("chr1", pos, ref="A", alt=[Seq("C")], gt=gt, DP=dp)
+    vcf = bld.write(tmp_path / "m.vcf.gz", bgzip=True, index=True)
+    SparseVar3.from_vcf(
+        tmp_path / "m.svar3", vcf, tile_size=TILE, block_size=BLOCK, format_fields=["DP"]
+    )
+    src = SparseVar3(tmp_path / "m.svar3")
+    regions = {"chr1": [(0, 100)]}
+    cf = CallFilter("DP", ">=", 10)
+    keep, drop = _view_pair(src, tmp_path, regions, ["a", "b"], call_filter=cf)
+    assert _assert_dropped_equal(keep, drop, regions, "pos", []) == 4
+    assert sorted(p for p, _, _ in _listed_sites(drop, "chr1")) == [9, 59]
+    # The keep view lists all six; filtered calls are missing there.
+    kr = keep.call_rate("chr1", [(0, 100)], regions_overlap="pos")
+    assert kr["pos"].to_list() == [9, 19, 29, 39, 49, 59]
+    assert kr["n_missing"].to_list() == [0, 2, 0, 2, 1, 0]
+    dr = drop.call_rate("chr1", [(0, 100)], regions_overlap="pos")
+    assert dr["n_missing"].to_list() == [0, 0]
+
+
+@pytest.mark.parametrize("samples", [["s4", "s2"], ["s6"]])
+def test_view_drop_empty_unknown(tmp_path, unknown, samples):
+    fields = list(unknown.available_fields)
+    keep, drop = _view_pair(unknown, tmp_path, REGIONS, samples, "pos", fields)
+    _assert_dropped_equal(keep, drop, REGIONS, "pos", fields)
+    # Unknown missingness has no call_rate to list sites; the dropped
+    # sites' rows are gone from the store.
+    assert _dir_bytes(drop.path / "chr1") < _dir_bytes(keep.path / "chr1")
+
+
+def _dir_bytes(p: Path) -> int:
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+
+
+@pytest.mark.parametrize("keep_missing", [True, False])
+def test_view_drop_empty_call_filter(tmp_path, appended, keep_missing):
+    cf = CallFilter("GQ", ">=", 40.0, samples=["s1", "t0"], keep_missing=keep_missing)
+    samples = ["s1", "t0", "t2"]
+    keep, drop = _view_pair(
+        appended, tmp_path, REGIONS, samples, "variant", ["GQ", "AF"], call_filter=cf
+    )
+    assert _assert_dropped_equal(keep, drop, REGIONS, "variant", ["GQ", "AF"]) > 0

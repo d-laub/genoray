@@ -136,10 +136,11 @@ haplotypes are missing at them. This keeps no-call-only sites from bloating
 the tables.
 
 A list **may** still hold sites with zero calls (no carrier and no missing
-haplotype anywhere in the callset): `write_view` (7.1) keeps every site the
-source callset listed, even when none of the kept samples carries it, so
-that hom-ref stays hom-ref and does not become unknown. Readers must accept
-such sites; conversion never writes them.
+haplotype anywhere in the callset): `write_view` (7.1) by default keeps
+every site the source callset listed, even when none of the kept samples
+carries it, so that hom-ref stays hom-ref and does not become unknown.
+Readers must accept such sites; conversion never writes them, nor does
+`write_view(drop_empty_sites=True)`.
 
 The callset site list gives three states for a (site, haplotype) pair:
 
@@ -441,14 +442,30 @@ Conversions: `from_vcf`, `from_vcf_list`, `from_pgen`, `from_svar2`,
     samples the caller's order within a callset; a callset with no kept
     sample is dropped. Each view callset lists exactly the source callset's
     sites in the regions.
-  - **Zero-carrier sites are kept** (5.2), with an anchor row (5.3), so
-    `decode(missing=True)`, `region_counts`, `call_rate` and fields equal the
-    source's restricted to the view's samples and regions (same
+  - **Zero-carrier sites are kept** by default (5.2), with an anchor row
+    (5.3), so `decode(missing=True)`, `region_counts`, `call_rate` and fields
+    equal the source's restricted to the view's samples and regions (same
     `regions_overlap`, no `call_filter`).
-  - **`call_filter`** turns a failing call into a missing call when
-    `missingness = "recorded"`, or drops it (hom-ref) when `"unknown"`; the
-    site stays listed. Tile size, block size, missingness, `ilen_prefix` and
-    field dtypes are kept; the long-allele LUT is copied so keys stay valid.
+  - **`call_filter` is not SVAR2's.** SVAR2's `write_view` removes a failing
+    call and drops a variant left with no carrier. SVAR3 turns a failing
+    in-scope carrier call into a **missing** call when `missingness =
+    "recorded"` (the site stays listed; its `call_rate` drops by one
+    haplotype per filtered call), or drops the call (reads hom-ref) when
+    `"unknown"`. The site stays listed even with no carrier left, unless
+    `drop_empty_sites`.
+  - **`drop_empty_sites`** (default off) drops, after `call_filter`, every
+    site at which no kept haplotype of any view callset has an ALT call
+    (missing-only sites count as empty), from every callset's list together
+    (sites match across callsets by `(pos, class, key)`); per-callset
+    dropping would turn the other callsets' hom-ref into unknown (5.2).
+    Continuation rows follow their site; INFO rows of dropped sites are not
+    copied; `ilen_prefix` is unchanged. Dropped sites are absent, not
+    hom-ref: `call_rate` omits them, and the no-calls of a missing-only site
+    are lost. With several callsets a carrier-only pre-pass over the chunks
+    of callsets 1.. decides (callset 0 inline); memory stays O(selected
+    sites of a contig).
+  - Tile size, block size, missingness, `ilen_prefix` and field dtypes are
+    kept; the long-allele LUT is copied so keys stay valid.
   - Memory grows with one contig's selected sites, as conversion.
 
 ## 8. Read path and public API

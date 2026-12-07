@@ -1565,6 +1565,7 @@ class SparseVar3:
         merge_overlapping: bool = False,
         regions_overlap: Literal["pos", "variant"] = "pos",
         call_filter: CallFilter | None = None,
+        drop_empty_sites: bool = False,
         overwrite: bool = False,
         threads: int | None = None,
         progress: bool = False,
@@ -1580,11 +1581,40 @@ class SparseVar3:
         stay grouped by their callset (a callset with no kept sample is
         dropped), so a site listed by a callset stays listed for that
         callset's kept samples and `call_rate`, hom-ref and unknown reads are
-        those of this store restricted to the view. **A site with no carrier
-        left among the kept samples stays listed** (it reads as hom-ref or
-        missing for them, not as unknown); `decode`, `region_counts`,
+        those of this store restricted to the view. By default **a site with
+        no carrier left among the kept samples stays listed** (it reads as
+        hom-ref or missing for them, not as unknown); `decode`, `region_counts`,
         `call_rate` and the fields of the view equal the same queries on this
         store restricted to the view's samples and regions.
+
+        **`call_filter` does not drop failing calls the way
+        `SparseVar2.write_view` does.** A carrier call of an in-scope sample
+        whose FORMAT value fails the test stops being a carrier, and what it
+        becomes depends on this store's `missingness`:
+
+        - `"recorded"`: the call becomes **MISSING** (a filtered genotype is a
+          no-call). The site stays listed, so `decode(missing=True)` returns
+          the call as missing and `call_rate` at the site drops by one
+          haplotype per filtered call.
+        - `"unknown"`: the store cannot record a no-call, so the call is
+          **dropped** and the haplotype reads as reference (hom-ref) there.
+
+        Either way the site stays listed even if no carrier is left, unless
+        `drop_empty_sites=True`.
+
+        **`drop_empty_sites=True`** drops, after `call_filter`, every site at
+        which no kept haplotype of any callset of the view has an ALT call
+        (a site with only missing calls left counts as empty). A dropped site
+        is removed from every callset of the view together, with its INFO
+        rows, so it is **absent, not hom-ref**: `call_rate` no longer reports
+        it (rather than reporting it as fully called), and the no-calls of a
+        missing-only site are gone from `decode(missing=True)`, `call_rate`
+        and `dense_slab` (whose cells there read `SLAB_REF`, as at any
+        position no callset lists). Sites that stay are untouched, so
+        `decode`, `region_counts`, fields and `call_rate` at them equal this
+        store's restricted to the view. With
+        several callsets this costs one extra carrier-only pass over the
+        chunks of every callset but the first.
 
         Args:
             regions: Region string, `(chrom, start, end)` tuple, BED path or a
@@ -1603,8 +1633,15 @@ class SparseVar3:
                 field (need not be in `fields`). An in-scope carrier
                 haplotype whose value fails the test is no longer a carrier:
                 on a `"recorded"` store it becomes a **missing** call (a
-                filtered genotype is a no-call), on an `"unknown"` store it
-                reads as reference. Per haplotype; the site stays listed.
+                filtered genotype is a no-call; `call_rate` drops), on an
+                `"unknown"` store it is dropped and reads as reference. Per
+                haplotype; the site stays listed unless `drop_empty_sites`.
+                See the call_filter paragraph above.
+            drop_empty_sites: Drop the sites with no ALT call left among the
+                kept haplotypes of every callset (after `call_filter`;
+                missing-only sites count as empty). Default `False` keeps
+                them listed. Dropped sites are absent from the view, not
+                hom-ref.
             overwrite: Replace an existing `output`.
             threads: Threads that read source blocks (default: all CPUs).
             progress: Render per-contig progress.
@@ -1697,6 +1734,7 @@ class SparseVar3:
                 samples=sample_idx,
                 fields=field_idx,
                 call_filter=cf,
+                drop_empty_sites=bool(drop_empty_sites),
                 threads=threads,
                 log_level=level,
                 receiver=rx,

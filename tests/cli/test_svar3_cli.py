@@ -173,6 +173,29 @@ def test_view_svar3_cli(tmp_path, store):
     assert r.returncode != 0
 
 
+def test_view_svar3_cli_call_filter_drop_empty(tmp_path, store):
+    """--call-filter makes failing calls MISSING (recorded store);
+    --drop-empty-sites then drops sites with no ALT call left."""
+    base = ["view", "svar3", store]
+    args = ["-r", "chr1:1-1000", "-s", "A,B", "--call-filter", "DP>=11"]
+    r = _run([*base, tmp_path / "k.svar3", *args])
+    assert r.returncode == 0, r.stderr
+    r = _run([*base, tmp_path / "d.svar3", *args, "--drop-empty-sites"])
+    assert r.returncode == 0, r.stderr
+    k = SparseVar3(tmp_path / "k.svar3").call_rate("chr1", [(0, 1000)])
+    d = SparseVar3(tmp_path / "d.svar3").call_rate("chr1", [(0, 1000)])
+    # A's calls (DP 10) fail: missing, not dropped; the site stays listed.
+    assert k["pos"].to_list() == [9, 19, 149]
+    assert k["n_missing"].to_list() == [1, 4, 2]
+    assert d["pos"].to_list() == [9]
+    assert d["n_missing"].to_list() == [1]
+    r = _run([*base, tmp_path / "x.svar3", "-s", "A", "--call-filter", "DP>>1"])
+    assert r.returncode != 0
+    assert "is not a number" in r.stderr
+    r = _run(["view", "svar3", "--help"])
+    assert "--drop-empty-sites" in r.stdout and "MISSING" in r.stdout
+
+
 def test_svar3_split_then_concat(tmp_path, store):
     r = _run(["split", store, tmp_path / "parts"])
     assert r.returncode == 0, r.stderr

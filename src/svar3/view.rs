@@ -22,12 +22,22 @@
 //! 4. INFO rows of the selected sites are copied in the source's resolved
 //!    dtype; FORMAT keeps the source dtypes (chunks hold staged values).
 //!
-//! **A selected site with no remaining carrier stays listed** in its
+//! By default **a selected site with no remaining carrier stays listed** in its
 //! callset (unlike conversion, which drops zero-carrier atoms): a listed
 //! site reads as hom-ref (or missing) for the callset's haps, an unlisted
 //! one as unknown. Dropping it would turn the kept samples' hom-ref and
 //! missing calls into unknown, changing `call_rate` and `decode(missing=
 //! True)` against the source restricted to the same samples.
+//!
+//! With [`ViewParams::drop_empty_sites`], a selected site is instead
+//! dropped when no kept haplotype of **any** view callset carries it after
+//! `call_filter` (missing-only sites count as empty). It leaves every
+//! callset's list together, never one list alone: a site listed in one
+//! callset but not another reads as unknown for the other's haps, not
+//! hom-ref. Sites are matched across callsets by `(pos, class, key)`, as
+//! the readers union them. With several callsets this takes a carrier-only
+//! pre-pass over the chunks of callsets `1..` (callset 0 decides inline);
+//! the set of live sites is O(selected sites of the contig).
 //!
 //! Samples are grouped by source callset (callsets in store order, samples
 //! in the caller's order within one), since a callset's blocks are
@@ -125,6 +135,11 @@ pub struct ViewParams {
     /// Indices into the source `meta.fields` to keep.
     pub fields: Vec<usize>,
     pub call_filter: Option<CallFilter3>,
+    /// Drop every selected site at which no kept haplotype of any view
+    /// callset has a carrier call left (after `call_filter`), from every
+    /// callset's list together (`drop_empty_sites`). `false` (default):
+    /// keep them listed.
+    pub drop_empty_sites: bool,
     pub threads: usize,
 }
 
@@ -489,6 +504,108 @@ fn tile_rows(list: &sitelist::SiteList, ts: u64, tile_size: u32) -> Range<usize>
     a..b
 }
 
+/// Callset `c`'s rows selected by `regions`, as atoms merged into one
+/// position-ordered stream.
+fn callset_atoms(
+    reader: &ContigReader3,
+    contig: &str,
+    c: usize,
+    regions: &[(u32, u32)],
+    overlap: Overlap,
+) -> Result<Vec<Atom>, ConversionError> {
+    let sel = [Class::Snp, Class::Indel].map(|cl| select_rows(reader, c, cl, regions, overlap));
+    let lists = [Class::Snp, Class::Indel].map(|cl| reader.callset_sites(c, cl));
+    let mut atoms: Vec<Atom> = Vec::with_capacity(sel[0].len() + sel[1].len());
+    let mk = |cl: Class, r: u32| Atom {
+        pos: lists[cl as usize].pos_at(r as usize),
+        class: cl,
+        key: lists[cl as usize].key_at(r as usize),
+        row: r,
+    };
+    let (mut i, mut k) = (0, 0);
+    while i < sel[0].len() || k < sel[1].len() {
+        let snp = sel[0].get(i).map(|&r| mk(Class::Snp, r));
+        let ind = sel[1].get(k).map(|&r| mk(Class::Indel, r));
+        match (snp, ind) {
+            (Some(s), Some(d)) if s.pos <= d.pos => {
+                atoms.push(s);
+                i += 1;
+            }
+            (_, Some(d)) => {
+                atoms.push(d);
+                k += 1;
+            }
+            (Some(s), None) => {
+                atoms.push(s);
+                i += 1;
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+    // The tiler asserts sorted positions; a corrupt source list must fail
+    // as an error instead.
+    if let Some(w) = atoms.windows(2).find(|w| w[1].pos < w[0].pos) {
+        return Err(io_err(format!("read {contig} callset {c} site list"))(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "store is corrupt: site positions are not sorted ({} after {})",
+                    w[1].pos, w[0].pos
+                ),
+            ),
+        ));
+    }
+    Ok(atoms)
+}
+
+/// `[lo, hi)` ranges of `atoms` sharing one tile, with the tile index.
+fn tile_spans(atoms: &[Atom], tile_size: u32) -> Vec<(u32, Range<usize>)> {
+    let mut out = Vec::new();
+    let mut lo = 0;
+    while lo < atoms.len() {
+        let t = atoms[lo].pos / tile_size;
+        let hi = lo + atoms[lo..].partition_point(|a| a.pos / tile_size == t);
+        out.push((t, lo..hi));
+        lo = hi;
+    }
+    out
+}
+
+/// Read tile `t` of callset `vc` for `tile_atoms`: one [`BlockCalls`] per
+/// planned source block (in parallel over blocks).
+fn read_tile(
+    tcx: &TileCx,
+    vc: &ViewCallset,
+    pool: &rayon::ThreadPool,
+    t: u32,
+    tile_atoms: &[Atom],
+) -> Result<Vec<BlockCalls>, ConversionError> {
+    let tile_size = tcx.reader.tile_size();
+    let ts = t as u64 * tile_size as u64;
+    let lists = [Class::Snp, Class::Indel].map(|c| tcx.reader.callset_sites(tcx.src_cs, c));
+    let trows = [
+        tile_rows(&lists[0], ts, tile_size),
+        tile_rows(&lists[1], ts, tile_size),
+    ];
+    let mut by_class: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
+    for (i, a) in tile_atoms.iter().enumerate() {
+        by_class[a.class as usize].push((a.row, i as u32));
+    }
+    pool.install(|| {
+        vc.plan
+            .par_iter()
+            .map(|(b, haps)| read_block(tcx, *b, haps, t, tile_atoms, &trows, &by_class))
+            .collect::<Result<_, _>>()
+    })
+}
+
+/// Site identity across callsets, as the readers union them.
+type SiteKey = (u32, u8, u32);
+
+fn site_key(a: &Atom) -> SiteKey {
+    (a.pos, a.class as u8, a.key)
+}
+
 /// Everything one contig's view write needs.
 struct ContigViewCx<'a> {
     src: &'a Path,
@@ -567,59 +684,44 @@ fn view_contig(
             f,
         )
     });
+    // Every view callset's selected rows and atoms (O(selected sites)).
+    let selected: Vec<Vec<Atom>> = cx
+        .callsets
+        .iter()
+        .map(|vc| callset_atoms(&reader, contig, vc.src, regions, cx.params.overlap))
+        .collect::<Result<_, _>>()?;
+    let drop_empty = cx.params.drop_empty_sites;
+    // Sites with a carrier in some kept hap. Callsets 1.. fill it in a
+    // carrier-only pre-pass; callset 0 decides inline and adds its own.
+    let mut live: HashSet<SiteKey> = HashSet::new();
+    if drop_empty && cx.callsets.len() > 1 {
+        for (vc, atoms) in cx.callsets.iter().zip(&selected).skip(1) {
+            let tcx = TileCx {
+                reader: &reader,
+                src_cs: vc.src,
+                fmt_cols: &[],
+                filter,
+                want_missing: false,
+            };
+            for (t, span) in tile_spans(atoms, tile_size) {
+                let tile_atoms = &atoms[span];
+                for part in read_tile(&tcx, vc, cx.pool, t, tile_atoms)? {
+                    for &(a, _) in &part.carriers {
+                        live.insert(site_key(&tile_atoms[a as usize]));
+                    }
+                }
+            }
+        }
+    }
     let mut n_sites = 0u64;
-    for (j, vc) in cx.callsets.iter().enumerate() {
+    for (j, (vc, atoms)) in cx.callsets.iter().zip(&selected).enumerate() {
         for class in [Class::Snp, Class::Indel] {
             create_dir(&paths.callset_class_dir(j, class))?;
         }
         let n_haps = vc.samples.len() as u32 * ploidy;
-        let sel = [Class::Snp, Class::Indel]
-            .map(|c| select_rows(&reader, vc.src, c, regions, cx.params.overlap));
         let lists = [Class::Snp, Class::Indel].map(|c| reader.callset_sites(vc.src, c));
-        // Merge both classes into one position-ordered stream.
-        let mut atoms: Vec<Atom> = Vec::with_capacity(sel[0].len() + sel[1].len());
-        {
-            let mk = |c: Class, r: u32| Atom {
-                pos: lists[c as usize].pos_at(r as usize),
-                class: c,
-                key: lists[c as usize].key_at(r as usize),
-                row: r,
-            };
-            let (mut i, mut k) = (0, 0);
-            while i < sel[0].len() || k < sel[1].len() {
-                let snp = sel[0].get(i).map(|&r| mk(Class::Snp, r));
-                let ind = sel[1].get(k).map(|&r| mk(Class::Indel, r));
-                match (snp, ind) {
-                    (Some(s), Some(d)) if s.pos <= d.pos => {
-                        atoms.push(s);
-                        i += 1;
-                    }
-                    (_, Some(d)) => {
-                        atoms.push(d);
-                        k += 1;
-                    }
-                    (Some(s), None) => {
-                        atoms.push(s);
-                        i += 1;
-                    }
-                    (None, None) => unreachable!(),
-                }
-            }
-        }
-        // The tiler asserts sorted positions; a corrupt source list must
-        // fail as an error instead.
-        if let Some(w) = atoms.windows(2).find(|w| w[1].pos < w[0].pos) {
-            return Err(io_err(format!("read {contig} callset {} site list", vc.src))(
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "store is corrupt: site positions are not sorted ({} after {})",
-                        w[1].pos, w[0].pos
-                    ),
-                ),
-            ));
-        }
-        n_sites += atoms.len() as u64;
+        // Selected rows written to the view, per class (ascending).
+        let mut kept: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
 
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut tiler = Tiler::new(tile_size, n_haps, LongAlleleTableWriter::new(tx, 0));
@@ -651,26 +753,9 @@ fn view_contig(
             want_missing: recorded,
         };
         let n_fmt = fmt_cols.len();
-        let mut lo = 0;
-        while lo < atoms.len() {
-            let t = atoms[lo].pos / tile_size;
-            let hi = lo + atoms[lo..].partition_point(|a| a.pos / tile_size == t);
-            let tile_atoms = &atoms[lo..hi];
-            let ts = t as u64 * tile_size as u64;
-            let trows = [
-                tile_rows(&lists[0], ts, tile_size),
-                tile_rows(&lists[1], ts, tile_size),
-            ];
-            let mut by_class: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
-            for (i, a) in tile_atoms.iter().enumerate() {
-                by_class[a.class as usize].push((a.row, i as u32));
-            }
-            let parts: Vec<BlockCalls> = cx.pool.install(|| {
-                vc.plan
-                    .par_iter()
-                    .map(|(b, haps)| read_block(&tcx, *b, haps, t, tile_atoms, &trows, &by_class))
-                    .collect::<Result<_, _>>()
-            })?;
+        for (t, span) in tile_spans(atoms, tile_size) {
+            let tile_atoms = &atoms[span];
+            let parts = read_tile(&tcx, vc, cx.pool, t, tile_atoms)?;
             // Per atom: (view hap, part, carrier index) and missing haps.
             let mut car: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); tile_atoms.len()];
             let mut mis: Vec<Vec<u32>> = vec![Vec::new(); tile_atoms.len()];
@@ -684,6 +769,15 @@ fn view_contig(
             }
             for (i, a) in tile_atoms.iter().enumerate() {
                 let mut c = std::mem::take(&mut car[i]);
+                if drop_empty {
+                    let k = site_key(a);
+                    if !c.is_empty() {
+                        live.insert(k);
+                    } else if !live.contains(&k) {
+                        continue;
+                    }
+                }
+                kept[a.class as usize].push(a.row);
                 c.sort_unstable();
                 let mut m = std::mem::take(&mut mis[i]);
                 m.sort_unstable();
@@ -715,8 +809,8 @@ fn view_contig(
                 }
             }
             cx.sink.tick(contig, tile_atoms.len() as u64);
-            lo = hi;
         }
+        n_sites += (kept[0].len() + kept[1].len()) as u64;
         let (tiles, sites, _) = tiler.finish();
         for tile in &tiles {
             write(tile, &mut cw, &mut ip)?;
@@ -729,14 +823,14 @@ fn view_contig(
             );
             ip.finish(&paths, bases, 0, &vc.blocks)?;
         }
-        if sites.snp_pos.len() != sel[0].len() || sites.indel_pos.len() != sel[1].len() {
+        if sites.snp_pos.len() != kept[0].len() || sites.indel_pos.len() != kept[1].len() {
             return Err(input(format!(
                 "{contig}: view site list ({} SNP, {} indel rows) does not match the {} / {} \
-                 selected source rows",
+                 kept source rows",
                 sites.snp_pos.len(),
                 sites.indel_pos.len(),
-                sel[0].len(),
-                sel[1].len()
+                kept[0].len(),
+                kept[1].len()
             )));
         }
         write_synced(
@@ -768,11 +862,11 @@ fn view_contig(
                 let src = reader
                     .callset_info_bytes(vc.src, i)
                     .ok_or_else(|| input(format!("INFO {} has no column", rf.name)))?;
-                let mut out = Vec::with_capacity(w * (sel[0].len() + sel[1].len()));
-                let rows = sel[0]
+                let mut out = Vec::with_capacity(w * (kept[0].len() + kept[1].len()));
+                let rows = kept[0]
                     .iter()
                     .map(|&r| r as usize)
-                    .chain(sel[1].iter().map(|&r| n_snp_src + r as usize));
+                    .chain(kept[1].iter().map(|&r| n_snp_src + r as usize));
                 for r in rows {
                     out.extend_from_slice(&src[r * w..(r + 1) * w]);
                 }

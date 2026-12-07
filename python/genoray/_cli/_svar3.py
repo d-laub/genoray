@@ -542,6 +542,13 @@ def view_svar3(
     fields: Fields = None,
     merge_overlapping: bool = False,
     regions_overlap: Literal["pos", "variant"] = "pos",
+    call_filter: Annotated[str | None, Parameter(name="--call-filter")] = None,
+    call_filter_drop_missing: Annotated[
+        bool, Parameter(name="--call-filter-drop-missing", negative="")
+    ] = False,
+    drop_empty_sites: Annotated[
+        bool, Parameter(name="--drop-empty-sites", negative="")
+    ] = False,
     overwrite: bool = False,
     threads: Threads = None,
     progress: Progress = False,
@@ -551,8 +558,14 @@ def view_svar3(
 
     At least one of --regions/--regions-file or --samples/--samples-file is
     required; the omitted side means all samples or whole contigs. The view
-    keeps the store's tile/block size, missingness and callset structure;
-    a site with no carrier left among the kept samples stays listed.
+    keeps the store's tile/block size, missingness and callset structure.
+    By default a site with no carrier left among the kept samples stays
+    listed (hom-ref or missing for them); --drop-empty-sites removes it.
+
+    --call-filter does NOT drop failing calls as the SVAR2 ``view`` does: on a
+    store with recorded missingness a failing call becomes MISSING (the site
+    stays listed and its call rate drops); on a store with unknown
+    missingness it is dropped (reads as reference).
 
     Args:
         source: The SVAR3 directory.
@@ -566,6 +579,19 @@ def view_svar3(
         merge_overlapping: As ``write svar3 vcf``.
         regions_overlap: ``pos`` (default: a site's POS is in a region) or
             ``variant`` (its span overlaps one).
+        call_filter: Call-level filter ``FIELD OP VALUE`` over a stored
+            FORMAT field, e.g. ``"DP>=10"`` (OP: < <= > >= == !=; every
+            sample). A carrier call that fails is NOT removed as in SVAR2:
+            with recorded missingness it becomes a MISSING call (site stays
+            listed, call rate drops); with unknown missingness it is dropped
+            (reads as reference). Calls with a missing value are kept unless
+            --call-filter-drop-missing.
+        call_filter_drop_missing: Filter calls whose --call-filter field
+            value is missing (default: keep them).
+        drop_empty_sites: Drop every site at which no kept haplotype of any
+            callset has an ALT call left (after --call-filter; missing-only
+            sites count as empty). Dropped sites are absent from the view,
+            not hom-ref: call rate no longer reports them. Default: keep.
         overwrite: Replace an existing output directory.
         threads: Threads (default: all CPUs).
         progress: Show per-contig progress.
@@ -586,6 +612,11 @@ def view_svar3(
         regions_arg = [(c, 0, 2**31 - 1) for c in sv.contigs]
     if samples_arg is None:
         samples_arg = list(sv.available_samples)
+    cf = None
+    if call_filter is not None:
+        cf = _parse_call_filter(call_filter, keep_missing=not call_filter_drop_missing)
+    elif call_filter_drop_missing:
+        raise ValueError("--call-filter-drop-missing needs --call-filter")
     sv.write_view(
         regions_arg,
         samples_arg,
@@ -593,11 +624,33 @@ def view_svar3(
         fields=fields,
         merge_overlapping=merge_overlapping,
         regions_overlap=regions_overlap,
+        call_filter=cf,
+        drop_empty_sites=drop_empty_sites,
         overwrite=overwrite,
         threads=threads,
         progress=progress,
         log_level=log_level,
     )
+
+
+def _parse_call_filter(expr: str, *, keep_missing: bool) -> Any:
+    """``FIELD OP VALUE`` (e.g. ``DP>=10``) as a :class:`~genoray.CallFilter`."""
+    import re
+
+    from genoray import CallFilter
+
+    m = re.fullmatch(r"\s*(.+?)\s*(<=|>=|==|!=|<|>)\s*(\S+)\s*", expr)
+    if m is None:
+        raise ValueError(
+            f"--call-filter must be FIELD OP VALUE with OP one of < <= > >= == !=, "
+            f"e.g. 'DP>=10'; got {expr!r}"
+        )
+    field, op, value = m.groups()
+    try:
+        threshold = float(value)
+    except ValueError:
+        raise ValueError(f"--call-filter value {value!r} is not a number") from None
+    return CallFilter(field, op, threshold, keep_missing=keep_missing)
 
 
 def is_svar3(path: Path) -> bool:

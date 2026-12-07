@@ -901,10 +901,11 @@ type PyCallFilter = (usize, String, f64, bool, Option<Vec<u32>>);
 /// contig spellings; `samples` and `fields` index the source's samples and
 /// `meta.fields` (fields ascending). `call_filter` is `(field, op,
 /// threshold, keep_missing, scope)` with `scope` source sample indices or
-/// `None` for all.
+/// `None` for all. `drop_empty_sites`: drop the sites no kept haplotype
+/// carries after the filter (`ViewParams::drop_empty_sites`).
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, source_dir, output_dir, contigs, regions, regions_overlap, samples, fields, call_filter=None, threads=None, log_level="info".to_string(), receiver=None))]
+#[pyo3(signature = (*, source_dir, output_dir, contigs, regions, regions_overlap, samples, fields, call_filter=None, drop_empty_sites=false, threads=None, log_level="info".to_string(), receiver=None))]
 pub fn run_svar3_view(
     py: Python,
     source_dir: String,
@@ -915,6 +916,7 @@ pub fn run_svar3_view(
     samples: Vec<u32>,
     fields: Vec<usize>,
     call_filter: Option<PyCallFilter>,
+    drop_empty_sites: bool,
     threads: Option<usize>,
     log_level: String,
     receiver: Option<Py<crate::PyEventReceiver>>,
@@ -945,6 +947,7 @@ pub fn run_svar3_view(
         samples,
         fields,
         call_filter,
+        drop_empty_sites,
         threads,
     };
     let sink = event_sink(py, &receiver, 1);
