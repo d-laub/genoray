@@ -173,6 +173,46 @@ def test_view_svar3_cli(tmp_path, store):
     assert r.returncode != 0
 
 
+def test_view_svar3_cli_call_filter_drop_empty(tmp_path, store):
+    """--call-filter makes failing calls MISSING (recorded store), which
+    keeps their sites; --drop-empty-sites drops only sites hom-ref for every
+    kept sample."""
+    base = ["view", "svar3", store]
+    args = ["-r", "chr1:1-1000", "-s", "A,B", "--call-filter", "DP>=11"]
+    r = _run([*base, tmp_path / "k.svar3", *args])
+    assert r.returncode == 0, r.stderr
+    fmt_args = [*args[:-1], "FORMAT/DP>=11"]
+    r = _run([*base, tmp_path / "d.svar3", *fmt_args, "--drop-empty-sites"])
+    assert r.returncode == 0, r.stderr
+    k = SparseVar3(tmp_path / "k.svar3").call_rate("chr1", [(0, 1000)])
+    d = SparseVar3(tmp_path / "d.svar3").call_rate("chr1", [(0, 1000)])
+    # A's calls (DP 10) fail: missing, not dropped; the site stays listed.
+    assert k["pos"].to_list() == [9, 19, 149]
+    assert k["n_missing"].to_list() == [1, 4, 2]
+    # Every site has a carrier or missing call among A, B: nothing drops.
+    assert d.equals(k)
+    # B alone: hom-ref at 149 (dropped); missing-only at 19 (kept).
+    r = _run([*base, tmp_path / "b.svar3", "-r", "chr1:1-1000", "-s", "B"])
+    r2 = _run(
+        [*base, tmp_path / "bd.svar3", "-r", "chr1:1-1000", "-s", "B", "--drop-empty-sites"]
+    )
+    assert r.returncode == 0 and r2.returncode == 0, r.stderr + r2.stderr
+    b = SparseVar3(tmp_path / "b.svar3").call_rate("chr1", [(0, 1000)])
+    bd = SparseVar3(tmp_path / "bd.svar3").call_rate("chr1", [(0, 1000)])
+    assert b["pos"].to_list() == [9, 19, 149]
+    assert bd["pos"].to_list() == [9, 19]
+    assert bd["n_missing"].to_list() == [0, 2]
+    r = _run([*base, tmp_path / "x.svar3", "-s", "A", "--call-filter", "DP>>1"])
+    assert r.returncode != 0
+    assert "operator '>>'" in r.stderr
+    for bad, msg in (("DP>=nan", "must be finite"), ("DP<inf", "must be finite")):
+        r = _run([*base, tmp_path / "x.svar3", "-s", "A", "--call-filter", bad])
+        assert r.returncode != 0
+        assert msg in r.stderr
+    r = _run(["view", "svar3", "--help"])
+    assert "--drop-empty-sites" in r.stdout and "MISSING" in r.stdout
+
+
 def test_svar3_split_then_concat(tmp_path, store):
     r = _run(["split", store, tmp_path / "parts"])
     assert r.returncode == 0, r.stderr

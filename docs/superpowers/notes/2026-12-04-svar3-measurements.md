@@ -2159,3 +2159,60 @@ decoded.
   - the output is a fresh layout written by `ChunkWriter`, with this build's
     features;
   - its checksums are always recomputed, even when the source had none.
+
+### write_view drop_empty_sites (2026-12-07)
+
+On `1c20004` plus `drop_empty_sites`. A site is dropped only if every kept
+haplotype is hom-ref there (no ALT call and no missing call, after
+`call_filter`) and every callset of the view lists it. `taskset -c 0-55`,
+`threads=48`, host load average 52–58 on 120 cores (±15 %; the whole-contig
+keep times ran 1.3–1.9 s across runs). Warm: four calls in one process,
+median of the last three. Script: `tmp/opsbench/drop.py`.
+
+- **Stores:**
+  - one callset: real kgp22 (`opsbench/kgp22.svar3`, from the section above);
+  - two callsets: real kgp22 with the first 1,601 samples converted and the
+    other 1,601 appended (`opsbench/app22.svar3`; 10.7 s + 15.3 s). Each
+    callset lists only the sites its own half carries.
+- **Samples:** 100, seed 0 (two callsets: 50 from each).
+- **Sites:** rows `call_rate(regions_overlap="pos")` reports.
+
+| Store | Query | keep: time / size / sites | drop: time / size / sites |
+|---|---|---|---|
+| 1 callset | 1 Mb | 0.152 s / 428 KB / 23,502 | 0.152 s / 351 KB / 8,789 |
+| 1 callset | chr22 | 1.79 s / 10.5 MB / 1,065,095 | 1.09 s / 7.1 MB / 410,655 |
+| 2 callsets | 1 Mb | 0.170 s / 509 KB / 23,502 | 0.189 s / 440 KB / 17,132 |
+| 2 callsets | chr22 | 2.12 s / 14.1 MB / 1,065,095 | 3.21 s / 11.0 MB / 769,738 |
+
+- **One callset.** 1kGP has no missing calls, so the counts match the rule
+  that ignored missing calls: 410,655 sites, against `from_svar2`'s 410,657
+  for the same samples (section above). Dropping happens inline and writes
+  61 % fewer sites, so it is no slower than keeping.
+- **Two callsets.** Fewer sites drop: a site listed by only one callset is
+  unknown for the other callset's haplotypes, so it stays. A rule without
+  that exception would have left 417,239 sites, but it turned those unknown
+  cells into REF in `dense_slab`.
+- **Two-callset cost, first version.** Dropping was about 50 % slower than
+  keeping on a whole contig (3.21 s against 2.12 s). The pre-pass read every
+  selected site of callset 1, tile by tile, and kept a SipHash map of every
+  site's `(pos, class, key)`, about 2 M entries.
+- **Two-callset cost, reworked pre-pass.** Three changes:
+  - the pre-pass reads only sites every view callset lists (the rest are
+    already kept), and skips tiles without one;
+  - it runs in parallel over `(tile, block)` pairs;
+  - sites are matched by a sorted union of keys and a flag per site,
+    without hashing.
+  A rerun in one process (load average 51):
+
+  | Query | keep | drop |
+  |---|---|---|
+  | 1 Mb | 0.190 s | 0.155 s |
+  | chr22 | 2.79 s | 2.67 s |
+
+  Dropping is now no slower than keeping. The keep times are higher than in
+  the table above because the host load was higher. Output sizes and site
+  counts are unchanged. The fourth option, inlining the callset with the
+  most kept haplotypes, was not needed.
+- **Memory.** Every callset's selected atoms are held at once only with
+  `drop_empty_sites` and more than one callset. Otherwise atoms are built one
+  callset at a time, as before.
