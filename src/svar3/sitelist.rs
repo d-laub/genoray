@@ -639,7 +639,11 @@ impl<'a> RowCursor<'a> {
                 let bit = select_in_word(x, k);
                 self.w = w;
                 // Bits above `bit` are still to be read.
-                self.x = if bit >= 63 { 0 } else { x & (!0u64 << (bit + 1)) };
+                self.x = if bit >= 63 {
+                    0
+                } else {
+                    x & (!0u64 << (bit + 1))
+                };
                 self.set(w as u32 * 64 + bit);
                 return;
             }
@@ -735,7 +739,11 @@ impl<'a> RowCursor<'a> {
     fn set(&mut self, bit: u32) {
         let (h, j) = (&self.h, self.j);
         let hi = bit.saturating_sub(j as u32);
-        let low = bits(self.list.b.get(h.low..).unwrap_or(&[]), j * h.l as usize, h.l);
+        let low = bits(
+            self.list.b.get(h.low..).unwrap_or(&[]),
+            j * h.l as usize,
+            h.l,
+        );
         self.pos = h.first.wrapping_add(hi.checked_shl(h.l).unwrap_or(0) | low);
         let idx = self.list.idx_in(h, j);
         self.key = self.list.key_of_idx(idx);

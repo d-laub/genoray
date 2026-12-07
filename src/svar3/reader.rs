@@ -1888,7 +1888,8 @@ impl ContigReader3 {
                                 }
                             };
                             let fidx = if how.ids {
-                                match memo.site_id_merge(self, cs_idx, n_sites, idx, &s, pos, ts, t_size)
+                                match memo
+                                    .site_id_merge(self, cs_idx, n_sites, idx, &s, pos, ts, t_size)
                                 {
                                     Ok(id) => {
                                         id_dst.push(id);
