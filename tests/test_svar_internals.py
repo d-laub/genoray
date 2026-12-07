@@ -260,3 +260,71 @@ def test_with_length_contig_end_clamp():
     assert end - start == 1, (
         f"clamp should return exactly 1 variant; got [{start}, {end})"
     )
+
+
+def _with_length_batch_vs_per_region(v_starts, ilens, q_starts, q_ends):
+    """Run the batched kernel and one call per region on a single all-variant hap."""
+    n_vars = len(v_starts)
+    genos = np.arange(n_vars, dtype=V_IDX_TYPE)
+    geno_offsets = np.array([0, n_vars], dtype=OFFSET_TYPE)
+    sample_idxs = np.array([0], dtype=np.int64)
+    var_ranges = np.stack(
+        [
+            np.searchsorted(v_starts, q_starts),
+            np.searchsorted(v_starts, q_ends),
+        ],
+        axis=1,
+    ).astype(V_IDX_TYPE)
+
+    def run(qs, qe, vr):
+        return _find_starts_ends_with_length(
+            genos,
+            geno_offsets,
+            qs,
+            qe,
+            vr,
+            v_starts,
+            ilens,
+            sample_idxs,
+            1,
+            n_vars - 1,
+        )
+
+    batch = run(q_starts, q_ends, var_ranges)
+    per_region = np.concatenate(
+        [
+            run(q_starts[i : i + 1], q_ends[i : i + 1], var_ranges[i : i + 1])
+            for i in range(len(q_starts))
+        ],
+        axis=1,
+    )
+    return batch, per_region
+
+
+def test_with_length_tied_first_variant_matches_per_region():
+    """Many regions tied on var_ranges[:, 0] (unstable sort) must match per-region."""
+    rng = np.random.default_rng(0)
+    v_starts = np.arange(0, 400, 2, dtype=np.int32)
+    ilens = np.zeros(len(v_starts), dtype=np.int32)
+    n = 64
+    q_starts = np.zeros(n, dtype=POS_TYPE)
+    q_ends = np.sort(rng.integers(1, 400, size=n)).astype(POS_TYPE)
+    batch, per_region = _with_length_batch_vs_per_region(
+        v_starts, ilens, q_starts, q_ends
+    )
+    np.testing.assert_array_equal(batch, per_region)
+
+
+def test_with_length_unsorted_regions_match_per_region():
+    """Unsorted regions (with deletions so the walk extends) match per-region."""
+    rng = np.random.default_rng(1)
+    v_starts = np.arange(0, 400, 2, dtype=np.int32)
+    ilens = np.zeros(len(v_starts), dtype=np.int32)
+    ilens[::7] = -3
+    n = 40
+    q_starts = rng.integers(0, 380, size=n).astype(POS_TYPE)
+    q_ends = (q_starts + rng.integers(1, 20, size=n)).astype(POS_TYPE)
+    batch, per_region = _with_length_batch_vs_per_region(
+        v_starts, ilens, q_starts, q_ends
+    )
+    np.testing.assert_array_equal(batch, per_region)
