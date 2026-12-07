@@ -312,6 +312,49 @@ def test_write_view_multi_callset_ids(tmp_path: Path):
     np.testing.assert_array_equal(d["subset_pos"], table["pos"][d["subset_site_id"]])
 
 
+def test_write_view_drop_empty_sites_ids(tmp_path: Path):
+    """`drop_empty_sites` on a two-callset view: the map is built from the
+    final site lists, so ids name the view's sites (the dropped one has no
+    id) and map back to the sites decode returns."""
+    app = _store(tmp_path, True)
+    out = tmp_path / "view.svar3"
+    keep = ["b", "d"]  # pos 300 is hom-ref for both: dropped
+    app.write_view(("chr1", 0, 10_000), keep, out, drop_empty_sites=True)
+    assert "site_ids_map" in _meta(out)["features"]["optional"]
+    view = SparseVar3(out)
+    st, en, sm = [0, 0, 120, 0], [10_000, 10_000, 280, 220], keep + keep
+    _check_ids_follow_decode(view, st, en, sm)
+
+    vt, at = view._site_table("chr1"), app._site_table("chr1")
+    cols = ("pos", "class", "key", "del_len")
+    vcalls, vmiss = view._decode_pairs("chr1", st, en, sm, missing=True)
+    acalls, amiss = app._decode_pairs("chr1", st, en, sm, missing=True)
+    dv = view._decode_pairs_ids("chr1", st, en, sm, missing=True)
+    da = app._decode_pairs_ids("chr1", st, en, sm, missing=True)
+    for vr, ar, k in [(vcalls, acalls, "site"), (vmiss, amiss, "m_site")]:
+        # The view decodes what the source does for the kept samples ...
+        np.testing.assert_array_equal(vr["pos"].data, ar["pos"].data)
+        # ... and its ids name the same (pos, class, key, del_len) sites.
+        for c in cols:
+            np.testing.assert_array_equal(vt[c][dv[k]], at[c][da[k]])
+    ilen = np.asarray(vcalls["ilen"].data)
+    np.testing.assert_array_equal(vt["class"][dv["site"]], ilen != 0)
+    np.testing.assert_array_equal(vt["del_len"][dv["site"]], np.maximum(-ilen, 0))
+
+    # n_site_ids: one id per distinct view site, none for the dropped site.
+    n = len(vt["site_id"])
+    d = view._decode_pairs_ids(
+        "chr1", [0, 0], [10_000, 10_000], keep, missing=True, subset=True
+    )
+    assert n == len(d["subset_site_id"]) == 4
+    assert 299 not in vt["pos"].tolist()
+    distinct = {tuple(int(vt[c][i]) for c in cols) for i in range(n)}
+    assert len(distinct) == n
+    assert distinct < {
+        tuple(int(at[c][i]) for c in cols) for i in range(len(at["pos"]))
+    }
+
+
 def test_write_view_one_callset_no_map(tmp_path: Path):
     """A view keeping one callset of an appended store needs no map."""
     app = _store(tmp_path, True)
