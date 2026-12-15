@@ -1,3 +1,9 @@
+## 6.3.0 (2026-12-15)
+
+### Feat
+
+- **svar3**: record phasing status in meta.json
+
 ## 6.2.0 (2026-12-07)
 
 ### Feat
