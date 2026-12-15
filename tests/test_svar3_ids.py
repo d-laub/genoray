@@ -262,7 +262,7 @@ def test_minor_zero_appended_store(tmp_path: Path):
         sv.append(_write_e(tmp_path))
     meta = _meta(store)
     assert meta.get("format_minor", 0) == 0
-    assert meta["features"] == {"required": [], "optional": ["site_ids_map"]}
+    assert meta["features"] == {"required": [], "optional": ["site_ids_map", "phasing"]}
     assert [p.name for p in store.rglob("site_ids/*")] == ["3.bin"]
     sv = SparseVar3(store)
     table = sv._site_table("chr1")

@@ -41,11 +41,11 @@ use super::layout;
 pub const FORMAT_VERSION: u32 = 3;
 /// The format revision this writer produces (`meta.format_minor`): the
 /// newest feature a fresh store of this build may declare (1 =
-/// `chunk_checksum`, 2 = `site_ids_map`). Informational only: features
+/// `chunk_checksum`, 2 = `site_ids_map`, 3 = `phasing`). Informational only: features
 /// gate readers. Minor 0 is a store written before features existed; an
 /// append keeps a store's minor, so a minor-0 store appended by this build
 /// declares `site_ids_map`.
-pub const FORMAT_MINOR: u32 = 2;
+pub const FORMAT_MINOR: u32 = 3;
 
 /// Optional feature: `chunk_crc32.bin` holds a CRC-32 of every chunk
 /// ([`super::layout`]); stores without it read the same, unverified.
@@ -69,10 +69,22 @@ pub const FEATURE_CHUNK_CHECKSUM: &str = "chunk_checksum";
 /// byte copy is valid only when callsets and their site lists are copied
 /// unchanged), or drops this feature and writes no map.
 pub const FEATURE_SITE_IDS_MAP: &str = "site_ids_map";
+/// Optional feature: `meta.json` carries `phasing` ([`Phasing`], spec 5.5).
+/// Only metadata: no store file changes, so a reader that ignores it reads
+/// every byte the same. A writer that does not know it refuses to append
+/// (it would drop the key). Every new store declares it; an append from this
+/// build declares it on a store that predates it (whose `phasing` reads as
+/// `unknown`). A tool that copies or concatenates stores sets `phasing` with
+/// [`Phasing::combine`] and declares it.
+pub const FEATURE_PHASING: &str = "phasing";
 /// Required features this build reads.
 pub const KNOWN_REQUIRED: &[&str] = &[];
 /// Optional features this build reads and writes.
-pub const KNOWN_OPTIONAL: &[&str] = &[FEATURE_CHUNK_CHECKSUM, FEATURE_SITE_IDS_MAP];
+pub const KNOWN_OPTIONAL: &[&str] = &[
+    FEATURE_CHUNK_CHECKSUM,
+    FEATURE_SITE_IDS_MAP,
+    FEATURE_PHASING,
+];
 
 /// `meta.features`: format features the store uses, by name (module doc,
 /// "Format evolution").
@@ -124,6 +136,49 @@ pub enum Missingness {
     Recorded,
     /// SVAR1/SVAR2 sources: no-calls were never recorded.
     Unknown,
+}
+
+/// Whether the store's calls were phased in their source (spec §5.5).
+///
+/// Judged from heterozygous, fully-called, diploid calls only: homozygous
+/// phase is meaningless (PGEN stores phase for hets only) and missing-allele
+/// or haploid calls carry none. A store with no such call (all hom, or not
+/// diploid) is `Unknown`, not `Phased`: nothing was observed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phasing {
+    /// Every het call was phased.
+    Phased,
+    /// No het call was phased.
+    Unphased,
+    /// Some het calls were phased and some were not.
+    Mixed,
+    /// Not known: SVAR1/SVAR2 sources, no het calls, or a store written
+    /// before `phasing` existed (the default when the key is absent).
+    #[default]
+    Unknown,
+}
+
+impl Phasing {
+    /// Status of a source whose het calls showed `flags`.
+    pub fn from_flags(flags: crate::record_source::PhaseFlags) -> Self {
+        match (flags.phased, flags.unphased) {
+            (true, true) => Self::Mixed,
+            (true, false) => Self::Phased,
+            (false, true) => Self::Unphased,
+            (false, false) => Self::Unknown,
+        }
+    }
+
+    /// Status of data made of two parts with statuses `self` and `other`:
+    /// `Unknown` if either is, `self` if they agree, else `Mixed`.
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (a, b) if a == b => a,
+            _ => Self::Mixed,
+        }
+    }
 }
 
 /// One haplotype block (spec §5.1), in block order.
@@ -207,6 +262,10 @@ pub struct Meta3 {
     /// Haplotypes per block.
     pub block_size: u32,
     pub missingness: Missingness,
+    /// Phase status of the source calls (feature [`FEATURE_PHASING`]);
+    /// `unknown` when absent.
+    #[serde(default)]
+    pub phasing: Phasing,
     /// The store has `ilen_prefix.bin` on every contig (spec §5.6; layout in
     /// [`super::layout`]). Fixed at creation: appends write rows for their
     /// blocks iff this is set.
@@ -227,7 +286,11 @@ impl Meta3 {
             format_minor: FORMAT_MINOR,
             features: Features {
                 required: Vec::new(),
-                optional: vec![FEATURE_CHUNK_CHECKSUM.into(), FEATURE_SITE_IDS_MAP.into()],
+                optional: vec![
+                    FEATURE_CHUNK_CHECKSUM.into(),
+                    FEATURE_SITE_IDS_MAP.into(),
+                    FEATURE_PHASING.into(),
+                ],
             },
             samples: Vec::new(),
             ploidy,
@@ -235,6 +298,7 @@ impl Meta3 {
             tile_size,
             block_size,
             missingness,
+            phasing: Phasing::Unknown,
             ilen_prefix: false,
             fields: Vec::new(),
             blocks: Vec::new(),
@@ -332,6 +396,13 @@ impl Meta3 {
         }
     }
 
+    /// Declare [`FEATURE_PHASING`] (a writer that set `phasing`).
+    pub fn declare_phasing(&mut self) {
+        if !self.features.has(FEATURE_PHASING) {
+            self.features.optional.push(FEATURE_PHASING.into());
+        }
+    }
+
     /// Atomically write `store/meta.json`: `meta.json.tmp`, fsync, rename
     /// over `meta.json`, fsync the store directory.
     pub fn commit(&self, store: &Path) -> io::Result<()> {
@@ -403,6 +474,52 @@ mod tests {
     }
 
     #[test]
+    fn phasing_from_flags_and_combine() {
+        use crate::record_source::PhaseFlags;
+        let f = |phased, unphased| Phasing::from_flags(PhaseFlags { phased, unphased });
+        assert_eq!(f(true, false), Phasing::Phased);
+        assert_eq!(f(false, true), Phasing::Unphased);
+        assert_eq!(f(true, true), Phasing::Mixed);
+        // No het call observed: not safe to call it phased.
+        assert_eq!(f(false, false), Phasing::Unknown);
+
+        use Phasing::*;
+        for a in [Phased, Unphased, Mixed, Unknown] {
+            assert_eq!(a.combine(Unknown), Unknown);
+            assert_eq!(Unknown.combine(a), Unknown);
+            assert_eq!(a.combine(a), a, "equal statuses keep it");
+        }
+        assert_eq!(Phased.combine(Unphased), Mixed);
+        assert_eq!(Unphased.combine(Phased), Mixed);
+        assert_eq!(Phased.combine(Mixed), Mixed);
+        assert_eq!(Mixed.combine(Unphased), Mixed);
+    }
+
+    #[test]
+    fn phasing_absent_reads_unknown_and_roundtrips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = sample_meta();
+        m.phasing = Phasing::Mixed;
+        m.commit(tmp.path()).unwrap();
+        assert_eq!(Meta3::load(tmp.path()).unwrap().phasing, Phasing::Mixed);
+        let mut v: Value =
+            serde_json::from_slice(&fs::read(layout::meta_json(tmp.path())).unwrap()).unwrap();
+        assert_eq!(v["phasing"], "mixed");
+        v.as_object_mut().unwrap().remove("phasing");
+        fs::write(
+            layout::meta_json(tmp.path()),
+            serde_json::to_vec(&v).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(Meta3::load(tmp.path()).unwrap().phasing, Phasing::Unknown);
+        assert!(
+            Meta3::new(2, 16, 2, Missingness::Recorded)
+                .features
+                .has(FEATURE_PHASING)
+        );
+    }
+
+    #[test]
     fn commit_then_load_roundtrips() {
         let tmp = tempfile::tempdir().unwrap();
         let m = sample_meta();
@@ -431,9 +548,13 @@ mod tests {
         assert_eq!(v["format_minor"], FORMAT_MINOR);
         assert_eq!(
             v["features"],
-            json!({"required": [], "optional": ["chunk_checksum", "site_ids_map"]})
+            json!({
+                "required": [],
+                "optional": ["chunk_checksum", "site_ids_map", "phasing"]
+            })
         );
         assert_eq!(v["missingness"], "recorded");
+        assert_eq!(v["phasing"], "unknown");
         assert_eq!(v["blocks"][1], json!({"callset": 0, "n_haps": 2}));
         assert_eq!(
             v["callsets"][0],

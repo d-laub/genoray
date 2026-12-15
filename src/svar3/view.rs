@@ -70,7 +70,7 @@ use crate::nrvk::LongAlleleTableWriter;
 
 use super::chunk::{CallKind, CallLoc, Class};
 use super::layout::Paths3;
-use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, sync_dir};
+use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
 use super::reader::{ContigReader3, Overlap};
 use super::site_table::SbCursor;
 use super::sitelist;
@@ -1124,6 +1124,9 @@ pub fn write_view(
         src_meta.missingness,
     );
     meta.ilen_prefix = src_meta.ilen_prefix;
+    // The view's calls are a subset of the source's, whose per-call phase is
+    // not stored: it cannot be recomputed, so the status is the source's.
+    meta.phasing = src_meta.phasing;
     meta.fields = fields.iter().map(|&i| src_meta.fields[i].clone()).collect();
     meta.contigs = params.contigs.clone();
     for (j, vc) in callsets.iter().enumerate() {
@@ -1192,6 +1195,17 @@ fn structure_of(meta: &Meta3) -> Result<serde_json::Value, ConversionError> {
         o.remove("committed");
         // Informational writer revision; `features` is what must match.
         o.remove("format_minor");
+        // Combined, not compared ([`Phasing::combine`]); the feature naming it
+        // is dropped from the comparison for the same reason, so stores from
+        // before and after it combine.
+        o.remove("phasing");
+        if let Some(opt) = o
+            .get_mut("features")
+            .and_then(|f| f.get_mut("optional"))
+            .and_then(|f| f.as_array_mut())
+        {
+            opt.retain(|f| f != super::meta::FEATURE_PHASING);
+        }
         if let Some(cs) = o.get_mut("callsets").and_then(|c| c.as_array_mut()) {
             for c in cs {
                 if let Some(c) = c.as_object_mut() {
@@ -1227,7 +1241,9 @@ fn differing_keys(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> {
 /// block size, missingness, ilen prefix, fields with their resolved dtypes,
 /// blocks and callsets, and `features`: a store with `chunk_checksum` does
 /// not combine with one without; `format_minor` may differ and becomes the
-/// largest source's). Every store must pass [`Meta3::check_writable`]. Contigs must
+/// largest source's). `phasing` is the exception to "must match": the result's
+/// is the sources' [`Phasing::combine`] (a subset of contigs keeps its store's).
+/// Every store must pass [`Meta3::check_writable`]. Contigs must
 /// be committed in their store and appear once overall. The result keeps
 /// the first store's structure; each callset's `sources` is the union, in
 /// order of first appearance.
@@ -1236,6 +1252,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
     let mut minor = 0;
+    let mut phasing: Option<Phasing> = None;
     for (store, wanted) in parts {
         let m = Meta3::load(store).map_err(io_err(format!(
             "read {}",
@@ -1247,6 +1264,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
             .map_err(io_err(format!("{}", store.display())))?;
         let s = structure_of(&m)?;
         minor = minor.max(m.format_minor);
+        phasing = Some(phasing.map_or(m.phasing, |p| p.combine(m.phasing)));
         for c in wanted {
             let lens = m.committed.get(c).ok_or_else(|| {
                 input(format!(
@@ -1303,6 +1321,9 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     let (mut meta, _, _) = out.ok_or_else(|| input("no source stores"))?;
     // Copied bytes are no newer than the newest source's writer.
     meta.format_minor = minor;
+    // Contigs of different phase status make a store of `mixed` phase.
+    meta.phasing = phasing.unwrap_or_default();
+    meta.declare_phasing();
     meta.contigs = contigs.iter().map(|(c, _)| c.clone()).collect();
     meta.committed = contigs.into_iter().collect();
     Ok(meta)

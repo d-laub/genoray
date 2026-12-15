@@ -1002,7 +1002,8 @@ def concat(
     """Concatenate disjoint-contig SVAR2 (or SVAR3) stores into one.
 
     The format is detected from the first source; SVAR3 stores must share
-    samples, ploidy, tile/block size, missingness, fields and callsets.
+    samples, ploidy, tile/block size, missingness, fields and callsets; their
+    ``phasing`` is combined.
     """
     if sources and _svar3_cli.is_svar3(sources[0]):
         from genoray import SparseVar3

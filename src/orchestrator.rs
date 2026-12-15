@@ -172,6 +172,10 @@ struct VcfListDroppedProxy {
 }
 
 impl crate::record_source::RecordSource for VcfListDroppedProxy {
+    fn phase_flags(&self) -> crate::record_source::PhaseFlags {
+        self.inner.phase_flags()
+    }
+
     fn next_record(&mut self) -> Result<Option<crate::record_source::RawRecord>, ConversionError> {
         let rec = self.inner.next_record()?;
         // `dropped_out_of_scope()` sums over every `FileCursor` (O(N) in the
@@ -363,6 +367,9 @@ pub(crate) struct ReaderCtx {
     pub pending_gauge: Arc<crate::monitor::PendingGauge>,
     /// Forwarded to every `ChunkAssembler` (per-record missing mask).
     pub track_missing: bool,
+    /// Every `ChunkAssembler` of this contig reports its source's phase flags
+    /// here (SVAR3 `phasing`).
+    pub phase: Arc<crate::record_source::PhaseTally>,
 }
 
 /// `(dropped_out_of_scope, ref_excluded, normalized_total)` so the caller can
@@ -393,6 +400,7 @@ pub(crate) fn spawn_reader(
                 shard_worker_tids,
                 pending_gauge,
                 track_missing,
+                phase,
             } = ctx;
 
             // Returns `(dropped_out_of_scope, ref_excluded, normalized_total)` so
@@ -539,7 +547,8 @@ pub(crate) fn spawn_reader(
                                         &fields_owned,
                                         Some((unit.own_start, unit.own_end)),
                                         track_missing,
-                                    ))
+                                    )
+                                    .with_phase_tally(Arc::clone(&phase)))
                                 },
                                 |e, unit| {
                                     with_vcf_shard_context(
@@ -732,7 +741,8 @@ pub(crate) fn spawn_reader(
                                         &fields_owned,
                                         Some((unit.own_start, unit.own_end)),
                                         track_missing,
-                                    ))
+                                    )
+                                    .with_phase_tally(Arc::clone(&phase)))
                                 },
                                 |e, unit| with_pgen_shard_context(e, &chr, unit),
                                 chunk_size,
@@ -850,7 +860,8 @@ pub(crate) fn spawn_reader(
                     check_ref,
                     &fields_owned,
                     track_missing,
-                )?;
+                )?
+                .with_phase_tally(phase);
                 let mut chunk_id = 0;
                 rss_mark(&chr, "reader_ready");
                 while let Some(dense_chunk) =
@@ -1006,6 +1017,7 @@ pub fn process_chromosome(
             shard_worker_tids: Arc::clone(&shard_worker_tids),
             pending_gauge: Arc::clone(&pending_gauge),
             track_missing: false,
+            phase: Arc::default(),
         },
         tx_dense,
     );

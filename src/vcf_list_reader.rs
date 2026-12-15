@@ -17,7 +17,7 @@ use crate::error::ConversionError;
 use crate::field::{FieldCategory, FieldSpec};
 use crate::normalize::{L_MAX, atomize_to_vcf_biallelic};
 use crate::record_source::{
-    Calls, CarrierFormat, Carriers, FormatVals, RawRecord, RecordSource, resolve_scalar,
+    Calls, CarrierFormat, Carriers, FormatVals, PhaseFlags, RawRecord, RecordSource, resolve_scalar,
 };
 use crate::vcf_reader::VcfRecordSource;
 use std::cmp::Reverse;
@@ -624,6 +624,16 @@ impl VcfListRecordSource {
 }
 
 impl RecordSource for VcfListRecordSource {
+    fn phase_flags(&self) -> PhaseFlags {
+        let mut f = PhaseFlags::NONE;
+        for c in &self.cursors {
+            if let Some(v) = &c.vcf {
+                f.merge(v.phase_flags());
+            }
+        }
+        f
+    }
+
     fn next_record(&mut self) -> Result<Option<RawRecord>, ConversionError> {
         loop {
             // Selection is O(log N) via `frontier_heap` (one entry per live

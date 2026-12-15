@@ -260,6 +260,31 @@ chunk is one contiguous range. Carrier and missing are mutually exclusive per
   clearly typed "unknown") on an `unknown` store rather than returning
   all-called.
 
+#### Phase status
+
+SVAR3 stores haplotypes but, without a record of it, an unphased `0/1` is
+indistinguishable from a phased `0|1` (the haplotype assignment is arbitrary).
+`meta.json` therefore carries `phasing: "phased" | "unphased" | "mixed" |
+"unknown"` (optional feature `phasing`, 6.1; a store without the key reads as
+`unknown`). Only this status is stored, not per-call phase.
+
+- It is computed at write time from **heterozygous, fully-called, diploid**
+  calls only: homozygous phase is meaningless (PGEN stores phase for hets
+  only), and missing-allele or haploid calls carry none. All such calls phased
+  gives `phased`, none gives `unphased`, both give `mixed`. With **no** such
+  call (all homozygous, all missing, not diploid) nothing was observed, so
+  the status is `unknown`, never `phased`.
+- VCF/BCF and `from_vcf_list`: the phase bit of a call is the separator before
+  its 2nd allele (`|` phased, `/` unphased); the 1st allele's bit is ignored
+  per the VCF spec. PGEN: pgenlib's `phasepresent`. SVAR1/SVAR2 conversion
+  writes `unknown`.
+- Combining (`append`, `concat`, and `subset_contigs`/`split_by_contig` as
+  the degenerate case): any `unknown` gives `unknown`; equal statuses stay;
+  otherwise `mixed`.
+- `write_view` keeps the source's status, including over a sample subset: the
+  per-call phase needed to recompute it is not stored, so a view of a `mixed`
+  store may be entirely phased and still says `mixed`.
+
 ### 5.6 Deletions across tiles
 
 A deletion starting in tile `k` and ending in tile `k+j` is written in tile
@@ -308,7 +333,7 @@ fewer than 32 bits).
 store.svar3/
 ├── meta.json                 # format_version=3, format_minor, features, samples (in
 │                             # block order), ploidy, contigs, tile_size, block_size,
-│                             # missingness, fields
+│                             # missingness, phasing, fields
 └── {contig}/
     ├── chunks.bin            # all chunks, append-only
     ├── chunk_offset.bin      # u64 (n_blocks, n_tiles), block-major so appends add rows
@@ -350,7 +375,8 @@ append sees the old store until the rename. Append warns as described in
 ### 6.1 Format evolution
 
 SVAR3 has to grow without forcing re-conversion each time. The rules
-(implemented in `src/svar3/meta.rs`, `chunk.rs`, `sitelist.rs`; per-file
+(feature names so far: `chunk_checksum`, `site_ids_map`, `phasing`;
+implemented in `src/svar3/meta.rs`, `chunk.rs`, `sitelist.rs`; per-file
 notes in `layout.rs`):
 
 - **Major version.** `meta.json` `format_version` is the major version (3).
@@ -455,7 +481,8 @@ Conversions: `from_vcf`, `from_vcf_list`, `from_pgen`, `from_svar2`,
 - `subset_contigs`, `split_by_contig`, `concat` copy whole contig
   directories byte for byte and commit a new `meta.json` (6.1 applies: copied
   `chunk_crc32.bin` rows are carried, a contig's `site_ids/` is copied
-  with its directory, and `concat` sources must agree on features).
+  with its directory, and `concat` sources must agree on features, except
+  `phasing`, which they combine, 5.5).
 - `write_view(regions, samples, fields)` re-tiles a subset through the
   normal writer (fresh layout, recomputed checksums; a view keeping more
   than one callset gets each contig's site-id map, written from the view's
@@ -489,8 +516,8 @@ Conversions: `from_vcf`, `from_vcf_list`, `from_pgen`, `from_svar2`,
     changes, omitting it. With several callsets a pre-pass (carrier and
     missing calls, no FORMAT values) over the chunks of callsets 1..
     decides (callset 0 inline); memory stays O(selected sites of a contig).
-  - Tile size, block size, missingness, `ilen_prefix` and field dtypes are
-    kept; the long-allele LUT is copied so keys stay valid.
+  - Tile size, block size, missingness, `phasing` (5.5), `ilen_prefix` and
+    field dtypes are kept; the long-allele LUT is copied so keys stay valid.
   - Memory grows with one contig's selected sites, as conversion.
 
 ## 8. Read path and public API

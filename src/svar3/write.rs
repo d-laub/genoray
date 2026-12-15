@@ -78,11 +78,12 @@ use crate::field_finalize::{ResolvedField, ScanStats, check_fits, encode_staged,
 use crate::logging::EventSink;
 use crate::nrvk::LongAlleleTableWriter;
 use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
+use crate::record_source::{PhaseFlags, PhaseTally};
 
 use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, encode_chunk};
 use super::ilen_prefix;
 use super::layout::Paths3;
-use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, sync_dir};
+use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
 use super::site_ids;
 use super::sitelist;
 use super::tile::{CallsetSites, LutKnown, Tile, Tiler};
@@ -122,6 +123,8 @@ struct ContigOut {
     dropped: u64,
     /// Per `WriteParams::fields` entry: stats over the stored values.
     stats: Vec<ScanStats>,
+    /// Phase states of the het calls the contig's reader served.
+    phase: PhaseFlags,
 }
 
 /// FORMAT layout every chunk of a callset shares.
@@ -729,6 +732,7 @@ fn write_contig(
     let (tx_dense, rx_dense) = bounded::<crate::types::DenseChunk>(cx.params.dense_cap.max(1));
     let (tx_long, rx_long) = bounded::<Vec<u8>>(2);
 
+    let phase = Arc::new(PhaseTally::default());
     let reader = spawn_reader(
         source,
         ReaderCtx {
@@ -746,6 +750,7 @@ fn write_contig(
             // The Tiler needs the per-record missing mask, unless the store's
             // missingness is unknown (the source has none to give).
             track_missing: cx.missing_recorded,
+            phase: Arc::clone(&phase),
         },
         tx_dense,
     );
@@ -916,6 +921,7 @@ fn write_contig(
         committed,
         dropped,
         stats,
+        phase: phase.flags(),
     })
 }
 
@@ -1566,9 +1572,11 @@ pub fn write_callset(
     let mut dropped = 0u64;
     let mut outs = Vec::with_capacity(results.len());
     let mut stats = vec![ScanStats::empty(); params.fields.len()];
+    let mut phase = PhaseFlags::NONE;
     for r in results {
         let out = r?;
         dropped += out.dropped;
+        phase.merge(out.phase);
         for (a, b) in stats.iter_mut().zip(&out.stats) {
             a.merge(*b);
         }
@@ -1633,6 +1641,20 @@ pub fn write_callset(
     // Every append from this build keeps the maps (written above for a
     // multi-callset result), so the feature holds whatever the store had.
     meta.declare_site_ids_map();
+    // Phase status of this callset's het calls; a source without missingness
+    // (SVAR1/SVAR2) has no phase to give either. It joins the store's status
+    // (a store's first callset has none to join).
+    let callset_phasing = if meta.missingness == Missingness::Recorded {
+        Phasing::from_flags(phase)
+    } else {
+        Phasing::Unknown
+    };
+    meta.phasing = if appending {
+        meta.phasing.combine(callset_phasing)
+    } else {
+        callset_phasing
+    };
+    meta.declare_phasing();
     Ok(dropped)
 }
 
