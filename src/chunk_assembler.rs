@@ -2,7 +2,8 @@ use crate::error::ConversionError;
 use crate::field::{FieldCategory, FieldSpec};
 use crate::normalize::atomize_record;
 use crate::record_source::{
-    Calls, Carriers, FormatVals, RawRecord, RecordSource, resolve_format, resolve_scalar,
+    Calls, Carriers, FormatVals, PhaseTally, RawRecord, RecordSource, resolve_format,
+    resolve_scalar,
 };
 use crate::types::{BitGrid3, DenseChunk, StagedColumn};
 use rayon::prelude::*;
@@ -580,6 +581,9 @@ pub struct ChunkAssembler {
     frontier: u32,
     eof: bool,
     next_seq: u64,
+    /// Where to report the source's [`RecordSource::phase_flags`] after every
+    /// batch of records read (SVAR3 `phasing`); `None` when nobody listens.
+    phase_tally: Option<Arc<PhaseTally>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -816,7 +820,14 @@ impl ChunkAssembler {
             frontier: 0,
             eof: false,
             next_seq: 0,
+            phase_tally: None,
         }
+    }
+
+    /// Report the source's phase flags into `tally` after every record batch.
+    pub(crate) fn with_phase_tally(mut self, tally: Arc<PhaseTally>) -> Self {
+        self.phase_tally = Some(tally);
+        self
     }
 
     /// Total out-of-scope (symbolic/breakend) ALTs dropped so far. Valid after the
@@ -856,6 +867,9 @@ impl ChunkAssembler {
                     break;
                 }
             }
+        }
+        if let Some(t) = &self.phase_tally {
+            t.merge(self.source.phase_flags());
         }
         if records.is_empty() {
             return Ok(());

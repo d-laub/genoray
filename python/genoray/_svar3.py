@@ -219,6 +219,21 @@ class SparseVar3:
         """`"recorded"` if no-calls were stored at write time, else `"unknown"`."""
         return str(self._meta["missingness"])
 
+    @property
+    def phasing(self) -> Literal["phased", "unphased", "mixed", "unknown"]:
+        """Whether the source calls were phased.
+
+        Judged at write time from heterozygous, fully-called, diploid calls.
+        `"phased"`: every such call was phased; `"unphased"`: none was;
+        `"mixed"`: some were. `"unknown"`: the source had no phase to give
+        (SVAR1/SVAR2), had no such call (e.g. all homozygous), or the store
+        predates this field. Only the status is stored, not per-call phase:
+        `write_view` over a sample subset keeps the source's status, and
+        `append`/`concat` combine statuses (any `"unknown"` makes `"unknown"`,
+        differing statuses make `"mixed"`).
+        """
+        return self._meta.get("phasing", "unknown")
+
     def _resolve_contig(self, contig: str) -> str:
         norm = self._cnorm.norm(contig)
         if norm is None:

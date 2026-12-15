@@ -1,6 +1,6 @@
 use crate::error::ConversionError;
 use crate::field::{FieldCategory, FieldSpec, HtslibType};
-use crate::record_source::{DenseField, RawRecord, RecordSource};
+use crate::record_source::{DenseField, PhaseFlags, RawRecord, RecordSource};
 use crate::svar2_view::{self, OverlapMode};
 use rust_htslib::bcf::header::HeaderView;
 use rust_htslib::bcf::record::Record;
@@ -291,6 +291,8 @@ pub struct VcfRecordSource {
     format_fields: Vec<FieldSpec>,
     record: Record,
     eof: bool,
+    /// Phase states of the het calls served so far ([`RecordSource::phase_flags`]).
+    phase: PhaseFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,6 +578,7 @@ impl VcfRecordSource {
             format_fields,
             record: opened.record,
             eof: false,
+            phase: PhaseFlags::NONE,
         })
     }
 
@@ -655,10 +658,14 @@ impl RecordSource for VcfRecordSource {
             return self.record_to_raw(pos);
         }
     }
+
+    fn phase_flags(&self) -> PhaseFlags {
+        self.phase
+    }
 }
 
 impl VcfRecordSource {
-    fn record_to_raw(&self, pos: u32) -> Result<Option<RawRecord>, ConversionError> {
+    fn record_to_raw(&mut self, pos: u32) -> Result<Option<RawRecord>, ConversionError> {
         let reference: Vec<u8>;
         let alts: Vec<Vec<u8>>;
         {
@@ -674,6 +681,10 @@ impl VcfRecordSource {
         // `(idx + 1) << 1 | phased`, so `e >= 2` decodes to `(e >> 1) - 1`; `e` of
         // 0/1 is missing and `i32::MIN` is vector-end padding -- both `< 2`, so a
         // single `e >= 2` test reproduces `GenotypeAllele::index()` exactly.
+        // The phase bit of a diploid het call is the 2nd allele's (VCF spec: the
+        // separator before it; the 1st allele's bit is ignored), tallied here
+        // for the store's `phasing` (SVAR3 spec 5.5).
+        let mut phase = self.phase;
         let columns = self.num_samples * self.ploidy;
         let mut gt = vec![-1i32; columns];
         {
@@ -690,8 +701,19 @@ impl VcfRecordSource {
                         _ => -1,
                     };
                 }
+                if ploidy == 2
+                    && !phase.is_saturated()
+                    && raw.len() >= 2
+                    && raw.get(2).is_none_or(|&e| e < 2)
+                {
+                    let (a, b) = (raw[0], raw[1]);
+                    if a >= 2 && b >= 2 && (a >> 1) != (b >> 1) {
+                        phase.observe(b & 1 == 1);
+                    }
+                }
             }
         }
+        self.phase = phase;
 
         let info_raw: Vec<Option<Vec<f64>>> = self
             .info_fields
@@ -772,16 +794,7 @@ mod tests {
                 record
                     .set_alleles(&[r.as_bytes(), a.as_bytes()])
                     .expect("set alleles");
-                let alleles: Vec<GenotypeAllele> = gt
-                    .split(['/', '|'])
-                    .map(|tok| {
-                        if tok == "." {
-                            GenotypeAllele::PhasedMissing
-                        } else {
-                            GenotypeAllele::Phased(tok.parse().expect("genotype allele index"))
-                        }
-                    })
-                    .collect();
+                let alleles = gt_alleles(gt);
                 record.push_genotypes(&alleles).expect("push genotypes");
                 writer.write(&record).expect("write record");
             }
@@ -789,6 +802,40 @@ mod tests {
         rust_htslib::bcf::index::build(&path, None, 0, rust_htslib::bcf::index::Type::Csi(14))
             .expect("build BCF index");
         path.to_str().expect("utf8 path").to_string()
+    }
+
+    // Parse a GT string into BCF alleles, keeping the separator before each
+    // allele after the first as its phase bit (VCF spec; the first allele's bit
+    // is ignored on read).
+    fn gt_alleles(gt: &str) -> Vec<GenotypeAllele> {
+        let mut out = Vec::new();
+        let mut phased = true;
+        let mut tok = String::new();
+        let flush = |tok: &mut String, phased: bool, out: &mut Vec<GenotypeAllele>| {
+            let missing = tok == ".";
+            let idx = if missing {
+                0
+            } else {
+                tok.parse().expect("genotype allele index")
+            };
+            out.push(match (missing, phased) {
+                (true, true) => GenotypeAllele::PhasedMissing,
+                (true, false) => GenotypeAllele::UnphasedMissing,
+                (false, true) => GenotypeAllele::Phased(idx),
+                (false, false) => GenotypeAllele::Unphased(idx),
+            });
+            tok.clear();
+        };
+        for ch in gt.chars() {
+            if ch == '/' || ch == '|' {
+                flush(&mut tok, phased, &mut out);
+                phased = ch == '|';
+            } else {
+                tok.push(ch);
+            }
+        }
+        flush(&mut tok, phased, &mut out);
+        out
     }
 
     // Multi-sample, CSI-indexed BCF fixture: `records` are (0-based pos, REF,
@@ -904,6 +951,41 @@ mod tests {
             "with_sample_indices must produce byte-identical records to new"
         );
         assert_eq!(records_new.len(), 3, "sanity: all 3 records were kept");
+    }
+
+    #[test]
+    fn phase_flags_count_only_fully_called_het_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = |gts: &[&str]| {
+            let recs: Vec<(u32, &str, &str, &str)> = gts
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (100 + i as u32, "A", "T", *g))
+                .collect();
+            let path = write_one_sample_vcf(dir.path(), "s0", &recs);
+            let mut src = VcfRecordSource::new(
+                &path,
+                "1",
+                &["s0"],
+                0,
+                2,
+                &[],
+                Vec::new(),
+                crate::svar2_view::OverlapMode::Pos,
+            )
+            .expect("VcfRecordSource::new");
+            assert_eq!(src.phase_flags(), PhaseFlags::NONE, "nothing served yet");
+            while src.next_record().expect("next_record").is_some() {}
+            src.phase_flags()
+        };
+        let f = |phased, unphased| PhaseFlags { phased, unphased };
+        assert_eq!(flags(&["0|1"]), f(true, false));
+        assert_eq!(flags(&["1|0"]), f(true, false));
+        assert_eq!(flags(&["0/1"]), f(false, true));
+        assert_eq!(flags(&["0|1", "1/0"]), f(true, true));
+        // Homozygous (either allele), missing and half-called calls carry none.
+        assert_eq!(flags(&["1|1", "0/0", "1/1"]), PhaseFlags::NONE);
+        assert_eq!(flags(&[".|.", "./.", "0|.", "./1"]), PhaseFlags::NONE);
     }
 
     #[test]

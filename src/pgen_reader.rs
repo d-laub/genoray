@@ -17,7 +17,7 @@
 
 use crate::error::ConversionError;
 use crate::pvar::PvarReader;
-use crate::record_source::{RawRecord, RecordSource};
+use crate::record_source::{PhaseFlags, RawRecord, RecordSource};
 use crate::svar2_view::OverlapMode;
 use numpy::{PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
@@ -36,6 +36,14 @@ pub struct PgenRecordSource {
     /// per `refill` so `next_record` can serve rows without touching the GIL.
     /// pgenlib's `-9` missing sentinel is already normalized to `-1` here.
     host_buf: Vec<i32>,
+    /// `(batch, num_samples)` pgenlib `phasepresent` scratch (a het call's phase
+    /// bit; always false for homs and missing calls), filled by the same
+    /// `read_alleles_and_phasepresent_range` call as `buf`.
+    phase_buf: Py<PyArray2<bool>>,
+    /// Rust-owned mirror of `phase_buf`, in pgenlib's subset-sorted sample order.
+    host_phase: Vec<bool>,
+    /// Phase states of the het calls served so far ([`RecordSource::phase_flags`]).
+    phase: PhaseFlags,
     /// One `pgenlib.PgenReader` per dosage `FieldSpec`, in field order --
     /// empty when no dosage fields were requested.
     dosage_readers: Vec<Py<PyAny>>,
@@ -97,6 +105,8 @@ impl PgenRecordSource {
         let buf = Python::attach(|py| {
             PyArray2::<i32>::zeros(py, [batch, 2 * num_samples], false).unbind()
         });
+        let phase_buf =
+            Python::attach(|py| PyArray2::<bool>::zeros(py, [batch, num_samples], false).unbind());
         // One `(batch, num_samples)` f32 buffer per dosage reader, mirroring
         // `buf` above.
         let dosage_bufs: Vec<Py<PyArray2<f32>>> = Python::attach(|py| {
@@ -110,6 +120,9 @@ impl PgenRecordSource {
             reader,
             buf,
             host_buf: Vec::with_capacity(batch * 2 * num_samples),
+            phase_buf,
+            host_phase: Vec::with_capacity(batch * num_samples),
+            phase: PhaseFlags::NONE,
             dosage_readers,
             dosage_bufs,
             host_dosages,
@@ -143,14 +156,24 @@ impl PgenRecordSource {
             self.reader
                 .bind(py)
                 .call_method1(
-                    "read_alleles_range",
-                    (lo as u32, hi as u32, self.buf.bind(py)),
+                    "read_alleles_and_phasepresent_range",
+                    (
+                        lo as u32,
+                        hi as u32,
+                        self.buf.bind(py),
+                        self.phase_buf.bind(py),
+                    ),
                 )
                 .map_err(|e| {
                     ConversionError::Input(format!(
-                        "pgenlib read_alleles_range({lo}, {hi}) failed: {e}"
+                        "pgenlib read_alleles_and_phasepresent_range({lo}, {hi}) failed: {e}"
                     ))
                 })?;
+            let parr = self.phase_buf.bind(py).readonly();
+            let pflat = parr.as_slice().expect("pgen phase buffer is C-contiguous");
+            self.host_phase.clear();
+            self.host_phase
+                .extend_from_slice(&pflat[..(hi - lo) * self.num_samples]);
             let arr = self.buf.bind(py).readonly();
             let flat = arr.as_slice().expect("pgen buffer is C-contiguous");
             let n = (hi - lo) * columns;
@@ -196,6 +219,10 @@ impl PgenRecordSource {
 }
 
 impl RecordSource for PgenRecordSource {
+    fn phase_flags(&self) -> PhaseFlags {
+        self.phase
+    }
+
     fn next_record(&mut self) -> Result<Option<RawRecord>, ConversionError> {
         loop {
             if self.row == self.filled && self.refill()? == 0 {
@@ -276,6 +303,18 @@ impl RecordSource for PgenRecordSource {
             for (out_s, &src_s) in self.sample_perm.iter().enumerate() {
                 for p in 0..2usize {
                     gt[out_s * 2 + p] = self.host_buf[base + src_s * 2 + p];
+                }
+            }
+
+            // Phase of every het call served: pgenlib stores a phase bit for hets
+            // only, so homs and missing calls are skipped.
+            if !self.phase.is_saturated() {
+                let pbase = row * self.num_samples;
+                for (out_s, &src_s) in self.sample_perm.iter().enumerate() {
+                    let (a, b) = (gt[out_s * 2], gt[out_s * 2 + 1]);
+                    if a >= 0 && b >= 0 && a != b {
+                        self.phase.observe(self.host_phase[pbase + src_s]);
+                    }
                 }
             }
 

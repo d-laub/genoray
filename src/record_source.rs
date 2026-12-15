@@ -36,10 +36,84 @@ pub struct RawRecord {
     pub global_idx: i32,
 }
 
+/// Which phase states the records a source has served so far contained,
+/// counting only heterozygous, fully-called, diploid calls (homozygous phase
+/// is meaningless, PGEN stores phase for hets only, and missing-allele or
+/// haploid calls carry none). Sticky: flags only ever turn on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseFlags {
+    /// At least one phased het call was seen.
+    pub phased: bool,
+    /// At least one unphased het call was seen.
+    pub unphased: bool,
+}
+
+impl PhaseFlags {
+    pub const NONE: Self = Self {
+        phased: false,
+        unphased: false,
+    };
+
+    /// Record one het call.
+    #[inline]
+    pub fn observe(&mut self, phased: bool) {
+        if phased {
+            self.phased = true;
+        } else {
+            self.unphased = true;
+        }
+    }
+
+    /// Both states seen: no further call can change the flags.
+    #[inline]
+    pub fn is_saturated(self) -> bool {
+        self.phased && self.unphased
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.phased |= other.phased;
+        self.unphased |= other.unphased;
+    }
+}
+
+/// A [`PhaseFlags`] shared by every reader of one contig (one per shard).
+#[derive(Debug, Default)]
+pub struct PhaseTally {
+    phased: std::sync::atomic::AtomicBool,
+    unphased: std::sync::atomic::AtomicBool,
+}
+
+impl PhaseTally {
+    pub fn merge(&self, f: PhaseFlags) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if f.phased {
+            self.phased.store(true, Relaxed);
+        }
+        if f.unphased {
+            self.unphased.store(true, Relaxed);
+        }
+    }
+
+    pub fn flags(&self) -> PhaseFlags {
+        use std::sync::atomic::Ordering::Relaxed;
+        PhaseFlags {
+            phased: self.phased.load(Relaxed),
+            unphased: self.unphased.load(Relaxed),
+        }
+    }
+}
+
 /// A cursor over one contig's variant records, in file order.
 pub trait RecordSource {
     /// Next record, or `None` at end of contig.
     fn next_record(&mut self) -> Result<Option<RawRecord>, ConversionError>;
+
+    /// Phase states of the het calls in the records served so far. Sources
+    /// that do not know their input's phase (SVAR1/SVAR2) report none.
+    fn phase_flags(&self) -> PhaseFlags {
+        PhaseFlags::NONE
+    }
 }
 
 /// The non-REF calls of one record: which haplotype columns carry which allele.

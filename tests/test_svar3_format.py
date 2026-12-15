@@ -54,7 +54,7 @@ def test_new_store_declares_minor_and_checksum(store: Path):
     assert meta["format_minor"] >= 1
     assert meta["features"] == {
         "required": [],
-        "optional": ["chunk_checksum", "site_ids_map"],
+        "optional": ["chunk_checksum", "site_ids_map", "phasing"],
     }
     for c in meta["contigs"]:
         assert (store / c / "chunk_crc32.bin").is_file()
@@ -154,7 +154,7 @@ def test_minor_zero_store_appends_without_checksums(tmp_path: Path, store: Path)
         sv.append(_write(tmp_path, "b", B))
     meta = json.loads((store / "meta.json").read_text())
     assert meta.get("format_minor", 0) == 0
-    assert meta["features"] == {"required": [], "optional": ["site_ids_map"]}
+    assert meta["features"] == {"required": [], "optional": ["site_ids_map", "phasing"]}
     for c in meta["contigs"]:
         assert "chunk_crc32.bin" not in meta["committed"][c]
         assert not (store / c / "chunk_crc32.bin").exists()
