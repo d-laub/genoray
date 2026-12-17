@@ -31,7 +31,9 @@ lookups, local to one chunk.
 
 1. Carrier + missing payload (`hap_runs` + `hap_index` + dense flags) at most
    **0.65×** today's on real kgp22 and kgp1 **[call]**, measured on stores
-   written by the implementation, not the model.
+   written by the implementation, not the model. Both are phased; the gain
+   depends on phase (section 3.1), so unphased stores have no size goal beyond
+   goal 2.
 2. Never larger: per chunk, the writer picks the cheaper of today's encoding
    and the dictionary by exact bit cost. A store without sharing (GDC somatic)
    comes out byte-identical to today's.
@@ -86,6 +88,7 @@ representative.
 | Same, best S per chunk | 0.58× | +1 lookup | S stored per chunk anyway (section 5.2) |
 | Real GRG (`pygrgl`, whole slice, includes site metadata) | 0.68× | **walks ~8,400 of 366k nodes** (mean of 64 haps), scattered | rejected |
 | ARG inference (tsinfer and the like) | not measured | as GRG | rejected |
+| PBWT, run-length columns, prefix-array checkpoint every 64 / 256 / 1024 sites | 0.86 / 0.49 / 0.40× | **whole tile of all 1024 haps** (~290 KB at 256) | rejected for the hot path (section 3.2) |
 
 Why the graph options are rejected:
 
@@ -105,6 +108,60 @@ haplotype becomes unique; smaller ones because the pattern-id rows dominate.
 Projection for real kgp22, from the model ratio: 143 MB → about 83 MB of
 payload, a store of about 110 MB, about 0.52× SVAR2 and 0.83× PGEN. This is a
 projection; goal 1 is checked on real stores.
+
+### 3.1 Phasing
+
+The gain depends on the data being **phased**. The dictionary needs no
+inference (no ARG, no haplotype caller): the writer groups identical bit rows
+per window. Identical rows are common because phased haplotypes inherit long
+shared stretches. Unphased calls break that up.
+
+Measured on the same slice with phase removed from every het call
+(`hapdict_cost.py --unphase`):
+
+| Data | Dictionary, routed (best S) | Chunks choosing the dictionary (S = 64) | PBWT, checkpoint every 256 |
+|---|---|---|---|
+| Phased (as shipped) | 0.58× | 35/35 | 0.49× |
+| Unphased, ALT on the 2nd haplotype (`canonical`: what an unphased `0/1` decodes to today) | 0.84× | 31/35 | 0.68× |
+| Unphased, haplotype per het by coin flip (`random`) | 1.00× | 0/35 | 1.20× |
+
+- Correctness never depends on phase: decoded calls are the same bits either
+  way.
+- Size never gets worse (goal 2): with random het placement no chunk chooses
+  the dictionary, so the store is byte-identical to today's.
+- The `canonical` row is the realistic one for unphased VCF/PGEN input: the
+  writer keeps GT allele order, and callers write an unphased het as `0/1`. The `random` row
+  is the floor.
+- Benchmarks report size by the store's `phasing` status (parent §5.5, "Phase status").
+  The writer does not use the status: per-chunk routing decides from the bits
+  alone, so `mixed` and `unknown` stores need no special case.
+
+### 3.2 PBWT
+
+The parent spec rejected PBWT without a measurement (parent §2, non-goals).
+Measured here as run-length columns in PBWT order, one flag per site, dense
+fallback, and a prefix-array checkpoint (`B × bw(B)` bits) every K sites
+(`hapdict_cost.py --pbwt-checkpoints`): 0.49× at K = 256 and 0.40× at
+K = 1024, smaller than the dictionary's 0.58×. It is rejected for the hot path
+for its read shape, not its size:
+
+- **One haplotype costs as much as all of them.** A haplotype's position in a
+  column is known only by replaying every column from the last checkpoint, so
+  a one-hap read of a tile reads every column byte of the chunk: ~290 KB
+  (~70 pages) at K = 256, against ~7 pages today. This is the
+  GVL random-access path SVAR3 is built for.
+- **Sequential decode.** Each site's order depends on the previous site's,
+  which breaks goal 5 (one gather per lookup). Parallelism is only across
+  checkpoints.
+- **Missingness.** Binary PBWT has no no-call state; a ternary PBWT or a
+  separate missing stream is extra design.
+
+Where PBWT does fit: an all-haplotype sequential scan (`dense_slab` over a
+whole block, `hap-stream`), and the parent's optional cold-storage layer
+(parent §2), where reads are bulk. Neither is in scope here. The dictionary
+gets most of the same sharing at a constant two lookups per (window, hap).
+
+### 3.3 Not measured
 
 **Not measured:** biobank width (mostly rare variants; the synthetic
 biobank-width store has no realistic LD, so its number will not mean much),
@@ -281,6 +338,10 @@ written both ways:
 - **Read speed** (`read_bench.py`, `usecase_bench.py` `gvl-haps`, `lai`,
   `hap-stream`, `cross`; `lai_ingest_bench.py`): gate goal 4. Report the
   per-call pattern memo's effect on `lai` and `gvl-haps` separately.
+- **Unphased data**: kgp22 with phase removed
+  (`bcftools +setGT -- -t a -n u`; check that `1|0` comes out as `0/1`, so
+  the ALT lands on the 2nd haplotype as in section 3.1's `canonical` row). Expect about 0.84× (section
+  3.1); report it, do not gate on it.
 - **Data with no-calls**: one real VCF with no-calls (a GDC germline or a
   biobank extract), to check that missing parts do not erase the gain.
 - **Correctness**: every store decodes identically both ways (`decode` with

@@ -16,6 +16,13 @@ padding and the sparse-count field of dictionary patterns are left out.
               pattern index: U_k * bw(window data bits + 1)
               patterns:      per pattern 1 mode bit + min(c * bw(n_k), n_k)
     best    per chunk, the cheapest of legacy and every S
+    pbwt    positional BWT over the chunk's sites, haplotypes of the block:
+              per site 1 flag + min(runs * bw(B + 1) + 1, B)
+              + a B * bw(B) prefix-array checkpoint every K sites
+
+--unphase drops phase from het calls before encoding: "canonical" puts the
+ALT on the second haplotype (what an unphased 0/1 decodes to), "random" picks
+the haplotype by a seeded coin flip.
 
 Site order inside a chunk is the SNP class, then the indel class, each by
 position (src/svar3/chunk.rs). Run from the pixi env (needs cyvcf2):
@@ -76,21 +83,56 @@ def dict_bits(X: np.ndarray, s: int) -> int:
     return total
 
 
+def unphase(G: np.ndarray, mode: str, seed: int) -> None:
+    """Drop phase from het calls in place; haplotypes 2i, 2i+1 are sample i."""
+    rng = np.random.default_rng(seed)
+    for r0 in range(0, len(G), 4096):
+        a, b = G[r0 : r0 + 4096, 0::2], G[r0 : r0 + 4096, 1::2]
+        het = a != b
+        flip = (
+            het & (b == 0)
+            if mode == "canonical"
+            else het & rng.integers(0, 2, het.shape, dtype=bool)
+        )
+        a ^= flip
+        b ^= flip
+
+
+def pbwt_run_bits(X: np.ndarray) -> int:
+    """Run-length PBWT columns, checkpoints excluded."""
+    n, b = X.shape
+    order = np.arange(b)
+    total = 0
+    rl = bw(b + 1)
+    for j in range(n):
+        y = X[j, order]
+        runs = 1 + int(np.count_nonzero(y[1:] != y[:-1]))
+        total += 1 + min(runs * rl + 1, b)
+        order = np.concatenate((order[~y], order[y]))
+    return total
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("vcf")
     ap.add_argument("--tile-size", type=int, default=1_000_000)
     ap.add_argument("--block-size", type=int, default=1024)
     ap.add_argument("--windows", type=int, nargs="+", default=[32, 64, 128, 256, 512])
+    ap.add_argument("--pbwt-checkpoints", type=int, nargs="*", default=[])
+    ap.add_argument("--unphase", choices=["canonical", "random"])
+    ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
 
     pos, snp, G = load(a.vcf)
+    if a.unphase:
+        unphase(G, a.unphase, a.seed)
     print(f"sites={len(pos)} haps={G.shape[1]}")
     legacy = 0
     best = 0
     per_s = dict.fromkeys(a.windows, 0)
     routed = dict.fromkeys(a.windows, 0)
     won = dict.fromkeys(a.windows, 0)
+    pbwt = dict.fromkeys(a.pbwt_checkpoints, 0)
     n_chunks = 0
     tiles = pos // a.tile_size
     for t in np.unique(tiles):
@@ -112,6 +154,10 @@ def main() -> None:
                 won[s] += d < lb
                 chunk_best = min(chunk_best, d)
             best += chunk_best
+            if a.pbwt_checkpoints:
+                p0 = pbwt_run_bits(X)
+                for k in a.pbwt_checkpoints:
+                    pbwt[k] += p0 + ceil(len(X) / k) * X.shape[1] * bw(X.shape[1])
 
     print(f"chunks={n_chunks}  legacy {legacy / 8e6:.2f} MB")
     for s in a.windows:
@@ -121,6 +167,10 @@ def main() -> None:
             f"  dict chunks {won[s]}/{n_chunks}"
         )
     print(f"per-chunk best S: {best / 8e6:.2f} MB ({best / legacy:.2f}x)")
+    for k in a.pbwt_checkpoints:
+        print(
+            f"PBWT, checkpoint every {k:4d} sites: {pbwt[k] / 8e6:6.2f} MB ({pbwt[k] / legacy:.2f}x)"
+        )
 
 
 if __name__ == "__main__":
