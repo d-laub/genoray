@@ -35,8 +35,6 @@
 //! i32; float values are the staged f32 bits as 4 little-endian bytes (LEB128
 //! would cost 5 bytes for most floats).
 
-use std::io::Read;
-
 use super::chunk::{
     CallKind, ChunkError, ChunkIn, ChunkView, Class, FormatIn, SiteIn, encode_chunk,
 };
@@ -52,7 +50,15 @@ pub struct HCtx<'a> {
     pub format_is_float: &'a [bool],
 }
 
-const CAP: u64 = 1 << 32;
+/// Limits on a stored chunk's header (untrusted input), far above any real
+/// chunk: haps in a block, sites in a chunk, FORMAT fields, and the total
+/// decoded bytes of all columns.
+const MAX_HAPS: u32 = 1 << 22;
+const MAX_SITES: u32 = 1 << 22;
+const MAX_FIELDS: usize = 64;
+/// Bound on `n_sites * (n_fields + 1)`: the per-site vectors `h_decode` builds.
+const MAX_SITE_VECS: u64 = 1 << 24;
+const MAX_RAW_TOTAL: u64 = 1 << 28;
 
 fn bad(what: &'static str) -> ChunkError {
     ChunkError::Corrupt(what)
@@ -102,12 +108,6 @@ impl<'a> Rd<'a> {
         u32::try_from(self.u64()?).map_err(|_| bad("h: value exceeds u32"))
     }
 
-    /// A count bounded by the bytes left (every counted item takes >= 1 byte).
-    fn count(&mut self) -> Result<usize, ChunkError> {
-        let n = self.u32()? as usize;
-        (n <= self.b.len()).then_some(n).ok_or(bad("h: count"))
-    }
-
     fn f32_bits(&mut self) -> Result<u32, ChunkError> {
         let s = self
             .b
@@ -139,18 +139,18 @@ fn zip(raw: &[u8], level: i32) -> Result<Vec<u8>, ChunkError> {
     zstd::bulk::compress(raw, level).map_err(|_| bad("h: zstd"))
 }
 
-fn unzip(stored: &[u8]) -> Result<Vec<u8>, ChunkError> {
-    if stored.is_empty() {
-        return Ok(Vec::new());
+/// Decompress to exactly `raw_len` bytes (declared in the header and capped
+/// by the caller), so a bomb cannot allocate more than that.
+fn unzip(stored: &[u8], raw_len: usize) -> Result<Vec<u8>, ChunkError> {
+    if stored.is_empty() || raw_len == 0 {
+        return (stored.is_empty() && raw_len == 0)
+            .then(Vec::new)
+            .ok_or(bad("h: empty column mismatch"));
     }
-    let mut out = Vec::new();
-    zstd::Decoder::new(stored)
-        .and_then(|d| d.take(CAP).read_to_end(&mut out))
-        .map_err(|_| bad("h: zstd"))?;
-    if out.len() as u64 == CAP {
-        return Err(bad("h: column too large"));
-    }
-    Ok(out)
+    let out = zstd::bulk::decompress(stored, raw_len).map_err(|_| bad("h: zstd"))?;
+    (out.len() == raw_len)
+        .then_some(out)
+        .ok_or(bad("h: column length mismatch"))
 }
 
 /// The decoded columns of a stored H chunk.
@@ -178,6 +178,12 @@ impl Raw {
             cols.push(zip(f, level)?);
         }
         cols.push(zip(&self.extras, level)?);
+        let raws: Vec<&[u8]> = [&self.sites[..], &self.calls[..]]
+            .into_iter()
+            .chain(self.missing.as_deref())
+            .chain(self.fields.iter().map(|f| &f[..]))
+            .chain([&self.extras[..]])
+            .collect();
         let mut out = vec![self.missing.is_some() as u8];
         for v in [
             self.n_haps,
@@ -188,7 +194,8 @@ impl Raw {
         ] {
             put(&mut out, v as u64);
         }
-        for c in &cols {
+        for (c, raw) in cols.iter().zip(&raws) {
+            put(&mut out, raw.len() as u64);
             put(&mut out, c.len() as u64);
         }
         for c in &cols {
@@ -210,19 +217,43 @@ impl Raw {
             n_cont: r.u32()?,
             ..Raw::default()
         };
-        let n_fields = r.count()?;
-        let n_cols = 3 + flags as usize + n_fields;
-        let lens = (0..n_cols)
-            .map(|_| r.u64())
-            .collect::<Result<Vec<_>, _>>()?;
+        let n_fields = r.u32()? as usize;
+        let n_sites = (raw.n_snp as u64) + raw.n_orig as u64 + raw.n_cont as u64;
+        if raw.n_haps > MAX_HAPS
+            || n_sites > MAX_SITES as u64
+            || n_fields > MAX_FIELDS
+            || n_sites * (n_fields as u64 + 1) > MAX_SITE_VECS
+        {
+            return Err(bad("h: header counts"));
+        }
+        // Tight cap per column: a varint is at most 5 bytes.
+        let calls = n_sites * raw.n_haps as u64;
+        let caps: Vec<u64> = [5 * n_sites, 5 * (calls + raw.n_haps as u64)]
+            .into_iter()
+            .chain((flags == 1).then_some(5 * (calls + raw.n_haps as u64)))
+            .chain((0..n_fields).map(|_| 5 * calls))
+            .chain([10 * n_sites])
+            .collect();
+        let mut total = 0u64;
+        let lens = caps
+            .iter()
+            .map(|&cap| {
+                let (raw_len, len) = (r.u64()?, r.u64()?);
+                total += raw_len.min(MAX_RAW_TOTAL + 1);
+                if raw_len > cap || total > MAX_RAW_TOTAL {
+                    return Err(bad("h: column size"));
+                }
+                Ok((raw_len as usize, len))
+            })
+            .collect::<Result<Vec<_>, ChunkError>>()?;
         let mut at = r.at;
-        let mut cols = lens.into_iter().map(|l| {
+        let mut cols = lens.into_iter().map(|(raw_len, l)| {
             let end = usize::try_from(l)
                 .ok()
                 .and_then(|l| at.checked_add(l))
                 .filter(|&e| e <= rest.len())
                 .ok_or(bad("h: column past end"))?;
-            let c = unzip(&rest[at..end]);
+            let c = unzip(&rest[at..end], raw_len);
             at = end;
             c
         });
@@ -843,6 +874,65 @@ mod tests {
             raw.calls
                 .extend(std::iter::repeat_n(0, raw.n_haps as usize - 1));
             raw.missing = None;
+            assert!(matches!(
+                h_decode(&raw.pack(3).unwrap(), ctx),
+                Err(ChunkError::Corrupt(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn h_hostile_headers_and_payloads_are_errors() {
+        let mut cont = row(0, del_key(300), vec![0, 3], vec![1]);
+        cont.cont_start = Some(-40);
+        cont.del_len = 300;
+        let mut cont2 = row(0, del_key(9), vec![2], vec![]);
+        cont2.cont_start = Some(-7);
+        cont2.del_len = 9;
+        let fx = fixture(base(
+            4,
+            vec![row(5, 1, vec![0], vec![])],
+            vec![cont, cont2, row(10, del_key(2), vec![1], vec![])],
+        ));
+        let hot = encode_chunk(&fx.chunk);
+        with_ctx(&fx, |ctx| {
+            let stored = h_encode(&hot, ctx, 3).unwrap();
+            // del_len u32::MAX on an indel row: an error, not a panic.
+            let mut raw = Raw::parse(&stored).unwrap();
+            raw.extras.clear();
+            put(&mut raw.extras, 1);
+            put(&mut raw.extras, u32::MAX as u64);
+            let _ = h_decode(&raw.pack(3).unwrap(), ctx);
+            // Same on an SNP row (rejected).
+            raw.extras.clear();
+            put(&mut raw.extras, 0);
+            put(&mut raw.extras, u32::MAX as u64);
+            assert!(matches!(
+                h_decode(&raw.pack(3).unwrap(), ctx),
+                Err(ChunkError::Corrupt(_))
+            ));
+            // Continuation rows in a different order are a valid chunk
+            // (the tiler orders them by key, not by row), never a panic.
+            let mut raw = Raw::parse(&stored).unwrap();
+            let n = raw.sites.len();
+            raw.sites.swap(n - 1, n - 2);
+            let _ = h_decode(&raw.pack(3).unwrap(), ctx);
+            // A zstd bomb whose declared size exceeds the header's counts.
+            let mut raw = Raw::parse(&stored).unwrap();
+            raw.sites = vec![0; 1 << 22];
+            assert!(matches!(
+                h_decode(&raw.pack(3).unwrap(), ctx),
+                Err(ChunkError::Corrupt(_))
+            ));
+            // Huge header counts.
+            let mut raw = Raw::parse(&stored).unwrap();
+            raw.n_haps = u32::MAX;
+            assert!(matches!(
+                h_decode(&raw.pack(3).unwrap(), ctx),
+                Err(ChunkError::Corrupt(_))
+            ));
+            let mut raw = Raw::parse(&stored).unwrap();
+            raw.n_snp = u32::MAX;
             assert!(matches!(
                 h_decode(&raw.pack(3).unwrap(), ctx),
                 Err(ChunkError::Corrupt(_))
