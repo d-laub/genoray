@@ -12,6 +12,7 @@
 //! count is implied by the pattern's end, so the end must be exact.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::chunk::{CallKind, ChunkError, SiteIn};
 use super::pack::BitWriter;
@@ -277,6 +278,7 @@ pub struct DictView<'a> {
     dir: &'a [u8],
     data: &'a [u8],
     n_sites: u32,
+    n_haps: u32,
     log2_s: u8,
     n_win: u32,
     row_bits: u32,
@@ -360,6 +362,7 @@ impl<'a> DictView<'a> {
             dir,
             data,
             n_sites,
+            n_haps,
             log2_s,
             n_win,
             row_bits,
@@ -374,6 +377,44 @@ impl<'a> DictView<'a> {
 
     pub fn n_win(&self) -> u32 {
         self.n_win
+    }
+
+    /// Words of the bitset [`Self::check_hap`] marks validated patterns in.
+    pub fn valid_words(&self) -> usize {
+        (self.n_win as usize * self.n_haps as usize).div_ceil(64)
+    }
+
+    /// Validate every pattern of haplotype `hap` (both kinds): each window's
+    /// id is at most `U_k` and each pattern's parts are well-formed. A
+    /// pattern is validated once per `valid` (a zeroed bitset of
+    /// [`Self::valid_words`] words shared by every haplotype of the chunk),
+    /// so haplotypes sharing patterns validate them together. Racing
+    /// threads may both validate a pattern: harmless.
+    pub fn check_hap(&self, hap: u32, valid: &[AtomicU64]) -> Result<(), ChunkError> {
+        for win in 0..self.n_win {
+            let pid = self.pattern_id(hap, win);
+            if pid == 0 {
+                continue;
+            }
+            if pid > rd_u32(self.entry(win), 8) {
+                return Err(ChunkError::Corrupt("hap_runs"));
+            }
+            let bit = win as usize * self.n_haps as usize + (pid - 1) as usize;
+            let (w, m) = (bit >> 6, 1u64 << (bit & 63));
+            if valid[w].load(Ordering::Relaxed) & m != 0 {
+                continue;
+            }
+            for kind in [CallKind::Carrier, CallKind::Missing] {
+                self.for_each_local(win, pid, kind, |_| {})?;
+            }
+            valid[w].fetch_or(m, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Sites of the chunk (SNP class, then indel class).
+    pub fn n_sites(&self) -> u32 {
+        self.n_sites
     }
 
     #[inline]
@@ -475,10 +516,16 @@ impl<'a> DictView<'a> {
             CallKind::Missing => (l.m_dense, l.m_pos, l.m_n),
         };
         if dense {
-            for i in 0..l.n_k {
-                if bits_at(self.data, pos + i as usize, 1) == 1 {
-                    f(i);
+            // Word at a time, set bits by trailing zeros.
+            let mut i = 0u32;
+            while i < l.n_k {
+                let take = (l.n_k - i).min(64);
+                let mut w = bits_at(self.data, pos + i as usize, take as usize);
+                while w != 0 {
+                    f(i + w.trailing_zeros());
+                    w &= w - 1;
                 }
+                i += take;
             }
             return Ok(());
         }
@@ -516,6 +563,101 @@ impl<'a> DictView<'a> {
             i += take;
         }
         Ok(total)
+    }
+}
+
+/// A per-call memo of decoded (window, pattern, kind) membership masks
+/// (hap-dictionary spec §5.4): a probe of site `idx` for haplotype `h` decodes
+/// the pattern of `h` in `idx`'s window once, as a bitmask over the window's
+/// local sites, and every other probe of that (window, pattern, kind), by `h`
+/// or by any haplotype with the same id, is a bit test. Only for runs already
+/// validated in full (a malformed pattern reads as empty here).
+///
+/// Create one per chunk and call (the tables are chunk-local, sized from the
+/// first dictionary probed); call [`Self::next_hap`] between haplotypes.
+#[derive(Default)]
+pub struct DictMemo {
+    /// Prefix sums of the windows' pattern counts (`n_win + 1` entries): the
+    /// table index of (window, id) is `base[window] + id - 1`.
+    base: Vec<u32>,
+    /// Per window: bit offset of its id in a row, and the id width.
+    row_off: Vec<u32>,
+    w_k: Vec<u8>,
+    /// Per kind, per (window, id): mask index + 1, 0 = not decoded yet.
+    slots: [Vec<u32>; 2],
+    masks: Vec<[u64; 8]>,
+    /// Per kind: (window, mask index + 1 or 0 for the empty pattern) of the
+    /// current haplotype's last probe.
+    cur: [Option<(u32, u32)>; 2],
+}
+
+impl DictMemo {
+    /// Forget the current haplotype's window (the shared masks stay).
+    #[inline]
+    pub fn next_hap(&mut self) {
+        self.cur = [None; 2];
+    }
+
+    fn init(&mut self, d: &DictView<'_>) {
+        let mut acc = 0u32;
+        self.base.reserve(d.n_win as usize + 1);
+        for w in 0..d.n_win {
+            self.base.push(acc);
+            let e = d.entry(w);
+            self.row_off.push(rd_u32(e, 4));
+            self.w_k.push(e[12]);
+            acc += rd_u32(e, 8);
+        }
+        self.base.push(acc);
+        self.slots = [vec![0; acc as usize], vec![0; acc as usize]];
+    }
+
+    /// Whether haplotype `hap` has a `kind` call at site `idx`.
+    #[inline]
+    pub fn has(&mut self, d: &DictView<'_>, hap: u32, kind: CallKind, idx: u32) -> bool {
+        if idx >= d.n_sites {
+            return false;
+        }
+        let k = kind as usize;
+        let s = d.log2_s;
+        let (win, local) = (idx >> s, (idx & ((1 << s) - 1)) as usize);
+        let slot = match self.cur[k] {
+            Some((w, slot)) if w == win => slot,
+            _ => {
+                let slot = self.slot(d, hap, kind, win);
+                self.cur[k] = Some((win, slot));
+                slot
+            }
+        };
+        slot != 0 && self.masks[slot as usize - 1][local >> 6] >> (local & 63) & 1 == 1
+    }
+
+    /// Mask index + 1 of `hap`'s pattern in `win` for `kind`, 0 if empty.
+    fn slot(&mut self, d: &DictView<'_>, hap: u32, kind: CallKind, win: u32) -> u32 {
+        if self.base.is_empty() {
+            self.init(d);
+        }
+        let bit = hap as usize * d.row_bits as usize + self.row_off[win as usize] as usize;
+        let pid = bits_at(&d.dir[d.rows_at..], bit, self.w_k[win as usize] as usize) as u32;
+        if pid == 0 {
+            return 0;
+        }
+        let at = (self.base[win as usize] + pid - 1) as usize;
+        // An id past `U_k` (corrupt, or a probe without a prior check) reads
+        // as empty.
+        if at >= self.base[win as usize + 1] as usize {
+            return 0;
+        }
+        let k = kind as usize;
+        if self.slots[k][at] != 0 {
+            return self.slots[k][at];
+        }
+        let mut m = [0u64; 8];
+        // Validated in full before: an error leaves a partial mask.
+        let _ = d.for_each_local(win, pid, kind, |i| m[(i >> 6) as usize] |= 1 << (i & 63));
+        self.masks.push(m);
+        self.slots[k][at] = self.masks.len() as u32;
+        self.masks.len() as u32
     }
 }
 
@@ -617,6 +759,32 @@ mod tests {
                         s.missing.contains(&h),
                         "m {log2_s} {j} {h}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn memo_matches_decode() {
+        let n_haps = 64;
+        let owned = founder_sites(300, n_haps);
+        let sites: Vec<&SiteIn> = owned.iter().collect();
+        for log2_s in DICT_LOG2_S {
+            let (dir, data) = encode_dict(&sites, n_haps, log2_s);
+            let v = DictView::parse(&dir, &data, 300, n_haps).unwrap();
+            let want = decode_all(&v, 300, n_haps);
+            let mut memo = DictMemo::default();
+            for h in 0..n_haps {
+                memo.next_hap();
+                // ascending probes, then past the end
+                for j in 0..=300u32 {
+                    let (c, m) = (
+                        memo.has(&v, h, CallKind::Carrier, j),
+                        memo.has(&v, h, CallKind::Missing, j),
+                    );
+                    let w = want[h as usize].clone();
+                    assert_eq!(c, j < 300 && w.0[j as usize], "c {log2_s} {h} {j}");
+                    assert_eq!(m, j < 300 && w.1[j as usize], "m {log2_s} {h} {j}");
                 }
             }
         }

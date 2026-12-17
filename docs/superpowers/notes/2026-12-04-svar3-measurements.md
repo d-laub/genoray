@@ -2216,3 +2216,172 @@ median of the last three. Script: `tmp/opsbench/drop.py`.
 - **Memory.** Every callset's selected atoms are held at once only with
   `drop_empty_sites` and more than one callset. Otherwise atoms are built one
   callset at a time, as before.
+
+## Hap dictionary (2026-12-17)
+
+Spec: `docs/superpowers/specs/2026-12-17-svar3-hapdict-design.md` §2, §7, §8.
+Branch `feat/svar3-hapdict-cold` (2382a31 plus the reader changes below)
+against `main` (b35357c), same inputs converted by each build
+(`scripts.bench_svar3.convert`, default threads, tile 1 Mb, block 1024).
+The host was shared and busy (load average 140-190), so timings are noisy;
+where a number moved between identical runs it says so.
+
+**Gate verdicts.** Size passes. Pages (goal 3) **FAIL**. Random read
+throughput (goal 4) is at the edge on kgp22 and **FAILS** on the
+biobank-width synthetic and, hard, on `dense_slab`. Conversion passes.
+
+### Data
+
+| Name | Source | Samples | Sites |
+|---|---|---|---|
+| kgp22 | phased 1kGP chr22 slice, 20.0-25.0 Mb (`kgp22_5mb.bcf`) | 3,202 | 147,664 |
+| kgp22 unphased | kgp22 through `bcftools +setGT -- -t a -n u` | 3,202 | 147,664 |
+| synthetic | 20,000 haps, each a mosaic of 300 founders (switch rate 1/300 per site), 1e-4 flips per cell; 10,000 sites | 10,000 | 10,000 |
+| GDC chr22 | `gdc_wgs_DR45.svar2` through `from_svar2(regions=("chr22", 0, 60_000_000), fields=[])` | n/a | 3,459,728 |
+| DP+GQ | kgp22 1 Mb (20.0-21.0 Mb) with synthetic DP and GQ FORMAT values | 3,202 | n/a |
+
+kgp1 is not on this pod, so goal 1 on kgp1 is **not measured**. The
+unphased check holds: after `+setGT`, `1|0` and `0|1` both read `0/1`
+(20,121,468 `0/1` cells, no `1/0`), and the store records
+`phasing: unphased`.
+
+### Size (`size_report.py`)
+
+Payload is `hap_index + hap_runs + dense flags`, the sections the goal
+counts.
+
+| Store | main payload | branch payload | ratio | gate |
+|---|---|---|---|---|
+| kgp22 | 20,581,104 | 12,670,296 | **0.616** | <= 0.65: PASS |
+| kgp22 unphased | 20,581,104 | 18,191,856 | 0.884 | none (spec expected about 0.84) |
+| synthetic | 16,570,808 | 15,902,360 | 0.960 | none (little sharing at this noise level) |
+
+Whole kgp22 store: 23,043,263 B to 15,125,269 B (0.656). On `main` the
+payload does not depend on phase (sparse lists cost the same wherever the
+ALT lands), so the unphased `main` store has the same payload as the phased
+one. In the dictionary store the id rows (`hap_index`) are 7.2 MB of the
+12.7 MB payload and the pattern data 5.5 MB.
+
+| Store | check | result |
+|---|---|---|
+| GDC chr22 | dictionary chunks, byte-identical chunks | 0 dictionary chunks; every file under the store is byte-identical to `main` (35,050,048 B each) except `meta.json`, whose only change is `format_minor` 3 to 5; no `hap_dict` feature: PASS |
+| DP+GQ | unchanged vs `main` | every file byte-identical except `meta.json`: PASS |
+
+No dataset with real no-calls was available on this pod (spec §8 "Data with
+no-calls"), so that check is **not done**.
+
+### Pages (`page_model.py`, extended for the dictionary sections)
+
+`page_model.py` now reads the dictionary chunks: `hap_index` is the
+directory head, the 16-byte entries of the windows the region touches, and
+the hap's id row; `hap_run` is, per touched window with a non-empty id, the
+two pattern-index entries and the pattern's bits. Pages per occupied tile
+(mean of 512 random (region, hap) pairs; `cold` equals `as_built` here):
+
+| Store | region | main | branch | delta | gate (<= +1 at 1 kb) |
+|---|---|---|---|---|---|
+| kgp22 | 1 kb | 6.72 | 8.27 | +1.55 | **FAIL** |
+| kgp22 | 100 kb | 7.82 | 13.42 | +5.60 | n/a |
+| kgp22 unphased | 1 kb | 6.71 | 8.12 | +1.41 | n/a |
+| synthetic | 1 kb | 3.03 | 3.46 | +0.43 | pass |
+| synthetic | 100 kb | 3.30 | 10.83 | +7.53 | n/a |
+
+By section on kgp22 at 1 kb (`main` to branch): header 1.05 to 1.00,
+site_subidx 1.52 to 1.04, site_table 3.78 to 3.78, `hap_index` 1.23 to 2.88,
+`hap_run` 1.12 to 1.63. The directory head, the touched entries (the entries
+of one tile are 7 to 15 KB) and the id row land on separate pages, and each
+touched window adds its index entries and its pattern.
+
+Measured cold on real page faults (`read_bench.py`, chunk pages per occupied
+tile, 1 kb): kgp22 6.50 to 8.34 (+1.84), synthetic 4.69 to 6.44 (+1.75). Also
+over +1: **FAIL**.
+
+### Random read throughput (`read_bench.py`, `--svar2-mode none`)
+
+Queries/s at 1 kb, `--cpus 4`, median of 5 runs, interleaved. Run before the
+reader changes below (decode path as in 2382a31). Equivalence checks pass.
+
+| Store | main | branch | ratio | gate (>= 0.9) |
+|---|---|---|---|---|
+| kgp22 | 262k | 273k | 1.04 | PASS |
+| synthetic | 320k | 261k | 0.82 (best of 5: 0.91) | **FAIL** on the median |
+
+### Use cases (`usecase_bench`, `lai_ingest_bench`)
+
+SVAR3 time, `main` over branch (above 1 is faster on the branch), median of 5
+rounds, `--cpus 8`, run on 2382a31. `gvl-haps`, `hap-stream` and `cross` are
+not touched by the later reader changes; their spread between identical runs
+(0.56 to 1.1 on `gvl-haps`) is the noise floor, so read them as roughly even
+with a few slow cells.
+
+| Case | kgp22 | synthetic |
+|---|---|---|
+| gvl-haps 1 kb / 16 kb / 128 kb | 0.98 / 1.09 / 1.00 | 0.63 / 0.86 / 1.19 |
+| lai 1 % / 10 % / 100 % of haps | 0.95 / 0.80 / 0.83 | 0.98 / 0.80 / 0.84 |
+| lai `call_rate` | 1.35 | 0.92 |
+| hap-stream one hap / 1 / 8 / 64 samples | 0.64 / 1.06 / 1.14 / 0.84 | 0.95 / 0.77 / 0.99 / 0.45 |
+| cross 1 kb / 16 kb / 128 kb | 1.38 / 1.06 / 1.00 | not run |
+
+`cross` on the synthetic store was stopped: the SVAR2 baseline at 20,000
+haps had not finished after several minutes.
+
+### Step 4: reader changes (this branch)
+
+Throughput on `lai` and `dense_slab` failed, so three reader changes were
+made (`src/svar3/hapdict.rs`, `chunk.rs`, `reader.rs`):
+
+- `DictMemo`: a per-call table of decoded (window, pattern, kind) masks, used
+  by `slab_tile`; a probe is one id read, one table lookup and a bit test
+  instead of a window scan.
+- `DictView::check_hap`: validates a hap's patterns once per chunk row and
+  pattern (shared bitset) instead of per hap.
+- `for_each_local` on a dense part reads 64 bits at a time (it did one
+  `bits_at` per site).
+
+The batch decode loop was not given a memo: every haplotype's positions have
+to be emitted, so a decoded pattern is reused only as bits.
+
+`lai` after the changes (`decode(missing=True)`; `main` over branch, medians
+of three process runs per side, `lai` = the whole-contig scan):
+
+| Case | kgp22 | synthetic |
+|---|---|---|
+| lai 1 % / 10 % / 100 % of haps | 0.93 / 0.96 / 0.99 | 2.18 / 1.09 / 1.01 |
+| lai `call_rate` | 0.94 | 1.32 |
+
+The word-wise scan, not the memo (`lai` does not call `slab_tile`), is the
+likely source of this change; the runs between them were not separated.
+
+`dense_slab` (`lai_ingest_bench`, 15 rounds, `--cpus 8`, median of 2 process
+runs per side; `main` over final branch, **FAIL** on every shape):
+
+| Shape | main | branch | ratio |
+|---|---|---|---|
+| kgp22 50 haps contiguous / random | 0.0010 / 0.0019 s | 0.0016 / 0.0028 s | 0.60 / 0.66 |
+| kgp22 1024 haps contiguous / random | 0.0043 / 0.0056 s | 0.0091 / 0.0090 s | 0.47 / 0.62 |
+| synthetic 1024 haps contiguous / random | 0.0033 / 0.0036 s | 0.0049 / 0.0059 s | 0.67 / 0.60 |
+| synthetic panel (20,000 haps) | 0.0241 s | 0.0560 s | 0.43 |
+
+The first memo (a hash map) and the final one (a direct table) gave about the same `dense_slab` times within noise (0.24-0.66 of `main` for the first, 0.43-0.67 for the final). The remaining cost is the per-cell id read: `main` answers a common
+marker by a dense-row bit test, about 12 ns per cell; the dictionary needs the
+id read (window entry, id bits), the memo slot and the mask bit, about 25 ns.
+That reading is from timing, not a profile. A fix that keeps the format
+would index the id rows by marker (a per-call gather of ids for the call's
+windows); a format fix would put common sites in a dense flag again.
+`svar3_points` (the `decode` path) is faster on the branch: 1.0 to 1.3.
+
+### Conversion time and peak RAM
+
+Wall, user+sys CPU and peak RSS, median of 5 (kgp22) or 3 (synthetic) runs,
+default threads:
+
+| Input | wall (main / branch) | CPU s | peak RSS MB | gate (<= 1.2x) |
+|---|---|---|---|---|
+| kgp22 | 2.42 / 2.38 s (0.98) | 14.1 / 14.7 (1.04) | 1,012 / 1,005 (0.99) | PASS |
+| synthetic | 1.42 / 1.68 s (1.18) | 7.9 / 8.7 (1.10) | 388 / 379 (0.98) | PASS (wall close) |
+| GDC chr22 (one run) | 34.6 / 28.8 s | 686 / 551 | 787 / 843 | PASS |
+
+### Not done
+
+kgp1 and the no-call dataset are not on the pod. The lai ingest `panel`
+form for kgp22 and the `lai_ingest_bench` SVAR2 and PGEN forms were not run.

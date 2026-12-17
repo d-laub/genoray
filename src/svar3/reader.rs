@@ -180,6 +180,7 @@ use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::cold::{self, ChunkCache, Codec, z_decode};
 use super::cold_h::{HCtx, h_decode};
+use super::hapdict::DictMemo;
 use super::layout::Paths3;
 use super::meta::Meta3;
 use super::site_ids::SiteIdLayout;
@@ -1119,6 +1120,10 @@ pub struct ContigReader3 {
     /// (`ChunkView::run_has_trusted`). Memory is one pointer per row plus
     /// `n_haps / 8` bytes per row a slab has touched.
     hap_validated: Vec<OnceLock<Box<[AtomicU64]>>>,
+    /// Per hap-dictionary chunk row, allocated on first use: one bit per
+    /// (window, pattern id) the slabs have validated (`DictView::check_hap`),
+    /// shared by every hap of the chunk.
+    pat_validated: Vec<OnceLock<Box<[AtomicU64]>>>,
     /// Multi-callset stores: the site-id map for the store's callset count
     /// (`site_ids/{n}.bin`, [`super::site_ids`]), if written.
     site_ids: Option<(Bytes, SiteIdLayout)>,
@@ -1439,6 +1444,7 @@ impl ContigReader3 {
             ilen_prefix_start,
             validated: (0..rows).map(|_| AtomicBool::new(false)).collect(),
             hap_validated: (0..rows).map(|_| OnceLock::new()).collect(),
+            pat_validated: (0..rows).map(|_| OnceLock::new()).collect(),
         })
     }
 
@@ -3403,7 +3409,10 @@ impl ContigReader3 {
                 .collect()
         });
         let run_haps = |part: &[(u32, u32)]| -> Result<(), ReadError> {
+            // Decoded (window, pattern) masks shared by this part's haps.
+            let mut dict_memo = DictMemo::default();
             for &(col, local) in part {
+                dict_memo.next_hap();
                 if local >= n_local {
                     return Err(ReadError::Corrupt(format!(
                         "SVAR3 chunk row {row} has {n_local} haps, block {b} needs {}",
@@ -3417,32 +3426,43 @@ impl ContigReader3 {
                 // probes gallop. Racing threads both validate: harmless.
                 let (w, bit) = ((local / 64) as usize, 1u64 << (local % 64));
                 if memo[w].load(Ordering::Relaxed) & bit == 0 {
-                    for kind in [CallKind::Carrier, CallKind::Missing] {
-                        view.run_has_finish(&run, kind, 0)
+                    if let Some(d) = view.dict_view() {
+                        // Patterns are shared: validate each once per chunk.
+                        let valid = self.pat_validated[row as usize].get_or_init(|| {
+                            (0..d.valid_words()).map(|_| AtomicU64::new(0)).collect()
+                        });
+                        d.check_hap(local, valid)
                             .map_err(|e| ReadError::chunk(row, e))?;
+                    } else {
+                        for kind in [CallKind::Carrier, CallKind::Missing] {
+                            view.run_has_finish(&run, kind, 0)
+                                .map_err(|e| ReadError::chunk(row, e))?;
+                        }
                     }
                     memo[w].fetch_or(bit, Ordering::Relaxed);
                 }
                 let mut cur = [0u32; 2];
                 for s in &sites {
                     if s.c_lo < s.c_hi
-                        && view.run_has_trusted(
+                        && view.run_has_trusted_memo(
                             &run,
                             CallKind::Carrier,
                             s.idx,
                             s.c_slot,
                             &mut cur[0],
+                            &mut dict_memo,
                         )
                     {
                         out.put(col as usize, s.c_lo, s.c_hi, s.c_code);
                     }
                     if s.m_lo < s.m_hi
-                        && view.run_has_trusted(
+                        && view.run_has_trusted_memo(
                             &run,
                             CallKind::Missing,
                             s.idx,
                             s.m_slot,
                             &mut cur[1],
+                            &mut dict_memo,
                         )
                     {
                         out.put(col as usize, s.m_lo, s.m_hi, SLAB_MISSING);

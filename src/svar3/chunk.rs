@@ -247,7 +247,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use super::hapdict::{DICT_LOG2_S, DictView, FLAG_HAP_DICT, dict_cost_bits, encode_dict};
+use super::hapdict::{DICT_LOG2_S, DictMemo, DictView, FLAG_HAP_DICT, dict_cost_bits, encode_dict};
 use super::pack::{BitWriter, PackedView, pack_for, write_packed};
 use super::route::{route_dense, site_index_width};
 use super::site_table::{
@@ -1403,6 +1403,11 @@ impl<'a> ChunkView<'a> {
         self.st.row_at(idx, cur)
     }
 
+    /// The dictionary of a hap-dictionary chunk, `None` for a legacy chunk.
+    pub fn dict_view(&self) -> Option<&DictView<'a>> {
+        self.dict.as_ref()
+    }
+
     /// Validate and locate `hap`'s run: its `hap_index` entries are in
     /// order and at most the totals, its sparse counts are at most
     /// `n_sites`, and the run lies inside `hap_runs`. Reads O(1) bytes (its
@@ -1666,6 +1671,25 @@ impl<'a> ChunkView<'a> {
             *cursor = (*cursor).max(win + 1);
         }
         Ok(found)
+    }
+
+    /// [`Self::run_has_trusted`] with a per-call [`DictMemo`] for dictionary
+    /// runs (the memo is unused for legacy runs). Call `memo.next_hap()`
+    /// before the first probe of each run.
+    #[inline]
+    pub fn run_has_trusted_memo(
+        &self,
+        run: &HapRun<'a>,
+        kind: CallKind,
+        idx: u32,
+        slot: Option<u32>,
+        cursor: &mut u32,
+        memo: &mut DictMemo,
+    ) -> bool {
+        match &run.body {
+            RunBody::Dict(d) => memo.has(d, run.hap, kind, idx),
+            RunBody::Legacy { .. } => self.run_has_trusted(run, kind, idx, slot, cursor),
+        }
     }
 
     /// [`Self::run_has`] for a run whose `kind` sparse list was already
