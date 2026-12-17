@@ -1595,7 +1595,7 @@ impl<const LOC: bool> Iterator for DenseIter<'_, LOC> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
@@ -1627,7 +1627,12 @@ mod tests {
     }
 
     /// [`gen_chunk`] with all three FORMAT fields (int, float, wide int).
-    fn gen_chunk_with_fields(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize) -> ChunkIn {
+    pub(crate) fn gen_chunk_with_fields(
+        seed: u64,
+        n_haps: u32,
+        n_snp: usize,
+        n_indel: usize,
+    ) -> ChunkIn {
         let mut c = gen_chunk(seed, n_haps, n_snp, n_indel);
         c.format = gen_format(&mut Rng(seed), &c.snp, &c.indel, c.ploidy, 3);
         c
@@ -1635,7 +1640,7 @@ mod tests {
 
     /// Random chunk: disjoint carrier/missing sets at a mix of densities so
     /// both routes occur; indel class starts with continuation rows.
-    fn gen_chunk(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize) -> ChunkIn {
+    pub(crate) fn gen_chunk(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize) -> ChunkIn {
         let ploidy = if n_haps.is_multiple_of(2) { 2 } else { 1 };
         gen_chunk_ploidy(seed, n_haps, ploidy, n_snp, n_indel)
     }
