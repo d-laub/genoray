@@ -360,21 +360,45 @@ pub fn contig_uses_hap_dict(
     lens: &super::meta::CommittedLens,
 ) -> Result<bool, ConversionError> {
     use super::cold::stored_uses_hap_dict;
-    use super::write::read_prefix;
-    let p = Paths3::new(store, contig);
-    let offs = read_prefix(&p.chunk_offset_bin(), lens.chunk_offset)?;
-    let ls = read_prefix(&p.chunk_len_bin(), lens.chunk_len)?;
-    let rows = ls.len() / 4;
-    let codecs = match fs::read(p.chunk_codec_bin()) {
-        Ok(b) if b.len() == rows => Some(b),
-        Ok(_) => {
-            return Err(input(format!(
-                "chunk_codec.bin of {contig} does not match its {rows} rows"
-            )));
+    // Maps a file read-only; `None` when it is empty (a zero-length map fails).
+    fn map(path: &Path) -> Result<Option<memmap2::Mmap>, ConversionError> {
+        let f = File::open(path).map_err(io_err(format!("open {}", path.display())))?;
+        let len = f
+            .metadata()
+            .map_err(io_err(format!("stat {}", path.display())))?
+            .len();
+        if len == 0 {
+            return Ok(None);
         }
-        Err(_) => None,
+        // SAFETY: the store is not modified while it is being composed.
+        unsafe { memmap2::Mmap::map(&f) }
+            .map(Some)
+            .map_err(io_err(format!("map {}", path.display())))
+    }
+    let p = Paths3::new(store, contig);
+    let (Some(offs), Some(ls)) = (map(&p.chunk_offset_bin())?, map(&p.chunk_len_bin())?) else {
+        return Ok(false);
     };
-    let chunks = fs::read(p.chunks_bin()).map_err(io_err("read chunks.bin"))?;
+    let (offs, ls) = (
+        &offs[..(lens.chunk_offset as usize).min(offs.len())],
+        &ls[..(lens.chunk_len as usize).min(ls.len())],
+    );
+    let rows = ls.len() / 4;
+    let codec_path = p.chunk_codec_bin();
+    // Absent: every chunk is hot. Any other failure to read it is an error.
+    let codecs = match File::open(&codec_path) {
+        Ok(_) => map(&codec_path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_err(format!("open {}", codec_path.display()))(e)),
+    };
+    if codecs.as_ref().map_or(0, |b| b.len()) != if codec_path.exists() { rows } else { 0 } {
+        return Err(input(format!(
+            "chunk_codec.bin of {contig} does not match its {rows} rows"
+        )));
+    }
+    let Some(chunks) = map(&p.chunks_bin())? else {
+        return Ok(false);
+    };
     for r in 0..rows {
         let len = u32::from_le_bytes(ls[4 * r..4 * r + 4].try_into().unwrap()) as usize;
         if len == 0 {

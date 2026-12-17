@@ -1218,8 +1218,8 @@ fn structure_of(meta: &Meta3) -> Result<serde_json::Value, ConversionError> {
         {
             opt.retain(|f| f != super::meta::FEATURE_PHASING);
         }
-        // `hap_dict` and `cold_chunks` are likewise unions: a source with dictionary chunks makes
-        // the result declare it.
+        // `hap_dict` and `cold_chunks` are derived from the kept contigs' own files (see the end
+        // of `compose_meta`), not from the sources' flags.
         if let Some(req) = o
             .get_mut("features")
             .and_then(|f| f.get_mut("required"))
