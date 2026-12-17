@@ -990,10 +990,29 @@ impl Deref for ChunkBytes<'_> {
 /// A parsed chunk. For a cold row it also owns the decoded bytes the view
 /// borrows, so the view stays valid even after the cache evicts the row.
 ///
-/// `view`'s lifetime is nominally the reader's, but for an owned chunk it is
-/// really `keep`'s: callers must not let a copy of the view (it is `Copy`)
-/// outlive the `Chunk`, or the entry that took `keep` via
-/// [`Chunk::into_parts`].
+/// The only public way to the view is [`Chunk::view`], which borrows `self`,
+/// so nothing derived from it can outlive the decoded bytes. (`view`'s own
+/// lifetime is nominally the reader's; for an owned chunk it is really
+/// `keep`'s, hence no `Deref`: `ChunkView` is `Copy`.) [`ViewCache`] is the
+/// one internal user of the long lifetime: it stores `keep` beside the view.
+///
+/// ```compile_fail
+/// # use genoray_core::svar3::reader::ContigReader3;
+/// fn escape(r: &ContigReader3) {
+///     // Not `Deref`: the view cannot be copied out of the temporary.
+///     let v = *r.chunk_at(0, 0).unwrap().unwrap();
+///     let _ = v.n_haps();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// # use genoray_core::svar3::reader::ContigReader3;
+/// fn escape(r: &ContigReader3) {
+///     // The view borrows the `Chunk`, which is dropped here.
+///     let v = r.chunk_at(0, 0).unwrap().unwrap().view();
+///     let _ = v.n_haps();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Chunk<'a> {
     view: ChunkView<'a>,
@@ -1001,16 +1020,15 @@ pub struct Chunk<'a> {
 }
 
 impl<'a> Chunk<'a> {
+    /// The parsed view, borrowed from this `Chunk` (so it, and everything
+    /// derived from it, cannot outlive the decoded bytes `Chunk` owns).
+    pub fn view(&self) -> ChunkView<'_> {
+        self.view
+    }
+
+    /// For [`ViewCache`] only, which stores the `Arc` beside the view.
     fn into_parts(self) -> (ChunkView<'a>, Option<Arc<[u8]>>) {
         (self.view, self.keep)
-    }
-}
-
-impl<'a> Deref for Chunk<'a> {
-    type Target = ChunkView<'a>;
-
-    fn deref(&self) -> &ChunkView<'a> {
-        &self.view
     }
 }
 
@@ -2231,9 +2249,10 @@ impl ContigReader3 {
             // covered by scanning back through `t_lo`).
             let mut conts: Vec<(u32, u32)> = Vec::new();
             for t in t_lo..=t_hi {
-                let Some(view) = self.chunk(self.block_row_start[b] + t)? else {
+                let Some(chunk) = self.chunk(self.block_row_start[b] + t)? else {
                     continue;
                 };
+                let view = chunk.view();
                 let ts = t * t_size;
                 let qs_off = (qs as u64).saturating_sub(ts) as u32;
                 let qe_off = (qe_scan - ts).min(u32::MAX as u64) as u32;
@@ -2271,9 +2290,10 @@ impl ContigReader3 {
                 if t >= nt as u64 {
                     continue;
                 }
-                let Some(view) = self.chunk(self.block_row_start[b] + t)? else {
+                let Some(chunk) = self.chunk(self.block_row_start[b] + t)? else {
                     continue;
                 };
+                let view = chunk.view();
                 let off = (pos as u64 - t * t_size) as u32;
                 for idx in view.candidate_range(Class::Indel, off, off + 1) {
                     let s = view.site(idx);
@@ -3314,9 +3334,10 @@ impl ContigReader3 {
         out: SlabOut,
     ) -> Result<(), ReadError> {
         let row = self.block_row_start[b] + t as u64;
-        let Some(view) = self.chunk(row)? else {
+        let Some(chunk) = self.chunk(row)? else {
             return Ok(());
         };
+        let view = chunk.view();
         let sites = slab_sites(
             &view,
             t as u64 * self.tile_size as u64,
@@ -3691,9 +3712,10 @@ mod tests {
             let mut out = Vec::new();
             for row in 0..r.validated.len() as u64 {
                 out.push(format!("{row} {:?}", r.hot_chunk(row).unwrap().to_vec()));
-                let Some(v) = r.chunk(row).unwrap() else {
+                let Some(c) = r.chunk(row).unwrap() else {
                     continue;
                 };
+                let v = c.view();
                 let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
                 for i in 0..n {
                     out.push(format!("site {i} {:?}", v.site(i)));
@@ -3787,7 +3809,7 @@ mod tests {
                 assert!(matches!(r.chunk(row), Err(ReadError::Corrupt(_))), "{at}");
                 let e = r.verify_checksums().unwrap_err();
                 assert!(e.to_string().contains("checksum"), "{e}");
-                // Without verification the flip goes unnoticed by the CRC.
+                // `verify_checksums` checks whatever the open option says.
                 let r = open_with_cache(&z, &zmeta, 1 << 20, false);
                 assert!(r.verify_checksums().is_err());
                 found = true;
