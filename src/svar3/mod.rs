@@ -1,4 +1,5 @@
 pub mod chunk;
+pub mod hapdict;
 pub mod ilen_prefix;
 pub mod layout;
 pub mod meta;
