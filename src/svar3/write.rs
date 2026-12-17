@@ -1037,7 +1037,11 @@ fn lut_known(
         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
         .collect();
     for j in 0..n_callsets {
-        let path = paths.callset_sites_bin(j, Class::Indel);
+        let path = if paths.callset_sites_bin(j, Class::Indel).exists() {
+            paths.callset_sites_bin(j, Class::Indel)
+        } else {
+            paths.callset_sites_zst(j, Class::Indel)
+        };
         let bytes = open_sites(paths, j, Class::Indel)?;
         let bytes = bytes.get();
         let (pos, key) = sitelist::SiteListLayout::parse(bytes)

@@ -26,7 +26,9 @@
 //!
 //! # Stored layout
 //!
-//! `flags u8` (bit 0: a missing column follows), then LEB128 `n_haps`,
+//! `flags u8` (bit 0: a missing column follows; bits 1..8 are reserved for a
+//! future hot coding: the encoder writes them as 0 and the decoder returns a
+//! corruption error if any is set), then LEB128 `n_haps`,
 //! `n_snp`, `n_orig` (non-continuation indel rows), `n_cont`, `n_fields`,
 //! then the stored byte length of each column, then the columns back to back.
 //! Columns, in order: sites, calls, missing (iff flagged), one per FORMAT
@@ -206,8 +208,9 @@ impl Raw {
 
     fn parse(stored: &[u8]) -> Result<Self, ChunkError> {
         let (&flags, rest) = stored.split_first().ok_or(bad("h: empty"))?;
+        // Bits 1..8 are reserved for a future hot coding.
         if flags > 1 {
-            return Err(bad("h: flags"));
+            return Err(bad("h: reserved flag bits set"));
         }
         let mut r = Rd::new(rest);
         let mut raw = Raw {
@@ -772,6 +775,21 @@ mod tests {
             ],
         );
         roundtrip(c);
+    }
+
+    #[test]
+    fn h_reserved_flag_bits_are_corruption() {
+        let fx = fixture(base(6, vec![row(1, 0, vec![0, 5], vec![])], vec![]));
+        let hot = encode_chunk(&fx.chunk);
+        with_ctx(&fx, |ctx| {
+            let stored = h_encode(&hot, ctx, 3).unwrap();
+            assert_eq!(stored[0] & !1, 0, "encoder writes reserved bits as 0");
+            for bit in 1..8 {
+                let mut bad = stored.clone();
+                bad[0] |= 1 << bit;
+                assert!(h_decode(&bad, ctx).is_err(), "bit {bit}");
+            }
+        });
     }
 
     #[test]

@@ -158,9 +158,9 @@ Everything else in the hot chunk (`pos_off`, `key`, `del_len`, `dup`,
 counts, sub-index, `max_del`, `cont_reach`, routing) is derived from the
 callset site list and these columns by the hot encoder.
 
-The H header has a flags byte. Its bits 1-3 are **reserved for a future hot
-coding**: the encoder writes them as 0 and the decoder returns a corruption
-error if any is set.
+The H header has a flags byte. Bit 0 flags a missing column; bits 1-7 are **reserved
+for a future hot coding**: the encoder writes them as 0 and the decoder
+returns a corruption error if any is set.
 
 The model measured contig-level site ids instead of column 1 plus local
 indices; the builder confirms the size on written stores.

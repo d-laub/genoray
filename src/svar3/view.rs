@@ -1211,8 +1211,8 @@ fn structure_of(meta: &Meta3) -> Result<serde_json::Value, ConversionError> {
         {
             opt.retain(|f| f != super::meta::FEATURE_PHASING);
         }
-        // `cold_chunks` is likewise a union: a source with cold chunks makes the
-        // result declare it.
+        // `cold_chunks` is derived from the kept contigs' own files (see the end
+        // of `compose_meta`), not from the sources' flags.
         if let Some(req) = o
             .get_mut("features")
             .and_then(|f| f.get_mut("required"))
@@ -1267,7 +1267,10 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     let mut contigs = Vec::new();
     let mut minor = 0;
     let mut phasing: Option<Phasing> = None;
-    let mut cold = false;
+    // (store, contig, callset count) of every kept contig: the features that
+    // describe chunk content are derived from these, not from the sources'
+    // store-level flags.
+    let mut kept: Vec<(&Path, String, usize)> = Vec::new();
     for (store, wanted) in parts {
         let m = Meta3::load(store).map_err(io_err(format!(
             "read {}",
@@ -1279,7 +1282,6 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
             .map_err(io_err(format!("{}", store.display())))?;
         let s = structure_of(&m)?;
         minor = minor.max(m.format_minor);
-        cold |= m.has_cold_chunks();
         phasing = Some(phasing.map_or(m.phasing, |p| p.combine(m.phasing)));
         for c in wanted {
             let lens = m.committed.get(c).ok_or_else(|| {
@@ -1302,6 +1304,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
                     "contig {c:?} appears in more than one source; contigs must be disjoint"
                 )));
             }
+            kept.push((store, c.clone(), m.callsets.len()));
             contigs.push((c.clone(), lens.clone()));
         }
         match &mut out {
@@ -1340,10 +1343,13 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     // Contigs of different phase status make a store of `mixed` phase.
     meta.phasing = phasing.unwrap_or_default();
     meta.declare_phasing();
-    // Contig directories (chunk codecs, `sites.bin.zst`) are copied verbatim.
+    // Chunks and site lists are copied verbatim, so the result needs the
+    // reader of exactly what the kept contigs hold.
     meta.remove_cold_chunks();
-    if cold {
-        meta.declare_cold_chunks();
+    for (store, c, n_callsets) in &kept {
+        if !meta.has_cold_chunks() && super::compress::contig_is_cold(store, c, *n_callsets)? {
+            meta.declare_cold_chunks();
+        }
     }
     meta.contigs = contigs.iter().map(|(c, _)| c.clone()).collect();
     meta.committed = contigs.into_iter().collect();

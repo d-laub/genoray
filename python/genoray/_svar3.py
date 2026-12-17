@@ -1684,7 +1684,8 @@ class SparseVar3:
 
         Args:
             output: The new store's directory.
-            codecs: Codecs to try, a subset of `("Z", "H")`.
+            codecs: Codecs to try on hot chunks, a subset of `("Z", "H")`.
+                Chunks that are already cold are copied as stored.
             level: zstd level (1-22) for every codec and the site lists.
             overwrite: Replace an existing `output`.
             threads: Worker threads (default: all CPUs).
@@ -1693,7 +1694,8 @@ class SparseVar3:
             `output`, as a `Path`.
 
         Raises:
-            ValueError: unknown or empty `codecs`, or `output` is this store.
+            ValueError: unknown or empty `codecs`, `level` outside 1-22, or
+                `output` is this store.
             FileExistsError: `output` exists and `overwrite=False`.
         """
         names = list(dict.fromkeys(codecs))
@@ -1702,6 +1704,8 @@ class SparseVar3:
             raise ValueError(
                 f"codecs must be a non-empty subset of Z, H; got {codecs!r}"
             )
+        if not 1 <= level <= 22:
+            raise ValueError(f"level must be in 1..=22; got {level}")
         return self._rewrite(
             output,
             overwrite,
