@@ -3313,8 +3313,8 @@ pub(crate) mod tests {
                 let b = a + r.below(n as u64 + 2) as u32;
                 for range in [0..n, a..b, a..a] {
                     assert_eq!(
-                        calls_kind(l, hap, range.clone(), kind),
-                        calls_kind(d, hap, range, kind),
+                        calls(l, hap, range.clone(), kind),
+                        calls(d, hap, range, kind),
                         "hap {hap} {kind:?}"
                     );
                 }
@@ -3331,10 +3331,6 @@ pub(crate) mod tests {
                 d.run_has_finish(&dr, kind, 0).unwrap();
             }
         }
-    }
-
-    fn calls_kind(v: &ChunkView, hap: u32, r: Range<u32>, kind: CallKind) -> Vec<u32> {
-        calls(v, hap, r, kind)
     }
 
     fn check_dict_equals_legacy(c: &ChunkIn, seed: u64) {
@@ -3428,11 +3424,64 @@ pub(crate) mod tests {
         (rd_u32(b, 40 + 16) as usize, rd_u32(b, 40 + 24) as usize)
     }
 
+    /// Overwrite `width` bits at bit `at` (LSB-first stream) with `val`.
+    fn bits_get(b: &[u8], at: usize, width: usize) -> u64 {
+        (0..width).fold(0, |v, k| {
+            v | (((b[(at + k) / 8] >> ((at + k) % 8)) & 1) as u64) << k
+        })
+    }
+
+    /// Overwrite `width` bits at bit `at` (LSB-first stream) with `val`.
+    fn put_bits(b: &mut [u8], at: usize, width: usize, val: u64) {
+        for k in 0..width {
+            let (byte, bit) = ((at + k) / 8, (at + k) % 8);
+            b[byte] = (b[byte] & !(1 << bit)) | (((val >> k) & 1) as u8) << bit;
+        }
+    }
+
+    /// Reads of one hap the way the reader and the call iterators do:
+    /// `hap_calls`, then `run_has_finish` from 0, then `run_has` probes at
+    /// every site, then `run_has_trusted` (which cannot fail).
+    fn dict_read_paths(b: &[u8], hap: u32) -> [Result<(), ChunkError>; 3] {
+        let v = match ChunkView::parse(b) {
+            Ok(v) => v,
+            Err(e) => return [Err(e.clone()), Err(e.clone()), Err(e)],
+        };
+        let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+        let kinds = [CallKind::Carrier, CallKind::Missing];
+        let calls_r = kinds
+            .iter()
+            .try_for_each(|&k| v.hap_calls(hap, 0..n, k, |_| {}));
+        let run = v.hap_run(hap).unwrap();
+        let finish = kinds.iter().try_for_each(|&k| v.run_has_finish(&run, k, 0));
+        let probes = kinds.iter().try_for_each(|&k| {
+            let mut cur = 0;
+            (0..n).try_for_each(|i| v.run_has(&run, k, i, None, &mut cur).map(|_| ()))
+        });
+        // Trusted probes after a clean finish agree with the plain scan.
+        if finish.is_ok() {
+            for &k in &kinds {
+                let (mut cur, mut c2) = (0, 0);
+                for i in 0..n {
+                    assert_eq!(
+                        v.run_has_trusted(&run, k, i, None, &mut cur),
+                        v.run_has(&run, k, i, None, &mut c2).unwrap()
+                    );
+                }
+            }
+        }
+        [calls_r, finish, probes]
+    }
+
     #[test]
     fn dict_corrupt_is_error() {
-        // 4 haps in one window of 40 sites: ids 1 and 2 (hap 3 empty).
+        // 4 haps, one window of 40 sites (log2_s 6): haps 0 and 1 carry
+        // {1, 5, 9, 13} (pattern 1), hap 2 carries {2} (pattern 2),
+        // hap 3 none.
         let mut sites: Vec<SiteIn> = (0..40).map(|i| site(i * 5, 0, vec![], vec![])).collect();
-        sites[1].carriers = vec![0, 1];
+        for i in [1, 5, 9, 13] {
+            sites[i].carriers = vec![0, 1];
+        }
         sites[2].carriers = vec![2];
         let c = ChunkIn {
             n_haps: 4,
@@ -3443,43 +3492,83 @@ pub(crate) mod tests {
         };
         let good = dict_bytes(&c, 6);
         let (dir, data) = dict_sections(&good);
-        let read = |b: &[u8], hap: u32| -> Result<(), ChunkError> {
-            let v = ChunkView::parse(b)?;
-            for kind in [CallKind::Carrier, CallKind::Missing] {
-                v.hap_calls(hap, 0..40, kind, |_| {})?;
-            }
-            Ok(())
-        };
+        let data_len = good.len() - data;
         for h in 0..4 {
-            read(&good, h).unwrap();
+            for r in dict_read_paths(&good, h) {
+                r.unwrap();
+            }
         }
-        // Pattern ids: n_win = 1, U = 2, w_k = 2 bits; rows start at
-        // 16 (header) + 16 (entry) in the directory. Hap 0's id is bits 0..2.
-        let mut b = good.clone();
-        b[dir + 32] = (b[dir + 32] & !3) | 3; // id U + 1
-        assert!(matches!(read(&b, 0), Err(ChunkError::Corrupt(_))));
-        // A local index past n_k: patterns are all-sparse here; the first
-        // pattern's first sparse carrier index is out of range once its
-        // whole data byte is set.
-        let mut b = good.clone();
-        for x in &mut b[data..data + 8] {
-            *x = 0xff;
-        }
-        assert!((0..4).any(|h| matches!(read(&b, h), Err(ChunkError::Corrupt(_)))));
-        // A pattern-index entry past the window.
-        let mut b = good.clone();
-        let w_ix = b[dir + 16 + 13] as usize;
+        let (u, w_ix) = (
+            rd_u32(&good, dir + 16 + 8) as usize,
+            good[dir + 16 + 13] as usize,
+        );
+        assert_eq!((u, rd_u32(&good, dir + 16)), (2, 0));
         assert!(w_ix > 0);
-        for x in &mut b[data..data + 4] {
-            *x = 0xff;
+        // Pattern 1 starts right after the pattern index: flags (2 bits),
+        // carrier count, then its sparse local indices.
+        let (cw, b) = (site_index_width(41) as usize, site_index_width(40) as usize);
+        let p1 = data * 8 + u * w_ix;
+        let idx = |j: usize| p1 + 2 + cw + j * b;
+        assert_eq!(
+            (0..4)
+                .map(|j| bits_get(&good, idx(j), b))
+                .collect::<Vec<_>>(),
+            [1, 5, 9, 13],
+            "layout guess"
+        );
+
+        // `bad` makes the hap-0 and hap-1 reads fail on every path
+        // (`affected`); the other haps stay readable.
+        let check = |bad: Vec<u8>, affected: &[u32], unaffected: &[u32]| {
+            for h in 0..4 {
+                for (path, r) in dict_read_paths(&bad, h).into_iter().enumerate() {
+                    if affected.contains(&h) {
+                        assert!(
+                            matches!(r, Err(ChunkError::Corrupt(_))),
+                            "hap {h} path {path}: {r:?}"
+                        );
+                    } else if unaffected.contains(&h) {
+                        r.unwrap_or_else(|e| panic!("hap {h} path {path}: {e:?}"));
+                    }
+                }
+            }
+        };
+        // Pattern id U + 1 (hap 0 only: its row is bits 0..2).
+        let mut bad = good.clone();
+        put_bits(&mut bad, dir * 8 + 32 * 8, 2, 3);
+        check(bad, &[0], &[1, 2, 3]);
+        // The last local index equal to n_k (still ascending).
+        let mut bad = good.clone();
+        put_bits(&mut bad, idx(3), b, 40);
+        check(bad, &[0, 1], &[2, 3]);
+        // Local indices out of order.
+        let mut bad = good.clone();
+        put_bits(&mut bad, idx(0), b, 5);
+        put_bits(&mut bad, idx(1), b, 1);
+        check(bad, &[0, 1], &[2, 3]);
+        // Pattern 2's index entry past the window's end, so pattern 1 ends
+        // beyond it, after three more missing entries. Fill those with valid
+        // ascending indices (4, 8, 12, inside the data section's padding), so
+        // only the window bound can reject the pattern.
+        let p1_bits = 2 + cw + 4 * b;
+        let past = p1_bits + 3 * b;
+        let window_bits = rd_u32(&good, dir + 12) as usize - u * w_ix;
+        assert!(past > window_bits && past < 1 << w_ix, "layout guess");
+        assert!(
+            p1 + past <= (data + data_len) * 8,
+            "fill stays in the section"
+        );
+        let mut bad = good.clone();
+        put_bits(&mut bad, data * 8 + w_ix, w_ix, past as u64);
+        for (j, v) in [4, 8, 12].into_iter().enumerate() {
+            put_bits(&mut bad, p1 + p1_bits + j * b, b, v);
         }
-        assert!((0..4).any(|h| matches!(read(&b, h), Err(ChunkError::Corrupt(_)))));
+        check(bad, &[0, 1], &[3]);
     }
 
     #[test]
     fn unknown_flag_still_refused() {
-        let c = gen_chunk(3, 9, 12, 12);
-        let mut c = c;
+        let mut c = gen_chunk(3, 9, 12, 12);
         c.format.clear();
         let mut b = dict_bytes(&c, 5);
         assert_eq!(&b[6..8], &[1, 0]);
