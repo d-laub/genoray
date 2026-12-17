@@ -1,0 +1,223 @@
+//! Cold chunks: the per-chunk codec container and the codec-Z (zstd) codec
+//! (cold design §4, §6, §7).
+//!
+//! A contig's optional `chunk_codec.bin` holds one `u8` per chunk-index row
+//! naming how that row's *stored* bytes (the span `chunk_offset.bin` /
+//! `chunk_len.bin` address) are coded: `0` hot (the stored bytes are the hot
+//! chunk), `1` Z (zstd of the hot chunk), `2` H ([`super::cold_h`]). `3` (P) is
+//! reserved and refused. An absent file means every chunk is hot.
+//! `chunk_crc32.bin` always covers the **hot** bytes, so a cold read checks
+//! the rebuilt bytes.
+//!
+//! The reader decodes a cold chunk on first touch into a [`ChunkCache`], a
+//! byte-bounded LRU of decoded chunks shared by all threads of a reader.
+//! Hot (mmapped) chunks never touch it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+
+use super::chunk::ChunkError;
+use super::reader::ReadError;
+
+/// How a chunk's stored bytes are coded (`chunk_codec.bin`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Codec {
+    Hot = 0,
+    Z = 1,
+    H = 2,
+}
+
+impl TryFrom<u8> for Codec {
+    /// The unknown id.
+    type Error = u8;
+
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Codec::Hot),
+            1 => Ok(Codec::Z),
+            2 => Ok(Codec::H),
+            other => Err(other),
+        }
+    }
+}
+
+/// Decoded chunks are never larger than this (a corrupt frame cannot make a
+/// reader allocate more).
+const MAX_HOT: u64 = 1 << 32;
+
+/// Codec Z: zstd of the hot chunk bytes at `level`.
+pub fn z_encode(hot: &[u8], level: i32) -> Vec<u8> {
+    zstd::bulk::compress(hot, level).expect("zstd compress into a Vec cannot fail")
+}
+
+/// Inverse of [`z_encode`].
+pub fn z_decode(stored: &[u8]) -> Result<Vec<u8>, ChunkError> {
+    let bad = || ChunkError::Corrupt("z: bad zstd frame");
+    let mut out = Vec::new();
+    zstd::Decoder::new(stored)
+        .and_then(|d| d.take(MAX_HOT).read_to_end(&mut out))
+        .map_err(|_| bad())?;
+    if out.len() as u64 == MAX_HOT {
+        return Err(ChunkError::Corrupt("z: chunk too large"));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default)]
+struct Lru {
+    /// row -> (bytes, recency tick).
+    map: HashMap<u64, (Arc<[u8]>, u64)>,
+    /// recency tick -> row, oldest first.
+    order: BTreeMap<u64, u64>,
+    tick: u64,
+    bytes: u64,
+}
+
+impl Lru {
+    fn touch(&mut self, row: u64) -> Option<Arc<[u8]>> {
+        let (data, old) = self.map.get_mut(&row)?;
+        self.order.remove(old);
+        self.tick += 1;
+        *old = self.tick;
+        self.order.insert(self.tick, row);
+        Some(data.clone())
+    }
+}
+
+/// Byte-bounded LRU cache of decoded chunks, keyed by chunk-index row.
+#[derive(Debug)]
+pub struct ChunkCache {
+    max_bytes: u64,
+    inner: Mutex<Lru>,
+}
+
+impl ChunkCache {
+    pub fn new(max_bytes: u64) -> Self {
+        ChunkCache {
+            max_bytes,
+            inner: Mutex::new(Lru::default()),
+        }
+    }
+
+    /// The decoded bytes of `row`: cached, or produced by `f` (run outside
+    /// the lock, so a slow decode does not block other rows; two threads
+    /// racing on a row both decode, harmlessly). An entry larger than
+    /// `max_bytes` is returned but not cached. Evicts least recently used
+    /// entries to stay within `max_bytes`.
+    pub fn get_or_insert(
+        &self,
+        row: u64,
+        f: impl FnOnce() -> Result<Vec<u8>, ReadError>,
+    ) -> Result<Arc<[u8]>, ReadError> {
+        let lock = || self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = lock().touch(row) {
+            return Ok(hit);
+        }
+        let data: Arc<[u8]> = f()?.into();
+        let len = data.len() as u64;
+        if len > self.max_bytes {
+            return Ok(data);
+        }
+        let mut g = lock();
+        if let Some(hit) = g.touch(row) {
+            return Ok(hit);
+        }
+        while g.bytes + len > self.max_bytes {
+            let Some((_, old)) = g.order.pop_first() else {
+                break;
+            };
+            if let Some((d, _)) = g.map.remove(&old) {
+                g.bytes -= d.len() as u64;
+            }
+        }
+        g.tick += 1;
+        let t = g.tick;
+        g.order.insert(t, row);
+        g.map.insert(row, (data.clone(), t));
+        g.bytes += len;
+        Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn codec_ids() {
+        assert_eq!(Codec::try_from(0), Ok(Codec::Hot));
+        assert_eq!(Codec::try_from(1), Ok(Codec::Z));
+        assert_eq!(Codec::try_from(2), Ok(Codec::H));
+        assert_eq!(Codec::try_from(3), Err(3));
+        assert_eq!(Codec::try_from(255), Err(255));
+    }
+
+    #[test]
+    fn z_roundtrip() {
+        for hot in [
+            vec![],
+            vec![7u8],
+            (0..5000u32).map(|i| (i % 13) as u8).collect(),
+        ] {
+            assert_eq!(z_decode(&z_encode(&hot, 19)).unwrap(), hot);
+        }
+        assert!(z_decode(b"not zstd").is_err());
+    }
+
+    fn row_bytes(n: usize) -> Result<Vec<u8>, ReadError> {
+        Ok(vec![n as u8; 10])
+    }
+
+    #[test]
+    fn cache_hits_and_lru_eviction() {
+        let c = ChunkCache::new(25); // two 10-byte entries
+        let calls = AtomicUsize::new(0);
+        let get = |row: u64| {
+            c.get_or_insert(row, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                row_bytes(row as usize)
+            })
+            .unwrap()
+        };
+        assert_eq!(&*get(1), &[1u8; 10]);
+        get(2);
+        get(1); // hit; 2 is now the oldest
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        get(3); // evicts 2
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        get(1);
+        get(3);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        get(2);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn oversize_entry_is_not_cached() {
+        let c = ChunkCache::new(5);
+        let calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let d = c
+                .get_or_insert(0, || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    row_bytes(9)
+                })
+                .unwrap();
+            assert_eq!(d.len(), 10);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn decode_error_is_not_cached() {
+        let c = ChunkCache::new(100);
+        assert!(
+            c.get_or_insert(0, || Err(ReadError::Corrupt("x".into())))
+                .is_err()
+        );
+        assert!(c.get_or_insert(0, || row_bytes(1)).is_ok());
+    }
+}

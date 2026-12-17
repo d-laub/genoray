@@ -561,6 +561,7 @@ fn chunk_checksums() {
     assert!(n_chunks > 0);
     let verify = OpenOptions3 {
         verify_checksums: true,
+        ..OpenOptions3::default()
     };
     let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
     assert!(plain.has_chunk_checksums());
@@ -630,6 +631,7 @@ fn chunk_checksum_catches_zeroed_len() {
     fs::write(p.chunk_len_bin(), raw).unwrap();
     let verify = OpenOptions3 {
         verify_checksums: true,
+        ..OpenOptions3::default()
     };
 
     // Off: the hidden chunk just reads as empty.
