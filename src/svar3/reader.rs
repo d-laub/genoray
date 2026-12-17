@@ -168,22 +168,24 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
 use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode_snp_2bit};
 
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
+use super::cold::{ChunkCache, Codec, z_decode};
+use super::cold_h::{HCtx, h_decode};
 use super::layout::Paths3;
 use super::meta::Meta3;
 use super::site_ids::SiteIdLayout;
 use super::site_table::SbCursor;
 use super::sitelist::{RowCursor, SiteList, SiteListLayout};
-use crate::field::FieldCategory;
+use crate::field::{FieldCategory, StorageDtype};
 use crate::field_finalize::{ResolvedField, encode};
 
 /// Chunk views parsed by one [`HapOut`] are kept up to this many at a time
@@ -558,10 +560,19 @@ struct IdCursors<'a> {
 struct ViewCache<'a> {
     /// Address of the reader the cached views belong to.
     owner: usize,
-    /// Chunk row, view, FORMAT columns (parsed on first need), INFO rows
-    /// found so far.
-    views: Vec<(u64, ChunkView<'a>, Option<FormatCols<'a>>, InfoMemo<'a>)>,
+    views: Vec<ViewEntry<'a>>,
 }
+
+/// Chunk row, view, FORMAT columns (parsed on first need), INFO rows found
+/// so far, and (cold rows) the decoded bytes the view borrows, kept alive
+/// as long as the entry (see [`Chunk`]).
+type ViewEntry<'a> = (
+    u64,
+    ChunkView<'a>,
+    Option<FormatCols<'a>>,
+    InfoMemo<'a>,
+    Option<Arc<[u8]>>,
+);
 
 /// Reusable per-hap output (and scratch): [`ContigReader3::query_hap`] clears
 /// and refills it, reusing its capacity.
@@ -938,11 +949,69 @@ impl CallsetSites {
 }
 
 /// Options of [`ContigReader3::open_with`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct OpenOptions3 {
     /// Check each chunk's CRC-32 the first time it is read (module doc,
     /// "Checksums"). Needs a store with the `chunk_checksum` feature.
     pub verify_checksums: bool,
+    /// Byte budget of the decoded-chunk cache for cold chunks
+    /// ([`ChunkCache`]); hot chunks are mmapped and never cached.
+    pub chunk_cache_bytes: u64,
+}
+
+impl Default for OpenOptions3 {
+    fn default() -> Self {
+        OpenOptions3 {
+            verify_checksums: false,
+            chunk_cache_bytes: 512 << 20,
+        }
+    }
+}
+
+/// The hot bytes of one chunk: borrowed from the mmap (hot rows) or
+/// decoded and shared with the cache (cold rows).
+#[derive(Debug)]
+enum ChunkBytes<'a> {
+    Mapped(&'a [u8]),
+    Owned(Arc<[u8]>),
+}
+
+impl Deref for ChunkBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            ChunkBytes::Mapped(b) => b,
+            ChunkBytes::Owned(a) => a,
+        }
+    }
+}
+
+/// A parsed chunk. For a cold row it also owns the decoded bytes the view
+/// borrows, so the view stays valid even after the cache evicts the row.
+///
+/// `view`'s lifetime is nominally the reader's, but for an owned chunk it is
+/// really `keep`'s: callers must not let a copy of the view (it is `Copy`)
+/// outlive the `Chunk`, or the entry that took `keep` via
+/// [`Chunk::into_parts`].
+#[derive(Debug)]
+pub struct Chunk<'a> {
+    view: ChunkView<'a>,
+    keep: Option<Arc<[u8]>>,
+}
+
+impl<'a> Chunk<'a> {
+    fn into_parts(self) -> (ChunkView<'a>, Option<Arc<[u8]>>) {
+        (self.view, self.keep)
+    }
+}
+
+impl<'a> Deref for Chunk<'a> {
+    type Target = ChunkView<'a>;
+
+    fn deref(&self) -> &ChunkView<'a> {
+        &self.view
+    }
 }
 
 /// mmap-backed reader of one contig of an SVAR3 store.
@@ -952,6 +1021,14 @@ pub struct ContigReader3 {
     chunks: Bytes,
     chunk_offset: Bytes,
     chunk_len: Bytes,
+    /// `chunk_codec.bin` (one codec id per row), if the store has it; absent
+    /// means every chunk is hot.
+    chunk_codec: Option<Bytes>,
+    /// Decoded cold chunks.
+    cache: ChunkCache,
+    ploidy: u8,
+    /// Per FORMAT field: stored as float (what codec H needs).
+    format_is_float: Vec<bool>,
     /// `chunk_crc32.bin`, if the store has it.
     chunk_crc: Option<Bytes>,
     /// Verify chunks on first validation ([`OpenOptions3`]).
@@ -1114,6 +1191,17 @@ impl ContigReader3 {
                  re-convert to add them, or open without verification",
             ));
         }
+        let chunk_codec = match std::fs::metadata(p.chunk_codec_bin()) {
+            Ok(m) if m.len() == rows => Some(Bytes::open(&p.chunk_codec_bin(), rows)?),
+            Ok(m) => {
+                return Err(invalid(format!(
+                    "chunk_codec.bin of {contig} has {} bytes for {rows} rows",
+                    m.len()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         // Mapped whenever present (no page is touched unless verifying).
         let chunk_crc = if has_crc {
             Some(Bytes::open(&p.chunk_crc32_bin(), rows * 4)?)
@@ -1275,6 +1363,15 @@ impl ContigReader3 {
             chunks,
             chunk_offset,
             chunk_len,
+            chunk_codec,
+            cache: ChunkCache::new(opts.chunk_cache_bytes),
+            ploidy: u8::try_from(meta.ploidy).map_err(|_| invalid("ploidy above 255"))?,
+            format_is_float: meta
+                .fields
+                .iter()
+                .filter(|f| f.category == FieldCategory::Format)
+                .map(|f| matches!(f.dtype, StorageDtype::F16 | StorageDtype::F32))
+                .collect(),
             chunk_crc,
             verify: opts.verify_checksums,
             lut: Bytes::open(&p.long_alleles_bin(), committed.long_alleles)?,
@@ -1370,7 +1467,7 @@ impl ContigReader3 {
 
     /// Parsed chunk of `(block, tile)`, or `None` if it is empty (including
     /// `tile >= block_ntiles(block)`). Panics if `block` is out of range.
-    pub fn chunk_at(&self, block: usize, tile: u32) -> Result<Option<ChunkView<'_>>, ReadError> {
+    pub fn chunk_at(&self, block: usize, tile: u32) -> Result<Option<Chunk<'_>>, ReadError> {
         if tile >= self.block_ntiles[block] {
             return Ok(None);
         }
@@ -1413,7 +1510,59 @@ impl ContigReader3 {
         (b, row - self.block_row_start[b])
     }
 
-    /// The bytes of the chunk at `row` (empty for an empty chunk).
+    /// How the stored bytes of chunk-index `row` are coded. An id this build
+    /// does not know (including the reserved 3) is [`ReadError::Corrupt`]
+    /// naming it.
+    pub fn chunk_codec(&self, row: u64) -> Result<Codec, ReadError> {
+        let Some(c) = &self.chunk_codec else {
+            return Ok(Codec::Hot);
+        };
+        let id = c.get()[row as usize];
+        Codec::try_from(id).map_err(|id| {
+            ReadError::Corrupt(format!(
+                "SVAR3 chunk row {row} has unknown codec id {id} (this genoray reads 0..=2)"
+            ))
+        })
+    }
+
+    /// The codec context of chunk-index `row`: its callset's site lists and
+    /// what the store knows about the chunk's tile.
+    pub(crate) fn row_ctx(&self, row: u64) -> HCtx<'_> {
+        let (b, t) = self.row_loc(row);
+        let cs = &self.callsets[self.block_callset[b] as usize];
+        HCtx {
+            snp: cs.list(Class::Snp),
+            indel: cs.list(Class::Indel),
+            tile_start: (t * self.tile_size as u64) as u32,
+            ploidy: self.ploidy,
+            format_is_float: &self.format_is_float,
+        }
+    }
+
+    /// The hot bytes of the chunk at `row` (empty for an empty chunk): the
+    /// mmapped span for a hot row, else the decoded bytes (cached).
+    fn hot_chunk(&self, row: u64) -> Result<ChunkBytes<'_>, ReadError> {
+        let stored = self.chunk_bytes(row)?;
+        if stored.is_empty() {
+            return Ok(ChunkBytes::Mapped(stored));
+        }
+        let codec = self.chunk_codec(row)?;
+        if codec == Codec::Hot {
+            return Ok(ChunkBytes::Mapped(stored));
+        }
+        self.cache
+            .get_or_insert(row, || {
+                match codec {
+                    Codec::Z => z_decode(stored),
+                    Codec::H => h_decode(stored, &self.row_ctx(row)),
+                    Codec::Hot => unreachable!("hot rows return above"),
+                }
+                .map_err(|e| ReadError::chunk(row, e))
+            })
+            .map(ChunkBytes::Owned)
+    }
+
+    /// The stored bytes of the chunk at `row` (empty for an empty chunk).
     fn chunk_bytes(&self, row: u64) -> Result<&[u8], ReadError> {
         let r = row as usize;
         let len = rd_u32(self.chunk_len.get(), r) as usize;
@@ -1472,8 +1621,8 @@ impl ContigReader3 {
             .with_min_len(64)
             .filter_map(|row| {
                 let row = row as u64;
-                self.chunk_bytes(row)
-                    .and_then(|b| self.check_crc(crc, row, b))
+                self.hot_chunk(row)
+                    .and_then(|b| self.check_crc(crc, row, &b))
                     .err()
                     .map(|e| (row, e))
             })
@@ -1487,37 +1636,60 @@ impl ContigReader3 {
     }
 
     /// Parsed chunk at chunk-index `row`, or `None` for an empty chunk.
-    fn chunk(&self, row: u64) -> Result<Option<ChunkView<'_>>, ReadError> {
+    fn chunk(&self, row: u64) -> Result<Option<Chunk<'_>>, ReadError> {
         let r = row as usize;
-        let bytes = self.chunk_bytes(row)?;
-        if bytes.is_empty() {
+        let hot = self.hot_chunk(row)?;
+        if hot.is_empty() {
             // An empty row's stored CRC is 0, so a zeroed `chunk_len` entry
             // (which would hide a chunk) is caught too. One u32 read; empty
             // rows have no memo flag to skip it.
             if self.verify
                 && let Some(crc) = &self.chunk_crc
             {
-                self.check_crc(crc.get(), row, bytes)?;
+                self.check_crc(crc.get(), row, &hot)?;
             }
             return Ok(None);
         }
         // Committed bytes never change under a reader (see `Bytes::open`),
         // so a row that passed full validation once needs only the O(1)
-        // structural parse.
+        // structural parse. The CRC covers the hot bytes (rebuilt ones for
+        // a cold row).
         let flag = &self.validated[r];
-        if flag.load(Ordering::Relaxed) {
-            return ChunkView::parse_prevalidated(bytes)
-                .map(Some)
-                .map_err(|e| ReadError::chunk(row, e));
-        }
-        if self.verify
+        let prevalidated = flag.load(Ordering::Relaxed);
+        if !prevalidated
+            && self.verify
             && let Some(crc) = &self.chunk_crc
         {
-            self.check_crc(crc.get(), row, bytes)?;
+            self.check_crc(crc.get(), row, &hot)?;
         }
-        let v = ChunkView::parse(bytes).map_err(|e| ReadError::chunk(row, e))?;
-        flag.store(true, Ordering::Relaxed);
-        Ok(Some(v))
+        fn parse(b: &[u8], prevalidated: bool) -> Result<ChunkView<'_>, ChunkError> {
+            if prevalidated {
+                ChunkView::parse_prevalidated(b)
+            } else {
+                ChunkView::parse(b)
+            }
+        }
+        let err = |e| ReadError::chunk(row, e);
+        let chunk = match hot {
+            ChunkBytes::Mapped(b) => Chunk {
+                view: parse(b, prevalidated).map_err(err)?,
+                keep: None,
+            },
+            ChunkBytes::Owned(keep) => {
+                // SAFETY: the slice is `keep`'s heap bytes, which the returned
+                // `Chunk` owns and which never move (see `Chunk`).
+                let bytes: &[u8] = unsafe { &*std::ptr::from_ref::<[u8]>(&keep) };
+                let view = parse(bytes, prevalidated).map_err(err)?;
+                Chunk {
+                    view,
+                    keep: Some(keep),
+                }
+            }
+        };
+        if !prevalidated {
+            flag.store(true, Ordering::Relaxed);
+        }
+        Ok(Some(chunk))
     }
 
     /// Long allele `row` of the LUT.
@@ -1783,15 +1955,18 @@ impl ContigReader3 {
             let at = match out.views.views.iter().position(|(r, ..)| *r == row) {
                 Some(i) => i,
                 None => {
-                    let Some(v) = self.chunk(row)? else { continue };
+                    let Some(c) = self.chunk(row)? else { continue };
                     if out.views.views.len() == VIEW_CACHE_CAP {
                         out.views.views.clear();
                     }
-                    out.views.views.push((row, v, None, InfoMemo::default()));
+                    let (v, keep) = c.into_parts();
+                    out.views
+                        .views
+                        .push((row, v, None, InfoMemo::default(), keep));
                     out.views.views.len() - 1
                 }
             };
-            let (_, view, fmt_cols, memo) = &mut out.views.views[at];
+            let (_, view, fmt_cols, memo, _) = &mut out.views.views[at];
             let view = *view;
             let n_sites = view.n_sites(Class::Snp) + view.n_sites(Class::Indel);
             if want_fmt && fmt_cols.is_none() {
@@ -3354,6 +3529,297 @@ mod tests {
                     assert_eq!(got.fields, want.fields);
                 }
             }
+        }
+    }
+
+    /// Cold-store tests: build a hot store with the writer, then rewrite its
+    /// chunks to Z / H.
+    #[cfg(feature = "conversion")]
+    mod cold_store {
+        use super::*;
+        use crate::svar3::chunk::CallKind;
+        use crate::svar3::cold::{Codec, z_encode};
+        use crate::svar3::cold_h::h_encode;
+        use crate::svar3::meta::Missingness;
+        use crate::svar3::write::{WriteParams, convert};
+        use rust_htslib::bcf::record::GenotypeAllele;
+        use rust_htslib::bcf::{Format, Header, Writer};
+        use std::fs;
+        use std::path::PathBuf;
+
+        const SAMPLES: [&str; 3] = ["s0", "s1", "s2"];
+
+        type Rec = (i64, &'static [u8], &'static [u8], [i32; 6]);
+
+        fn write_bcf(path: &Path) {
+            let mut header = Header::new();
+            header.push_record(b"##contig=<ID=chr1,length=100000>");
+            header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">");
+            for s in SAMPLES {
+                header.push_sample(s.as_bytes());
+            }
+            // (0-based pos, REF, ALT, per-hap allele: 1 alt, 0 ref, -1 missing).
+            let recs: [Rec; 5] = [
+                (10, b"A", b"C", [1, 0, 0, -1, 0, 0]),
+                (15, b"G", b"T", [0, 0, 0, 0, 1, 1]),
+                (250, b"ACGTA", b"A", [0, 1, 0, 0, -1, -1]),
+                (260, b"C", b"G", [-1, -1, 1, 1, 0, 0]),
+                (530, b"T", b"A", [0, 0, 0, 0, 0, 1]),
+            ];
+            {
+                let mut w = Writer::from_path(path, &header, false, Format::Bcf).unwrap();
+                for (pos, r, a, gt) in recs {
+                    let mut rec = w.empty_record();
+                    rec.set_rid(Some(0));
+                    rec.set_pos(pos);
+                    rec.set_alleles(&[r, a]).unwrap();
+                    let g: Vec<GenotypeAllele> = gt
+                        .iter()
+                        .map(|&x| match x {
+                            x if x < 0 => GenotypeAllele::PhasedMissing,
+                            x => GenotypeAllele::Phased(x),
+                        })
+                        .collect();
+                    rec.push_genotypes(&g).unwrap();
+                    w.write(&rec).unwrap();
+                }
+            }
+            crate::index_bcf_csi(path.to_str().unwrap()).unwrap();
+        }
+
+        /// A hot store: 3 blocks x 6 tiles (T = 100), two haps per block.
+        fn hot_store(dir: &Path) -> (PathBuf, Meta3) {
+            let bcf = dir.join("in.bcf");
+            write_bcf(&bcf);
+            let store = dir.join("hot");
+            let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
+            let params = WriteParams {
+                samples: SAMPLES.iter().map(|s| s.to_string()).collect(),
+                sources: vec!["in.bcf".into()],
+                fasta: None,
+                chunk_size: 2,
+                skip_out_of_scope: false,
+                check_ref: crate::normalize::CheckRef::Error,
+                processing_threads: 1,
+                dense_cap: 2,
+                long_allele_capacity: 1 << 16,
+                concurrent_contigs: 1,
+                encode_threads: 2,
+                fields: Vec::new(),
+            };
+            let src = crate::orchestrator::SourceSpec::Vcf {
+                vcf_path: bcf.to_str().unwrap().to_string(),
+                htslib_threads: 1,
+                reader_workers: 1,
+                overshard: 1,
+                contig_records: None,
+                pending_budget_bytes: 1 << 30,
+                regions: Vec::new(),
+                overlap: crate::svar2_view::OverlapMode::Pos,
+            };
+            convert(
+                vec![("chr1".into(), src)],
+                &store,
+                &mut meta,
+                params,
+                &crate::logging::EventSink::disabled(),
+            )
+            .unwrap();
+            (store, meta)
+        }
+
+        fn copy_dir(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for e in fs::read_dir(from).unwrap() {
+                let e = e.unwrap();
+                let dst = to.join(e.file_name());
+                if e.file_type().unwrap().is_dir() {
+                    copy_dir(&e.path(), &dst);
+                } else {
+                    fs::copy(e.path(), dst).unwrap();
+                }
+            }
+        }
+
+        /// Copy `hot` to `dst`, then recode every non-empty chunk of `chr1`
+        /// to the codec `pick(row)` names (offsets, lens, `chunk_codec.bin`,
+        /// meta). CRCs are untouched: they cover the hot bytes.
+        fn recode_store(
+            hot: &Path,
+            meta: &Meta3,
+            dst: &Path,
+            pick: impl Fn(u64) -> Codec,
+        ) -> Meta3 {
+            copy_dir(hot, dst);
+            let r = ContigReader3::open(hot, "chr1", meta).unwrap();
+            let rows = r.validated.len() as u64;
+            let (mut chunks, mut offs, mut lens, mut codecs) = (vec![], vec![], vec![], vec![]);
+            for row in 0..rows {
+                let h = r.hot_chunk(row).unwrap();
+                let (c, stored) = match (pick(row), h.is_empty()) {
+                    (_, true) | (Codec::Hot, _) => (Codec::Hot, h.to_vec()),
+                    (Codec::Z, _) => (Codec::Z, z_encode(&h, 19)),
+                    (Codec::H, _) => (Codec::H, h_encode(&h, &r.row_ctx(row), 19).unwrap()),
+                };
+                offs.extend_from_slice(&(chunks.len() as u64).to_le_bytes());
+                lens.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+                chunks.extend_from_slice(&stored);
+                codecs.push(c as u8);
+            }
+            let p = Paths3::new(dst, "chr1");
+            fs::write(p.chunks_bin(), &chunks).unwrap();
+            fs::write(p.chunk_offset_bin(), offs).unwrap();
+            fs::write(p.chunk_len_bin(), lens).unwrap();
+            fs::write(p.chunk_codec_bin(), codecs).unwrap();
+            let mut m = meta.clone();
+            m.committed.get_mut("chr1").unwrap().chunks = chunks.len() as u64;
+            m.declare_cold_chunks();
+            m.commit(dst).unwrap();
+            m
+        }
+
+        fn open_with_cache(store: &Path, meta: &Meta3, cache: u64, verify: bool) -> ContigReader3 {
+            let opts = OpenOptions3 {
+                verify_checksums: verify,
+                chunk_cache_bytes: cache,
+            };
+            ContigReader3::open_with(store, "chr1", meta, opts).unwrap()
+        }
+
+        /// Every chunk's hot bytes and its decoded calls, sites and slots.
+        fn fingerprint(r: &ContigReader3) -> Vec<String> {
+            let mut out = Vec::new();
+            for row in 0..r.validated.len() as u64 {
+                out.push(format!("{row} {:?}", r.hot_chunk(row).unwrap().to_vec()));
+                let Some(v) = r.chunk(row).unwrap() else {
+                    continue;
+                };
+                let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
+                for i in 0..n {
+                    out.push(format!("site {i} {:?}", v.site(i)));
+                    for k in [CallKind::Carrier, CallKind::Missing] {
+                        out.push(format!("slot {i} {:?}", v.dense_slot(k, i)));
+                    }
+                }
+                for h in 0..v.n_haps() {
+                    for k in [CallKind::Carrier, CallKind::Missing] {
+                        let mut got = vec![];
+                        v.hap_calls(h, 0..n, k, |i| got.push(i)).unwrap();
+                        out.push(format!("hap {h} {k:?} {got:?}"));
+                    }
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn z_store_reads_equal_hot() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let z = tmp.path().join("z");
+            let zmeta = recode_store(&hot, &meta, &z, |_| Codec::Z);
+            let rz = open_with_cache(&z, &zmeta, 1 << 20, true);
+            assert!((0..18).any(|r| rz.chunk_codec(r).unwrap() == Codec::Z));
+            let want = fingerprint(&open_with_cache(&hot, &meta, 1 << 20, true));
+            assert!(want.len() > 40);
+            assert_eq!(fingerprint(&rz), want);
+            assert_eq!(rz.verify_checksums().unwrap(), 7);
+        }
+
+        #[test]
+        fn h_and_mixed_stores_read_equal_hot() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let want = fingerprint(&open_with_cache(&hot, &meta, 1 << 20, true));
+            for (name, pick) in [
+                ("h", (|_| Codec::H) as fn(u64) -> Codec),
+                ("mixed", |row| {
+                    [Codec::Hot, Codec::Z, Codec::H][row as usize % 3]
+                }),
+            ] {
+                let dst = tmp.path().join(name);
+                let m = recode_store(&hot, &meta, &dst, pick);
+                let r = open_with_cache(&dst, &m, 1 << 20, true);
+                assert_eq!(fingerprint(&r), want, "{name}");
+                assert_eq!(r.verify_checksums().unwrap(), 7);
+            }
+        }
+
+        #[test]
+        fn tiny_cache_still_reads() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let want = fingerprint(&open_with_cache(&hot, &meta, 1 << 20, false));
+            let z = tmp.path().join("z");
+            let zmeta = recode_store(&hot, &meta, &z, |_| Codec::Z);
+            let r = open_with_cache(&z, &zmeta, 1, false);
+            assert_eq!(fingerprint(&r), want);
+            assert_eq!(fingerprint(&r), want);
+        }
+
+        #[test]
+        fn cold_crc_checks_rebuilt_bytes() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let z = tmp.path().join("z");
+            let zmeta = recode_store(&hot, &meta, &z, |_| Codec::Z);
+            let p = Paths3::new(&z, "chr1");
+            let rz = open_with_cache(&z, &zmeta, 1 << 20, false);
+            let row = (0..18u64)
+                .find(|&r| !rz.hot_chunk(r).unwrap().is_empty())
+                .unwrap();
+            let off = rd_u64(&fs::read(p.chunk_offset_bin()).unwrap(), row as usize) as usize;
+            let len = rd_u32(&fs::read(p.chunk_len_bin()).unwrap(), row as usize) as usize;
+            let good = fs::read(p.chunks_bin()).unwrap();
+            let want = rz.hot_chunk(row).unwrap().to_vec();
+            drop(rz);
+            // Flip a payload byte so that zstd still decodes, to other bytes.
+            let mut found = false;
+            for at in off..off + len {
+                let mut bad = good.clone();
+                bad[at] ^= 0x01;
+                match z_decode(&bad[off..off + len]) {
+                    Ok(d) if d != want => {}
+                    _ => continue,
+                }
+                fs::write(p.chunks_bin(), &bad).unwrap();
+                let r = open_with_cache(&z, &zmeta, 1 << 20, true);
+                assert!(matches!(r.chunk(row), Err(ReadError::Corrupt(_))), "{at}");
+                let e = r.verify_checksums().unwrap_err();
+                assert!(e.to_string().contains("checksum"), "{e}");
+                // Without verification the flip goes unnoticed by the CRC.
+                let r = open_with_cache(&z, &zmeta, 1 << 20, false);
+                assert!(r.verify_checksums().is_err());
+                found = true;
+                break;
+            }
+            assert!(found, "no decodable flip found");
+        }
+
+        #[test]
+        fn codec_3_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let z = tmp.path().join("z");
+            let zmeta = recode_store(&hot, &meta, &z, |_| Codec::Z);
+            let p = Paths3::new(&z, "chr1");
+            let mut codecs = fs::read(p.chunk_codec_bin()).unwrap();
+            let row = codecs.iter().position(|&c| c == 1).unwrap();
+            codecs[row] = 3;
+            fs::write(p.chunk_codec_bin(), codecs).unwrap();
+            let r = open_with_cache(&z, &zmeta, 1 << 20, false);
+            let e = r.chunk(row as u64).unwrap_err().to_string();
+            assert!(e.contains("unknown codec id 3"), "{e}");
+        }
+
+        #[test]
+        fn absent_codec_file_is_hot() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            assert!(!Paths3::new(&hot, "chr1").chunk_codec_bin().exists());
+            let r = open_with_cache(&hot, &meta, 1 << 20, true);
+            assert!((0..18).all(|row| r.chunk_codec(row).unwrap() == Codec::Hot));
+            assert!(r.chunk(0).is_ok());
         }
     }
 }

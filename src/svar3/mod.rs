@@ -1,4 +1,5 @@
 pub mod chunk;
+pub mod cold;
 pub mod cold_h;
 pub mod hapdict;
 pub mod ilen_prefix;

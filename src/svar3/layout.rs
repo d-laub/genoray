@@ -10,6 +10,7 @@
 //!     ├── chunks.bin                  # append-only; chunks back to back
 //!     ├── chunk_offset.bin            # u64 LE, ragged block-major (decision 1)
 //!     ├── chunk_len.bin               # u32 LE, parallel to chunk_offset.bin
+//!     ├── chunk_codec.bin             # optional (feature cold_chunks): u8 codec per row (cold.rs)
 //!     ├── chunk_crc32.bin             # optional (feature chunk_checksum): u32 LE, parallel
 //!     ├── block_ntiles.bin            # u32 LE, one per block: its row count
 //!     ├── ilen_prefix.bin             # optional, packed rows (decision 2; see below)
@@ -113,6 +114,7 @@ pub fn meta_json_tmp(store: &Path) -> PathBuf {
 pub const CHUNKS_BIN: &str = "chunks.bin";
 pub const CHUNK_OFFSET_BIN: &str = "chunk_offset.bin";
 pub const CHUNK_LEN_BIN: &str = "chunk_len.bin";
+pub const CHUNK_CODEC_BIN: &str = "chunk_codec.bin";
 pub const CHUNK_CRC32_BIN: &str = "chunk_crc32.bin";
 pub const BLOCK_NTILES_BIN: &str = "block_ntiles.bin";
 pub const ILEN_PREFIX_BIN: &str = "ilen_prefix.bin";
@@ -147,6 +149,12 @@ impl Paths3 {
 
     pub fn chunk_len_bin(&self) -> PathBuf {
         self.contig_dir.join(CHUNK_LEN_BIN)
+    }
+
+    /// `chunk_codec.bin` (feature `cold_chunks`): one codec id per chunk row;
+    /// absent means every chunk is hot.
+    pub fn chunk_codec_bin(&self) -> PathBuf {
+        self.contig_dir.join(CHUNK_CODEC_BIN)
     }
 
     /// `chunk_crc32.bin` (feature `chunk_checksum`).

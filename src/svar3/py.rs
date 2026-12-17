@@ -1216,7 +1216,10 @@ impl PyContigReader3 {
         // boundary.
         let meta = guard(|| Meta3::load(store))?
             .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
-        let opts = OpenOptions3 { verify_checksums };
+        let opts = OpenOptions3 {
+            verify_checksums,
+            ..OpenOptions3::default()
+        };
         let inner = guard(|| ContigReader3::open_with(store, &contig, &meta, opts))?.map_err(
             |e| match e.kind() {
                 std::io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
