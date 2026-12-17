@@ -740,6 +740,28 @@ mod tests {
         }
     }
 
+    /// Dictionary chunks (shared haplotypes) round-trip too: H stores calls,
+    /// and the hot encoder re-routes the same input to the same coding.
+    #[test]
+    fn h_hapdict_chunk() {
+        let n_haps = 512;
+        let snp = (0..300u32)
+            .map(|i| {
+                let carriers = (0..n_haps)
+                    .filter(|h| (i * 7 + (h % 4) * 3) % 5 == 0)
+                    .collect();
+                row(i * 10, 1, carriers, vec![])
+            })
+            .collect();
+        let c = base(n_haps, snp, vec![]);
+        assert!(matches!(
+            super::super::chunk::choose_coding(&c),
+            super::super::chunk::HapCoding::Dict { .. }
+        ));
+        assert!(super::super::chunk::chunk_uses_hap_dict(&encode_chunk(&c)));
+        roundtrip(c);
+    }
+
     #[test]
     fn h_continuation_rows() {
         let mut cont = row(0, del_key(300), vec![0, 3], vec![1]);

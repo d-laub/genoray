@@ -247,7 +247,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use super::hapdict::{DICT_LOG2_S, DictView, FLAG_HAP_DICT, encode_dict};
+use super::hapdict::{DICT_LOG2_S, DictView, FLAG_HAP_DICT, dict_cost_bits, encode_dict};
 use super::pack::{BitWriter, PackedView, pack_for, write_packed};
 use super::route::{route_dense, site_index_width};
 use super::site_table::{
@@ -451,8 +451,68 @@ fn validate_class(sites: &[SiteIn], n_haps: u32, what: &str) {
 
 /// Encode one chunk. Panics if the input breaks an invariant of [`SiteIn`] /
 /// [`ChunkIn`] (unsorted, out-of-range or overlapping carrier/missing calls).
+///
+/// The haplotype coding is [`choose_coding`]'s pick: the smallest exact bit
+/// cost.
 pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
-    encode_chunk_with(c, HapCoding::Legacy)
+    encode_chunk_with(c, choose_coding(c))
+}
+
+/// Pick the haplotype coding of `c` by exact bit cost: the cheapest of the
+/// legacy layout and each dictionary window size. Ties go to legacy, then to
+/// the smaller window. A chunk with FORMAT fields is always legacy, and so is
+/// one whose dictionary would not fit the 32-bit offsets.
+pub fn choose_coding(c: &ChunkIn) -> HapCoding {
+    if !c.format.is_empty() {
+        return HapCoding::Legacy;
+    }
+    let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
+    let mut best = (legacy_cost_bits(c), HapCoding::Legacy);
+    for log2_s in DICT_LOG2_S {
+        let cost = dict_cost_bits(&sites, c.n_haps, log2_s);
+        if cost < best.0 && cost <= u32::MAX as u64 {
+            best = (cost, HapCoding::Dict { log2_s });
+        }
+    }
+    best.1
+}
+
+/// Exact bits of the legacy coding's haplotype-dependent sections:
+/// `hap_index`, `hap_runs`, and the dense flag and rank columns of
+/// `site_subidx`. Ignores FORMAT fields (which only legacy chunks carry).
+pub fn legacy_cost_bits(c: &ChunkIn) -> u64 {
+    let n = c.snp.len() + c.indel.len();
+    let b = site_index_width(n as u32) as u64;
+    let n_haps = c.n_haps as u64;
+    let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
+    let mut n_dense = [0u32; 2];
+    let mut sparse = [0u64; 2];
+    for (i, s) in c.snp.iter().chain(&c.indel).enumerate() {
+        for (k, x) in [s.carriers.len(), s.missing.len()].into_iter().enumerate() {
+            if route_dense(x as u32, n as u32, c.n_haps) {
+                flags[k][i >> 6] |= 1 << (i & 63);
+                n_dense[k] += 1;
+            } else {
+                sparse[k] += x as u64;
+            }
+        }
+    }
+    let words = |bits: u64| bits.div_ceil(64) * 64;
+    let width = sparse.map(|t| 64 - t.leading_zeros() as u64);
+    let hap_index = 8 * 16 + words(n_haps * (width[0] + width[1]));
+    let runs = words((sparse[0] + sparse[1]) * b + n_haps * (n_dense[0] + n_dense[1]) as u64);
+    let n_sb = n_subblocks(&c.snp, &c.indel);
+    let (mut with, mut without) = (Vec::new(), Vec::new());
+    write_subidx(&mut with, &c.snp, &c.indel, &flags, n_dense, n_sb);
+    let none = [Vec::new(), Vec::new()];
+    write_subidx(&mut without, &c.snp, &c.indel, &none, [0, 0], n_sb);
+    hap_index + runs + 8 * (with.len() - without.len()) as u64
+}
+
+/// `true` iff the encoded chunk `bytes` stores its haplotypes as a
+/// dictionary (header flag bit 0). Does not validate `bytes`.
+pub fn chunk_uses_hap_dict(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && u16::from_le_bytes([bytes[6], bytes[7]]) & FLAG_HAP_DICT != 0
 }
 
 /// How a chunk stores its haplotypes' calls.
@@ -2529,7 +2589,7 @@ pub(crate) mod tests {
             ],
             indel: vec![],
         };
-        let bytes = encode_chunk(&c);
+        let bytes = encode_chunk_with(&c, HapCoding::Legacy);
         let v = ChunkView::parse(&bytes).unwrap();
         // n_sites = 3 -> b_idx = 2: 60*2 > 64 dense, 1*2 sparse.
         assert!(v.st.flags.get(0, 0));
@@ -2625,7 +2685,7 @@ pub(crate) mod tests {
                 snp,
                 indel: vec![],
             };
-            let bytes = encode_chunk(&c);
+            let bytes = encode_chunk_with(&c, HapCoding::Legacy);
             let v = ChunkView::parse(&bytes).unwrap();
             assert_eq!(rd_u32(&bytes, 32), dc as u32);
             assert_eq!(rd_u32(&bytes, 36), dm as u32);
@@ -2867,7 +2927,7 @@ pub(crate) mod tests {
             indel: vec![],
             format: vec![],
         };
-        let bytes = encode_chunk(&c);
+        let bytes = encode_chunk_with(&c, HapCoding::Legacy);
         let v = ChunkView::parse(&bytes).unwrap();
         assert_eq!(v.n_dense, [100, 0]);
         assert_eq!(v.sections[SEC_HI].1, 16, "no sparse calls: head only");
@@ -2984,7 +3044,7 @@ pub(crate) mod tests {
     #[test]
     fn flags_gate_chunks() {
         let c = gen_chunk(3, 9, 12, 12);
-        let bytes = encode_chunk(&c);
+        let bytes = encode_chunk_with(&c, HapCoding::Legacy);
         assert_eq!(&bytes[6..8], &[0, 0]);
         let want = read_all(&ChunkView::parse(&bytes).unwrap());
 
@@ -3334,7 +3394,7 @@ pub(crate) mod tests {
     }
 
     fn check_dict_equals_legacy(c: &ChunkIn, seed: u64) {
-        let lb = encode_chunk(c);
+        let lb = encode_chunk_with(c, HapCoding::Legacy);
         let l = ChunkView::parse(&lb).unwrap();
         for log2_s in DICT_LOG2_S {
             let db = dict_bytes(c, log2_s);
@@ -3577,5 +3637,133 @@ pub(crate) mod tests {
             ChunkView::parse(&b).err(),
             Some(ChunkError::UnknownFlags(0x02))
         );
+    }
+
+    // ---------------------------------------------------------------- routing
+
+    fn snp_row(pos_off: u32, carriers: Vec<u32>) -> SiteIn {
+        SiteIn {
+            pos_off,
+            key: 1,
+            cont_start: None,
+            del_len: 0,
+            carriers,
+            missing: vec![],
+            dup: 0,
+        }
+    }
+
+    /// `n_haps` haps each copying one of four founders over `n_sites` SNPs.
+    fn founder_chunk(n_haps: u32, n_sites: u32) -> ChunkIn {
+        let snp = (0..n_sites)
+            .map(|i| {
+                let carriers = (0..n_haps)
+                    .filter(|h| (i * 7 + (h % 4) * 3) % 5 == 0)
+                    .collect();
+                snp_row(i * 10, carriers)
+            })
+            .collect();
+        ChunkIn {
+            n_haps,
+            ploidy: 2,
+            snp,
+            indel: vec![],
+            format: vec![],
+        }
+    }
+
+    #[test]
+    fn choose_legacy_with_format_fields() {
+        let mut c = founder_chunk(64, 100);
+        c.format = vec![FormatIn {
+            is_float: false,
+            values: c.snp.iter().map(|s| vec![0; s.carriers.len()]).collect(),
+        }];
+        assert_eq!(choose_coding(&c), HapCoding::Legacy);
+    }
+
+    #[test]
+    fn choose_dict_when_shared() {
+        let c = founder_chunk(1024, 500);
+        assert!(matches!(choose_coding(&c), HapCoding::Dict { .. }));
+        let routed = encode_chunk(&c);
+        assert!(chunk_uses_hap_dict(&routed));
+        assert!(routed.len() < encode_chunk_with(&c, HapCoding::Legacy).len());
+    }
+
+    #[test]
+    fn choose_legacy_when_private() {
+        let n_haps = 256;
+        let snp = (0..400u32)
+            .map(|i| snp_row(i * 10, vec![(i * 37) % n_haps]))
+            .collect();
+        let c = ChunkIn {
+            n_haps,
+            ploidy: 2,
+            snp,
+            indel: vec![],
+            format: vec![],
+        };
+        assert_eq!(choose_coding(&c), HapCoding::Legacy);
+        assert!(!chunk_uses_hap_dict(&encode_chunk(&c)));
+    }
+
+    #[test]
+    fn choose_ties_prefer_legacy_then_smaller_s() {
+        // Under 32 sites there is one window whatever S, so all four
+        // dictionary costs tie; with shared haplotypes they beat legacy.
+        let c = founder_chunk(1024, 10);
+        let sites: Vec<&SiteIn> = c.snp.iter().collect();
+        let costs = DICT_LOG2_S.map(|s| dict_cost_bits(&sites, c.n_haps, s));
+        assert!(costs.iter().all(|&x| x == costs[0]));
+        assert!(costs[0] < legacy_cost_bits(&c));
+        assert_eq!(choose_coding(&c), HapCoding::Dict { log2_s: 5 });
+        // Equal to legacy: legacy wins. Fixed point of the rule on random
+        // chunks: the pick is the first minimum of [legacy, S = 5..8].
+        for seed in 0..40 {
+            let mut c = gen_chunk(seed, 8 + seed as u32 % 40, 30, 30);
+            c.format.clear();
+            let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
+            let mut want = (legacy_cost_bits(&c), HapCoding::Legacy);
+            for s in DICT_LOG2_S {
+                let x = dict_cost_bits(&sites, c.n_haps, s);
+                if x < want.0 {
+                    want = (x, HapCoding::Dict { log2_s: s });
+                }
+            }
+            assert_eq!(choose_coding(&c), want.1);
+        }
+    }
+
+    #[test]
+    fn legacy_cost_matches_len() {
+        for seed in 0..30 {
+            let mut c = gen_chunk(seed, 5 + seed as u32 * 7, 40, 25);
+            c.format.clear();
+            let b = encode_chunk_with(&c, HapCoding::Legacy);
+            let sec = |i: usize| {
+                let at = 40 + 8 * i;
+                u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as u64
+            };
+            // Dense part of site_subidx = subidx minus the same section
+            // written with no dense kinds.
+            let n = c.snp.len() + c.indel.len();
+            let none = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
+            let mut z = Vec::new();
+            write_subidx(
+                &mut z,
+                &c.snp,
+                &c.indel,
+                &none,
+                [0, 0],
+                n_subblocks(&c.snp, &c.indel),
+            );
+            let dense_part = sec(SEC_SUB) - z.len() as u64;
+            assert_eq!(
+                legacy_cost_bits(&c),
+                8 * (sec(SEC_HI) + sec(SEC_HR) + dense_part),
+                "seed {seed}"
+            );
+        }
     }
 }

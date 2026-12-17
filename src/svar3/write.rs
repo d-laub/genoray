@@ -80,7 +80,7 @@ use crate::nrvk::LongAlleleTableWriter;
 use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
 use crate::record_source::{PhaseFlags, PhaseTally};
 
-use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, encode_chunk};
+use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, chunk_uses_hap_dict, encode_chunk};
 use super::ilen_prefix;
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
@@ -125,6 +125,8 @@ struct ContigOut {
     stats: Vec<ScanStats>,
     /// Phase states of the het calls the contig's reader served.
     phase: PhaseFlags,
+    /// Some chunk written is a hap-dictionary chunk.
+    hap_dict: bool,
 }
 
 /// FORMAT layout every chunk of a callset shares.
@@ -340,6 +342,8 @@ pub(super) struct ChunkWriter {
     crcs: Option<Vec<Vec<u32>>>,
     /// Tiles recorded so far for every block (`0..next_tile`).
     next_tile: u32,
+    /// Some chunk written is a hap-dictionary chunk.
+    wrote_dict: bool,
 }
 
 impl ChunkWriter {
@@ -359,6 +363,7 @@ impl ChunkWriter {
             lens: vec![Vec::new(); n_blocks],
             crcs: checksum.then(|| vec![Vec::new(); n_blocks]),
             next_tile: 0,
+            wrote_dict: false,
         })
     }
 
@@ -421,6 +426,7 @@ impl ChunkWriter {
                     self.out
                         .write_all(&bytes)
                         .map_err(io_err("write chunks.bin"))?;
+                    self.wrote_dict |= chunk_uses_hap_dict(&bytes);
                     self.offsets[b].push(self.end);
                     self.lens[b].push(len);
                     if let Some(c) = &mut self.crcs {
@@ -437,19 +443,21 @@ impl ChunkWriter {
     /// Flush + fsync `chunks.bin`, then append this callset's rows to the
     /// index files after their committed lengths (`base`). `old_blocks`
     /// zero `block_ntiles` entries come first: earlier blocks of a contig
-    /// new to the store.
+    /// new to the store. Returns whether any chunk written is a
+    /// hap-dictionary chunk.
     pub(super) fn finish(
         self,
         paths: &Paths3,
         base: &CommittedLens,
         old_blocks: usize,
-    ) -> Result<(), ConversionError> {
+    ) -> Result<bool, ConversionError> {
         let ChunkWriter {
             out,
             offsets,
             lens,
             crcs,
             next_tile,
+            wrote_dict,
             ..
         } = self;
         let f = out
@@ -480,7 +488,8 @@ impl ChunkWriter {
             &paths.block_ntiles_bin(),
             base.block_ntiles,
             &u32s_le(&ntiles),
-        )
+        )?;
+        Ok(wrote_dict)
     }
 }
 
@@ -769,7 +778,7 @@ fn write_contig(
     let fmt_idx = field_idx(fields, FieldCategory::Format);
     let fmt = FormatSpec::new(fields, cx.ploidy as u32);
     let mut stats = vec![ScanStats::empty(); fields.len()];
-    let consumed = (|| -> Result<(CallsetSites, Vec<u64>, u64), ConversionError> {
+    let consumed = (|| -> Result<(CallsetSites, Vec<u64>, u64, bool), ConversionError> {
         let bank = LongAlleleTableWriter::new(tx_long, cx.params.long_allele_capacity)
             .with_base(lut_rows, base.long_alleles);
         let mut tiler = Tiler::new(cx.tile_size, n_haps, bank)
@@ -811,7 +820,7 @@ fn write_contig(
         }
         // Both count the contig's tiles: `block_ntiles` = prefix rows - 1.
         debug_assert!(ip.as_ref().is_none_or(|ip| ip.next_tile == cw.next_tile));
-        cw.finish(&paths, &base, old_blocks)?;
+        let wrote_dict = cw.finish(&paths, &base, old_blocks)?;
         if let Some(ip) = ip {
             let bases = (
                 base.ilen_prefix.unwrap_or(0),
@@ -819,14 +828,14 @@ fn write_contig(
             );
             ip.finish(&paths, bases, old_blocks, cx.blocks)?;
         }
-        Ok((sites, lut_offsets, atoms))
+        Ok((sites, lut_offsets, atoms, wrote_dict))
     })();
     // Unblock the reader if we stopped early (its send then fails).
     drop(rx_dense);
     let reader_res = reader.join();
     let long_res = long_writer.join();
 
-    let (sites, lut_offsets, atoms) = consumed?;
+    let (sites, lut_offsets, atoms, hap_dict) = consumed?;
     let (dropped, ref_excluded, _normalized) = match reader_res {
         Ok(r) => r?,
         Err(_) => {
@@ -922,6 +931,7 @@ fn write_contig(
         dropped,
         stats,
         phase: phase.flags(),
+        hap_dict,
     })
 }
 
@@ -1634,6 +1644,9 @@ pub fn write_callset(
             meta.contigs.push(contig.clone());
         }
         meta.committed.insert(contig, out.committed);
+        if out.hap_dict {
+            meta.declare_hap_dict();
+        }
     }
     for (contig, c) in absent {
         meta.committed.insert(contig, c);

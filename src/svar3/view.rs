@@ -762,7 +762,7 @@ fn view_contig(
     cx: &ContigViewCx,
     contig: &str,
     regions: &[(u32, u32)],
-) -> Result<CommittedLens, ConversionError> {
+) -> Result<(CommittedLens, bool), ConversionError> {
     let started = std::time::Instant::now();
     cx.sink.contig_start(contig, None);
     let reader = ContigReader3::open(cx.src, contig, cx.src_meta)
@@ -787,6 +787,7 @@ fn view_contig(
         &paths.long_allele_offsets_bin(),
         sc.long_allele_offsets,
     )?;
+    let mut hap_dict = false;
     let ip_on = cx.meta.ilen_prefix;
     let mut base = CommittedLens {
         long_alleles: sc.long_alleles,
@@ -989,7 +990,7 @@ fn view_contig(
         for tile in &tiles {
             write(tile, &mut cw, &mut ip)?;
         }
-        cw.finish(&paths, &base, 0)?;
+        hap_dict |= cw.finish(&paths, &base, 0)?;
         if let Some(ip) = ip {
             let bases = (
                 base.ilen_prefix.unwrap_or(0),
@@ -1071,7 +1072,7 @@ fn view_contig(
     cx.sink.flush(contig);
     cx.sink
         .contig_done(contig, n_sites, 0, started.elapsed().as_millis() as u64);
-    Ok(base)
+    Ok((base, hap_dict))
 }
 
 /// Write the view of the store at `src` described by `params` as a new
@@ -1173,8 +1174,14 @@ pub fn write_view(
         sink,
     };
     let mut committed = Vec::with_capacity(params.contigs.len());
+    let mut hap_dict = false;
     for (contig, regions) in params.contigs.iter().zip(&params.regions) {
-        committed.push((contig.clone(), view_contig(&cx, contig, regions)?));
+        let (lens, dict) = view_contig(&cx, contig, regions)?;
+        hap_dict |= dict;
+        committed.push((contig.clone(), lens));
+    }
+    if hap_dict {
+        meta.declare_hap_dict();
     }
     for (c, lens) in committed {
         meta.committed.insert(c, lens);
