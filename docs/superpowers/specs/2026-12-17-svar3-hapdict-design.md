@@ -158,7 +158,8 @@ for its read shape, not its size:
 
 Where PBWT does fit: an all-haplotype sequential scan (`dense_slab` over a
 whole block, `hap-stream`), and the parent's optional cold-storage layer
-(parent §2), where reads are bulk. Neither is in scope here. The dictionary
+(parent §2), where reads are bulk. The cold tier is specified separately in
+`2026-12-17-svar3-cold-design.md`, with PBWT as its phase-2 codec. The dictionary
 gets most of the same sharing at a constant two lookups per (window, hap).
 
 ### 3.3 Not measured

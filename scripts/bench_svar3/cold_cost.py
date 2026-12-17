@@ -77,6 +77,20 @@ def store_report(store: Path) -> int:
             f"  {name:12s} {r / 1e6:6.2f} MB raw -> zstd-19 {sec_z[name] / 1e6:6.2f} MB"
             f" ({sec_z[name] / max(r, 1):.2f}x)"
         )
+    other_raw = other_z = 0
+    for f in sorted(store.rglob("*")):
+        if f.is_file() and f.name != "chunks.bin":
+            b = f.read_bytes()
+            other_raw += len(b)
+            other_z += zst(b)
+    print(
+        f"  other files  {other_raw / 1e6:6.2f} MB raw -> zstd-19 {other_z / 1e6:6.2f} MB"
+        f" ({other_z / max(other_raw, 1):.2f}x)"
+    )
+    print(
+        f"  whole store  {(raw + other_raw) / 1e6:6.2f} MB -> per-chunk zstd-19 + files"
+        f" {(whole19 + other_z) / 1e6:6.2f} MB ({(whole19 + other_z) / (raw + other_raw):.2f}x)"
+    )
     return sec_raw["hap_runs"] + sec_raw["hap_index"]
 
 
@@ -122,13 +136,15 @@ def dict_stream(X: np.ndarray, s: int) -> bytes:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("store", type=Path)
-    ap.add_argument("vcf")
+    ap.add_argument("vcf", nargs="?", help="omit to report the store only")
     ap.add_argument("--tile-size", type=int, default=1_000_000)
     ap.add_argument("--block-size", type=int, default=1024)
     ap.add_argument("--window", type=int, default=64)
     a = ap.parse_args()
 
     carrier_raw = store_report(a.store)
+    if a.vcf is None:
+        return
     pos, snp, G = load(a.vcf)
     pb_raw = pb_z = d_raw = d_z = 0
     tiles = pos // a.tile_size
