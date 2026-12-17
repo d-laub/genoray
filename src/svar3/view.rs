@@ -394,9 +394,10 @@ fn read_block(
             "source chunk (block {b}, tile {t}) is corrupt: {e}"
         ))
     };
-    let Some(view) = cx.reader.chunk_at(b, t).map_err(|e| corrupt(&e))? else {
+    let Some(chunk) = cx.reader.chunk_at(b, t).map_err(|e| corrupt(&e))? else {
         return Ok(out);
     };
+    let view = chunk.view();
     let ts = t as u64 * cx.reader.tile_size() as u64;
     let need_cols = !cx.fmt_cols.is_empty() || cx.filter.is_some();
     let cols = if need_cols {

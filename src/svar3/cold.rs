@@ -14,7 +14,6 @@
 //! Hot (mmapped) chunks never touch it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use super::chunk::ChunkError;
@@ -43,24 +42,31 @@ impl TryFrom<u8> for Codec {
     }
 }
 
-/// Decoded chunks are never larger than this (a corrupt frame cannot make a
-/// reader allocate more).
-const MAX_HOT: u64 = 1 << 32;
+/// A decoded (hot) chunk is never larger than this; same order as H's bound
+/// (`cold_h::MAX_RAW_TOTAL`). The writer's real chunks are KB to a few MB.
+const MAX_HOT: u64 = 256 << 20;
 
-/// Codec Z: zstd of the hot chunk bytes at `level`.
+/// Codec Z: zstd of the hot chunk bytes at `level`. The frame records its
+/// content size, which [`z_decode`] relies on.
 pub fn z_encode(hot: &[u8], level: i32) -> Vec<u8> {
     zstd::bulk::compress(hot, level).expect("zstd compress into a Vec cannot fail")
 }
 
-/// Inverse of [`z_encode`].
+/// Inverse of [`z_encode`]. Refuses a frame that does not declare its
+/// content size or declares more than `MAX_HOT`, before allocating.
 pub fn z_decode(stored: &[u8]) -> Result<Vec<u8>, ChunkError> {
-    let bad = || ChunkError::Corrupt("z: bad zstd frame");
-    let mut out = Vec::new();
-    zstd::Decoder::new(stored)
-        .and_then(|d| d.take(MAX_HOT).read_to_end(&mut out))
-        .map_err(|_| bad())?;
-    if out.len() as u64 == MAX_HOT {
+    let size = match zstd::zstd_safe::get_frame_content_size(stored) {
+        Ok(Some(n)) => n,
+        Ok(None) => return Err(ChunkError::Corrupt("z: frame has no content size")),
+        Err(_) => return Err(ChunkError::Corrupt("z: bad zstd frame")),
+    };
+    if size > MAX_HOT {
         return Err(ChunkError::Corrupt("z: chunk too large"));
+    }
+    let out = zstd::bulk::decompress(stored, size as usize)
+        .map_err(|_| ChunkError::Corrupt("z: bad zstd frame"))?;
+    if out.len() as u64 != size {
+        return Err(ChunkError::Corrupt("z: frame size mismatch"));
     }
     Ok(out)
 }
@@ -165,6 +171,22 @@ mod tests {
             assert_eq!(z_decode(&z_encode(&hot, 19)).unwrap(), hot);
         }
         assert!(z_decode(b"not zstd").is_err());
+    }
+
+    #[test]
+    fn z_decode_refuses_huge_declared_size() {
+        // Magic, frame header descriptor (8-byte content size, single
+        // segment), size 2^40; no block data follows.
+        let mut f = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
+        f.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        assert_eq!(
+            z_decode(&f).unwrap_err(),
+            ChunkError::Corrupt("z: chunk too large")
+        );
+        // A real frame of an unknown size is refused too.
+        let mut e = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+        std::io::Write::write_all(&mut e, &[1u8; 100]).unwrap();
+        assert!(z_decode(&e.finish().unwrap()).is_err());
     }
 
     fn row_bytes(n: usize) -> Result<Vec<u8>, ReadError> {
