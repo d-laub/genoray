@@ -247,6 +247,7 @@
 use std::fmt;
 use std::ops::Range;
 
+use super::hapdict::{DICT_LOG2_S, DictView, FLAG_HAP_DICT, encode_dict};
 use super::pack::{BitWriter, PackedView, pack_for, write_packed};
 use super::route::{route_dense, site_index_width};
 use super::site_table::{
@@ -256,8 +257,9 @@ use super::site_table::{
 
 pub const MAGIC: [u8; 4] = *b"SV3C";
 pub const VERSION: u16 = 1;
-/// Required `flags` bits (header offset 6) this build reads: none yet.
-pub const KNOWN_REQUIRED_FLAGS: u16 = 0;
+/// Required `flags` bits (header offset 6) this build reads: the hap
+/// dictionary.
+pub const KNOWN_REQUIRED_FLAGS: u16 = FLAG_HAP_DICT;
 /// The required half of `flags`; the high byte is optional bits.
 pub const REQUIRED_FLAGS_MASK: u16 = 0x00ff;
 pub const HEADER_LEN: usize = 80;
@@ -450,6 +452,28 @@ fn validate_class(sites: &[SiteIn], n_haps: u32, what: &str) {
 /// Encode one chunk. Panics if the input breaks an invariant of [`SiteIn`] /
 /// [`ChunkIn`] (unsorted, out-of-range or overlapping carrier/missing calls).
 pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
+    encode_chunk_with(c, HapCoding::Legacy)
+}
+
+/// How a chunk stores its haplotypes' calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HapCoding {
+    /// Per-hap sparse lists and dense rows (`hap_index` / `hap_runs`).
+    Legacy,
+    /// Per-window shared pattern dictionary with windows of `1 << log2_s`
+    /// sites (one of [`DICT_LOG2_S`]). Carries no FORMAT fields.
+    Dict { log2_s: u8 },
+}
+
+/// [`encode_chunk`] with an explicit haplotype coding. Panics, as
+/// [`encode_chunk`] does, on invalid input, and if `coding` is
+/// [`HapCoding::Dict`] and `c` has FORMAT fields.
+pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
+    let dict = matches!(coding, HapCoding::Dict { .. });
+    assert!(
+        !dict || c.format.is_empty(),
+        "dictionary chunks carry no FORMAT fields"
+    );
     let n_snp = u32::try_from(c.snp.len()).expect("too many SNP sites");
     let n_indel = u32::try_from(c.indel.len()).expect("too many indel sites");
     let n = n_snp.checked_add(n_indel).expect("too many sites") as usize;
@@ -464,6 +488,28 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
         "SNP rows must have del_len 0 and no continuation"
     );
     let sites = || c.snp.iter().chain(&c.indel);
+    if let HapCoding::Dict { log2_s } = coding {
+        assert!(DICT_LOG2_S.contains(&log2_s), "unsupported window size");
+        let all: Vec<&SiteIn> = sites().collect();
+        let (dir, data) = encode_dict(&all, c.n_haps, log2_s);
+        let mut buf = vec![0u8; HEADER_LEN];
+        let mut sec = [(0usize, 0usize); 5];
+        let n_sb = n_subblocks(&c.snp, &c.indel);
+        let mut section = |i: usize, write: &dyn Fn(&mut Vec<u8>)| {
+            let off = buf.len();
+            write(&mut buf);
+            sec[i] = (off, buf.len() - off);
+        };
+        let no_flags = [Vec::new(), Vec::new()];
+        section(SEC_SUB, &|b| {
+            write_subidx(b, &c.snp, &c.indel, &no_flags, [0, 0], n_sb)
+        });
+        section(SEC_ST, &|b| write_site_table(b, &c.snp, &c.indel));
+        section(SEC_HI, &|b| b.extend_from_slice(&dir));
+        section(SEC_HR, &|b| b.extend_from_slice(&data));
+        section(SEC_FIELDS, &|_| {});
+        return finish_chunk(c, buf, sec, FLAG_HAP_DICT, n_sb, [0, 0]);
+    }
 
     // Route every (site, kind) and build the dense flag bitsets.
     let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
@@ -558,7 +604,20 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     let off = buf.len();
     fmt.write(&mut buf, c.ploidy);
     sec[SEC_FIELDS] = (off, buf.len() - off);
+    finish_chunk(c, buf, sec, 0, n_sb, n_dense)
+}
 
+/// Prepend the header to the encoded sections.
+fn finish_chunk(
+    c: &ChunkIn,
+    mut buf: Vec<u8>,
+    sec: [(usize, usize); 5],
+    flags: u16,
+    n_sb: u32,
+    n_dense: [u32; 2],
+) -> Vec<u8> {
+    let n_snp = c.snp.len() as u32;
+    let n_indel = c.indel.len() as u32;
     // Indel-only: SNP rows have del_len 0 and are never continuation rows.
     let max_del = c
         .indel
@@ -579,7 +638,7 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     let mut h = Vec::with_capacity(HEADER_LEN);
     h.extend_from_slice(&MAGIC);
     h.extend_from_slice(&VERSION.to_le_bytes());
-    h.extend_from_slice(&[0; 2]);
+    h.extend_from_slice(&flags.to_le_bytes());
     for v in [
         c.n_haps, n_snp, n_indel, max_del, cont_reach, n_sb, n_dense[0], n_dense[1],
     ] {
@@ -724,6 +783,9 @@ pub struct ChunkView<'a> {
     b_idx: u8,
     st: SiteTable<'a>,
     hap_idx: HapIndex<'a>,
+    /// The hap dictionary, for chunks that set [`FLAG_HAP_DICT`] (whose
+    /// `hap_index` / `hap_runs` sections hold it; `hap_idx` is unused).
+    dict: Option<DictView<'a>>,
     /// FORMAT fields stored in the `fields` section (0 if it is empty).
     n_fmt: u32,
 }
@@ -825,16 +887,43 @@ impl BitRow<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct HapRun<'a> {
     hap: u32,
-    /// Sparse carrier / missing site indices (`len` = `n_sparse_c` /
-    /// `n_sparse_m`).
-    sparse: [PackedView<'a>; 2],
-    rows: [BitRow<'a>; 2],
+    body: RunBody<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RunBody<'a> {
+    Legacy {
+        /// Sparse carrier / missing site indices (`len` = `n_sparse_c` /
+        /// `n_sparse_m`).
+        sparse: [PackedView<'a>; 2],
+        rows: [BitRow<'a>; 2],
+    },
+    /// The hap's pattern ids are read from the dictionary on demand.
+    Dict(DictView<'a>),
 }
 
 impl HapRun<'_> {
     /// Block-local hap this run belongs to.
     pub fn hap(&self) -> u32 {
         self.hap
+    }
+
+    /// The legacy run's sparse lists (tests only; panics on a dictionary run).
+    #[cfg(test)]
+    fn sparse(&self) -> [PackedView<'_>; 2] {
+        match &self.body {
+            RunBody::Legacy { sparse, .. } => *sparse,
+            RunBody::Dict(_) => panic!("dictionary run"),
+        }
+    }
+
+    /// The legacy run's dense rows (tests only; panics on a dictionary run).
+    #[cfg(test)]
+    fn rows(&self) -> [BitRow<'_>; 2] {
+        match &self.body {
+            RunBody::Legacy { rows, .. } => *rows,
+            RunBody::Dict(_) => panic!("dictionary run"),
+        }
     }
 }
 
@@ -858,9 +947,13 @@ impl FormatCols<'_> {
     /// After this, every [`CallLoc`] the run yields addresses a stored value.
     pub fn check_run(&self, run: &HapRun) -> Result<(), ChunkError> {
         let h = run.hap;
+        // Dictionary chunks have no FORMAT fields, hence no `FormatCols`.
+        let RunBody::Legacy { rows, .. } = &run.body else {
+            return Err(ChunkError::Corrupt("fields"));
+        };
         let ok = h < self.idx.n_haps && {
             let (d0, d1) = self.idx.span(DV, h);
-            let n_dense = run.rows[0].count_below(run.rows[0].len);
+            let n_dense = rows[0].count_below(rows[0].len);
             d0.checked_add(n_dense) == Some(d1) && d1 <= self.n_dense
         };
         ok.then_some(()).ok_or(ChunkError::Corrupt("fields"))
@@ -979,6 +1072,11 @@ impl<'a> ChunkView<'a> {
             .checked_add(n_indel)
             .ok_or(ChunkError::Corrupt("header"))?;
         let b_idx = site_index_width(n) as u8;
+        let is_dict = flags & FLAG_HAP_DICT != 0;
+        // A dictionary chunk has no dense-routed sites and no FORMAT fields.
+        if is_dict && (n_dc != 0 || n_dm != 0 || sections[SEC_FIELDS].1 != 0) {
+            return Err(ChunkError::Corrupt("header"));
+        }
         let n_dense = [n_dc, n_dm];
         let st = SiteTable::parse(
             bytes,
@@ -990,6 +1088,32 @@ impl<'a> ChunkView<'a> {
             n_dense,
             check_ranks,
         )?;
+
+        if is_dict {
+            let dict = DictView::parse(&bytes[range(SEC_HI)], &bytes[range(SEC_HR)], n, n_haps)?;
+            return Ok(ChunkView {
+                bytes,
+                sections,
+                n_haps,
+                n_snp,
+                n_indel,
+                max_del,
+                cont_reach,
+                n_dense,
+                b_idx,
+                st,
+                hap_idx: HapIndex {
+                    words: &[],
+                    n_haps,
+                    tot: [0; 3],
+                    width: [0; 3],
+                    at: [0; 3],
+                    stride: 0,
+                },
+                dict: Some(dict),
+                n_fmt: 0,
+            });
+        }
 
         // hap_index: head (totals, widths) and exact size here; entries
         // are checked per hap.
@@ -1034,6 +1158,7 @@ impl<'a> ChunkView<'a> {
             b_idx,
             st,
             hap_idx,
+            dict: None,
             n_fmt: 0,
         };
         match v.parse_fields()? {
@@ -1127,6 +1252,12 @@ impl<'a> ChunkView<'a> {
         self.n_haps
     }
 
+    /// Whether the haplotypes' calls are stored as a window pattern
+    /// dictionary ([`FLAG_HAP_DICT`]) instead of per-hap runs.
+    pub fn is_hap_dict(&self) -> bool {
+        self.dict.is_some()
+    }
+
     pub fn n_sites(&self, c: Class) -> u32 {
         match c {
             Class::Snp => self.n_snp,
@@ -1213,6 +1344,12 @@ impl<'a> ChunkView<'a> {
         if hap >= self.n_haps {
             return Err(err);
         }
+        if let Some(d) = self.dict {
+            return Ok(HapRun {
+                hap,
+                body: RunBody::Dict(d),
+            });
+        }
         let n = self.n_total();
         // In bounds: parse checked the hap_index holds n_haps records (span of
         // the last hap ends at the stored total).
@@ -1258,8 +1395,10 @@ impl<'a> ChunkView<'a> {
         };
         Ok(HapRun {
             hap,
-            sparse: [sc, sm],
-            rows,
+            body: RunBody::Legacy {
+                sparse: [sc, sm],
+                rows,
+            },
         })
     }
 
@@ -1352,6 +1491,10 @@ impl<'a> ChunkView<'a> {
     pub fn dense_slot_at(&self, kind: CallKind, idx: u32, cur: &mut SbCursor) -> Option<u32> {
         assert!(idx < self.n_total(), "site {idx} out of range");
         let k = kind as usize;
+        // A dictionary chunk routes nothing dense (no flags are stored).
+        if self.dict.is_some() {
+            return None;
+        }
         self.st
             .flags
             .get(k, idx as usize)
@@ -1379,10 +1522,14 @@ impl<'a> ChunkView<'a> {
         cursor: &mut u32,
     ) -> Result<bool, ChunkError> {
         let k = kind as usize;
+        let (sparse, rows) = match &run.body {
+            RunBody::Legacy { sparse, rows } => (sparse, rows),
+            RunBody::Dict(d) => return self.dict_has(d, run.hap, kind, idx, cursor),
+        };
         if let Some(r) = slot {
-            return Ok(run.rows[k].get(r as usize));
+            return Ok(rows[k].get(r as usize));
         }
-        let sp = run.sparse[k];
+        let sp = sparse[k];
         let (n, n_sites, flags) = (sp.len, self.n_total(), self.st.flags);
         let mut lo = (*cursor).min(n);
         // Walk forward, validating every entry passed or landed on (the
@@ -1418,9 +1565,37 @@ impl<'a> ChunkView<'a> {
         kind: CallKind,
         cursor: u32,
     ) -> Result<(), ChunkError> {
+        if let RunBody::Dict(d) = &run.body {
+            // The cursor is the number of windows validated so far.
+            return (cursor..d.n_win())
+                .try_for_each(|w| d.for_each_local(w, d.pattern_id(run.hap, w), kind, |_| {}));
+        }
         let mut cur = cursor;
         self.run_has(run, kind, u32::MAX, None, &mut cur)
             .map(|_| ())
+    }
+
+    /// [`Self::run_has`] on a dictionary run: validates and scans the one
+    /// window holding `idx`; `cursor` becomes the number of windows passed.
+    fn dict_has(
+        &self,
+        d: &DictView<'a>,
+        hap: u32,
+        kind: CallKind,
+        idx: u32,
+        cursor: &mut u32,
+    ) -> Result<bool, ChunkError> {
+        if idx >= self.n_total() {
+            return Ok(false);
+        }
+        let (win, local) = (idx >> d.log2_s(), idx & ((1 << d.log2_s()) - 1));
+        let mut found = false;
+        d.for_each_local(win, d.pattern_id(hap, win), kind, |i| found |= i == local)?;
+        // Only a contiguous run of probed windows counts as validated.
+        if win <= *cursor {
+            *cursor = (*cursor).max(win + 1);
+        }
+        Ok(found)
     }
 
     /// [`Self::run_has`] for a run whose `kind` sparse list was already
@@ -1436,10 +1611,19 @@ impl<'a> ChunkView<'a> {
         cursor: &mut u32,
     ) -> bool {
         let k = kind as usize;
+        let (sparse, rows) = match &run.body {
+            RunBody::Legacy { sparse, rows } => (sparse, rows),
+            // Validated in full by `run_has_finish`: errors cannot occur.
+            RunBody::Dict(d) => {
+                return self
+                    .dict_has(d, run.hap, kind, idx, cursor)
+                    .unwrap_or(false);
+            }
+        };
         if let Some(r) = slot {
-            return run.rows[k].get(r as usize);
+            return rows[k].get(r as usize);
         }
-        let sp = run.sparse[k];
+        let sp = sparse[k];
         let n = sp.len;
         let mut lo = (*cursor).min(n);
         // Gallop: grow `hi` until `sp[hi] >= idx` (or the end), keeping every
@@ -1480,7 +1664,22 @@ impl<'a> ChunkView<'a> {
             return Ok(());
         }
         let k = kind as usize;
-        let (sparse, row) = (run.sparse[k], run.rows[k]);
+        let (sparse, row) = match &run.body {
+            RunBody::Legacy { sparse, rows } => (sparse[k], rows[k]),
+            RunBody::Dict(d) => {
+                let s = d.log2_s();
+                for win in (a >> s)..=((b - 1) >> s) {
+                    let base = win << s;
+                    d.for_each_local(win, d.pattern_id(run.hap, win), kind, |i| {
+                        let g = base + i;
+                        if (a..b).contains(&g) {
+                            f(g, CallLoc::Sparse(0));
+                        }
+                    })?;
+                }
+                return Ok(());
+            }
+        };
         let (mut si, se) = (sparse.lower_bound(a), sparse.lower_bound(b));
         let rank = self.st.dense_rank_at(k, a, &mut seed);
         let mut dense = DenseIter::<LOC>::new(self.st.flags, k, row, a as usize, b as usize, rank);
@@ -2041,7 +2240,7 @@ pub(crate) mod tests {
             let (b, nd) = (v.b_idx as usize, (v.n_dense[0] + v.n_dense[1]) as usize);
             for h in 0..c.n_haps as usize {
                 let run = v.hap_run(h as u32).unwrap();
-                let sp = run.sparse[0];
+                let sp = run.sparse()[0];
                 if sp.len < 3 {
                     continue;
                 }
@@ -2070,7 +2269,7 @@ pub(crate) mod tests {
                     }
                     let bv = ChunkView::parse(&bad).unwrap();
                     let run = bv.hap_run(h as u32).unwrap();
-                    assert_eq!(run.sparse[0].get(1), val);
+                    assert_eq!(run.sparse()[0].get(1), val);
                     let mut cur = 0u32;
                     let res: Result<Vec<bool>, _> = (0..n)
                         .map(|i| {
@@ -2183,8 +2382,8 @@ pub(crate) mod tests {
                 // Hap h's second sparse carrier entry repeats its first.
                 _ => {
                     let run = v.hap_run(h as u32).unwrap();
-                    prop_assume!(run.sparse[0].len >= 2);
-                    let first = run.sparse[0].get(0);
+                    prop_assume!(run.sparse()[0].len >= 2);
+                    let first = run.sparse()[0].get(0);
                     let (b, nd) = (v.b_idx as usize, (v.n_dense[0] + v.n_dense[1]) as usize);
                     let bit = (entry(&good, 0, h) + entry(&good, 1, h)) as usize * b + h * nd + b;
                     let at = v.sections[SEC_HR].0 as usize;
@@ -2298,7 +2497,7 @@ pub(crate) mod tests {
                     continue;
                 }
                 n_case += 1;
-                let dropped = v.hap_run(h as u32).unwrap().sparse[0].get(0);
+                let dropped = v.hap_run(h as u32).unwrap().sparse()[0].get(0);
                 let mut bad = good.clone();
                 put_entry(&mut bad, 0, h, cur + 1);
                 let bv = ChunkView::parse(&bad).unwrap();
@@ -2932,9 +3131,9 @@ pub(crate) mod tests {
                 assert!(r.end <= (h + 1) * stride);
             }
             let run = v.hap_run(h as u32).unwrap();
-            want[0] += run.sparse[0].len;
-            want[1] += run.sparse[1].len;
-            want[2] += run.rows[0].count_below(run.rows[0].len);
+            want[0] += run.sparse()[0].len;
+            want[1] += run.sparse()[1].len;
+            want[2] += run.rows()[0].count_below(run.rows()[0].len);
         }
         assert_eq!(want, tot);
         assert_eq!(cols.cols[0].sparse.len, tot[0]);
@@ -2962,7 +3161,7 @@ pub(crate) mod tests {
         set_bits(&mut bad, at, 2 * stride, c.n_haps as usize * stride);
         // Every hap_runs bit after hap 0's run.
         let run0 = v.hap_run(0).unwrap();
-        let end0 = (run0.sparse[0].len + run0.sparse[1].len) as usize * v.b_idx as usize
+        let end0 = (run0.sparse()[0].len + run0.sparse()[1].len) as usize * v.b_idx as usize
             + (v.n_dense[0] + v.n_dense[1]) as usize;
         let (hr, hr_len) = (v.sections[SEC_HR].0 as usize, v.sections[SEC_HR].1 as usize);
         set_bits(&mut bad, hr, end0, hr_len * 8);
@@ -3084,5 +3283,210 @@ pub(crate) mod tests {
             let v = ChunkView::parse(&buf[shift..]).unwrap();
             check_roundtrip(&c, &v, &mut Rng(shift as u64));
         }
+    }
+
+    // ------------------------------------------------------ dictionary chunks
+
+    fn dict_bytes(c: &ChunkIn, log2_s: u8) -> Vec<u8> {
+        encode_chunk_with(c, HapCoding::Dict { log2_s })
+    }
+
+    /// Every read of `d` (a dictionary chunk) equals the same read of `l`
+    /// (the legacy chunk of the same input).
+    fn assert_same_reads(l: &ChunkView, d: &ChunkView, r: &mut Rng) {
+        assert!(d.is_hap_dict() && !l.is_hap_dict());
+        assert_eq!(l.n_haps(), d.n_haps());
+        let n = l.n_sites(Class::Snp) + l.n_sites(Class::Indel);
+        for i in 0..n {
+            assert_eq!(l.site(i), d.site(i));
+            assert_eq!(d.dense_slot(CallKind::Carrier, i), None);
+            assert_eq!(d.dense_slot(CallKind::Missing, i), None);
+        }
+        for c in [Class::Snp, Class::Indel] {
+            let (qs, qe) = (r.below(40_000) as u32, r.below(80_000) as u32);
+            assert_eq!(l.candidate_range(c, qs, qe), d.candidate_range(c, qs, qe));
+        }
+        assert!(d.format_cols().unwrap().is_none());
+        for hap in 0..l.n_haps() {
+            for kind in [CallKind::Carrier, CallKind::Missing] {
+                let a = r.below(n as u64 + 1) as u32;
+                let b = a + r.below(n as u64 + 2) as u32;
+                for range in [0..n, a..b, a..a] {
+                    assert_eq!(
+                        calls_kind(l, hap, range.clone(), kind),
+                        calls_kind(d, hap, range, kind),
+                        "hap {hap} {kind:?}"
+                    );
+                }
+                let (lr, dr) = (l.hap_run(hap).unwrap(), d.hap_run(hap).unwrap());
+                let (mut lc, mut dc, mut dt) = (0, 0, 0);
+                for i in 0..n {
+                    let want = l
+                        .run_has(&lr, kind, i, l.dense_slot(kind, i), &mut lc)
+                        .unwrap();
+                    assert_eq!(d.run_has(&dr, kind, i, None, &mut dc).unwrap(), want);
+                    assert_eq!(d.run_has_trusted(&dr, kind, i, None, &mut dt), want);
+                }
+                d.run_has_finish(&dr, kind, dc).unwrap();
+                d.run_has_finish(&dr, kind, 0).unwrap();
+            }
+        }
+    }
+
+    fn calls_kind(v: &ChunkView, hap: u32, r: Range<u32>, kind: CallKind) -> Vec<u32> {
+        calls(v, hap, r, kind)
+    }
+
+    fn check_dict_equals_legacy(c: &ChunkIn, seed: u64) {
+        let lb = encode_chunk(c);
+        let l = ChunkView::parse(&lb).unwrap();
+        for log2_s in DICT_LOG2_S {
+            let db = dict_bytes(c, log2_s);
+            for v in [
+                ChunkView::parse(&db).unwrap(),
+                ChunkView::parse_prevalidated(&db).unwrap(),
+            ] {
+                assert_same_reads(&l, &v, &mut Rng(seed ^ log2_s as u64));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn dict_reads_equal_legacy(
+            seed in any::<u64>(),
+            n_haps in 1u32..=64,
+            n_snp in 0usize..=200,
+            n_indel in 0usize..=200,
+        ) {
+            let mut c = gen_chunk(seed, n_haps, n_snp, n_indel);
+            c.format.clear();
+            check_dict_equals_legacy(&c, seed);
+        }
+    }
+
+    #[test]
+    fn dict_window_spans_class_boundary() {
+        let mut r = Rng(7);
+        let mut mk = |n: usize, base: u32| -> Vec<SiteIn> {
+            (0..n)
+                .map(|i| {
+                    let carriers = (0..16).filter(|_| r.below(3) == 0).collect();
+                    site(base + i as u32 * 10, 0, carriers, vec![])
+                })
+                .collect()
+        };
+        let (snp, indel) = (mk(40, 0), mk(40, 0));
+        let c = ChunkIn {
+            n_haps: 16,
+            ploidy: 2,
+            snp,
+            indel,
+            format: vec![],
+        };
+        let lb = encode_chunk(&c);
+        let db = dict_bytes(&c, 5);
+        let (l, d) = (
+            ChunkView::parse(&lb).unwrap(),
+            ChunkView::parse(&db).unwrap(),
+        );
+        for hap in 0..16 {
+            for range in [30..50, 39..41, 40..41, 31..71, 0..80, 32..40, 40..64] {
+                assert_eq!(
+                    calls(&l, hap, range.clone(), CallKind::Carrier),
+                    calls(&d, hap, range, CallKind::Carrier)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dict_missing_only_pattern() {
+        let n = 20;
+        let mut sites: Vec<SiteIn> = (0..n).map(|i| site(i * 5, 0, vec![0, 1], vec![])).collect();
+        // Hap 2 has only missing calls in this window.
+        sites[3].missing = vec![2];
+        sites[9].missing = vec![2, 3];
+        let c = ChunkIn {
+            n_haps: 4,
+            ploidy: 2,
+            snp: sites,
+            indel: vec![],
+            format: vec![],
+        };
+        check_dict_equals_legacy(&c, 1);
+        let db = dict_bytes(&c, 5);
+        let d = ChunkView::parse(&db).unwrap();
+        assert_eq!(calls(&d, 2, 0..20, CallKind::Missing), vec![3, 9]);
+        assert!(calls(&d, 2, 0..20, CallKind::Carrier).is_empty());
+    }
+
+    /// Byte offsets of the dictionary sections: (directory, data).
+    fn dict_sections(b: &[u8]) -> (usize, usize) {
+        (rd_u32(b, 40 + 16) as usize, rd_u32(b, 40 + 24) as usize)
+    }
+
+    #[test]
+    fn dict_corrupt_is_error() {
+        // 4 haps in one window of 40 sites: ids 1 and 2 (hap 3 empty).
+        let mut sites: Vec<SiteIn> = (0..40).map(|i| site(i * 5, 0, vec![], vec![])).collect();
+        sites[1].carriers = vec![0, 1];
+        sites[2].carriers = vec![2];
+        let c = ChunkIn {
+            n_haps: 4,
+            ploidy: 2,
+            snp: sites,
+            indel: vec![],
+            format: vec![],
+        };
+        let good = dict_bytes(&c, 6);
+        let (dir, data) = dict_sections(&good);
+        let read = |b: &[u8], hap: u32| -> Result<(), ChunkError> {
+            let v = ChunkView::parse(b)?;
+            for kind in [CallKind::Carrier, CallKind::Missing] {
+                v.hap_calls(hap, 0..40, kind, |_| {})?;
+            }
+            Ok(())
+        };
+        for h in 0..4 {
+            read(&good, h).unwrap();
+        }
+        // Pattern ids: n_win = 1, U = 2, w_k = 2 bits; rows start at
+        // 16 (header) + 16 (entry) in the directory. Hap 0's id is bits 0..2.
+        let mut b = good.clone();
+        b[dir + 32] = (b[dir + 32] & !3) | 3; // id U + 1
+        assert!(matches!(read(&b, 0), Err(ChunkError::Corrupt(_))));
+        // A local index past n_k: patterns are all-sparse here; the first
+        // pattern's first sparse carrier index is out of range once its
+        // whole data byte is set.
+        let mut b = good.clone();
+        for x in &mut b[data..data + 8] {
+            *x = 0xff;
+        }
+        assert!((0..4).any(|h| matches!(read(&b, h), Err(ChunkError::Corrupt(_)))));
+        // A pattern-index entry past the window.
+        let mut b = good.clone();
+        let w_ix = b[dir + 16 + 13] as usize;
+        assert!(w_ix > 0);
+        for x in &mut b[data..data + 4] {
+            *x = 0xff;
+        }
+        assert!((0..4).any(|h| matches!(read(&b, h), Err(ChunkError::Corrupt(_)))));
+    }
+
+    #[test]
+    fn unknown_flag_still_refused() {
+        let c = gen_chunk(3, 9, 12, 12);
+        let mut c = c;
+        c.format.clear();
+        let mut b = dict_bytes(&c, 5);
+        assert_eq!(&b[6..8], &[1, 0]);
+        b[6] = 0x03;
+        assert_eq!(
+            ChunkView::parse(&b).err(),
+            Some(ChunkError::UnknownFlags(0x02))
+        );
     }
 }
