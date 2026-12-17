@@ -114,6 +114,7 @@ pub fn meta_json_tmp(store: &Path) -> PathBuf {
 pub const CHUNKS_BIN: &str = "chunks.bin";
 pub const CHUNK_OFFSET_BIN: &str = "chunk_offset.bin";
 pub const CHUNK_LEN_BIN: &str = "chunk_len.bin";
+pub const SITES_BIN_ZST: &str = "sites.bin.zst";
 pub const CHUNK_CODEC_BIN: &str = "chunk_codec.bin";
 pub const CHUNK_CRC32_BIN: &str = "chunk_crc32.bin";
 pub const BLOCK_NTILES_BIN: &str = "block_ntiles.bin";
@@ -212,6 +213,12 @@ impl Paths3 {
     /// sorted by `(pos, key)` ([`crate::svar3::sitelist`]).
     pub fn callset_sites_bin(&self, callset: usize, class: crate::svar3::chunk::Class) -> PathBuf {
         self.callset_class_dir(callset, class).join("sites.bin")
+    }
+
+    /// `callsets/{i}/{class}/sites.bin.zst`: the cold form of
+    /// [`Self::callset_sites_bin`] ([`crate::svar3::cold::sites_encode`]).
+    pub fn callset_sites_zst(&self, callset: usize, class: crate::svar3::chunk::Class) -> PathBuf {
+        self.callset_class_dir(callset, class).join(SITES_BIN_ZST)
     }
 
     /// `site_ids/`: the site-id maps of a multi-callset store.

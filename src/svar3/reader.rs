@@ -178,7 +178,7 @@ use rayon::prelude::*;
 use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode_snp_2bit};
 
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
-use super::cold::{ChunkCache, Codec, z_decode};
+use super::cold::{self, ChunkCache, Codec, z_decode};
 use super::cold_h::{HCtx, h_decode};
 use super::layout::Paths3;
 use super::meta::Meta3;
@@ -196,13 +196,19 @@ const VIEW_CACHE_CAP: usize = 64;
 #[derive(Debug)]
 struct Bytes {
     map: Option<Mmap>,
+    /// Decoded bytes of a compressed file; set instead of `map`.
+    owned: Option<Box<[u8]>>,
     len: usize,
 }
 
 impl Bytes {
     fn open(path: &Path, committed: u64) -> io::Result<Self> {
         if committed == 0 {
-            return Ok(Bytes { map: None, len: 0 });
+            return Ok(Bytes {
+                map: None,
+                owned: None,
+                len: 0,
+            });
         }
         let f = File::open(path)?;
         let file_len = f.metadata()?.len();
@@ -218,15 +224,36 @@ impl Bytes {
         let map = unsafe { Mmap::map(&f)? };
         Ok(Bytes {
             map: Some(map),
+            owned: None,
             len,
+        })
+    }
+
+    /// A callset site list: `sites.bin` (mmapped), or, when it is absent,
+    /// `sites.bin.zst` decoded into memory ([`cold::sites_decode`]).
+    fn open_sites(bin: &Path, zst: &Path) -> io::Result<Self> {
+        let len = match std::fs::metadata(bin) {
+            Ok(m) => return Bytes::open(bin, m.len()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::metadata(zst)?.len(),
+            Err(e) => return Err(e),
+        };
+        let z = Bytes::open(zst, len)?;
+        let owned = cold::sites_decode(z.get())
+            .map_err(|e| invalid(format!("{}: {e}", zst.display())))?
+            .into_boxed_slice();
+        Ok(Bytes {
+            map: None,
+            len: owned.len(),
+            owned: Some(owned),
         })
     }
 
     #[inline]
     fn get(&self) -> &[u8] {
-        match &self.map {
-            Some(m) => &m[..self.len],
-            None => &[],
+        match (&self.map, &self.owned) {
+            (Some(m), _) => &m[..self.len],
+            (None, Some(o)) => o,
+            (None, None) => &[],
         }
     }
 }
@@ -1304,22 +1331,22 @@ impl ContigReader3 {
                 let len = std::fs::metadata(&path)?.len();
                 Bytes::open(&path, len)
             };
-            let cols = |f: &dyn Fn(Class) -> std::path::PathBuf| -> io::Result<[Bytes; 2]> {
-                Ok([open_col(f(Class::Snp))?, open_col(f(Class::Indel))?])
-            };
-            let sites = match cols(&|c| p.callset_sites_bin(i, c)) {
-                Ok(s) => s,
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && p.callset_class_dir(i, Class::Snp).join("pos.bin").exists() =>
-                {
-                    return Err(invalid(format!(
-                        "callset {i} of {contig} uses the pre-release raw site list \
+            let open_sites =
+                |c| Bytes::open_sites(&p.callset_sites_bin(i, c), &p.callset_sites_zst(i, c));
+            let sites =
+                match open_sites(Class::Snp).and_then(|s| Ok([s, open_sites(Class::Indel)?])) {
+                    Ok(s) => s,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            && p.callset_class_dir(i, Class::Snp).join("pos.bin").exists() =>
+                    {
+                        return Err(invalid(format!(
+                            "callset {i} of {contig} uses the pre-release raw site list \
                          (pos.bin/key.bin); re-convert this SVAR3 store"
-                    )));
-                }
-                Err(e) => return Err(e),
-            };
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                };
             let mut layout = [SiteListLayout::default(); 2];
             for c in 0..2 {
                 layout[c] = SiteListLayout::parse(sites[c].get())
@@ -3765,6 +3792,41 @@ mod tests {
                 assert_eq!(fingerprint(&r), want, "{name}");
                 assert_eq!(r.verify_checksums().unwrap(), 7);
             }
+        }
+
+        #[test]
+        fn reader_opens_zst_site_lists() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let dst = tmp.path().join("zs");
+            copy_dir(&hot, &dst);
+            let p = Paths3::new(&dst, "chr1");
+            let n_cs = meta.callsets.len();
+            for i in 0..n_cs {
+                for c in [Class::Snp, Class::Indel] {
+                    let bin = p.callset_sites_bin(i, c);
+                    let z = cold::sites_encode(&fs::read(&bin).unwrap(), 19);
+                    fs::remove_file(&bin).unwrap();
+                    fs::write(p.callset_sites_zst(i, c), z).unwrap();
+                }
+            }
+            let want = fingerprint(&open_with_cache(&hot, &meta, 1 << 20, true));
+            let r = open_with_cache(&dst, &meta, 1 << 20, true);
+            assert_eq!(fingerprint(&r), want);
+            let h = open_with_cache(&hot, &meta, 1 << 20, true);
+            for i in 0..n_cs {
+                for c in [Class::Snp, Class::Indel] {
+                    assert_eq!(
+                        r.callset_sites(i, c).n_rows(),
+                        h.callset_sites(i, c).n_rows()
+                    );
+                    assert_eq!(
+                        r.callset_sites(i, c).decode_all(),
+                        h.callset_sites(i, c).decode_all()
+                    );
+                }
+            }
+            assert_eq!(r.verify_checksums().unwrap(), 7);
         }
 
         #[test]
