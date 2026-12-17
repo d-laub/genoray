@@ -84,6 +84,7 @@ use super::chunk::{ChunkIn, Class, FormatIn, SiteIn, chunk_uses_hap_dict, encode
 use super::ilen_prefix;
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
+use super::reader::Bytes;
 use super::site_ids;
 use super::sitelist;
 use super::tile::{CallsetSites, LutKnown, Tile, Tiler};
@@ -207,12 +208,46 @@ pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), ConversionEr
         .map_err(io_err(format!("write {}", path.display())))
 }
 
-fn u32s_le(v: &[u32]) -> Vec<u8> {
+pub(super) fn u32s_le(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn u64s_le(v: &[u64]) -> Vec<u8> {
+pub(super) fn u64s_le(v: &[u64]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Remove `path` if it exists.
+fn remove_if_exists(path: &Path) -> Result<(), ConversionError> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(io_err(format!("remove {}", path.display()))(e))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Write a callset site list as `sites.bin` (`bytes` is the list), removing a
+/// `sites.bin.zst` beside it: a directory never holds both.
+pub(super) fn write_sites_bin(
+    paths: &Paths3,
+    callset: usize,
+    class: Class,
+    bytes: &[u8],
+) -> Result<(), ConversionError> {
+    write_synced(&paths.callset_sites_bin(callset, class), bytes)?;
+    remove_if_exists(&paths.callset_sites_zst(callset, class))
+}
+
+/// Write a callset site list as `sites.bin.zst` (`zst` is
+/// [`cold::sites_encode`]'s output), removing a `sites.bin` beside it.
+pub(super) fn write_sites_zst(
+    paths: &Paths3,
+    callset: usize,
+    class: Class,
+    zst: &[u8],
+) -> Result<(), ConversionError> {
+    write_synced(&paths.callset_sites_zst(callset, class), zst)?;
+    remove_if_exists(&paths.callset_sites_bin(callset, class))
 }
 
 pub(super) fn file_len(path: &Path) -> Result<u64, ConversionError> {
@@ -237,7 +272,7 @@ fn open_at(path: &Path, base: u64) -> Result<File, ConversionError> {
 }
 
 /// Write `bytes` to `path` at byte `base` (see [`open_at`]) and fsync it.
-fn append_synced(path: &Path, base: u64, bytes: &[u8]) -> Result<(), ConversionError> {
+pub(super) fn append_synced(path: &Path, base: u64, bytes: &[u8]) -> Result<(), ConversionError> {
     let mut f = open_at(path, base)?;
     f.write_all(bytes)
         .and_then(|_| f.sync_all())
@@ -476,6 +511,15 @@ impl ChunkWriter {
             &u64s_le(&flat_off),
         )?;
         append_synced(&paths.chunk_len_bin(), base.chunk_len, &u32s_le(&flat_len))?;
+        // A cold store's codec column has one byte per row: the new rows are
+        // hot (0), so the file keeps matching the index.
+        if paths.chunk_codec_bin().exists() {
+            append_synced(
+                &paths.chunk_codec_bin(),
+                base.chunk_offset / 8,
+                &vec![0; flat_len.len()],
+            )?;
+        }
         if let Some(crcs) = crcs {
             let flat: Vec<u32> = crcs.into_iter().flatten().collect();
             append_synced(
@@ -899,12 +943,16 @@ fn write_contig(
     if !info_idx.is_empty() {
         sync_dir(&info_dir).map_err(io_err(format!("fsync dir {}", info_dir.display())))?;
     }
-    write_synced(
-        &paths.callset_sites_bin(cx.callset, Class::Snp),
+    write_sites_bin(
+        &paths,
+        cx.callset,
+        Class::Snp,
         &sitelist::encode(&snp_pos, &snp_key),
     )?;
-    write_synced(
-        &paths.callset_sites_bin(cx.callset, Class::Indel),
+    write_sites_bin(
+        &paths,
+        cx.callset,
+        Class::Indel,
         &sitelist::encode(&indel_pos, &indel_key),
     )?;
     for dir in [
@@ -1000,10 +1048,11 @@ fn lut_known(
         .collect();
     for j in 0..n_callsets {
         let path = paths.callset_sites_bin(j, Class::Indel);
-        let bytes = fs::read(&path).map_err(io_err(format!("read {}", path.display())))?;
-        let (pos, key) = sitelist::SiteListLayout::parse(&bytes)
+        let bytes = open_sites(paths, j, Class::Indel)?;
+        let bytes = bytes.get();
+        let (pos, key) = sitelist::SiteListLayout::parse(bytes)
             .map_err(|e| ConversionError::Input(format!("{}: {e}", path.display())))?
-            .view(&bytes)
+            .view(bytes)
             .decode_all();
         for (&p, &k) in pos.iter().zip(&key) {
             let svar2_codec::DecodedKey::Lookup { row } = svar2_codec::decode_key(k) else {
@@ -1046,13 +1095,9 @@ pub(super) fn write_site_ids(
     for j in 0..n_callsets {
         let mut pair = Vec::with_capacity(2);
         for class in [Class::Snp, Class::Indel] {
-            let path = paths.callset_sites_bin(j, class);
-            let f = File::open(&path).map_err(io_err(format!("open {}", path.display())))?;
-            // SAFETY: committed site lists are never modified in place (the
-            // store lock is held), so the mapping cannot change under us.
-            let m = unsafe { memmap2::Mmap::map(&f) }
-                .map_err(io_err(format!("mmap {}", path.display())))?;
-            pair.push(m);
+            // `sites.bin` is mapped (committed site lists are never modified
+            // in place while the store lock is held); a cold list is decoded.
+            pair.push(open_sites(&paths, j, class)?);
         }
         maps.push(pair);
     }
@@ -1060,7 +1105,7 @@ pub(super) fn write_site_ids(
     for (j, pair) in maps.iter().enumerate() {
         let mut l = [sitelist::SiteListLayout::default(); 2];
         for (k, b) in pair.iter().enumerate() {
-            l[k] = sitelist::SiteListLayout::parse(b).map_err(|e| {
+            l[k] = sitelist::SiteListLayout::parse(b.get()).map_err(|e| {
                 ConversionError::Input(format!("callset {j} site list of {contig}: {e}"))
             })?;
         }
@@ -1069,7 +1114,7 @@ pub(super) fn write_site_ids(
     let views: Vec<[sitelist::SiteList; 2]> = layouts
         .iter()
         .zip(&maps)
-        .map(|(l, b)| [l[0].view(&b[0]), l[1].view(&b[1])])
+        .map(|(l, b)| [l[0].view(b[0].get()), l[1].view(b[1].get())])
         .collect();
     let dir = paths.site_ids_dir();
     create_dir(&dir)?;
@@ -1089,6 +1134,20 @@ pub(super) fn write_site_ids(
         sync_dir(d).map_err(io_err(format!("fsync dir {}", d.display())))?;
     }
     Ok(())
+}
+
+/// A callset site list's bytes, from `sites.bin` or else `sites.bin.zst`
+/// ([`Bytes::open_sites`], the reader's own logic).
+pub(super) fn open_sites(
+    paths: &Paths3,
+    callset: usize,
+    class: Class,
+) -> Result<Bytes, ConversionError> {
+    let (bin, zst) = (
+        paths.callset_sites_bin(callset, class),
+        paths.callset_sites_zst(callset, class),
+    );
+    Bytes::open_sites(&bin, &zst).map_err(io_err(format!("read site list {}", bin.display())))
 }
 
 /// Delete every entry of each contig's `site_ids/` except the map for
@@ -1156,10 +1215,7 @@ fn write_empty_site_list(
     for class in [Class::Snp, Class::Indel] {
         let dir = paths.callset_class_dir(callset, class);
         create_dir(&dir)?;
-        write_synced(
-            &paths.callset_sites_bin(callset, class),
-            &sitelist::encode(&[], &[]),
-        )?;
+        write_sites_bin(paths, callset, class, &sitelist::encode(&[], &[]))?;
         sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
     let info: Vec<&FieldSpec> = fields
@@ -1383,6 +1439,10 @@ fn recover_uncommitted(
         }
         if let Some(n) = c.chunk_crc32 {
             files.push((p.chunk_crc32_bin(), n));
+        }
+        // One byte per chunk row (`chunk_codec.bin` is optional).
+        if p.chunk_codec_bin().exists() {
+            files.push((p.chunk_codec_bin(), c.chunk_offset / 8));
         }
         if let Some(n) = c.ilen_prefix_dir {
             files.push((p.ilen_prefix_dir_bin(), n));
@@ -2636,5 +2696,28 @@ mod tests {
                 assert_eq!(got, acs, "tile {tile} hap {hap} qs {qs}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod site_list_form_tests {
+    use super::*;
+
+    /// A callset directory never holds both forms of a site list.
+    #[test]
+    fn writing_one_form_removes_the_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths3::new(tmp.path(), "chr1");
+        create_dir(&paths.callset_class_dir(0, Class::Snp)).unwrap();
+        let (bin, zst) = (
+            paths.callset_sites_bin(0, Class::Snp),
+            paths.callset_sites_zst(0, Class::Snp),
+        );
+        write_sites_bin(&paths, 0, Class::Snp, b"a").unwrap();
+        assert!(bin.exists() && !zst.exists());
+        write_sites_zst(&paths, 0, Class::Snp, b"b").unwrap();
+        assert!(zst.exists() && !bin.exists());
+        write_sites_bin(&paths, 0, Class::Snp, b"c").unwrap();
+        assert!(bin.exists() && !zst.exists());
     }
 }

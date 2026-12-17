@@ -1860,6 +1860,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(svar3::py::svar3_compose_meta, m)?)?;
     #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::svar3_compress, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::svar3_decompress, m)?)?;
+    #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(svar3::py::run_svar3_view, m)?)?;
     // Exported so `_svar2.py`'s `from_vcf_list` `max_mem` -> `chunk_size`
     // derivation reads the vcf_list pipeline's actual concurrency constants

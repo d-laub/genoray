@@ -267,6 +267,27 @@ svar_plain = svar_with.with_fields(False)
 
 There's a lot more that can be done with `SparseVar`; this documentation will be expanded as time permits.
 
+## Cold storage for SVAR3 archives
+
+An SVAR3 store (`SparseVar3`) can be rewritten into a compressed copy for
+archival and queried as is:
+
+```python
+from genoray import SparseVar3
+
+sv = SparseVar3("cohort.svar3")
+cold = SparseVar3(sv.compress("cohort.cold.svar3"), chunk_cache="1GiB")
+cold.storage                      # "cold"
+cold.decompress("cohort.back.svar3")   # the hot layout again
+```
+
+`compress` encodes every chunk with zstd (`"Z"`) and with a haplotype
+dictionary codec (`"H"`, which wins when samples share haplotypes) and keeps
+the smaller; callset site lists are compressed too. Reads decode a chunk on
+first touch into a cache bounded by `chunk_cache`. The cold store needs a
+genoray that knows the `cold_chunks` format feature. The same operations are
+available as `genoray compress svar3` and `genoray decompress svar3`.
+
 ## Mutational signatures (SBS-96 / DBS-78 / ID-83)
 
 `SparseVar` and its next-gen successor `SparseVar2` both support COSMIC-style

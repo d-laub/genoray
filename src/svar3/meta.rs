@@ -444,6 +444,12 @@ impl Meta3 {
         self.format_minor = self.format_minor.max(5);
     }
 
+    /// Drop [`FEATURE_COLD_CHUNKS`] (a tool that rewrote every chunk and site
+    /// list hot). Idempotent.
+    pub fn remove_cold_chunks(&mut self) {
+        self.features.required.retain(|f| f != FEATURE_COLD_CHUNKS);
+    }
+
     /// Atomically write `store/meta.json`: `meta.json.tmp`, fsync, rename
     /// over `meta.json`, fsync the store directory.
     pub fn commit(&self, store: &Path) -> io::Result<()> {

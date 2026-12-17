@@ -1,4 +1,4 @@
-"""SVAR3 commands: `write svar3`, `view svar3` and `append`.
+"""SVAR3 commands: `write svar3`, `view svar3`, `append`, `compress svar3`, `decompress svar3`.
 
 `write svar3` takes {vcf,vcf-list,pgen,svar1,svar2}. `concat` and `split`
 (in `__main__`) detect SVAR3 stores.
@@ -534,6 +534,60 @@ def append(
             source_type="vcf_list" if source_type == "vcf-list" else source_type,
             **kw,
         )
+
+
+def compress_svar3(
+    source: StoreDir,
+    out: Path,
+    *,
+    codecs: Annotated[list[Literal["Z", "H"]], Parameter(name="--codec")] = [  # noqa: B006
+        "Z",
+        "H",
+    ],
+    level: Annotated[int, Parameter(name="--level")] = 19,
+    overwrite: bool = False,
+    threads: Threads = None,
+) -> None:
+    """Write a cold (compressed) copy of an SVAR3 store (`SparseVar3.compress`).
+
+    Each chunk keeps the smallest of its hot bytes and its encoding under
+    every --codec; site lists are compressed. The output reads like the
+    source but needs a genoray that knows the ``cold_chunks`` format feature.
+
+    Args:
+        source: The SVAR3 directory.
+        out: The output SVAR3 directory.
+        codecs: Codec to try, repeatable: ``Z`` (zstd) or ``H`` (haplotype
+            dictionary). Default: both.
+        level: zstd level.
+        overwrite: Replace an existing output directory.
+        threads: Threads (default: all CPUs).
+    """
+    from genoray import SparseVar3
+
+    SparseVar3(source).compress(
+        out, codecs=codecs, level=level, overwrite=overwrite, threads=threads
+    )
+
+
+def decompress_svar3(
+    source: StoreDir,
+    out: Path,
+    *,
+    overwrite: bool = False,
+    threads: Threads = None,
+) -> None:
+    """Write a hot copy of a cold SVAR3 store (`SparseVar3.decompress`).
+
+    Args:
+        source: The cold SVAR3 directory.
+        out: The output SVAR3 directory.
+        overwrite: Replace an existing output directory.
+        threads: Threads (default: all CPUs).
+    """
+    from genoray import SparseVar3
+
+    SparseVar3(source).decompress(out, overwrite=overwrite, threads=threads)
 
 
 def view_svar3(

@@ -194,7 +194,7 @@ const VIEW_CACHE_CAP: usize = 64;
 
 /// A read-only file mapping clamped to its committed length.
 #[derive(Debug)]
-struct Bytes {
+pub(crate) struct Bytes {
     map: Option<Mmap>,
     /// Decoded bytes of a compressed file; set instead of `map`.
     owned: Option<Box<[u8]>>,
@@ -230,8 +230,10 @@ impl Bytes {
     }
 
     /// A callset site list: `sites.bin` (mmapped), or, when it is absent,
-    /// `sites.bin.zst` decoded into memory ([`cold::sites_decode`]).
-    fn open_sites(bin: &Path, zst: &Path) -> io::Result<Self> {
+    /// `sites.bin.zst` decoded into memory ([`cold::sites_decode`]). The one
+    /// place that knows the two forms: every reader or writer of a callset
+    /// site list goes through it (`sites.bin` wins if both exist).
+    pub(crate) fn open_sites(bin: &Path, zst: &Path) -> io::Result<Self> {
         let len = match std::fs::metadata(bin) {
             Ok(m) => return Bytes::open(bin, m.len()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::metadata(zst)?.len(),
@@ -249,7 +251,7 @@ impl Bytes {
     }
 
     #[inline]
-    fn get(&self) -> &[u8] {
+    pub(crate) fn get(&self) -> &[u8] {
         match (&self.map, &self.owned) {
             (Some(m), _) => &m[..self.len],
             (None, Some(o)) => o,
@@ -982,7 +984,11 @@ pub struct OpenOptions3 {
     /// "Checksums"). Needs a store with the `chunk_checksum` feature.
     pub verify_checksums: bool,
     /// Byte budget of the decoded-chunk cache for cold chunks
-    /// ([`ChunkCache`]); hot chunks are mmapped and never cached.
+    /// ([`ChunkCache`]); hot chunks are mmapped and never cached. The budget
+    /// bounds the shared cache only: each concurrent query task also keeps
+    /// the chunks it is reading (up to [`VIEW_CACHE_CAP`] = 64 decoded chunks)
+    /// alive past eviction, so peak memory can exceed it by that much per
+    /// concurrent task.
     pub chunk_cache_bytes: u64,
 }
 
@@ -998,7 +1004,7 @@ impl Default for OpenOptions3 {
 /// The hot bytes of one chunk: borrowed from the mmap (hot rows) or
 /// decoded and shared with the cache (cold rows).
 #[derive(Debug)]
-enum ChunkBytes<'a> {
+pub(crate) enum ChunkBytes<'a> {
     Mapped(&'a [u8]),
     Owned(Arc<[u8]>),
 }
@@ -1549,8 +1555,13 @@ impl ContigReader3 {
         (b, hap - start)
     }
 
+    /// Rows of the chunk index.
+    pub(crate) fn n_rows(&self) -> u64 {
+        self.validated.len() as u64
+    }
+
     /// (block, tile) of chunk-index `row`. Panics if out of range.
-    fn row_loc(&self, row: u64) -> (usize, u64) {
+    pub(crate) fn row_loc(&self, row: u64) -> (usize, u64) {
         let b = self.block_row_start.partition_point(|&s| s <= row) - 1;
         (b, row - self.block_row_start[b])
     }
@@ -1586,7 +1597,7 @@ impl ContigReader3 {
 
     /// The hot bytes of the chunk at `row` (empty for an empty chunk): the
     /// mmapped span for a hot row, else the decoded bytes (cached).
-    fn hot_chunk(&self, row: u64) -> Result<ChunkBytes<'_>, ReadError> {
+    pub(crate) fn hot_chunk(&self, row: u64) -> Result<ChunkBytes<'_>, ReadError> {
         let stored = self.chunk_bytes(row)?;
         if stored.is_empty() {
             return Ok(ChunkBytes::Mapped(stored));
@@ -1608,7 +1619,7 @@ impl ContigReader3 {
     }
 
     /// The stored bytes of the chunk at `row` (empty for an empty chunk).
-    fn chunk_bytes(&self, row: u64) -> Result<&[u8], ReadError> {
+    pub(crate) fn chunk_bytes(&self, row: u64) -> Result<&[u8], ReadError> {
         let r = row as usize;
         let len = rd_u32(self.chunk_len.get(), r) as usize;
         if len == 0 {
@@ -1660,7 +1671,7 @@ impl ContigReader3 {
             ));
         };
         let crc = crc.get();
-        let rows = self.validated.len() as u64;
+        let rows = self.n_rows();
         let bad = (0..rows as usize)
             .into_par_iter()
             .with_min_len(64)
