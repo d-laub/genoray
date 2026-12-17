@@ -492,12 +492,25 @@ fn small_store(dir: &Path) -> (std::path::PathBuf, Meta3) {
 fn chunk_validation_is_memoized_per_reader() {
     use std::io::{Seek, SeekFrom, Write};
     let dir = tempdir().unwrap();
-    // Every hap carries every site: with 3 sites and 2-hap blocks, each
-    // site's carriers route dense, so each chunk has n_dense_c = 3.
-    let recs: Vec<_> = [5, 6, 7]
-        .map(|p| rec(p, b"A", b"C", vec![1, 1, 1, 1]))
-        .into();
-    let (store, meta) = store_of(dir.path(), 2, 100, 2, &recs);
+    // Pseudo-random genotypes over 16-hap blocks: each site is carried by
+    // about half of a block (dense: 8 * 7 bits > 16 haps), and every hap
+    // differs from the others, so a hap dictionary saves nothing and the
+    // chunks stay legacy (a dictionary chunk has no dense sites).
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let recs: Vec<_> = (0..100i64)
+        .map(|i| {
+            let gt = (0..16)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x & 1) as i32
+                })
+                .collect();
+            rec(5 + i, b"A", b"C", gt)
+        })
+        .collect();
+    let (store, meta) = store_of(dir.path(), 8, 1000, 16, &recs);
     let warm = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let want = warm.site_counts(0, 100).unwrap();
     assert!(!want.is_empty());

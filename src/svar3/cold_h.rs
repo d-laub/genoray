@@ -26,7 +26,9 @@
 //!
 //! # Stored layout
 //!
-//! `flags u8` (bit 0: a missing column follows), then LEB128 `n_haps`,
+//! `flags u8` (bit 0: a missing column follows; bit 1: the hot chunk is a
+//! hap-dictionary chunk, with window `log2_s = DICT_LOG2_S[0] + bits 2..4`;
+//! bits 4..8 zero), then LEB128 `n_haps`,
 //! `n_snp`, `n_orig` (non-continuation indel rows), `n_cont`, `n_fields`,
 //! then the stored byte length of each column, then the columns back to back.
 //! Columns, in order: sites, calls, missing (iff flagged), one per FORMAT
@@ -36,8 +38,9 @@
 //! would cost 5 bytes for most floats).
 
 use super::chunk::{
-    CallKind, ChunkError, ChunkIn, ChunkView, Class, FormatIn, SiteIn, encode_chunk,
+    CallKind, ChunkError, ChunkIn, ChunkView, Class, FormatIn, HapCoding, SiteIn, encode_chunk_with,
 };
+use super::hapdict::DICT_LOG2_S;
 use super::sitelist::SiteList;
 
 /// Per-chunk context H needs from the store: the chunk's callset site lists
@@ -166,6 +169,8 @@ struct Raw {
     missing: Option<Vec<u8>>,
     fields: Vec<Vec<u8>>,
     extras: Vec<u8>,
+    /// The hot chunk's haplotype coding, rebuilt verbatim by `h_decode`.
+    coding: HapCoding,
 }
 
 impl Raw {
@@ -184,7 +189,11 @@ impl Raw {
             .chain(self.fields.iter().map(|f| &f[..]))
             .chain([&self.extras[..]])
             .collect();
-        let mut out = vec![self.missing.is_some() as u8];
+        let coding_bits = match self.coding {
+            HapCoding::Legacy => 0,
+            HapCoding::Dict { log2_s } => 2 | ((log2_s - DICT_LOG2_S[0]) << 2),
+        };
+        let mut out = vec![self.missing.is_some() as u8 | coding_bits];
         for v in [
             self.n_haps,
             self.n_snp,
@@ -206,15 +215,21 @@ impl Raw {
 
     fn parse(stored: &[u8]) -> Result<Self, ChunkError> {
         let (&flags, rest) = stored.split_first().ok_or(bad("h: empty"))?;
-        if flags > 1 {
-            return Err(bad("h: flags"));
-        }
+        let coding = match flags >> 1 {
+            0 => HapCoding::Legacy,
+            f if f & 1 == 1 && f >> 1 < DICT_LOG2_S.len() as u8 => HapCoding::Dict {
+                log2_s: DICT_LOG2_S[0] + (f >> 1),
+            },
+            _ => return Err(bad("h: flags")),
+        };
+        let has_missing = flags & 1 == 1;
         let mut r = Rd::new(rest);
         let mut raw = Raw {
             n_haps: r.u32()?,
             n_snp: r.u32()?,
             n_orig: r.u32()?,
             n_cont: r.u32()?,
+            coding,
             ..Raw::default()
         };
         let n_fields = r.u32()? as usize;
@@ -226,11 +241,14 @@ impl Raw {
         {
             return Err(bad("h: header counts"));
         }
+        if n_fields > 0 && matches!(coding, HapCoding::Dict { .. }) {
+            return Err(bad("h: dictionary chunk with FORMAT fields"));
+        }
         // Tight cap per column: a varint is at most 5 bytes.
         let calls = n_sites * raw.n_haps as u64;
         let caps: Vec<u64> = [5 * n_sites, 5 * (calls + raw.n_haps as u64)]
             .into_iter()
-            .chain((flags == 1).then_some(5 * (calls + raw.n_haps as u64)))
+            .chain(has_missing.then_some(5 * (calls + raw.n_haps as u64)))
             .chain((0..n_fields).map(|_| 5 * calls))
             .chain([10 * n_sites])
             .collect();
@@ -260,7 +278,7 @@ impl Raw {
         let mut next = || cols.next().unwrap();
         raw.sites = next()?;
         raw.calls = next()?;
-        raw.missing = (flags == 1).then(&mut next).transpose()?;
+        raw.missing = has_missing.then(&mut next).transpose()?;
         raw.fields = (0..n_fields).map(|_| next()).collect::<Result<_, _>>()?;
         raw.extras = next()?;
         drop(cols);
@@ -305,6 +323,7 @@ pub fn h_encode(hot: &[u8], ctx: &HCtx, level: i32) -> Result<Vec<u8>, ChunkErro
     let mut raw = Raw {
         n_haps: v.n_haps(),
         n_snp,
+        coding: v.hap_coding(),
         ..Raw::default()
     };
 
@@ -569,23 +588,27 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
         return Err(bad("h: SNP del_len"));
     }
 
-    Ok(encode_chunk(&ChunkIn {
-        n_haps: raw.n_haps,
-        ploidy,
-        snp,
-        indel,
-        format: ctx
-            .format_is_float
-            .iter()
-            .zip(values)
-            .map(|(&is_float, values)| FormatIn { is_float, values })
-            .collect(),
-    }))
+    Ok(encode_chunk_with(
+        &ChunkIn {
+            n_haps: raw.n_haps,
+            ploidy,
+            snp,
+            indel,
+            format: ctx
+                .format_is_float
+                .iter()
+                .zip(values)
+                .map(|(&is_float, values)| FormatIn { is_float, values })
+                .collect(),
+        },
+        raw.coding,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::chunk::tests::{gen_chunk, gen_chunk_with_fields};
+    use super::super::chunk::{choose_coding, chunk_uses_hap_dict, encode_chunk};
     use super::super::sitelist::{self, SiteListLayout};
     use super::*;
     use proptest::prelude::*;
@@ -754,12 +777,37 @@ mod tests {
             })
             .collect();
         let c = base(n_haps, snp, vec![]);
-        assert!(matches!(
-            super::super::chunk::choose_coding(&c),
-            super::super::chunk::HapCoding::Dict { .. }
-        ));
-        assert!(super::super::chunk::chunk_uses_hap_dict(&encode_chunk(&c)));
+        assert!(matches!(choose_coding(&c), HapCoding::Dict { .. }));
+        assert!(chunk_uses_hap_dict(&encode_chunk(&c)));
         roundtrip(c);
+    }
+
+    /// H stores the hot coding, so it is a bijection whatever `choose_coding`
+    /// would pick today: a forced-Legacy chunk the router sends to the
+    /// dictionary, and a forced `Dict` window other than the router's.
+    #[test]
+    fn h_keeps_the_hot_coding() {
+        let n_haps = 512;
+        let snp = (0..300u32)
+            .map(|i| {
+                let carriers = (0..n_haps)
+                    .filter(|h| (i * 7 + (h % 4) * 3) % 5 == 0)
+                    .collect();
+                row(i * 10, 1, carriers, vec![])
+            })
+            .collect();
+        let fx = fixture(base(n_haps, snp, vec![]));
+        let HapCoding::Dict { log2_s: picked } = choose_coding(&fx.chunk) else {
+            panic!("fixture must route to the dictionary");
+        };
+        let other = DICT_LOG2_S.into_iter().find(|&s| s != picked).unwrap();
+        for coding in [HapCoding::Legacy, HapCoding::Dict { log2_s: other }] {
+            let hot = encode_chunk_with(&fx.chunk, coding);
+            with_ctx(&fx, |ctx| {
+                let stored = h_encode(&hot, ctx, 3).unwrap();
+                assert_eq!(h_decode(&stored, ctx).unwrap(), hot, "{coding:?}");
+            });
+        }
     }
 
     #[test]

@@ -470,6 +470,8 @@ pub fn choose_coding(c: &ChunkIn) -> HapCoding {
     let mut best = (legacy_cost_bits(c), HapCoding::Legacy);
     for log2_s in DICT_LOG2_S {
         let cost = dict_cost_bits(&sites, c.n_haps, log2_s);
+        // `encode_dict` stores the data section's bit length (`data.n_bits`)
+        // as a u32, and the total bounds it.
         if cost < best.0 && cost <= u32::MAX as u64 {
             best = (cost, HapCoding::Dict { log2_s });
         }
@@ -516,9 +518,10 @@ pub fn chunk_uses_hap_dict(bytes: &[u8]) -> bool {
 }
 
 /// How a chunk stores its haplotypes' calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HapCoding {
     /// Per-hap sparse lists and dense rows (`hap_index` / `hap_runs`).
+    #[default]
     Legacy,
     /// Per-window shared pattern dictionary with windows of `1 << log2_s`
     /// sites (one of [`DICT_LOG2_S`]). Carries no FORMAT fields.
@@ -1285,6 +1288,13 @@ impl<'a> ChunkView<'a> {
             n_dense,
             cols,
         }))
+    }
+
+    /// How this chunk stores its haplotypes' calls.
+    pub fn hap_coding(&self) -> HapCoding {
+        self.dict.map_or(HapCoding::Legacy, |d| HapCoding::Dict {
+            log2_s: d.log2_s(),
+        })
     }
 
     /// Number of FORMAT fields stored in this chunk.
@@ -2210,7 +2220,7 @@ pub(crate) mod tests {
             flips in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
         ) {
             let c = gen_chunk(seed, 8, 20, 20);
-            let mut bytes = encode_chunk(&c);
+            let mut bytes = encode_chunk_with(&c, HapCoding::Legacy);
             for (i, b) in flips {
                 let i = i.index(bytes.len());
                 bytes[i] ^= b | 1;
@@ -2265,7 +2275,7 @@ pub(crate) mod tests {
         // kinds) with one forward cursor gives exact membership.
         for seed in 0..24u64 {
             let c = gen_chunk(seed, 41, 120, 90);
-            let bytes = encode_chunk(&c);
+            let bytes = encode_chunk_with(&c, HapCoding::Legacy);
             let v = ChunkView::parse(&bytes).unwrap();
             let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
             let mut r = Rng(seed ^ 7);
@@ -2294,7 +2304,7 @@ pub(crate) mod tests {
         let mut tried = [0u32; 3];
         for seed in 0..40u64 {
             let c = gen_chunk(seed, 41, 120, 90);
-            let good = encode_chunk(&c);
+            let good = encode_chunk_with(&c, HapCoding::Legacy);
             let v = ChunkView::parse(&good).unwrap();
             let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
             let (b, nd) = (v.b_idx as usize, (v.n_dense[0] + v.n_dense[1]) as usize);
@@ -2351,7 +2361,7 @@ pub(crate) mod tests {
     fn run_calls_matches_run_calls_at() {
         for seed in 0..16u64 {
             let c = gen_chunk_with_fields(seed, 37, 90, 70);
-            let bytes = encode_chunk(&c);
+            let bytes = encode_chunk_with(&c, HapCoding::Legacy);
             let v = ChunkView::parse(&bytes).unwrap();
             let n = v.n_sites(Class::Snp) + v.n_sites(Class::Indel);
             let mut r = Rng(seed);
@@ -2409,7 +2419,7 @@ pub(crate) mod tests {
             pick in any::<prop::sample::Index>(),
         ) {
             let c = gen_chunk_with_fields(seed, n_haps, 50, 50);
-            let good = encode_chunk(&c);
+            let good = encode_chunk_with(&c, HapCoding::Legacy);
             let v = ChunkView::parse(&good).unwrap();
             let want: Vec<_> = (0..n_haps).map(|h| read_hap(&v, h).unwrap()).collect();
             let (_, w, _, tot) = hap_index_layout(&good);
@@ -2495,13 +2505,16 @@ pub(crate) mod tests {
                     })
                     .collect();
                 // 64 haps: one call is sparse (1 * b_idx < 64).
-                encode_chunk(&ChunkIn {
-                    n_haps: 64,
-                    ploidy: 2,
-                    snp,
-                    indel: vec![],
-                    format: vec![],
-                })
+                encode_chunk_with(
+                    &ChunkIn {
+                        n_haps: 64,
+                        ploidy: 2,
+                        snp,
+                        indel: vec![],
+                        format: vec![],
+                    },
+                    HapCoding::Legacy,
+                )
             };
             // Entry 1 up (2 -> 3): hap 0 over-reads hap 1's first call.
             let good = chunk([&[6, 9], &[2, 7]]);
@@ -2543,7 +2556,7 @@ pub(crate) mod tests {
         let mut n_case = 0;
         for seed in 0..24u64 {
             let c = gen_chunk_with_fields(seed, 24, 80, 80);
-            let good = encode_chunk(&c);
+            let good = encode_chunk_with(&c, HapCoding::Legacy);
             let v = ChunkView::parse(&good).unwrap();
             let want: Vec<_> = (0..24).map(|h| read_hap(&v, h).unwrap()).collect();
             for h in 1..24usize {
@@ -2715,13 +2728,16 @@ pub(crate) mod tests {
         // len 1 (16 bytes each; no rank columns without dense sites).
         // Rewrite their lens and the header n_sb to 1e9: the bytes stay
         // well-formed, so only the n_sb check can reject it.
-        let mut bytes = encode_chunk(&ChunkIn {
-            n_haps: 2,
-            ploidy: 2,
-            format: vec![],
-            snp: vec![],
-            indel: vec![],
-        });
+        let mut bytes = encode_chunk_with(
+            &ChunkIn {
+                n_haps: 2,
+                ploidy: 2,
+                format: vec![],
+                snp: vec![],
+                indel: vec![],
+            },
+            HapCoding::Legacy,
+        );
         let n_sb = 1_000_000_000u32;
         bytes[28..32].copy_from_slice(&n_sb.to_le_bytes());
         let sub_off = rd_u32(&bytes, 40) as usize;
@@ -2775,7 +2791,7 @@ pub(crate) mod tests {
         assert_eq!(len == 0, c.format.is_empty());
         let mut plain = c.clone();
         plain.format.clear();
-        let pb = encode_chunk(&plain);
+        let pb = encode_chunk_with(&plain, HapCoding::Legacy);
         let pv = ChunkView::parse(&pb).unwrap();
         assert_eq!(pv.sections[SEC_FIELDS], (pb.len() as u32, 0));
         assert_eq!(pv.n_format_fields(), 0);
@@ -2802,7 +2818,7 @@ pub(crate) mod tests {
                 values: vec![vec![1, 1, 2, 2, 3, 3], vec![5], vec![8]],
             }],
         };
-        let bytes = encode_chunk(&c);
+        let bytes = encode_chunk_with(&c, HapCoding::Legacy);
         let v = ChunkView::parse(&bytes).unwrap();
         assert_eq!(v.n_dense, [1, 0]);
         let (_, rank_c_at) =
@@ -3178,7 +3194,7 @@ pub(crate) mod tests {
     #[test]
     fn hap_index_is_one_record_per_hap() {
         let c = gen_chunk_with_fields(8, 40, 60, 60);
-        let bytes = encode_chunk(&c);
+        let bytes = encode_chunk_with(&c, HapCoding::Legacy);
         let (_, w, stride, tot) = hap_index_layout(&bytes);
         assert!(w.iter().all(|&x| x > 0), "{w:?}");
         let v = ChunkView::parse(&bytes).unwrap();
@@ -3208,7 +3224,7 @@ pub(crate) mod tests {
     #[test]
     fn parse_does_not_read_other_hap_runs() {
         let c = gen_chunk_with_fields(21, 16, 60, 60);
-        let good = encode_chunk(&c);
+        let good = encode_chunk_with(&c, HapCoding::Legacy);
         let v = ChunkView::parse(&good).unwrap();
         let want0 = read_hap(&v, 0).unwrap();
         assert!(!want0.is_empty());
@@ -3246,7 +3262,9 @@ pub(crate) mod tests {
             (0..3).all(|k| w[k] > 0 && (tot[k] as u64) < (1u64 << w[k]) - 1)
         };
         let good = (5..)
-            .map(|seed| encode_chunk(&gen_chunk_with_fields(seed, 8, 40, 40)))
+            .map(|seed| {
+                encode_chunk_with(&gen_chunk_with_fields(seed, 8, 40, 40), HapCoding::Legacy)
+            })
             .find(|b| all_ones_past_total(b))
             .unwrap();
         let v = ChunkView::parse(&good).unwrap();
@@ -3318,7 +3336,7 @@ pub(crate) mod tests {
     fn hap_index_head_is_checked() {
         let mut c = gen_chunk(4, 6, 30, 30);
         c.format.clear();
-        let good = encode_chunk(&c);
+        let good = encode_chunk_with(&c, HapCoding::Legacy);
         assert_eq!(rd_u32(&good, 76), 0, "no fields");
         let head = rd_u32(&good, 56) as usize;
         for (at, x) in [
@@ -3442,7 +3460,7 @@ pub(crate) mod tests {
             indel,
             format: vec![],
         };
-        let lb = encode_chunk(&c);
+        let lb = encode_chunk_with(&c, HapCoding::Legacy);
         let db = dict_bytes(&c, 5);
         let (l, d) = (
             ChunkView::parse(&lb).unwrap(),
