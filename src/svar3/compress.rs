@@ -359,47 +359,34 @@ pub fn contig_uses_hap_dict(
     contig: &str,
     lens: &super::meta::CommittedLens,
 ) -> Result<bool, ConversionError> {
-    use super::cold::stored_uses_hap_dict;
-    // Maps a file read-only; `None` when it is empty (a zero-length map fails).
-    fn map(path: &Path) -> Result<Option<memmap2::Mmap>, ConversionError> {
-        let f = File::open(path).map_err(io_err(format!("open {}", path.display())))?;
-        let len = f
-            .metadata()
-            .map_err(io_err(format!("stat {}", path.display())))?
-            .len();
-        if len == 0 {
-            return Ok(None);
-        }
-        // SAFETY: the store is not modified while it is being composed.
-        unsafe { memmap2::Mmap::map(&f) }
-            .map(Some)
-            .map_err(io_err(format!("map {}", path.display())))
-    }
     let p = Paths3::new(store, contig);
-    let (Some(offs), Some(ls)) = (map(&p.chunk_offset_bin())?, map(&p.chunk_len_bin())?) else {
-        return Ok(false);
-    };
-    let (offs, ls) = (
-        &offs[..(lens.chunk_offset as usize).min(offs.len())],
-        &ls[..(lens.chunk_len as usize).min(ls.len())],
-    );
-    let rows = ls.len() / 4;
-    let codec_path = p.chunk_codec_bin();
+    // Row count from the committed metadata (as `read_prefix` did).
+    let rows = (lens.chunk_len / 4) as usize;
+    let offs = map_at_least(&p.chunk_offset_bin(), 8 * rows as u64)?;
+    let ls = map_at_least(&p.chunk_len_bin(), 4 * rows as u64)?;
+    let chunks = map_at_least(&p.chunks_bin(), lens.chunks)?;
     // Absent: every chunk is hot. Any other failure to read it is an error.
+    let codec_path = p.chunk_codec_bin();
     let codecs = match File::open(&codec_path) {
-        Ok(_) => map(&codec_path)?,
+        Ok(f) => {
+            let m = map_file(&f, &codec_path)?;
+            if m.as_ref().map_or(0, |b| b.len()) != rows {
+                return Err(input(format!(
+                    "chunk_codec.bin of {contig} does not match its {rows} rows"
+                )));
+            }
+            m
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_err(format!("open {}", codec_path.display()))(e)),
     };
-    if codecs.as_ref().map_or(0, |b| b.len()) != if codec_path.exists() { rows } else { 0 } {
-        return Err(input(format!(
-            "chunk_codec.bin of {contig} does not match its {rows} rows"
-        )));
-    }
-    let Some(chunks) = map(&p.chunks_bin())? else {
-        return Ok(false);
-    };
+    let (offs, ls, chunks) = (
+        offs.as_deref().unwrap_or(&[]),
+        ls.as_deref().unwrap_or(&[]),
+        chunks.as_deref().unwrap_or(&[]),
+    );
     for r in 0..rows {
+        // `map_at_least` guarantees `offs` and `ls` cover every row.
         let len = u32::from_le_bytes(ls[4 * r..4 * r + 4].try_into().unwrap()) as usize;
         if len == 0 {
             continue;
@@ -413,9 +400,116 @@ pub fn contig_uses_hap_dict(
         let codec = Codec::try_from(id)
             .ok()
             .ok_or_else(|| input(format!("chunk row {r} of {contig} has unknown codec {id}")))?;
-        if stored_uses_hap_dict(codec, stored).map_err(|e| input(format!("{contig}: {e}")))? {
+        if super::cold::stored_uses_hap_dict(codec, stored)
+            .map_err(|e| input(format!("{contig}: {e}")))?
+        {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Map an open file read-only; `None` when it is empty (a zero-length map
+/// fails).
+fn map_file(f: &File, path: &Path) -> Result<Option<memmap2::Mmap>, ConversionError> {
+    let len = f
+        .metadata()
+        .map_err(io_err(format!("stat {}", path.display())))?
+        .len();
+    if len == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the store is not modified while it is being composed.
+    unsafe { memmap2::Mmap::map(f) }
+        .map(Some)
+        .map_err(io_err(format!("map {}", path.display())))
+}
+
+/// Map `path`, which must hold at least `min` bytes (its committed length).
+/// A missing file is only acceptable when `min` is 0.
+fn map_at_least(path: &Path, min: u64) -> Result<Option<memmap2::Mmap>, ConversionError> {
+    let m = match File::open(path) {
+        Ok(f) => map_file(&f, path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && min == 0 => None,
+        Err(e) => return Err(io_err(format!("open {}", path.display()))(e)),
+    };
+    let have = m.as_ref().map_or(0, |b| b.len() as u64);
+    if have < min {
+        return Err(input(format!(
+            "{} has {have} bytes, fewer than its committed {min}",
+            path.display()
+        )));
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svar3::meta::CommittedLens;
+
+    /// A contig dir with `chunk_len` = `lens`, `chunk_offset` = `offs`
+    /// (lengths and offsets as written) and `chunks`; committed lengths
+    /// follow the files unless `committed_rows` overrides the row count.
+    fn probe(
+        offs: &[u64],
+        lens: &[u32],
+        chunks: &[u8],
+        committed_rows: usize,
+        truncate_offsets: usize,
+    ) -> Result<bool, ConversionError> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths3::new(dir.path(), "chr1");
+        fs::create_dir_all(p.contig_dir()).unwrap();
+        let mut ob: Vec<u8> = offs.iter().flat_map(|o| o.to_le_bytes()).collect();
+        ob.truncate(ob.len() - truncate_offsets);
+        fs::write(p.chunk_offset_bin(), ob).unwrap();
+        fs::write(
+            p.chunk_len_bin(),
+            lens.iter()
+                .flat_map(|l| l.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        fs::write(p.chunks_bin(), chunks).unwrap();
+        let c = CommittedLens {
+            chunks: chunks.len() as u64,
+            chunk_offset: 8 * committed_rows as u64,
+            chunk_len: 4 * committed_rows as u64,
+            ..Default::default()
+        };
+        contig_uses_hap_dict(dir.path(), "chr1", &c)
+    }
+
+    #[test]
+    fn hap_dict_probe_reads_hot_headers() {
+        let mut dict = vec![0u8; 16];
+        dict[6] = 1; // FLAG_HAP_DICT
+        assert!(probe(&[0], &[16], &dict, 1, 0).unwrap());
+        assert!(!probe(&[0], &[16], &[0u8; 16], 1, 0).unwrap());
+    }
+
+    #[test]
+    fn hap_dict_probe_zero_rows_is_false() {
+        assert!(!probe(&[], &[], &[], 0, 0).unwrap());
+    }
+
+    #[test]
+    fn hap_dict_probe_truncated_offsets_errs() {
+        assert!(probe(&[0, 16], &[16, 16], &[0u8; 32], 2, 4).is_err());
+        // Committed rows beyond the files.
+        assert!(probe(&[0], &[16], &[0u8; 16], 2, 0).is_err());
+    }
+
+    #[test]
+    fn hap_dict_probe_chunk_past_chunks_bin_errs() {
+        assert!(probe(&[0], &[64], &[0u8; 16], 1, 0).is_err());
+        assert!(probe(&[u64::MAX], &[16], &[0u8; 16], 1, 0).is_err());
+    }
+
+    #[test]
+    fn hap_dict_probe_empty_chunks_with_rows_errs() {
+        // A nonempty chunk row over an empty chunks.bin (committed 0 bytes).
+        assert!(probe(&[0], &[16], &[], 1, 0).is_err());
+    }
 }
