@@ -782,6 +782,35 @@ mod tests {
         roundtrip(c);
     }
 
+    /// `stored_uses_hap_dict` reads the dictionary bit from the hot header,
+    /// the H flags byte and the head of a Z frame, for dictionary and legacy
+    /// chunks alike.
+    #[test]
+    fn stored_uses_hap_dict_per_codec() {
+        use super::super::cold::{Codec, stored_uses_hap_dict, z_encode};
+        let n_haps = 512;
+        let dict_snp = (0..300u32)
+            .map(|i| {
+                let carriers = (0..n_haps)
+                    .filter(|h| (i * 7 + (h % 4) * 3) % 5 == 0)
+                    .collect();
+                row(i * 10, 1, carriers, vec![])
+            })
+            .collect();
+        let legacy_snp = vec![row(0, 1, vec![1, 2, 3], vec![])];
+        for (n_haps, snp, want) in [(n_haps, dict_snp, true), (8, legacy_snp, false)] {
+            let fx = fixture(base(n_haps, snp, vec![]));
+            let hot = encode_chunk(&fx.chunk);
+            assert_eq!(stored_uses_hap_dict(Codec::Hot, &hot), Ok(want));
+            assert_eq!(stored_uses_hap_dict(Codec::Z, &z_encode(&hot, 3)), Ok(want));
+            with_ctx(&fx, |ctx| {
+                let h = h_encode(&hot, ctx, 3).unwrap();
+                assert_eq!(stored_uses_hap_dict(Codec::H, &h), Ok(want));
+            });
+        }
+        assert!(stored_uses_hap_dict(Codec::Z, b"not zstd").is_err());
+    }
+
     /// H stores the hot coding, so it is a bijection whatever `choose_coding`
     /// would pick today: a forced-Legacy chunk the router sends to the
     /// dictionary, and a forced `Dict` window other than the router's.

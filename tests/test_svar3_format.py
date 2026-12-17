@@ -84,13 +84,15 @@ def test_hap_dict_required_feature_is_known(store: Path):
     SparseVar3(store)
 
 
-def test_concat_unions_hap_dict(tmp_path: Path, store: Path):
+def test_concat_derives_hap_dict_from_chunks(tmp_path: Path, store: Path):
+    """The flag follows the chunk content, not a source's store-level claim
+    (the union over real dictionary chunks is in test_svar3_hapdict.py)."""
     a, b = SparseVar3(store).split_by_contig(tmp_path / "parts")
     _edit_meta(a, lambda m: m["features"]["required"].append("hap_dict"))
     out = tmp_path / "cat.svar3"
     SparseVar3.concat(out, [a, b])
     meta = json.loads((out / "meta.json").read_text())
-    assert meta["features"]["required"] == ["hap_dict"]
+    assert meta["features"]["required"] == []
     assert meta["format_minor"] >= 4
 
 

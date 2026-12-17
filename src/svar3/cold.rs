@@ -73,6 +73,24 @@ pub fn z_decode(stored: &[u8]) -> Result<Vec<u8>, ChunkError> {
     Ok(out)
 }
 
+/// Whether the chunk stored as `stored` under `codec` is a hap-dictionary
+/// chunk, without decoding it: the hot header flag, the H flags byte, or (Z)
+/// the first 8 bytes of the zstd stream. An empty chunk is not.
+pub fn stored_uses_hap_dict(codec: Codec, stored: &[u8]) -> Result<bool, ChunkError> {
+    match codec {
+        Codec::Hot => Ok(super::chunk::chunk_uses_hap_dict(stored)),
+        // Bit 1 of the flags byte: the hot chunk is a dictionary chunk.
+        Codec::H => Ok(stored.first().is_some_and(|f| f & 2 != 0)),
+        Codec::Z => {
+            let mut head = Vec::with_capacity(8);
+            zstd::Decoder::new(stored)
+                .and_then(|d| d.take(8).read_to_end(&mut head))
+                .map_err(|_| ChunkError::Corrupt("z: bad zstd frame"))?;
+            Ok(super::chunk::chunk_uses_hap_dict(&head))
+        }
+    }
+}
+
 /// Compress a callset `sites.bin` (cold design §5.4). Byte 0 is the mode:
 /// `1` stores `n_rows: u32` and one zstd frame of the position deltas then the
 /// keys (both `u32` LE columns); `0` is plain zstd of the bytes, used when

@@ -237,10 +237,6 @@ def test_hapdict_reads_match_legacy_store(data, hd: SparseVar3, legacy: SparseVa
 
 
 @pytest.mark.filterwarnings("ignore:no intervals found:UserWarning")
-@pytest.mark.xfail(
-    strict=True,
-    reason="subset_contigs copies the store-level hap_dict flag; declared-iff fix pending",
-)
 def test_subset_without_dict_chunks_drops_hap_dict(
     tmp_path: Path, data, hd: SparseVar3
 ):
@@ -292,7 +288,7 @@ def test_hapdict_store_ops(tmp_path: Path, data, hd: SparseVar3):
     for contig, src in (("chr1", hd), ("chr2", hd), ("chr3", gdc)):
         assert reads(cat, contig) == reads(src, contig)
 
-    # subset_contigs (the no-dictionary-chunk subset is its own xfail test).
+    # subset_contigs (the no-dictionary-chunk subset is its own test).
     sub_hd = tmp_path / "sub_hd.svar3"
     cat.subset_contigs(sub_hd, ["chr2"])
     assert _required(sub_hd) == ["hap_dict"]

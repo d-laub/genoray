@@ -158,13 +158,13 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), ConversionError> {
             .to_str()
             .is_none_or(|n| !REWRITTEN.contains(&n))
         {
-            fs::copy(&from, &to).map_err(io_err(format!(
-                "copy {} to {}",
-                from.display(),
-                to.display()
-            )))?;
+            let ctx = format!("copy {} to {}", from.display(), to.display());
+            fs::copy(&from, &to)
+                .and_then(|_| File::open(&to)?.sync_all())
+                .map_err(io_err(ctx))?;
         }
     }
+    sync_dir(dst).map_err(io_err(format!("fsync dir {}", dst.display())))?;
     Ok(())
 }
 
@@ -181,17 +181,21 @@ fn encode_row(
     }
     let src_codec = reader.chunk_codec(row).map_err(read)?;
     match mode {
-        Mode::Decompress if src_codec != Codec::Hot => {
+        Mode::Decompress => {
+            // The decoded bytes must match the stored CRC-32 (hot ones too).
             let hot = reader.hot_chunk(row).map_err(read)?;
+            reader.check_hot_crc(row, &hot).map_err(read)?;
             Ok((Codec::Hot, hot.to_vec()))
         }
         // Already cold: copied as stored.
         Mode::Compress { .. } if src_codec != Codec::Hot => Ok((src_codec, stored.to_vec())),
-        Mode::Decompress | Mode::Compress { .. } if stored.len() as u64 > MAX_HOT => {
+        // Hot, and over what the decoders accept: stays hot.
+        Mode::Compress { .. } if stored.len() as u64 > MAX_HOT => {
+            reader.check_hot_crc(row, stored).map_err(read)?;
             Ok((Codec::Hot, stored.to_vec()))
         }
-        Mode::Decompress => Ok((Codec::Hot, stored.to_vec())),
         Mode::Compress { codecs, level } => {
+            reader.check_hot_crc(row, stored).map_err(read)?;
             let mut best = (Codec::Hot, stored.to_vec());
             for &codec in codecs {
                 let enc = match codec {
@@ -260,7 +264,7 @@ fn rewrite_contig(
                 .collect()
         });
         for (&row, enc) in batch.iter().zip(encoded) {
-            let (codec, bytes) = enc?;
+            let (codec, bytes) = enc.map_err(|e| input(format!("contig {contig:?}: {e}")))?;
             let r = row as usize;
             offs[r] = end;
             lens[r] = u32::try_from(bytes.len())
@@ -308,12 +312,86 @@ fn rewrite_contig(
             Mode::Compress { .. } => write_sites_zst(&op, j, class, &bytes)?,
             Mode::Decompress => write_sites_bin(&op, j, class, &bytes)?,
         }
+        // The new entry and the removed sibling live in the class dir.
+        let dir = op.callset_class_dir(j, class);
+        sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
     for dir in [
         op.contig_dir().to_path_buf(),
         op.contig_dir().join("callsets"),
-    ] {
+    ]
+    .into_iter()
+    .chain((0..meta.callsets.len()).map(|j| op.callset_dir(j)))
+    {
         sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
     Ok(end)
+}
+
+/// Whether a contig directory holds cold data: a non-zero byte in
+/// `chunk_codec.bin` or any callset `sites.bin.zst`. The one definition of
+/// "cold" behind the `cold_chunks` feature.
+pub fn contig_is_cold(
+    store: &Path,
+    contig: &str,
+    n_callsets: usize,
+) -> Result<bool, ConversionError> {
+    let p = Paths3::new(store, contig);
+    let codec = p.chunk_codec_bin();
+    match fs::read(&codec) {
+        Ok(b) if b.iter().any(|&c| c != 0) => return Ok(true),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(format!("read {}", codec.display()))(e)),
+    }
+    Ok((0..n_callsets).any(|j| {
+        [Class::Snp, Class::Indel]
+            .into_iter()
+            .any(|c| p.callset_sites_zst(j, c).exists())
+    }))
+}
+
+/// Whether any chunk of `contig` is a hap-dictionary chunk, read from the
+/// chunk headers only (hot: header flag; H: flags byte; Z: the first bytes
+/// of the frame). `lens` are the contig's committed lengths.
+pub fn contig_uses_hap_dict(
+    store: &Path,
+    contig: &str,
+    lens: &super::meta::CommittedLens,
+) -> Result<bool, ConversionError> {
+    use super::cold::stored_uses_hap_dict;
+    use super::write::read_prefix;
+    let p = Paths3::new(store, contig);
+    let offs = read_prefix(&p.chunk_offset_bin(), lens.chunk_offset)?;
+    let ls = read_prefix(&p.chunk_len_bin(), lens.chunk_len)?;
+    let rows = ls.len() / 4;
+    let codecs = match fs::read(p.chunk_codec_bin()) {
+        Ok(b) if b.len() == rows => Some(b),
+        Ok(_) => {
+            return Err(input(format!(
+                "chunk_codec.bin of {contig} does not match its {rows} rows"
+            )));
+        }
+        Err(_) => None,
+    };
+    let chunks = fs::read(p.chunks_bin()).map_err(io_err("read chunks.bin"))?;
+    for r in 0..rows {
+        let len = u32::from_le_bytes(ls[4 * r..4 * r + 4].try_into().unwrap()) as usize;
+        if len == 0 {
+            continue;
+        }
+        let off = u64::from_le_bytes(offs[8 * r..8 * r + 8].try_into().unwrap()) as usize;
+        let stored = off
+            .checked_add(len)
+            .and_then(|end| chunks.get(off..end))
+            .ok_or_else(|| input(format!("chunk row {r} of {contig} runs past chunks.bin")))?;
+        let id = codecs.as_ref().map_or(0, |c| c[r]);
+        let codec = Codec::try_from(id)
+            .ok()
+            .ok_or_else(|| input(format!("chunk row {r} of {contig} has unknown codec {id}")))?;
+        if stored_uses_hap_dict(codec, stored).map_err(|e| input(format!("{contig}: {e}")))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

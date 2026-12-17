@@ -1652,6 +1652,16 @@ impl ContigReader3 {
         )))
     }
 
+    /// Check the hot bytes of chunk `row` against `chunk_crc32.bin`, if the
+    /// store has it (whatever the open options).
+    #[cfg(feature = "conversion")]
+    pub(crate) fn check_hot_crc(&self, row: u64, hot: &[u8]) -> Result<(), ReadError> {
+        match &self.chunk_crc {
+            Some(crc) => self.check_crc(crc.get(), row, hot),
+            None => Ok(()),
+        }
+    }
+
     /// Whether the store has per-chunk checksums (feature
     /// `chunk_checksum`).
     pub fn has_chunk_checksums(&self) -> bool {

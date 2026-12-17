@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -209,6 +210,9 @@ def test_compress_args(hot, tmp_path):
         hot.compress(tmp_path / "x.svar3", codecs=("Q",))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="codecs"):
         hot.compress(tmp_path / "x.svar3", codecs=())
+    for bad in (0, 23):
+        with pytest.raises(ValueError, match="level"):
+            hot.compress(tmp_path / "x.svar3", level=bad)
     with pytest.raises(ValueError, match="in place"):
         hot.compress(hot.path)
     out = hot.compress(tmp_path / "c.svar3")
@@ -353,3 +357,61 @@ def test_compress_cli(hot, tmp_path):
     r = _run(["compress", "svar3", hot.path, cold_p])
     assert r.returncode != 0
     assert _run(["compress", "svar3", hot.path, cold_p, "--overwrite"]).returncode == 0
+
+
+def _required(p: Path) -> list[str]:
+    return SparseVar3(p)._meta["features"]["required"]
+
+
+@pytest.mark.parametrize("how", ["split", "subset"])
+def test_features_follow_kept_contigs(vcfs, tmp_path, how):
+    """concat(cold chr1, hot chr2): a chr2-only result declares no cold_chunks."""
+    h1 = _write(tmp_path / "h1.svar3", vcfs["gt"])
+    cold = SparseVar3(h1.compress(tmp_path / "c.svar3"))
+    cp = cold.split_by_contig(tmp_path / "cparts")
+    hp = h1.split_by_contig(tmp_path / "hparts")
+    SparseVar3.concat(tmp_path / "mix.svar3", [cp[0], hp[1]])
+    mix = SparseVar3(tmp_path / "mix.svar3")
+    assert mix.storage == "mixed"
+    if how == "split":
+        by_contig = {
+            p.name.split(".")[0]: p for p in mix.split_by_contig(tmp_path / "s")
+        }
+        chr1, chr2 = by_contig["chr1"], by_contig["chr2"]
+    else:
+        chr1, chr2 = tmp_path / "o1.svar3", tmp_path / "o2.svar3"
+        mix.subset_contigs(chr1, ["chr1"])
+        mix.subset_contigs(chr2, ["chr2"])
+    assert "cold_chunks" in _required(chr1)
+    assert SparseVar3(chr1).storage == "cold"
+    assert "cold_chunks" not in _required(chr2)
+    assert SparseVar3(chr2).storage == "hot"
+
+
+def _flip_last_byte(chunks: Path) -> None:
+    raw = bytearray(chunks.read_bytes())
+    raw[-1] ^= 0xFF
+    chunks.write_bytes(raw)
+
+
+def test_compress_checks_source_crc(vcfs, tmp_path):
+    h1 = _write(tmp_path / "h1.svar3", vcfs["gt"])
+    bad = tmp_path / "bad.svar3"
+    shutil.copytree(h1.path, bad)
+    _flip_last_byte(bad / "chr2" / "chunks.bin")
+    with pytest.raises(Exception, match=r"chr2.*row \d+|row \d+.*chr2"):
+        SparseVar3(bad).compress(tmp_path / "out.svar3")
+    assert not (tmp_path / "out.svar3").exists()
+
+
+def test_decompress_checks_decoded_crc(vcfs, tmp_path):
+    h1 = _write(tmp_path / "h1.svar3", vcfs["gt"])
+    cold = h1.compress(tmp_path / "c.svar3", codecs=("Z",))
+    # The stored CRC no longer matches the decoded bytes.
+    crc = cold / "chr1" / "chunk_crc32.bin"
+    raw = bytearray(crc.read_bytes())
+    raw[0] ^= 0xFF
+    crc.write_bytes(raw)
+    with pytest.raises(Exception, match=r"chr1.*row \d+"):
+        SparseVar3(cold).decompress(tmp_path / "d.svar3")
+    assert not (tmp_path / "d.svar3").exists()
