@@ -10,6 +10,7 @@ the commit point.
 from __future__ import annotations
 
 import json
+import shutil
 import warnings
 from dataclasses import dataclass
 from os import PathLike
@@ -92,6 +93,13 @@ class SparseVar3:
             reads cost the same as on a store without checksums. Raises
             `ValueError` on a store without checksums. `verify()` checks a
             whole store at once.
+        chunk_cache: Memory budget (bytes, or a string such as `"512MiB"`)
+            of the cache of decoded chunks of a cold store (see `compress`);
+            hot chunks are memory-mapped and never cached. Each concurrent
+            query task also keeps the chunks it is reading (up to 64 decoded
+            chunks) alive past eviction, so peak memory can exceed the budget
+            by that much per concurrent task. `0` caches nothing. Raises
+            `ValueError` if it is negative or cannot be parsed.
 
     Raises:
         OSError: if `meta.json` is not a readable SVAR3 store: another
@@ -112,8 +120,12 @@ class SparseVar3:
         *,
         fields: Sequence[str] | None = None,
         verify_checksums: bool = False,
+        chunk_cache: int | str = "512MiB",
     ):
         self.path = Path(path)
+        self._chunk_cache = parse_memory(chunk_cache)
+        if self._chunk_cache < 0:
+            raise ValueError(f"chunk_cache must be >= 0, got {chunk_cache!r}")
         meta_path = self.path / "meta.json"
         if not meta_path.is_file():
             raise FileNotFoundError(f"{self.path} is not an SVAR3 store (no meta.json)")
@@ -149,7 +161,10 @@ class SparseVar3:
         Keys are those of `available_fields`.
         """
         return SparseVar3(
-            self.path, fields=fields, verify_checksums=self._verify_checksums
+            self.path,
+            fields=fields,
+            verify_checksums=self._verify_checksums,
+            chunk_cache=self._chunk_cache,
         )
 
     @property
@@ -185,6 +200,31 @@ class SparseVar3:
                 "'chunk_checksum' absent); re-convert to add them."
             )
         return {c: int(self._reader(c).verify_checksums()) for c in self.contigs}
+
+    @property
+    def storage(self) -> Literal["hot", "cold", "mixed"]:
+        """How the store is laid out: `"hot"`, `"cold"` or `"mixed"`.
+
+        `"hot"`: nothing is compressed (what the writers produce).
+        `"cold"`: every callset site list is compressed (`compress` did this
+        for the whole store). `"mixed"`: some are not, e.g. after `append`
+        added a hot callset to a cold store; `compress` it again to make it
+        cold (already-cold chunks are copied as they are).
+        """
+        lists: list[Path] = []
+        any_cold_chunk = False
+        for c in self.contigs:
+            cdir = self.path / c
+            codec = cdir / "chunk_codec.bin"
+            if codec.is_file():
+                any_cold_chunk |= bool(np.fromfile(codec, dtype=np.uint8).any())
+            for i in range(len(self._meta["callsets"])):
+                for cls in ("snp", "indel"):
+                    lists.append(cdir / "callsets" / str(i) / cls / "sites.bin")
+        cold_lists = sum(not p.exists() for p in lists)
+        if not any_cold_chunk and cold_lists == 0:
+            return "hot"
+        return "cold" if cold_lists == len(lists) else "mixed"
 
     @property
     def contigs(self) -> list[str]:
@@ -247,7 +287,7 @@ class SparseVar3:
         r = self._readers.get(resolved)
         if r is None:
             r = self._readers[resolved] = _core.PyContigReader3(
-                str(self.path), resolved, self._verify_checksums
+                str(self.path), resolved, self._verify_checksums, self._chunk_cache
             )
         return r
 
@@ -1470,6 +1510,7 @@ class SparseVar3:
             self.path,
             fields=[f.key for f in self._fields],
             verify_checksums=self._verify_checksums,
+            chunk_cache=self._chunk_cache,
         )
         return n
 
@@ -1613,6 +1654,109 @@ class SparseVar3:
                 owner[c] = p
         parts = [(owner[c], [c]) for c in natsorted(owner)]
         _compose_store(out, parts, mode, overwrite)
+
+    def compress(
+        self,
+        output: str | Path,
+        *,
+        codecs: Sequence[Literal["Z", "H"]] = ("Z", "H"),
+        level: int = 19,
+        overwrite: bool = False,
+        threads: int | None = None,
+    ) -> Path:
+        """Write a cold (compressed) copy of this store for archival.
+
+        Every callset site list becomes `sites.bin.zst`. Each hot chunk is
+        encoded with every codec in `codecs` and keeps the smallest result
+        (hot if none is smaller; ties go to the lower codec id): `"Z"` is
+        zstd of the chunk, `"H"` stores each haplotype's calls as
+        site-index deltas and entropy-codes them, which wins where zstd of
+        the hot bytes does not (e.g. large cohorts of rare variants). A chunk that is already cold is copied as it is, so
+        compressing a `"mixed"` store (see `storage`) only encodes the hot
+        part. Queries read a cold store unchanged, decoding a chunk the first
+        time it is touched (`chunk_cache`); `decompress` restores the hot
+        layout. The output declares the required format feature
+        `cold_chunks`: older genoray versions refuse it by name.
+
+        Output bytes are identical at every thread count. Per-chunk CRC-32s
+        are carried over unchanged (they cover the hot bytes), so `verify()`
+        checks a cold store end to end.
+
+        Args:
+            output: The new store's directory.
+            codecs: Codecs to try, a subset of `("Z", "H")`.
+            level: zstd level (1-22) for every codec and the site lists.
+            overwrite: Replace an existing `output`.
+            threads: Worker threads (default: all CPUs).
+
+        Returns:
+            `output`, as a `Path`.
+
+        Raises:
+            ValueError: unknown or empty `codecs`, or `output` is this store.
+            FileExistsError: `output` exists and `overwrite=False`.
+        """
+        names = list(dict.fromkeys(codecs))
+        bad = [c for c in names if c not in ("Z", "H")]
+        if bad or not names:
+            raise ValueError(
+                f"codecs must be a non-empty subset of Z, H; got {codecs!r}"
+            )
+        return self._rewrite(
+            output,
+            overwrite,
+            lambda out: _core.svar3_compress(
+                str(self.path), out, names, level, threads
+            ),
+        )
+
+    def decompress(
+        self,
+        output: str | Path,
+        *,
+        overwrite: bool = False,
+        threads: int | None = None,
+    ) -> Path:
+        """Write a hot copy of this (cold or mixed) store.
+
+        The inverse of `compress`: every chunk and site list is decoded and
+        the `cold_chunks` feature is dropped. Compressing then decompressing
+        a store the writer made restores its chunk and site-list files byte
+        for byte.
+
+        Args:
+            output: The new store's directory.
+            overwrite: Replace an existing `output`.
+            threads: Worker threads (default: all CPUs).
+
+        Returns:
+            `output`, as a `Path`.
+
+        Raises:
+            ValueError: `output` is this store.
+            FileExistsError: `output` exists and `overwrite=False`.
+        """
+        return self._rewrite(
+            output,
+            overwrite,
+            lambda out: _core.svar3_decompress(str(self.path), out, threads),
+        )
+
+    def _rewrite(
+        self, output: str | Path, overwrite: bool, run: Callable[[str], None]
+    ) -> Path:
+        """Run a whole-store rewrite `run(output)` into a cleared `output`."""
+        out = Path(output)
+        if out.exists() and out.resolve() == self.path.resolve():
+            raise ValueError("cannot write in place (output == source)")
+        out = _check_out(out, overwrite)
+        _clear_out(out)
+        try:
+            run(str(out))
+        except BaseException:
+            shutil.rmtree(out, ignore_errors=True)
+            raise
+        return out
 
     def write_view(
         self,

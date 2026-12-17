@@ -46,7 +46,7 @@ impl TryFrom<u8> for Codec {
 
 /// A decoded (hot) chunk is never larger than this; same order as H's bound
 /// (`cold_h::MAX_RAW_TOTAL`). The writer's real chunks are KB to a few MB.
-const MAX_HOT: u64 = 256 << 20;
+pub(crate) const MAX_HOT: u64 = 256 << 20;
 
 /// Codec Z: zstd of the hot chunk bytes at `level`. The frame records its
 /// content size, which [`z_decode`] relies on.

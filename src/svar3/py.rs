@@ -893,6 +893,66 @@ pub fn svar3_compose_meta(
     Ok(())
 }
 
+/// Write a cold copy of the store `source_dir` at `output_dir`
+/// (`SparseVar3.compress`): `codecs` are codec names (`"Z"`, `"H"`), `level`
+/// the zstd level.
+#[pyfunction]
+#[pyo3(signature = (source_dir, output_dir, codecs, level=19, threads=None))]
+pub fn svar3_compress(
+    py: Python,
+    source_dir: String,
+    output_dir: String,
+    codecs: Vec<String>,
+    level: i32,
+    threads: Option<usize>,
+) -> PyResult<()> {
+    use crate::svar3::cold::Codec;
+    let codecs = codecs
+        .iter()
+        .map(|c| match c.as_str() {
+            "Z" => Ok(Codec::Z),
+            "H" => Ok(Codec::H),
+            other => Err(PyValueError::new_err(format!(
+                "unknown codec {other:?}; expected \"Z\" or \"H\""
+            ))),
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    py.detach(|| {
+        guard(|| {
+            crate::svar3::compress::compress_store(
+                Path::new(&source_dir),
+                Path::new(&output_dir),
+                &codecs,
+                level,
+                threads,
+            )
+        })
+    })??;
+    Ok(())
+}
+
+/// Write a hot copy of the store `source_dir` at `output_dir`
+/// (`SparseVar3.decompress`).
+#[pyfunction]
+#[pyo3(signature = (source_dir, output_dir, threads=None))]
+pub fn svar3_decompress(
+    py: Python,
+    source_dir: String,
+    output_dir: String,
+    threads: Option<usize>,
+) -> PyResult<()> {
+    py.detach(|| {
+        guard(|| {
+            crate::svar3::compress::decompress_store(
+                Path::new(&source_dir),
+                Path::new(&output_dir),
+                threads,
+            )
+        })
+    })??;
+    Ok(())
+}
+
 /// `(field, op, threshold, keep_missing, scope)` from Python.
 type PyCallFilter = (usize, String, f64, bool, Option<Vec<u32>>);
 
@@ -1205,9 +1265,17 @@ impl PyContigReader3 {
 impl PyContigReader3 {
     /// `verify_checksums`: check each chunk's CRC-32 on first read
     /// ([`OpenOptions3`]); `ValueError` on a store without checksums.
+    /// `chunk_cache_bytes`: budget of the decoded-chunk cache of cold stores
+    /// (`OpenOptions3::chunk_cache_bytes`; per-query view caches can pin up
+    /// to 64 decoded chunks per concurrent task beyond it).
     #[new]
-    #[pyo3(signature = (store, contig, verify_checksums=false))]
-    fn new(store: String, contig: String, verify_checksums: bool) -> PyResult<Self> {
+    #[pyo3(signature = (store, contig, verify_checksums=false, chunk_cache_bytes=536870912))]
+    fn new(
+        store: String,
+        contig: String,
+        verify_checksums: bool,
+        chunk_cache_bytes: u64,
+    ) -> PyResult<Self> {
         let store = Path::new(&store);
         // Guarded as a backstop: `Meta3::load` / `ContigReader3::open` return
         // `io::Error` for the corruption they detect (a bad meta.json or
@@ -1218,7 +1286,7 @@ impl PyContigReader3 {
             .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
         let opts = OpenOptions3 {
             verify_checksums,
-            ..OpenOptions3::default()
+            chunk_cache_bytes,
         };
         let inner = guard(|| ContigReader3::open_with(store, &contig, &meta, opts))?.map_err(
             |e| match e.kind() {

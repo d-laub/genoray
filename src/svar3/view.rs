@@ -77,7 +77,7 @@ use super::sitelist;
 use super::tile::{HapSet, SiteFormat, Tile, Tiler};
 use super::write::{
     ChunkWriter, FormatSpec, IlenPrefix, StoreLock, committed_lens, create_dir, io_err,
-    read_prefix, write_site_ids, write_synced,
+    read_prefix, write_site_ids, write_sites_bin, write_synced,
 };
 
 /// Comparison of a [`CallFilter3`].
@@ -1007,12 +1007,16 @@ fn view_contig(
                 kept[1].len()
             )));
         }
-        write_synced(
-            &paths.callset_sites_bin(j, Class::Snp),
+        write_sites_bin(
+            &paths,
+            j,
+            Class::Snp,
             &sitelist::encode(&sites.snp_pos, &sites.snp_key),
         )?;
-        write_synced(
-            &paths.callset_sites_bin(j, Class::Indel),
+        write_sites_bin(
+            &paths,
+            j,
+            Class::Indel,
             &sitelist::encode(&sites.indel_pos, &sites.indel_key),
         )?;
         // INFO: the selected rows (SNP, then indel) in the stored dtype.
@@ -1207,6 +1211,15 @@ fn structure_of(meta: &Meta3) -> Result<serde_json::Value, ConversionError> {
         {
             opt.retain(|f| f != super::meta::FEATURE_PHASING);
         }
+        // `cold_chunks` is likewise a union: a source with cold chunks makes the
+        // result declare it.
+        if let Some(req) = o
+            .get_mut("features")
+            .and_then(|f| f.get_mut("required"))
+            .and_then(|f| f.as_array_mut())
+        {
+            req.retain(|f| f != super::meta::FEATURE_COLD_CHUNKS);
+        }
         if let Some(cs) = o.get_mut("callsets").and_then(|c| c.as_array_mut()) {
             for c in cs {
                 if let Some(c) = c.as_object_mut() {
@@ -1254,6 +1267,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     let mut contigs = Vec::new();
     let mut minor = 0;
     let mut phasing: Option<Phasing> = None;
+    let mut cold = false;
     for (store, wanted) in parts {
         let m = Meta3::load(store).map_err(io_err(format!(
             "read {}",
@@ -1265,6 +1279,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
             .map_err(io_err(format!("{}", store.display())))?;
         let s = structure_of(&m)?;
         minor = minor.max(m.format_minor);
+        cold |= m.has_cold_chunks();
         phasing = Some(phasing.map_or(m.phasing, |p| p.combine(m.phasing)));
         for c in wanted {
             let lens = m.committed.get(c).ok_or_else(|| {
@@ -1325,6 +1340,11 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     // Contigs of different phase status make a store of `mixed` phase.
     meta.phasing = phasing.unwrap_or_default();
     meta.declare_phasing();
+    // Contig directories (chunk codecs, `sites.bin.zst`) are copied verbatim.
+    meta.remove_cold_chunks();
+    if cold {
+        meta.declare_cold_chunks();
+    }
     meta.contigs = contigs.iter().map(|(c, _)| c.clone()).collect();
     meta.committed = contigs.into_iter().collect();
     Ok(meta)
