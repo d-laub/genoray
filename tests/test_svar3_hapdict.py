@@ -188,6 +188,7 @@ def _regions(seed: int, n: int = 20) -> list[tuple[int, int]]:
     return out
 
 
+@pytest.mark.filterwarnings("ignore:no intervals found:UserWarning")
 def test_hapdict_used(hd: SparseVar3, legacy: SparseVar3):
     assert _required(hd) == ["hap_dict"]
     assert _required(legacy) == []  # FORMAT fields force legacy on every chunk
@@ -206,6 +207,7 @@ def test_hapdict_decode_matches_vcf(data, hd: SparseVar3):
         gc, gm = _cells(calls), _cells(miss)
         flat = g.reshape(-1, g.shape[-1])  # (haps, variants), sample-major
         carried = (flat == 1).any(axis=0)  # sites with no carrier are not stored
+        assert ((flat == -1) & carried).any(), "fixture lost its no-calls"
         for r, (s, e) in enumerate(regions):
             sel = np.flatnonzero((pos0 >= s) & (pos0 < e))
             for h in range(flat.shape[0]):
@@ -234,6 +236,24 @@ def test_hapdict_reads_match_legacy_store(data, hd: SparseVar3, legacy: SparseVa
         )
 
 
+@pytest.mark.filterwarnings("ignore:no intervals found:UserWarning")
+@pytest.mark.xfail(
+    strict=True,
+    reason="subset_contigs copies the store-level hap_dict flag; declared-iff fix pending",
+)
+def test_subset_without_dict_chunks_drops_hap_dict(
+    tmp_path: Path, data, hd: SparseVar3
+):
+    gdc_vcf = _write_vcf(tmp_path / "gdc.vcf.gz", SAMPLES, _singletons(3, SAMPLES))
+    gdc = _build(tmp_path / "gdc.svar3", gdc_vcf)
+    cat_path = tmp_path / "cat.svar3"
+    SparseVar3.concat(cat_path, [hd, gdc])
+    out = tmp_path / "sub_gdc.svar3"
+    SparseVar3(cat_path).subset_contigs(out, ["chr3"])
+    assert _required(out) == []
+
+
+@pytest.mark.filterwarnings("ignore:no intervals found:UserWarning")
 def test_hapdict_store_ops(tmp_path: Path, data, hd: SparseVar3):
     _, _, vcf, _ = data
     regs = _regions(13)
@@ -254,7 +274,7 @@ def test_hapdict_store_ops(tmp_path: Path, data, hd: SparseVar3):
     app = SparseVar3(app_path)
     with pytest.warns(SparseVar3AppendWarning):
         app.append(vcf_b)
-    assert "hap_dict" in _required(app)
+    assert _required(app) == ["hap_dict"]
     assert app.verify()
     for contig in ("chr1", "chr2"):
         assert reads(app, contig, samples=SAMPLES) == reads(hd, contig)
@@ -272,14 +292,12 @@ def test_hapdict_store_ops(tmp_path: Path, data, hd: SparseVar3):
     for contig, src in (("chr1", hd), ("chr2", hd), ("chr3", gdc)):
         assert reads(cat, contig) == reads(src, contig)
 
-    # subset_contigs copies contig directories and the store-level feature
-    # list, so it may over-declare `hap_dict` (never under-declare).
+    # subset_contigs (the no-dictionary-chunk subset is its own xfail test).
     sub_hd = tmp_path / "sub_hd.svar3"
     cat.subset_contigs(sub_hd, ["chr2"])
     assert _required(sub_hd) == ["hap_dict"]
     sub_gdc = tmp_path / "sub_gdc.svar3"
     cat.subset_contigs(sub_gdc, ["chr3"])
-    assert set(_required(sub_gdc)) <= {"hap_dict"}
     for path, contig, src in ((sub_hd, "chr2", hd), (sub_gdc, "chr3", gdc)):
         sv = SparseVar3(path)
         assert sv.verify()
@@ -291,11 +309,12 @@ def test_hapdict_store_ops(tmp_path: Path, data, hd: SparseVar3):
     hd.write_view(("chr1", 0, 10 + STEP * N_SITES + 10), SAMPLES, view_all)
     v = SparseVar3(view_all)
     assert v.verify()
-    assert "hap_dict" in _required(v)
+    assert _required(v) == ["hap_dict"]
     assert reads(v, "chr1") == reads(hd, "chr1")
     keep = SAMPLES[3:23]
     view_sub = tmp_path / "view_sub.svar3"
     hd.write_view(("chr1", 0, 10 + STEP * N_SITES + 10), keep, view_sub)
     vs = SparseVar3(view_sub)
     assert vs.verify()
+    assert _required(vs) == ["hap_dict"]
     assert reads(vs, "chr1") == reads(hd, "chr1", samples=keep)
