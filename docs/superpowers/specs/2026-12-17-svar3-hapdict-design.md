@@ -214,7 +214,7 @@ header (`chunk.rs`, parent §6.1). Codec version stays 1. With the bit set:
 | 3 | zero |
 | 4 | `n_win` u32 = `ceil(n / S)` |
 | 4 | `row_bits` u32: bits of one haplotype's pattern-id row, `R = sum(w_k)` |
-| 4 | zero |
+| 4 | `data_bits` u32: exact length of the dictionary data in bits, before padding. It bounds the last pattern of the last window, whose sparse missing count is implied by its end. |
 | 16 × `n_win` | per window: `data_off` u32 (bit offset of the window's data in the dictionary data), `row_off` u32 (bit offset of the window's id inside a row, `W_k = sum(w_j, j < k)`), `U_k` u32 (distinct non-empty patterns, at most `B`; `block_size` has no upper bound), `w_k` u8 (id width, `ceil(log2(U_k + 1))`, 0 when `U_k = 0`), `w_ix` u8 (pattern-index width), 2 zero bytes |
 | pad | to 8 bytes |
 | words | **pattern-id rows**: `n_haps` rows of `R` bits, hap-major, LSB-first u64 words, no padding between rows. Hap `h`'s id in window `k` is the `w_k` bits at `h * R + W_k`. |
