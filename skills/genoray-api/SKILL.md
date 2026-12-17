@@ -1566,6 +1566,8 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
   *required* feature (upgrade genoray); unknown *optional* features are
   ignored when reading. `append` raises `OSError` (nothing written) on a
   store with any feature this genoray does not know.
+  SVAR3 stores may declare the required feature `hap_dict` (format_minor 4,
+  genoray >= the release that ships it); older genoray refuses them by name.
 - `SparseVar2(<svar3 store>)` raises `ValueError` pointing to `SparseVar3`.
 - `sv.append(source, reference=None, *, source_type="vcf", **kwargs) -> int`
   adds **new samples** as a new **callset** (new haplotype blocks) to an

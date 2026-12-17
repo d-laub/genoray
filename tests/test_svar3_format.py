@@ -79,6 +79,21 @@ def test_unknown_optional_feature_is_readable(store: Path):
     assert sv.verify() == {c: _n_chunks(store, c) for c in sv.contigs}
 
 
+def test_hap_dict_required_feature_is_known(store: Path):
+    _edit_meta(store, lambda m: m["features"]["required"].append("hap_dict"))
+    SparseVar3(store)
+
+
+def test_concat_unions_hap_dict(tmp_path: Path, store: Path):
+    a, b = SparseVar3(store).split_by_contig(tmp_path / "parts")
+    _edit_meta(a, lambda m: m["features"]["required"].append("hap_dict"))
+    out = tmp_path / "cat.svar3"
+    SparseVar3.concat(out, [a, b])
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["features"]["required"] == ["hap_dict"]
+    assert meta["format_minor"] >= 4
+
+
 def test_unknown_required_feature_is_refused(store: Path):
     _edit_meta(store, lambda m: m["features"]["required"].append("from_the_future"))
     with pytest.raises(OSError, match="from_the_future"):

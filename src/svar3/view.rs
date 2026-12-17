@@ -1206,6 +1206,15 @@ fn structure_of(meta: &Meta3) -> Result<serde_json::Value, ConversionError> {
         {
             opt.retain(|f| f != super::meta::FEATURE_PHASING);
         }
+        // `hap_dict` is likewise a union: a source with dictionary chunks makes
+        // the result declare it.
+        if let Some(req) = o
+            .get_mut("features")
+            .and_then(|f| f.get_mut("required"))
+            .and_then(|f| f.as_array_mut())
+        {
+            req.retain(|f| f != super::meta::FEATURE_HAP_DICT);
+        }
         if let Some(cs) = o.get_mut("callsets").and_then(|c| c.as_array_mut()) {
             for c in cs {
                 if let Some(c) = c.as_object_mut() {
@@ -1253,6 +1262,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     let mut contigs = Vec::new();
     let mut minor = 0;
     let mut phasing: Option<Phasing> = None;
+    let mut hap_dict = false;
     for (store, wanted) in parts {
         let m = Meta3::load(store).map_err(io_err(format!(
             "read {}",
@@ -1264,6 +1274,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
             .map_err(io_err(format!("{}", store.display())))?;
         let s = structure_of(&m)?;
         minor = minor.max(m.format_minor);
+        hap_dict |= m.has_hap_dict();
         phasing = Some(phasing.map_or(m.phasing, |p| p.combine(m.phasing)));
         for c in wanted {
             let lens = m.committed.get(c).ok_or_else(|| {
@@ -1324,6 +1335,13 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     // Contigs of different phase status make a store of `mixed` phase.
     meta.phasing = phasing.unwrap_or_default();
     meta.declare_phasing();
+    // Dictionary chunks are copied verbatim, so the result needs the reader.
+    meta.features
+        .required
+        .retain(|f| f != super::meta::FEATURE_HAP_DICT);
+    if hap_dict {
+        meta.declare_hap_dict();
+    }
     meta.contigs = contigs.iter().map(|(c, _)| c.clone()).collect();
     meta.committed = contigs.into_iter().collect();
     Ok(meta)
