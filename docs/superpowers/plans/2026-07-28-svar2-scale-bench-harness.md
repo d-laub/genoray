@@ -19,7 +19,7 @@ Every task's requirements implicitly include this section.
 - **Run `maturin develop --release` before any Python-level verification of a Rust change.** `pixi run test` does NOT rebuild the extension module, so Python tests silently run stale `.so` code.
 - **Bench data and temp files go under `$CLAUDE_JOB_DIR/tmp`, never `/tmp`.** `/tmp` is reaped on this cluster and has silently destroyed corpora mid-run.
 - **All commits follow Conventional Commits.** Never edit `CHANGELOG.md` — commitizen owns it.
-- **No public API changes in this plan.** Everything added is under `scripts/` or is trace-level Rust. `skills/genoray-api/SKILL.md` therefore needs no update; if a task finds itself changing a name reachable from `import genoray` without an underscore, stop and escalate.
+- **No public API changes in this plan.** Everything added is under `scripts/` or is trace-level Rust. `skills/genoray/SKILL.md` therefore needs no update; if a task finds itself changing a name reachable from `import genoray` without an underscore, stop and escalate.
 - **Multiprocessing worker functions MUST live in a module imported by name**, and entry points MUST be run as `python -m scripts.bench_svar2.<module>` from the repo root. Python 3.14 on Linux defaults to the `forkserver` start method; a pool worker in a `spec_from_file_location`-loaded module dies with `ModuleNotFoundError` → `BrokenProcessPool`.
 - **Slurm CPU pinning MUST use `os.sched_getaffinity(0)`,** never `0-(N-1)`. Slurm hands out non-contiguous CPU ids and `taskset -c 0-15` fails with "Invalid argument".
 - **Ploidy is 2 throughout.** `_DENSE_CHUNK_TARGET_BYTES = 256 * 1024 * 1024` and `_auto_chunk_size`'s 25,000 clamp are the production reference values.

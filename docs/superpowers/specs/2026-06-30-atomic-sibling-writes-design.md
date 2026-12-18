@@ -191,7 +191,7 @@ entered, so nothing on disk is touched until they pass.
 
 ## Documentation
 
-- `skills/genoray-api/SKILL.md`: add a one-line note that `.svar`/`.gvi` writes
+- `skills/genoray/SKILL.md`: add a one-line note that `.svar`/`.gvi` writes
   are atomic (written to a sibling tmp and renamed into place; a crash never
   leaves a partial output, and a transient `.<name>.tmp…` sibling may appear
   during a write). No public name/semantic change, so this is the only doc edit.

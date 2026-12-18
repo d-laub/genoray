@@ -124,7 +124,7 @@ breakend regex invites drift between the callable and the expr.
 ### 5. Docs / SKILL.md
 
 - Update the `write` docstring (see §1).
-- **No `skills/genoray-api/SKILL.md` change required.** SKILL.md documents the
+- **No `skills/genoray/SKILL.md` change required.** SKILL.md documents the
   Python import API, not CLI flags; the new helpers are underscore-private; and
   `is_symbolic` / `is_breakend` semantics are unchanged.
 

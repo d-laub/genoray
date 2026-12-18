@@ -37,7 +37,7 @@
 - `src/py_query_ranges.rs` — `bundle_from_dict` returns `PyResult<RangesBundle>`.
 - `tests/test_svar2_errors.py` — NEW pytest asserting exception types/messages.
 - `tests/test_svar2_from_vcf.py` — tighten the existing `raises(Exception)` symbolic test to `raises(ValueError)`.
-- `skills/genoray-api/SKILL.md` — add an **Errors** subsection.
+- `skills/genoray/SKILL.md` — add an **Errors** subsection.
 
 ---
 
@@ -1238,7 +1238,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
 ### Task 8: Document the exception contract in SKILL.md
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: Add an Errors subsection**
 
@@ -1268,7 +1268,7 @@ Expected: PASS (full Rust suite).
 - [ ] **Step 3: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(skill): document the genoray exception-type contract
 
 Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"

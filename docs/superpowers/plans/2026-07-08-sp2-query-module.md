@@ -16,7 +16,7 @@
 - **Stability guarantees (paths that MUST NOT change)** — downstream gvl `svar2-m6b-kernel` production imports: `genoray_core::query::ContigReader` (+ `::open`, `::lut_arrays`), `genoray_core::query::gather_haps_readbound` (signature changes only in Task 7+8), `genoray_core::query::BatchResultSplit` (+ all fields), `genoray_core::query::KeyRef`, `genoray_core::bits_get_bit`.
 - **Safe to relocate** (this repo's tests only): `overlap_sample`, `gather_ranges_readbound`, `decode_keyref_pub`, `decode_keyref_alt_pub`.
 - **Commit convention:** Conventional Commits. Pre-commit hooks run `cargo fmt`/`cargo check`/`cargo clippy`; must pass. End commit messages with `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
-- **No `skills/genoray-api/SKILL.md` change** — all symbols are `genoray_core` Rust, not reachable via `import genoray`.
+- **No `skills/genoray/SKILL.md` change** — all symbols are `genoray_core` Rust, not reachable via `import genoray`.
 - Line numbers below are current-tree references for orientation, **not** contracts — relocate symbols by name.
 
 ---
@@ -616,4 +616,4 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
 - [ ] `git grep -n "decode_keyref_pub\|decode_keyref_alt_pub\|_pub"` in `src/query/` — returns nothing.
 - [ ] `git grep -n "(bool, usize)" src/query/` — returns nothing (DenseClass migration complete).
 - [ ] gvl `svar2-m6b-kernel` builds + tests green against the SP-2 branch (Task 8).
-- [ ] Confirm no `import genoray` public name changed → no `skills/genoray-api/SKILL.md` edit (recorded in PR description).
+- [ ] Confirm no `import genoray` public name changed → no `skills/genoray/SKILL.md` edit (recorded in PR description).

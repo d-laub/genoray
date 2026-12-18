@@ -15,7 +15,7 @@
 - **Python tests:** `pixi run pytest tests/<file>.py -v` for a single file; `pixi run test` for the full suite (it regenerates fixtures via `gen_from_vcf.sh`).
 - **prek hooks** are already installed in this repo's git-common-dir; commits/pushes run them.
 - **Byte-identical output:** the optimization must produce on-disk field `values.bin` bytes identical to pre-optimization. This is the acceptance bar for Tasks 7–8.
-- **No public API change:** nothing reachable from `import genoray` changes name/semantics; `skills/genoray-api/SKILL.md` needs no edit (confirmed at close-out).
+- **No public API change:** nothing reachable from `import genoray` changes name/semantics; `skills/genoray/SKILL.md` needs no edit (confirmed at close-out).
 - **Off-limits:** the reader/htslib conversion path (known reader-bound; prior optimization round already done). Do not modify `vcf_reader.rs` for perf.
 - **Versioning:** do NOT bump the version or edit versioned `CHANGELOG.md` sections; accumulate entries under `## Unreleased` only.
 - Profiling artifacts (drivers, synthetic VCFs, callgrind out files) live under `$CLAUDE_JOB_DIR/tmp` and are NOT committed.
@@ -668,7 +668,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
 
 **Files:**
 - Modify: `CHANGELOG.md` (append under `## Unreleased`)
-- Verify (no edit expected): `skills/genoray-api/SKILL.md`
+- Verify (no edit expected): `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: `cargo asm` on the hot inner loops**
 
@@ -703,7 +703,7 @@ Fill `<X>/<Y>/<Z>` from Step 3.
 
 - [ ] **Step 5: Confirm no public API drift**
 
-Verify no `import genoray` name changed (all edits were private modules `merge`/`dense_merge`/`field_finalize`, internal-only). Confirm `skills/genoray-api/SKILL.md` needs no change:
+Verify no `import genoray` name changed (all edits were private modules `merge`/`dense_merge`/`field_finalize`, internal-only). Confirm `skills/genoray/SKILL.md` needs no change:
 
 Run: `git diff --name-only main...HEAD -- python/ | grep -v '_' || echo 'no public python surface touched'`
 Expected: no public (non-underscore) module changes → SKILL.md untouched. State this explicitly in the commit body.

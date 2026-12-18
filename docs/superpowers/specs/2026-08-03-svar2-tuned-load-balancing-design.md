@@ -236,7 +236,7 @@ SparseVar2.from_vcf(..., max_mem: int | str | None = None, tune: bool = False)
 ```
 
 `max_mem` parses through the existing helper in `_utils.py`. Both are public, so
-`skills/genoray-api/SKILL.md` updates in the same PR.
+`skills/genoray/SKILL.md` updates in the same PR.
 
 ### The `max_mem=None` default is a behavior change
 

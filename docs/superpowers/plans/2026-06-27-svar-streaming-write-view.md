@@ -12,7 +12,7 @@
 
 - All commits follow Conventional Commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`). (from `CLAUDE.md`)
 - Run tests via pixi: `pixi run pytest <path>`. (from `CLAUDE.md`)
-- No public-API change is expected (lazy index is internal; `.index` is preserved as a `pl.DataFrame`-returning cached property). If any public name/shape/behavior reachable from `import genoray` changes, update `skills/genoray-api/SKILL.md` in the same PR. (from `CLAUDE.md`)
+- No public-API change is expected (lazy index is internal; `.index` is preserved as a `pl.DataFrame`-returning cached property). If any public name/shape/behavior reachable from `import genoray` changes, update `skills/genoray/SKILL.md` in the same PR. (from `CLAUDE.md`)
 - Coordinate convention unchanged: 0-based half-open `[start, end)`; missing genotypes `-1`, dosages `np.nan`.
 - Output `.svar` must remain byte-format-readable by `SparseVar(...)`; index file path is `root / "index.arrow"` (`SparseVar._index_path`).
 - Test data lives at `tests/data/biallelic.vcf.svar` (fixtures `svar`, `svar_wv` already build it; `ddir = Path(__file__).parent / "data"`).
@@ -727,7 +727,7 @@ git commit -m "fix: compute genoray view default bounds lazily (no full-index ma
 ## Task 6: Full regression run + docs check
 
 **Files:**
-- Possibly modify: `skills/genoray-api/SKILL.md` (only if a public name/behavior changed — none expected).
+- Possibly modify: `skills/genoray/SKILL.md` (only if a public name/behavior changed — none expected).
 
 - [ ] **Step 1: Run the whole test suite (non-network)**
 
@@ -741,7 +741,7 @@ Expected: clean (run `ruff format genoray tests` and re-commit if it reformats).
 
 - [ ] **Step 3: Confirm no public-API surface changed**
 
-Review the diff for public names reachable from `import genoray` (no underscore). Expected: none changed — `.index` still returns a `pl.DataFrame`; `write_view`/`view` signatures unchanged; coordinate/missing-value conventions unchanged. Per `CLAUDE.md`, update `skills/genoray-api/SKILL.md` only if this review finds a change.
+Review the diff for public names reachable from `import genoray` (no underscore). Expected: none changed — `.index` still returns a `pl.DataFrame`; `write_view`/`view` signatures unchanged; coordinate/missing-value conventions unchanged. Per `CLAUDE.md`, update `skills/genoray/SKILL.md` only if this review finds a change.
 
 - [ ] **Step 4: Commit any docs/lint fixups (if any)**
 

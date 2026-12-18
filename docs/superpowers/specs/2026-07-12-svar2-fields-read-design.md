@@ -290,7 +290,7 @@ Tracked here so spec #3 can sequence, but implemented in GenVarLoader's own PR:
 
 ## Documentation / housekeeping
 
-- `skills/genoray-api/SKILL.md` — **mandatory** per `CLAUDE.md`'s public-API
+- `skills/genoray/SKILL.md` — **mandatory** per `CLAUDE.md`'s public-API
   rule: `SparseVar2(fields=…)`, `with_fields`, `available_fields`,
   `decode(fields=…)`, the canonical field-key convention, dtype/missing
   semantics.

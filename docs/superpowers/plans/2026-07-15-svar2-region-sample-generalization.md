@@ -21,7 +21,7 @@
 - Never edit `CHANGELOG.md`; write Conventional Commit messages. All commits end with the repo's `Co-Authored-By` trailer.
 - CI gate per task: the focused pytest + cargo commands listed in that task; `pixi run pytest tests -m "not network"` and `pixi run prek run --all-files` before PR readiness. Rust conversion tests run as `pixi run bash -lc 'cargo test --no-default-features --features conversion <filter>'`. Because readers now reference `svar2_view`, also run `pixi run bash -lc 'cargo check --no-default-features'` (query-only core) at least once (Task 1).
 - Rust cargo hooks bus-error on the NFS `target/`: `export CARGO_TARGET_DIR=/tmp/genoray-target` before any cargo/maturin/commit in this worktree.
-- Any change to a public name (`from_*` signatures, `regions_overlap` semantics) MUST update `skills/genoray-api/SKILL.md` (Task 7).
+- Any change to a public name (`from_*` signatures, `regions_overlap` semantics) MUST update `skills/genoray/SKILL.md` (Task 7).
 
 ---
 
@@ -39,7 +39,7 @@
 | `python/genoray/_svar2.py` | Public API | Shared `_normalize_svar2_regions`; wire regions/samples into `from_vcf_list`/`from_pgen`/`from_svar1`; docstrings. |
 | `python/genoray/_cli/__main__.py` | `genoray write` | Route `--regions*/--samples*` to pgen/svar1; reject `--samples*` for vcf-list form. |
 | `docs/source/svar.md` | User docs | All four methods, three overlap modes, per-record `variant` note. |
-| `skills/genoray-api/SKILL.md` | Agent API skill | Updated signatures + `regions_overlap` semantics. |
+| `skills/genoray/SKILL.md` | Agent API skill | Updated signatures + `regions_overlap` semantics. |
 | `tests/test_svar2_from_vcf.py`, `tests/test_svar2_from_pgen.py`, `tests/test_svar2_from_svar1.py`, `tests/cli/test_write_cli.py` | Tests | New region/sample/mode coverage. |
 | `tests/test_*_e2e.rs` | Rust tests | Reader-level mode filter + sample remap. |
 
@@ -659,13 +659,13 @@ git commit -m "feat(cli): route regions/samples to pgen and svar1 writes"
 
 **Files:**
 - Modify: `docs/source/svar.md`
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: Update `docs/source/svar.md`**
 
 Generalize the "Region/sample-restricted SVAR2 conversion" section to all four methods. Remove the "`regions_overlap=variant` … reserved for the follow-up sub-contig sharding" caveat (now supported). Document the three overlap modes with the per-record `variant` note, and that `from_vcf_list` takes no `samples`.
 
-- [ ] **Step 2: Update `skills/genoray-api/SKILL.md`**
+- [ ] **Step 2: Update `skills/genoray/SKILL.md`**
 
 Update the signatures of `from_vcf_list`, `from_pgen`, `from_svar1` to include `regions`/`merge_overlapping`/`regions_overlap` (and `samples` for pgen/svar1), and note the `regions_overlap` semantics + per-record `variant` behavior + caller-order sample guarantee. Confirm `from_vcf` already reflects #114.
 
@@ -682,7 +682,7 @@ pixi run prek run --all-files
 Expected: all green.
 
 ```bash
-git add docs/source/svar.md skills/genoray-api/SKILL.md
+git add docs/source/svar.md skills/genoray/SKILL.md
 git commit -m "docs: generalize SVAR2 region/sample conversion docs and skill"
 ```
 

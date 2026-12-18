@@ -236,7 +236,7 @@ PR readiness, `pixi run prek run --all-files` before push.
 - Update `docs/source/svar.md` region/sample section to cover all four methods,
   the three overlap modes (no longer "variant reserved"), and the per-record
   `variant` granularity note.
-- Update `skills/genoray-api/SKILL.md` — this changes public signatures on three
+- Update `skills/genoray/SKILL.md` — this changes public signatures on three
   methods (`from_vcf_list`, `from_pgen`, `from_svar1`) and the semantics of
   `regions_overlap` on `from_vcf`. Required per project CLAUDE.md.
 

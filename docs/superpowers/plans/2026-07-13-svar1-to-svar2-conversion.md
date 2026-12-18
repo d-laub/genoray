@@ -16,7 +16,7 @@
 - **SVAR1 `.npy` files are header-less raw binary** (written via `np.memmap`, not `np.save`) — mmap and cast via `bytemuck`; there is no `\x93NUMPY` header to skip.
 - **SVAR1 `index.arrow` `POS` column is 1-based.** `RawRecord.pos` is 0-based ⇒ `pos = POS - 1`.
 - **Coordinate/missing conventions unchanged:** 0-based half-open; SVAR1 has no missing genotypes (sparse stores non-ref only), so reconstructed `gt` is `0` (REF) or `1` (ALT1) — biallelic only.
-- **Public-API rule (CLAUDE.md):** any change reachable from `import genoray` without underscores MUST update `skills/genoray-api/SKILL.md` in the same PR. `SparseVar2.from_svar1` is public.
+- **Public-API rule (CLAUDE.md):** any change reachable from `import genoray` without underscores MUST update `skills/genoray/SKILL.md` in the same PR. `SparseVar2.from_svar1` is public.
 - **Conventional Commits** for every commit (`feat:`, `test:`, `docs:`).
 - **Rust build/test gotchas (from prior sessions):** export `CARGO_TARGET_DIR=/tmp/genoray-cargo-$$` before any cargo/commit to avoid an NFS linker bus error; run Rust tests via the `test-rust` task (`cargo test --no-default-features --features conversion`) or the equivalent — the default feature set fails to link the pyo3 test binary (`undefined symbol: _Py_Dealloc`).
 - **Rebuild the extension after Rust edits:** `pixi run maturin develop` (the editable install does NOT auto-recompile on import) before running any Python test that exercises new Rust.
@@ -30,7 +30,7 @@
 - **Modify** `src/lib.rs` — `pub mod svar1_reader;`, the `run_svar1_conversion_pipeline` pyfunction, and its `m.add_function(...)` registration.
 - **Modify** `python/genoray/_svar2.py` — the `from_svar1` classmethod + private helpers (`_read_svar1_metadata`, `_svar1_index_arrays`, `_svar1_fields_manifest`).
 - **Create** `tests/test_svar2_from_svar1.py` — validation/guard tests + round-trip parity + genotype-membership + field round-trip + `no_reference`.
-- **Modify** `skills/genoray-api/SKILL.md`, `CHANGELOG.md` — docs.
+- **Modify** `skills/genoray/SKILL.md`, `CHANGELOG.md` — docs.
 
 ---
 
@@ -1119,7 +1119,7 @@ git commit -m "test(svar2): from_svar1 round-trip parity + dosage carry-through"
 ## Task 6: Docs — SKILL.md + CHANGELOG
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `CHANGELOG.md`
 
 - [ ] **Step 1: Document `from_svar1` in SKILL.md**
@@ -1162,7 +1162,7 @@ Under `## Unreleased` → `### Added` in `CHANGELOG.md`:
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/genoray-cargo-$$
-git add skills/genoray-api/SKILL.md CHANGELOG.md
+git add skills/genoray/SKILL.md CHANGELOG.md
 git commit -m "docs(svar2): document SparseVar2.from_svar1"
 ```
 

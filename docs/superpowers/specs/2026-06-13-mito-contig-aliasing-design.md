@@ -94,5 +94,5 @@ M/MT equivalence is not handled.
 ## Documentation
 
 No public-API surface changes (`ContigNormalizer` is internal, `_utils.py`). No
-`skills/genoray-api/SKILL.md` update required. The fix only relaxes contig-name
+`skills/genoray/SKILL.md` update required. The fix only relaxes contig-name
 matching, which is already documented behavior.

@@ -221,7 +221,7 @@ builds on this seam rather than replacing it.
   per-variant `Arc` replacing a `F × N` grid) but confirm the chunk is dropped
   promptly after `dense2sparse_vk` so the `Arc`s free per chunk, not per contig.
 - **Public API.** No public surface changes (`format_by_carrier` is internal;
-  `max_mem`/`chunk_size` already shipped in PR #121). No `skills/genoray-api/SKILL.md`
+  `max_mem`/`chunk_size` already shipped in PR #121). No `skills/genoray/SKILL.md`
   update is required by this design — confirm before merge that nothing public moved.
 
 ## 6. Reproducing

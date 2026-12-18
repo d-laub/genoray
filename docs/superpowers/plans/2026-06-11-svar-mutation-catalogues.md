@@ -32,7 +32,7 @@
 - **Modify** `genoray/_svar.py` — add `SparseVar.annotate_mutations` and `SparseVar.mutation_matrix`; extend `SparseVarMetadata` with `mutcat_version`.
 - **Modify** `genoray/__init__.py` — export `Reference`.
 - **Modify** `pyproject.toml` — add `pysam` dependency.
-- **Modify** `skills/genoray-api/SKILL.md` — document new public surface.
+- **Modify** `skills/genoray/SKILL.md` — document new public surface.
 - **Create** `tests/test_reference.py`, `tests/test_mutcat.py`, `tests/test_svar_mutations.py`.
 
 ---
@@ -1366,7 +1366,7 @@ git commit -m "feat(svar): add mutation_matrix with per-allele/per-sample counti
 
 **Files:**
 - Modify: `genoray/__init__.py`
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Test: `tests/test_svar_mutations.py` (optional cross-check, network-marked)
 
 - [ ] **Step 1: Export `Reference`**
@@ -1397,7 +1397,7 @@ Expected: PASS.
 
 - [ ] **Step 4: Update SKILL.md**
 
-In `skills/genoray-api/SKILL.md`, add documentation (matching the file's existing style) for:
+In `skills/genoray/SKILL.md`, add documentation (matching the file's existing style) for:
 - `genoray.Reference` — `from_path(fasta, contigs=None)`, `fetch(contig, start, end)`; pysam-backed; `chr`-prefix agnostic.
 - `SparseVar.annotate_mutations(reference, *, write_back=True)` — classifies variants into SBS-96/DBS-78/ID-83, stores the int16 `mutcat` field per genotype entry; adjacent same-haplotype SNVs become DBS (5' = DBS code, 3' = `DBS_PARTNER`).
 - `SparseVar.mutation_matrix(kind, *, count="allele"|"sample")` — returns a Polars DataFrame (`MutationType` column + one column per sample); `kind ∈ {SBS96, DBS78, ID83}`.
@@ -1415,7 +1415,7 @@ Expected: PASS. Also run `ruff check genoray tests && ruff format --check genora
 - [ ] **Step 7: Commit**
 
 ```bash
-git add genoray/__init__.py skills/genoray-api/SKILL.md tests/test_svar_mutations.py
+git add genoray/__init__.py skills/genoray/SKILL.md tests/test_svar_mutations.py
 git commit -m "feat(svar): export Reference and document mutation catalogues in SKILL.md"
 ```
 

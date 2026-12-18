@@ -220,7 +220,7 @@ afterwards, that is a new measurement and a new issue.
 
 No public genoray name changes — `find_ranges_chunk` is a `PyContigReader`
 method and `_find_ranges_chunked` is underscore-private, so
-`skills/genoray-api/SKILL.md` needs no update.
+`skills/genoray/SKILL.md` needs no update.
 
 [mcvickerlab/genvarloader#405]: https://github.com/mcvickerlab/genvarloader/issues/405
 [mcvickerlab/genvarloader#407]: https://github.com/mcvickerlab/genvarloader/pull/407

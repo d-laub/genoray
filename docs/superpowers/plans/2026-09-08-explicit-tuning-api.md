@@ -51,7 +51,7 @@ by construction rather than by maintenance.
   is breaking: use `feat!:` and a `BREAKING CHANGE:` footer where the public
   surface changes. **Never edit `CHANGELOG.md` or the version by hand** — CI's
   release workflow owns both.
-- **Public API changes MUST update `skills/genoray-api/SKILL.md` in the same
+- **Public API changes MUST update `skills/genoray/SKILL.md` in the same
   work** (Task 11). This is a repo rule, not a nicety.
 - **Six `Tuning` fields, exactly**: `concurrent_chroms`, `reader_workers`,
   `overshard`, `dense_cap`, `merge_threads`, `sample_interval`. There is
@@ -94,7 +94,7 @@ by construction rather than by maintenance.
 | `src/executor.rs`, `src/shard_exec.rs` | Drop `trace_ll!` call sites |
 | `src/bin/bench_from_vcf_list.rs` | `--log-filter` flag |
 | 5 test files, 5 bench scripts | Migrate off env vars (Tasks 10, 11) |
-| `skills/genoray-api/SKILL.md`, `docs/source/svar.md`, `scripts/bench_svar2/README.md` | Docs (Task 11) |
+| `skills/genoray/SKILL.md`, `docs/source/svar.md`, `scripts/bench_svar2/README.md` | Docs (Task 11) |
 
 **Deleted**: `src/trace.rs`.
 
@@ -2127,7 +2127,7 @@ git commit -m "chore(bench): drive sweeps through CLI flags instead of GENORAY_*
 ### Task 11: Documentation
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md` (`:423-428`, `:1317`)
+- Modify: `skills/genoray/SKILL.md` (`:423-428`, `:1317`)
 - Modify: `docs/source/svar.md`
 - Modify: `scripts/bench_svar2/README.md:63`
 - Modify: `docs/roadmap/svar-2.md` (add an M17 entry)
@@ -2138,7 +2138,7 @@ git commit -m "chore(bench): drive sweeps through CLI flags instead of GENORAY_*
 
 - [ ] **Step 1: Update the skill**
 
-`skills/genoray-api/SKILL.md` is mandatory for any public-name change. Replace
+`skills/genoray/SKILL.md` is mandatory for any public-name change. Replace
 the `GENORAY_LOG` paragraphs at `:423-428` and `:1317` with:
 
 - the `Tuning` dataclass, its six fields, and the applicability table copied

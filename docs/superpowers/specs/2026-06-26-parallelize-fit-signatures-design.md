@@ -129,7 +129,7 @@ checks) stays in the parent process, before dispatch.
 ## Docs
 
 `fit_signatures` and `assign_signatures` are public API. Per `CLAUDE.md`'s public-API
-rule, update `skills/genoray-api/SKILL.md` to document the new `n_jobs` and `backend`
+rule, update `skills/genoray/SKILL.md` to document the new `n_jobs` and `backend`
 kwargs on both.
 
 ## Out of scope

@@ -215,7 +215,7 @@ change — `pixi run test` does not rebuild the `.so`.
 
 ## Docs
 
-Update `skills/genoray-api/SKILL.md`:
+Update `skills/genoray/SKILL.md`:
 
 - Reader `contig` arguments (`decode`, `region_counts`, `read_ranges`,
   `subset_contigs`, `annotate_mutations`) accept alternate naming schemes

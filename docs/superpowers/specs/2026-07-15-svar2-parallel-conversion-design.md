@@ -222,7 +222,7 @@ integration check.
 Conversion entry points (`SparseVar2.from_vcf`, `from_pgen`) keep their
 signatures; parallelism stays internal and budget-driven. If any user-visible
 name, kwarg, or behavior changes (e.g. a new threads/shard knob), the same PR
-updates `skills/genoray-api/SKILL.md` per repo policy. Expected: no public API
+updates `skills/genoray/SKILL.md` per repo policy. Expected: no public API
 change beyond possibly surfacing existing thread controls.
 
 ## 8. Risks

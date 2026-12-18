@@ -17,7 +17,7 @@
 - **Do not bump the version by hand.**
 - All commits follow Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `perf:`, `chore:`).
 - End every commit message with `Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>`.
-- Any change to a name reachable from `import genoray` without a leading underscore **must** update `skills/genoray-api/SKILL.md` in the same PR. This is enforced by `CLAUDE.md` and is not optional.
+- Any change to a name reachable from `import genoray` without a leading underscore **must** update `skills/genoray/SKILL.md` in the same PR. This is enforced by `CLAUDE.md` and is not optional.
 - Every name importable from `genoray._signatures` today must remain importable after the package split. Genoray's private API is imported across repos (GenVarLoader).
 - The forward-selection path must be bit-identical before and after this work. It is the default; no existing caller may change behaviour.
 - Run commands through pixi: `pixi run pytest ...`, `pixi run typecheck`. Do not invoke a bare `python`/`pytest`.
@@ -69,7 +69,7 @@ Only the `solver="nnls"`, `pcawg_rule=False` path is reproduced.
 | `python/genoray/_svar/_annotate.py` | `SparseVar.assign_signatures` gains `strategy=` and `criterion=`. |
 | `python/genoray/_svar2_mutcat.py` | `SparseVar2.assign_signatures` gains `strategy=` and `criterion=`. |
 | `tests/test_signatures_calibration.py` | Add the `Spa()`-vs-real-SPA agreement test. |
-| `skills/genoray-api/SKILL.md` | New public names, new kwargs, activity-scale semantics. |
+| `skills/genoray/SKILL.md` | New public names, new kwargs, activity-scale semantics. |
 | `docs/source/api.md` | New public names. |
 
 ---
@@ -2347,7 +2347,7 @@ EOF
 Required by `CLAUDE.md`. Not optional.
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`, `docs/source/api.md`, `python/genoray/_signatures/__init__.py`
+- Modify: `skills/genoray/SKILL.md`, `docs/source/api.md`, `python/genoray/_signatures/__init__.py`
 
 - [ ] **Step 1: Update the module docstring**
 
@@ -2380,7 +2380,7 @@ direction improves recovery; it does not fix that.
 """
 ```
 
-- [ ] **Step 2: Update `skills/genoray-api/SKILL.md`**
+- [ ] **Step 2: Update `skills/genoray/SKILL.md`**
 
 Three edits:
 
@@ -2462,7 +2462,7 @@ Run: `pixi run -e lint ruff check python/genoray tests && pixi run -e lint ruff 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md docs/source/api.md python/genoray/_signatures/__init__.py
+git add skills/genoray/SKILL.md docs/source/api.md python/genoray/_signatures/__init__.py
 git commit -m "$(cat <<'EOF'
 docs(signatures): document the Forward and Spa refit strategies
 

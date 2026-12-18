@@ -29,7 +29,7 @@ Python 3.10+ front end; pixi for envs; dhat for heap profiling; prek for hooks.
 - **`pixi run prek-install` before your first commit** (repo rule).
 - **Conventional Commits** (`feat:`, `fix:`, `perf:`, `docs:`, `test:`). Never edit
   `CHANGELOG.md` or bump versions by hand — CI owns them.
-- **Public API changes require the same-PR update to `skills/genoray-api/SKILL.md`**
+- **Public API changes require the same-PR update to `skills/genoray/SKILL.md`**
   (repo rule). Applies to Task 11 only.
 - **Long builds must run in the foreground.** `cargo build --release` here takes ~4 min;
   do not background it and report early.
@@ -64,7 +64,7 @@ Measured 2026-07-16 on real Hartwig VCFs. Beat these, don't just "look faster":
 | `src/rvk.rs` | `dense2sparse_vk`; route-before-densify + counting sort | 8, 9 |
 | `src/orchestrator.rs` | `VCF_LIST_HTSLIB_THREADS` | 10 |
 | `python/genoray/_svar2.py` | `_auto_chunk_size`, `from_vcf_list` docstring/kwargs | 11, 12 |
-| `skills/genoray-api/SKILL.md` | public API surface | 11 |
+| `skills/genoray/SKILL.md` | public API surface | 11 |
 
 ## Execution order and parallelism
 
@@ -1718,7 +1718,7 @@ too small** (ratio `32·F/P`), so `_auto_chunk_size` returns the unchanged 25,00
 
 **Files:**
 - Modify: `python/genoray/_svar2.py` (`_auto_chunk_size`, `from_vcf_list`)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Test: `tests/test_svar2_chunk_size.py` (create)
 
 **Interfaces:**
@@ -1828,7 +1828,7 @@ environment -- see the note under `from_vcf_list`.
 
 - [ ] **Step 6: Update the public API skill (repo rule)**
 
-`max_mem` is reachable from `import genoray`, so `skills/genoray-api/SKILL.md` must
+`max_mem` is reachable from `import genoray`, so `skills/genoray/SKILL.md` must
 document it in the same PR: add it to the `from_vcf_list` signature and to the kwargs
 table, with the worst-case-ceiling caveat.
 
@@ -1842,7 +1842,7 @@ Expected: all pass.
 - [ ] **Step 8: Commit**
 
 ```bash
-git add python/genoray/_svar2.py tests/test_svar2_chunk_size.py skills/genoray-api/SKILL.md
+git add python/genoray/_svar2.py tests/test_svar2_chunk_size.py skills/genoray/SKILL.md
 git commit -m "feat(svar2): make chunk_size field-aware and add a max_mem ceiling
 
 _auto_chunk_size budgeted only the presence grid, a term 112x smaller than staged

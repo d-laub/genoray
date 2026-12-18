@@ -1594,7 +1594,7 @@ Fill the job id, node, point count and CLI version from the run — they are the
 
 **Files:**
 - Modify: `src/budget.rs:143-155` (`RamLaw::VCF`), `:789-803` (add the VCF usable-law test)
-- Modify: `skills/genoray-api/SKILL.md:381-387`, `:466-468`
+- Modify: `skills/genoray/SKILL.md:381-387`, `:466-468`
 - Create: `docs/superpowers/plans/results/2026-08-11-vcf-ram-law-crossed.md`
 
 **Interfaces:**
@@ -1659,7 +1659,7 @@ Expected: no regressions against the pre-change baseline.
 
 - [ ] **Step 7: Update the public floor documentation**
 
-In `skills/genoray-api/SKILL.md`, update both `max_mem` floor passages (near lines 381-387 and 466-468) to the new VCF baseline and per-contig term. The repo's rule is explicit that public-facing text tracks these numbers.
+In `skills/genoray/SKILL.md`, update both `max_mem` floor passages (near lines 381-387 and 466-468) to the new VCF baseline and per-contig term. The repo's rule is explicit that public-facing text tracks these numbers.
 
 - [ ] **Step 8: Write the results doc**
 
@@ -1668,7 +1668,7 @@ Create `docs/superpowers/plans/results/2026-08-11-vcf-ram-law-crossed.md` scorin
 - [ ] **Step 9: Commit**
 
 ```bash
-git add src/budget.rs skills/genoray-api/SKILL.md docs/superpowers/plans/results/2026-08-11-vcf-ram-law-crossed.md
+git add src/budget.rs skills/genoray/SKILL.md docs/superpowers/plans/results/2026-08-11-vcf-ram-law-crossed.md
 git commit -m "perf(svar2): fit RamLaw::VCF as an envelope with a measured per-contig term
 
 RamLaw::VCF was an OLS mean fit, cc-blind while plan_sharded multiplies the

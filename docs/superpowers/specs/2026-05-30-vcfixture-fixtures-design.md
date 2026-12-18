@@ -142,7 +142,7 @@ and assert genoray output equals `oracle.genos(truth, idx)` etc.
 
 ## Non-goals / notes
 
-- **No public API change** → no `skills/genoray-api/SKILL.md` update needed
+- **No public API change** → no `skills/genoray/SKILL.md` update needed
   (test infra only). Called out so the CLAUDE.md SKILL rule isn't tripped.
 - plink2/bgzip orchestration stays in the shell script (not moved into Python).
 - GTF/CLI test data (`test_gtf_annotation.py`, `tests/cli/`) adopt the oracle

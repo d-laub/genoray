@@ -20,7 +20,7 @@
 - Never detach a process (`nohup`, `setsid`, `disown`, trailing `&`). Long or compute-heavy work goes to `sbatch`, never the login node.
 - Any cross-point timing comparison must pin `--nodelist`; node speed on this cluster varies 2.08×.
 - Scratch goes to `/local/$USER` (visible from compute nodes; `/tmp` inside a Slurm job is a private mount). Never write bulk output under `~/.claude`.
-- Public API rule: anything reachable from `import genoray` without a leading underscore requires the same PR to update `skills/genoray-api/SKILL.md`. Everything this plan touches is private — re-check against the final diff rather than assuming.
+- Public API rule: anything reachable from `import genoray` without a leading underscore requires the same PR to update `skills/genoray/SKILL.md`. Everything this plan touches is private — re-check against the final diff rather than assuming.
 - Run all commands from the worktree root, `/carter/users/dlaub/projects/genoray/.claude/worktrees/svar2-pgen-budget-planner`.
 
 ## File Structure

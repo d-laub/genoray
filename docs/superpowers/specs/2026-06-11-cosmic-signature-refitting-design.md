@@ -53,7 +53,7 @@ core instead of depending on SigProfilerMatrixGenerator.
   depending on SigProfiler packages.
 - A SigProfiler **calibration env + cross-check test** already exists for the
   mutcat work (commit `a1dfa69`); the refit cross-check follows the same model.
-- Public-API changes must update `skills/genoray-api/SKILL.md` (per CLAUDE.md).
+- Public-API changes must update `skills/genoray/SKILL.md` (per CLAUDE.md).
 
 ## Architecture
 
@@ -109,7 +109,7 @@ core instead of depending on SigProfilerMatrixGenerator.
 
 - Add `pooch` (fetch/cache) and `scipy` (NNLS) dependencies.
 
-### Modified: `skills/genoray-api/SKILL.md`
+### Modified: `skills/genoray/SKILL.md`
 
 - Document `fit_signatures`, `cosmic_signatures`, and
   `SparseVar.assign_signatures`, including the output orientation and threshold

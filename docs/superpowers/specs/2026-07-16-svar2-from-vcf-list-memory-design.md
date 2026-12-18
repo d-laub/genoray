@@ -479,7 +479,7 @@ policy is the caller's to set.
   genuinely use them. Scope the constant to the **vcf_list** path only — it already is —
   and measure wall-clock before/after on the bench.
 - **Public API.** `max_mem` on `from_vcf_list` is a new public kwarg ⇒
-  `skills/genoray-api/SKILL.md` must be updated in the same PR (repo rule).
+  `skills/genoray/SKILL.md` must be updated in the same PR (repo rule).
 - **The residual quadratic term.** §3.1 removes the O(V×N) data path, but the
   sample-major layout still writes one `sample_lengths` entry per (chunk, column),
   i.e. **Θ(V × N / chunk_size)**. That is genuinely quadratic in cohort size — but

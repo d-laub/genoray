@@ -20,7 +20,7 @@
 
 - `genoray/_mutcat.py` — Modify: add `NOT_ANNOTATED` to `SENTINELS` (`:135`); bump `MUTCAT_VERSION` to 3 (`:152`); add `contigs` param + scoping to `classify_variants` (`:760`).
 - `genoray/_svar.py` — Modify: add `mutcat_contigs` to `SparseVarMetadata` (`:461`); add `contigs` param + scope logic to `annotate_mutations` (`:1471`).
-- `skills/genoray-api/SKILL.md` — Modify: document `contigs=`, `NOT_ANNOTATED`, `mutcat_contigs`.
+- `skills/genoray/SKILL.md` — Modify: document `contigs=`, `NOT_ANNOTATED`, `mutcat_contigs`.
 - `tests/test_svar_mutations.py` — Modify: scoping, normalization, warning, raise, adjacency-suppression, metadata round-trip tests.
 - `tests/test_mutcat.py` — Modify: `classify_variants(contigs=...)` unit test.
 
@@ -546,10 +546,10 @@ git commit -m "feat(svar): contig scope + NOT_ANNOTATED + mutcat_contigs in anno
 
 ## Task 5: Update the public API skill doc
 
-Per `CLAUDE.md`, the same PR must update `skills/genoray-api/SKILL.md` for the new public surface: the `contigs=` kwarg, the `NOT_ANNOTATED` sentinel, and `mutcat_contigs`.
+Per `CLAUDE.md`, the same PR must update `skills/genoray/SKILL.md` for the new public surface: the `contigs=` kwarg, the `NOT_ANNOTATED` sentinel, and `mutcat_contigs`.
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md` (the `annotate_mutations` section, around `:304-338`)
+- Modify: `skills/genoray/SKILL.md` (the `annotate_mutations` section, around `:304-338`)
 
 - [ ] **Step 1: Update the signature and parameter docs**
 
@@ -583,13 +583,13 @@ In the "What it classifies" table, add a row:
 
 - [ ] **Step 3: Verify there are no other stale references**
 
-Run: `grep -n "annotate_mutations" skills/genoray-api/SKILL.md`
+Run: `grep -n "annotate_mutations" skills/genoray/SKILL.md`
 Expected: every shown signature/usage reflects the `contigs=` kwarg (the examples that omit it still work, since it defaults to `None`).
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(skill): document contigs= scope and NOT_ANNOTATED in annotate_mutations"
 ```
 

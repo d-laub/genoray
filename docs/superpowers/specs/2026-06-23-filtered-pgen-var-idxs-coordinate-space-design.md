@@ -106,7 +106,7 @@ win, asserted by a test.
 
 - Update the `PGEN.var_idxs` docstring: indices are 0-based **positions into the
   reader's filtered `_index`**, not file-global ids.
-- `skills/genoray-api/SKILL.md` does not currently document `var_idxs` or its
+- `skills/genoray/SKILL.md` does not currently document `var_idxs` or its
   coordinate space; update it only if the implementation decides to surface this
   name. The docstring change is mandatory regardless (per CLAUDE.md public-name
   rule).

@@ -26,7 +26,7 @@
 | `tests/data/gen_from_vcf.sh` | Generate `symbolic.vcf(.gz)` + symbolic PGEN | Modify |
 | `tests/_oracle.py` | `expected_ilen(truth, idx)` helper | Modify |
 | `tests/test_symbolic_ilen.py` | All symbolic ILEN / is_imprecise / span / filter tests | Create |
-| `skills/genoray-api/SKILL.md` | Document corrected ILEN, `is_imprecise`, filter guidance | Modify |
+| `skills/genoray/SKILL.md` | Document corrected ILEN, `is_imprecise`, filter guidance | Modify |
 
 ---
 
@@ -826,11 +826,11 @@ git commit -m "test: property test symbolic ILEN against vcfixture oracle"
 ## Task 10: Update SKILL.md
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: Locate the ILEN / exprs documentation**
 
-Run: `grep -n "ILEN\|is_symbolic\|exprs" skills/genoray-api/SKILL.md`
+Run: `grep -n "ILEN\|is_symbolic\|exprs" skills/genoray/SKILL.md`
 
 - [ ] **Step 2: Edit the doc**
 
@@ -844,7 +844,7 @@ Update the `genoray.exprs` section to state:
 - [ ] **Step 3: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(skill): document symbolic ILEN, is_imprecise, filter guidance"
 ```
 

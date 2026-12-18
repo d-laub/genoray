@@ -207,7 +207,7 @@ SparseVar2.from_pgen(
   `from_vcf`. `signatures=True` requires a reference, as in `from_vcf`.
 - CLI: `genoray write` dispatches on the `.pgen` suffix (its help text already
   claims VCF/PGEN).
-- `skills/genoray-api/SKILL.md` is updated in the same PR (CLAUDE.md requires it
+- `skills/genoray/SKILL.md` is updated in the same PR (CLAUDE.md requires it
   for any public-name change).
 - `CHANGELOG.md` gains an entry under `## Unreleased`.
 

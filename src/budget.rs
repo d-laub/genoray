@@ -1739,7 +1739,7 @@ mod tests {
 
     #[test]
     fn the_documented_max_mem_floors_match_the_planner() {
-        // These three figures are published in skills/genoray-api/SKILL.md. If
+        // These three figures are published in skills/genoray/SKILL.md. If
         // this test fails, the law changed and that document is now lying to
         // users about how much memory they need -- update BOTH.
         //

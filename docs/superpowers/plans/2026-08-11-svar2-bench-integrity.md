@@ -33,7 +33,7 @@
 | `scripts/bench_svar2/sweep.py` | `build_code_id`, `(point_id, code_id)` resume, honest summary, corpus pre-flight | 4, 5 |
 | `tests/bench/test_sweep.py` | Resume-key and pre-flight tests | 4, 5 |
 | `tests/bench/test_model.py` | `_ram_rows` drop-reporting test | 3 |
-| `skills/genoray-api/SKILL.md` | Record that structured log lines render their fields | 1 |
+| `skills/genoray/SKILL.md` | Record that structured log lines render their fields | 1 |
 
 ## Parallelism
 
@@ -53,7 +53,7 @@ Task 2 also edits the `concurrent_chroms_used` comment in `records.py` while Tas
 
 **Files:**
 - Modify: `src/logging.rs:157-179` (`FieldGrab` + its `Visit` impl), `src/logging.rs:234-255` (`ChannelLayer::on_event`)
-- Modify: `skills/genoray-api/SKILL.md:415-427` (the `log_level` bullet)
+- Modify: `skills/genoray/SKILL.md:415-427` (the `log_level` bullet)
 - Test: `src/logging.rs` `mod tests` (inline, ~line 340)
 
 **Interfaces:**
@@ -220,7 +220,7 @@ Expected: 341+ tests pass. Any test asserting on an exact log message may now se
 
 - [ ] **Step 7: Document the user-visible change**
 
-In `skills/genoray-api/SKILL.md`, in the `log_level` bullet (~line 415-427), append one sentence after the sentence ending `...and contig-name resolution against the reference when it differs from the source's own spelling)`:
+In `skills/genoray/SKILL.md`, in the `log_level` bullet (~line 415-427), append one sentence after the sentence ending `...and contig-name resolution against the reference when it differs from the source's own spelling)`:
 
 ```markdown
   Structured log lines render their fields inline as ` key=value` pairs
@@ -232,7 +232,7 @@ In `skills/genoray-api/SKILL.md`, in the `log_level` bullet (~line 415-427), app
 
 ```bash
 export CARGO_TARGET_DIR=/carter/users/dlaub/.claude/jobs/797354e0/tmp/cargo-target
-git add src/logging.rs skills/genoray-api/SKILL.md
+git add src/logging.rs skills/genoray/SKILL.md
 git commit -m "fix(svar2): carry structured tracing fields through the log channel
 
 FieldGrab forwarded only \`message\` and \`chrom\`, so every structured field

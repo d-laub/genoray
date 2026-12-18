@@ -83,7 +83,7 @@ Overall these modules are functionally solid and the numerically hot paths are p
 - **Effort:** S
 - **Risk:** none
 - **Problem:** `is_dtype` has no callers anywhere in `python/` (only its definition). `POLARS_V_IDX_TYPE` likewise has no usages — `_var_ranges.py` converts index dtypes via `np_to_pl_dtype` instead. Both are underscore-free (read as intended-public) but unused and not re-exported.
-- **Recommendation:** Delete both. If `is_dtype` is intended as a public TypeGuard for downstream users, it must be re-exported and documented in `skills/genoray-api/SKILL.md`; otherwise remove it.
+- **Recommendation:** Delete both. If `is_dtype` is intended as a public TypeGuard for downstream users, it must be re-exported and documented in `skills/genoray/SKILL.md`; otherwise remove it.
 
 ### [api-hygiene] `DTYPE` TypeVar defined twice (in `_types.py` and `_utils.py`)
 - **Location:** _types.py:11, _utils.py:18

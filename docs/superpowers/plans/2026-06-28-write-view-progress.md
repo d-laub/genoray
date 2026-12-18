@@ -15,7 +15,7 @@
 - Do NOT alter the fail-fast ordering from PR #75 (Bands A/B and the destructive `rmtree`/`mkdir` commit point). The bar begins only after that commit point.
 - Conventional Commits for every commit (`feat:`, `test:`, `docs:`).
 - Tests run via `pixi run pytest`. Lint via `ruff check genoray tests` + `ruff format genoray tests`.
-- CLAUDE.md policy: `write_view`/`--progress` are public names, so `skills/genoray-api/SKILL.md` MUST be updated in this PR (Task 3).
+- CLAUDE.md policy: `write_view`/`--progress` are public names, so `skills/genoray/SKILL.md` MUST be updated in this PR (Task 3).
 - The `rich` symbols `Progress` and `MofNCompleteColumn` are already imported at `genoray/_svar.py:30` — reuse them; do not re-import.
 
 ---
@@ -584,7 +584,7 @@ git commit -m "feat: add --progress flag to genoray view CLI"
 ### Task 3: Document `progress` / `--progress` in SKILL.md
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`.
+- Modify: `skills/genoray/SKILL.md`.
 
 **Interfaces:**
 - Consumes: the public `progress` kwarg (Task 1) and `--progress` flag (Task 2).
@@ -594,12 +594,12 @@ There is no dedicated `write_view` signature block in SKILL.md today; `write_vie
 
 - [ ] **Step 1: Locate the insertion point**
 
-Run: `pixi run python -c "p=open('skills/genoray-api/SKILL.md').read().splitlines(); print([i+1 for i,l in enumerate(p) if l.startswith('### Overview')])"`
+Run: `pixi run python -c "p=open('skills/genoray/SKILL.md').read().splitlines(); print([i+1 for i,l in enumerate(p) if l.startswith('### Overview')])"`
 Expected: prints the line number of the `### Overview` heading (the mutation-catalogue overview, ~line 300). Insert the new subsection immediately *before* that heading so it sits at the end of the preceding section.
 
 - [ ] **Step 2: Add the documentation subsection**
 
-Open `skills/genoray-api/SKILL.md` and insert this block on the blank line immediately before the `### Overview` heading found in Step 1 (keep one blank line above and below):
+Open `skills/genoray/SKILL.md` and insert this block on the blank line immediately before the `### Overview` heading found in Step 1 (keep one blank line above and below):
 
 ```markdown
 ### `write_view` progress bar
@@ -622,13 +622,13 @@ not it is enabled.
 
 - [ ] **Step 3: Verify the doc renders and references are consistent**
 
-Run: `pixi run python -c "s=open('skills/genoray-api/SKILL.md').read(); assert 'write_view' in s and '--progress' in s and 'progress=False' in s; print('ok')"`
+Run: `pixi run python -c "s=open('skills/genoray/SKILL.md').read(); assert 'write_view' in s and '--progress' in s and 'progress=False' in s; print('ok')"`
 Expected: prints `ok`.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs: document write_view progress option in SKILL.md"
 ```
 
@@ -664,7 +664,7 @@ Adds an opt-in, phase-level progress bar to `SparseVar.write_view` and the
   `False` (default), no `Progress` object is constructed and output bytes are
   unchanged.
 - `genoray view ... --progress` — same option on the CLI, default off.
-- `skills/genoray-api/SKILL.md` documents both.
+- `skills/genoray/SKILL.md` documents both.
 
 Stacked on #75; the bar begins only after that PR's fail-fast commit point.
 

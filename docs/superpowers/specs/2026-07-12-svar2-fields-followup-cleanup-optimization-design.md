@@ -25,7 +25,7 @@ existing PR #100 branch.
   re-open it here.
 - The read/query path for fields (that is spec #2 of the effort).
 - Any public API change. No new/renamed/removed names reachable from
-  `import genoray`; `skills/genoray-api/SKILL.md` is expected to need no change
+  `import genoray`; `skills/genoray/SKILL.md` is expected to need no change
   (to be confirmed at close-out).
 
 ## Sequencing
@@ -145,7 +145,7 @@ confirm codegen (no surprise bounds checks / spills) on the per-element path.
 - Re-profile the same fields-enabled run; report before/after: callgrind
   instructions retired, wall-time, and peak RSS for the finalize stage.
 - Add a human-readable entry under `## Unreleased` in `CHANGELOG.md`.
-- Confirm no `skills/genoray-api/SKILL.md` change is required (no public surface
+- Confirm no `skills/genoray/SKILL.md` change is required (no public surface
   touched).
 
 ## Guardrails & success criteria

@@ -89,7 +89,7 @@ This also gives a cheap local compatibility gate: `cargo check --features abi3`
 compiles the whole tree (including the `numpy` crate) under the limited API, so it
 fails fast if rust-numpy 0.29 or any pyo3 usage is abi3-incompatible.
 
-No public Python API name changes, so `skills/genoray-api/SKILL.md` does not need
+No public Python API name changes, so `skills/genoray/SKILL.md` does not need
 an update for this change.
 
 ## Wheel repair — portable tags

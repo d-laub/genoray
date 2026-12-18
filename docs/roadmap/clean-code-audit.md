@@ -55,7 +55,7 @@ the sub-projects noted; #0 fixes the standalone ones.
 
 Each sub-project is an independently-shippable spec → plan → PR, **behavior-preserving
 unless explicitly noted**. Any change to a public name reachable via `import genoray`
-without underscores carries a mandatory `skills/genoray-api/SKILL.md` update in the same PR
+without underscores carries a mandatory `skills/genoray/SKILL.md` update in the same PR
 (per `CLAUDE.md`). Ordered by recommended sequence.
 
 ### SP-0 — Quick wins  ·  size S  ·  risk low  ·  **first**  ·  *spec written*
@@ -159,5 +159,5 @@ SP-2 (query.rs) ─────► SP-3 (rust errors) ──┤  Rust track
    tests) staying green — except where a finding explicitly scopes a behavior change (the
    4 bug fixes; SP-3's panic→error; any SP-6 compat break).
 2. **No public-API change** except where an `api-hygiene`/SP-6 item scopes one — and any
-   such change updates `skills/genoray-api/SKILL.md` in the same PR.
+   such change updates `skills/genoray/SKILL.md` in the same PR.
 3. **Small, reviewable PRs** — no god-branch.

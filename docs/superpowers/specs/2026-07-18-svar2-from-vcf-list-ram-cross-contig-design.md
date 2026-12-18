@@ -173,7 +173,7 @@ remaining gain is not worth the complexity — state which.
 ## 7. Public-API / docs impact
 
 - If a memory-budget kwarg (e.g. `max_mem`) becomes public on `from_vcf_list`,
-  **`skills/genoray-api/SKILL.md` MUST be updated in the same PR** (project rule for any
+  **`skills/genoray/SKILL.md` MUST be updated in the same PR** (project rule for any
   change reachable from `import genoray` without underscores).
 - Update the peak-RAM model documented on #120 once measured (the honest model is
   `O(n_files) baseline + max_contig` after the fix, vs today's
@@ -186,7 +186,7 @@ remaining gain is not worth the complexity — state which.
 - Python: `genoray/_svar2.py` (`_auto_chunk_size`, optional `max_mem` surface).
 - Harness: `scripts/bench_from_vcf_list/generate_cohort.py` (parallelize gen),
   `scripts/bench_from_vcf_list/run_bench.py` (sweep + per-contig high-water + arena stats).
-- Docs/skill: `skills/genoray-api/SKILL.md` if the memory knob goes public.
+- Docs/skill: `skills/genoray/SKILL.md` if the memory knob goes public.
 
 ## 9. Benchmarking gotchas (from prior sessions)
 

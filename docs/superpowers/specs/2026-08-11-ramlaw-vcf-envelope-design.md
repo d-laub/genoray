@@ -269,7 +269,7 @@ research problem.
 ### Phase 4 — release
 
 `RamLaw` is Rust-internal, but the refit moves the documented `max_mem` floors,
-so `skills/genoray-api/SKILL.md`'s "~932 MB VCF baseline / ~3 GB PGEN" sentence
+so `skills/genoray/SKILL.md`'s "~932 MB VCF baseline / ~3 GB PGEN" sentence
 must be updated in the same PR — this repo's rule is that public-facing text
 tracks these changes. Close #158, open the follow-up issue for item C if
 Phase 0 did not resolve it, then let the release workflow's `commitizen` cut

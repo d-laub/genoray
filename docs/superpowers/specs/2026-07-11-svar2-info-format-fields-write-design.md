@@ -259,7 +259,7 @@ INFO adds only `V·width` per field — negligible.
 
 ## Documentation / housekeeping
 
-- `skills/genoray-api/SKILL.md` — new `InfoField`/`FormatField` public types and
+- `skills/genoray/SKILL.md` — new `InfoField`/`FormatField` public types and
   the `from_vcf(info_fields=, format_fields=)` kwargs (mandatory per the
   public-API rule in `CLAUDE.md`).
 - CHANGELOG entry under `## Unreleased` (Conventional Commits `feat:`).

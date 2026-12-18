@@ -23,7 +23,7 @@ Every task's requirements implicitly include this section.
 - **Compute-heavy work goes to `sbatch`, not the interactive session.** The login node runs at 30–75 loadavg; the same measurement has been observed at 5 s on a dedicated allocation and 300 s on the login node.
 - **Any cross-point timing comparison must pin `--nodelist`** and stamp the node in the results. Node speed on this cluster varies by 2.08× (151.9 s vs 73.2 s for an identical job).
 - **Conventional Commits** (`feat:`, `fix:`, `perf:`, `docs:`, `test:`, `refactor:`). Never edit `CHANGELOG.md` — commitizen owns it. Never bump the version by hand.
-- **Public API rule:** anything reachable from `import genoray` without a leading underscore that is added, renamed, or changed in meaning REQUIRES updating `skills/genoray-api/SKILL.md` in the same commit. `from_pgen(max_mem=)` is public.
+- **Public API rule:** anything reachable from `import genoray` without a leading underscore that is added, renamed, or changed in meaning REQUIRES updating `skills/genoray/SKILL.md` in the same commit. `from_pgen(max_mem=)` is public.
 - **Coordinate convention:** ranges are 0-based, half-open `[start, end)`.
 - **prek hooks must be installed** before committing (`pixi run prek-install`).
 
@@ -1851,7 +1851,7 @@ concurrency it actually dispatches, and dispatches longest-first using exact
 **Files:**
 - Modify: `python/genoray/_svar2.py` (`from_pgen` signature ~line 895, docstring, `_core` call ~line 1215)
 - Modify: `python/genoray/_cli/__main__.py` (`write_pgen` ~line 257 and its `from_pgen` call ~line 368)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Test: `tests/test_svar2_pgen_schedule_invariance.py` (Task 11)
 
 **Interfaces:**
@@ -1947,7 +1947,7 @@ Document it in the command's docstring, and pass it in the `SparseVar2.from_pgen
 
 - [ ] **Step 6: Update the skill doc**
 
-In `skills/genoray-api/SKILL.md`, find the `from_pgen` entry and add `max_mem` to its parameter list, with the whole-process-budget semantics and the detected-default behavior. Match the wording already used for `from_vcf`'s `max_mem` so the two read consistently.
+In `skills/genoray/SKILL.md`, find the `from_pgen` entry and add `max_mem` to its parameter list, with the whole-process-budget semantics and the detected-default behavior. Match the wording already used for `from_vcf`'s `max_mem` so the two read consistently.
 
 - [ ] **Step 7: Verify**
 
@@ -1969,7 +1969,7 @@ Expected: tests PASS, `max_mem` present with default `None`, `--max-mem` in the 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add python/genoray/_svar2.py python/genoray/_cli/__main__.py skills/genoray-api/SKILL.md
+git add python/genoray/_svar2.py python/genoray/_cli/__main__.py skills/genoray/SKILL.md
 git commit -m "feat(svar2): add max_mem to from_pgen
 
 Whole-process planning budget with from_vcf's semantics -- the budget buys
@@ -2211,6 +2211,6 @@ Run before opening the PR:
 - [ ] `pixi run maturin develop --release && pixi run pytest tests/ -q -m "not network"` — all pass
 - [ ] `pixi run pytest tests/bench/ -q` — all pass
 - [ ] `env -u VCFIXTURE_BIN pixi run pytest tests/bench/test_pgen_corpus.py -q` — external-tool tests SKIP, not fail
-- [ ] `skills/genoray-api/SKILL.md` documents `from_pgen(max_mem=)`
+- [ ] `skills/genoray/SKILL.md` documents `from_pgen(max_mem=)`
 - [ ] `RamLaw::PGEN` carries its R², n, and results-doc reference; no placeholder values
 - [ ] The results document records the node, allocation, and commit SHA of the fit
