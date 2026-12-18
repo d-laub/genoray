@@ -447,7 +447,7 @@ trailing `cosine_similarity`.
 
 SPA also reports L2 error %, and adding a trailing `l2_relative_error` column
 was considered. It is **not** added: the schema is documented in
-`skills/genoray-api/SKILL.md` and consumed downstream, and a second trailing
+`skills/genoray/SKILL.md` and consumed downstream, and a second trailing
 non-signature column breaks any caller slicing signature names positionally.
 The cost of the break outweighs the convenience. Reversible later if wanted —
 adding a column is a smaller decision than removing one.
@@ -581,7 +581,7 @@ This mirrors the check #212 ran.
 
 Required by `CLAUDE.md`, not optional:
 
-- `skills/genoray-api/SKILL.md`: the public-name list gains `Forward`, `Spa`,
+- `skills/genoray/SKILL.md`: the public-name list gains `Forward`, `Spa`,
   `Strategy`, `Metric`, `ActivityScale`; the `fit_signatures` and both
   `assign_signatures` entries gain `strategy=`; the note that forward-path
   activities are raw NNLS weights not summing to the burden, and SPA-path

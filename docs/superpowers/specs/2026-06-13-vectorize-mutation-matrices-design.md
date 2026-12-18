@@ -14,7 +14,7 @@ implementation on all common SBS/DBS/ID cases; rare/degenerate inputs
 
 This is a performance refactor. The public surface — `annotate_mutations`,
 `mutation_matrix`, the int16 code space, the sentinels, and `classify_variants`'
-signature and return type — is unchanged, so `skills/genoray-api/SKILL.md`
+signature and return type — is unchanged, so `skills/genoray/SKILL.md`
 needs no API update.
 
 ## Current state and bottleneck

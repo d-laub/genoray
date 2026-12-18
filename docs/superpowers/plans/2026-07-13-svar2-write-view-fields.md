@@ -23,7 +23,7 @@
 - **Python tests:** `pixi run -e py310 pytest <path>`.
 - **Prek hooks** must be installed; commits run cargo fmt/check/clippy (`-D warnings`) + pyrefly + commitizen. Fix `needless_range_loop` (use `.iter().enumerate()`) and `type_complexity` (`#[allow(clippy::type_complexity)]`, as elsewhere in `lib.rs`) preemptively.
 - **Conventional Commits** for every commit.
-- **Public-API rule:** `write_view(fields=, reference=)` behavior changes → update `skills/genoray-api/SKILL.md` and `CHANGELOG.md` (`## Unreleased`) in this work (Task 6).
+- **Public-API rule:** `write_view(fields=, reference=)` behavior changes → update `skills/genoray/SKILL.md` and `CHANGELOG.md` (`## Unreleased`) in this work (Task 6).
 - **Coordinate/missing conventions unchanged:** 0-based half-open internally; SVAR2 biallelic post-atomization. Fields are scalar-numeric (+ INFO Flag), matching `from_vcf`.
 - **No pipeline-core edits:** do NOT modify `chunk_assembler.rs`, `rvk.rs`, `field_finalize.rs`, `mutcat/annotate.rs` — they are already source-agnostic. If a task seems to need one, stop and reconsider.
 
@@ -36,7 +36,7 @@
 - **Modify** `src/lib.rs` (`run_view_pipeline`) — accept resolved field specs; drop the empty-fields guard; build `FieldSpec`s with concrete dtypes; signature post-pass when `reference=` given (Tasks 3, 4).
 - **Modify** `python/genoray/_svar2.py` (`write_view`) — pass resolved specs; drive recompute; docstring (Task 5).
 - **Test** `tests/test_svar2_source.rs`, `tests/test_view_pipeline.rs` (Rust); `tests/test_svar2_write_view.py` (Python).
-- **Modify** `skills/genoray-api/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md` (Task 6).
+- **Modify** `skills/genoray/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md` (Task 6).
 
 ---
 
@@ -281,7 +281,7 @@ git commit -m "feat(svar2): write_view fields + reference signature recompute (P
 ## Task 6: Docs (SKILL.md + CHANGELOG + roadmap)
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md`
+- Modify: `skills/genoray/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md`
 
 - [ ] **Step 1: Update `SKILL.md`.** Document that `write_view(fields=[...])` now carries INFO/FORMAT fields (was "not yet implemented"), and `reference=` recomputes the `mutcat` sidecar on the subset. Note `fields=None` = genotypes only; requesting `mutcat` without `reference` raises; output field dtypes preserve the source's.
 
@@ -291,7 +291,7 @@ git commit -m "feat(svar2): write_view fields + reference signature recompute (P
 
 - [ ] **Step 4: Commit.**
 ```bash
-git add skills/genoray-api/SKILL.md CHANGELOG.md docs/roadmap/data-model.md
+git add skills/genoray/SKILL.md CHANGELOG.md docs/roadmap/data-model.md
 git commit -m "docs(svar2): document write_view field carry-through + signature recompute"
 ```
 

@@ -155,7 +155,7 @@ This is a verification pass, not a rewrite. Confirm no method silently assumes
 
 Per the project `CLAUDE.md`, the same PR updates the public-API skill and docs:
 
-- `skills/genoray-api/SKILL.md` — change the "Ploidy is always 2" convention
+- `skills/genoray/SKILL.md` — change the "Ploidy is always 2" convention
   line to note that ploidy is 2 unless written with `haploid=True`, in which
   case it is 1; document the `haploid` kwarg on `from_vcf` / `from_pgen`.
 - `docs/source/svar.md` — document the `haploid` write option and the

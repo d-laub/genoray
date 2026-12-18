@@ -445,7 +445,7 @@ roughly 25 % of the `positions.bin` stream for var_key-heavy stores.
 
 ## Post-implementation requirements
 
-- `skills/genoray-api/SKILL.md` gains `annotate_clusters` and the
+- `skills/genoray/SKILL.md` gains `annotate_clusters` and the
   `cluster_class` field/codebook (repo rule: public API changes ship
   with their skill update).
 - `CHANGELOG.md` is untouched (commitizen owns it); commits use

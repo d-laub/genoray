@@ -22,7 +22,7 @@
 - `genoray/_svar.py` — add `_write_filtered_index` helper; rework `from_vcf`, `from_pgen`, `_process_contig_vcf`, `_process_contig_pgen`.
 - `genoray/_cli/__main__.py` — `--skip-symbolic-alts` constructs source filter for VCF and PGEN.
 - `genoray/exprs.py` — fix `is_symbolic` docstring.
-- `skills/genoray-api/SKILL.md` — remove kwarg, document filter inheritance.
+- `skills/genoray/SKILL.md` — remove kwarg, document filter inheritance.
 - `tests/test_svar_filtering.py` — new test file (replaces `tests/test_skip_symbolic_alts.py`).
 
 ## Shared test fixture
@@ -695,11 +695,11 @@ filter inheritance; supports both VCF and PGEN sources."
 
 ### Task 6: Docs — `is_symbolic` docstring + SKILL.md
 
-**Why:** CLAUDE.md requires `skills/genoray-api/SKILL.md` to track public-API changes. Remove the deleted kwarg, keep `is_symbolic`, and document filter inheritance.
+**Why:** CLAUDE.md requires `skills/genoray/SKILL.md` to track public-API changes. Remove the deleted kwarg, keep `is_symbolic`, and document filter inheritance.
 
 **Files:**
 - Modify: `genoray/exprs.py` (`is_symbolic` docstring ~44-61)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: Rewrite the `is_symbolic` docstring**
 
@@ -736,7 +736,7 @@ is filtered to match.
 
 - [ ] **Step 2: Update SKILL.md**
 
-In `skills/genoray-api/SKILL.md`:
+In `skills/genoray/SKILL.md`:
 - In the VCF constructor snippet, remove the `skip_symbolic_alts=True,` line and add a comment line showing symbolic filtering via the filter pair, e.g.:
   `    pl_filter=~genoray.exprs.is_symbolic,  # drop <DEL>/<INS>/... ; pair with matching `filter``
 - In the `SparseVar.from_vcf` build snippet, remove `skip_symbolic_alts=True)  # opt-in...` and the trailing comment; restore the prior call signature.
@@ -751,7 +751,7 @@ Expected: matches only in `genoray/_cli/__main__.py` (the CLI flag name + docstr
 - [ ] **Step 4: Commit**
 
 ```bash
-git add genoray/exprs.py skills/genoray-api/SKILL.md
+git add genoray/exprs.py skills/genoray/SKILL.md
 git commit -m "docs: update is_symbolic docstring and SKILL.md for filter inheritance
 
 Removes references to the deleted skip_symbolic_alts flag; documents that

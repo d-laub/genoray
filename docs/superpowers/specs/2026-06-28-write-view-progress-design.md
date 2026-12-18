@@ -112,7 +112,7 @@ no-op, and the write path is byte-identical to today.
 ## Docs (required by CLAUDE.md — public name added)
 
 - `write_view` docstring: document the `progress` parameter.
-- `skills/genoray-api/SKILL.md`: add `progress` to the `write_view`
+- `skills/genoray/SKILL.md`: add `progress` to the `write_view`
   signature/kwargs and document the `--progress` CLI flag.
 
 ## Behavior guarantees

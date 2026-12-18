@@ -16,7 +16,7 @@
 - **Bulk cohort is speed/memory ONLY** — no VcfBuilder, no GroundTruth. Correctness lives on the small-data oracle.
 - **Never guess the fix before Phase B localizes it.** A blank measurement slot means stop and measure.
 - **Bench/build hygiene:** export a local `CARGO_TARGET_DIR` (NFS `target/` bus-errors on debug/dhat mmap); `maturin develop --release` before any Python-level perf check (`pixi run test` does NOT rebuild the `.so`); park cohorts/results in `$CLAUDE_JOB_DIR/tmp` (`/tmp` is reaped); Rust tests run under `cargo test --no-default-features` and filter by `--test <file>`, not bare name.
-- **Public-API rule:** if any public name reachable from `import genoray` (without underscores) changes, update `skills/genoray-api/SKILL.md` in the same PR. (`max_mem` already exists and is documented — only touch SKILL.md if you add/rename a kwarg.)
+- **Public-API rule:** if any public name reachable from `import genoray` (without underscores) changes, update `skills/genoray/SKILL.md` in the same PR. (`max_mem` already exists and is documented — only touch SKILL.md if you add/rename a kwarg.)
 - **Commits:** Conventional Commits; never edit `CHANGELOG.md` (commitizen owns it); never bump the version by hand.
 
 ## File Structure
@@ -366,12 +366,12 @@ Expected: a small table of (arena_max → MaxRSS, wall_s). If a cap helps RSS wi
 
 - [ ] **Step 2: Record the recommendation (docs only)**
 
-Append the trade-off table to the baseline report; if net-positive, add a one-paragraph note to the `from_vcf_list` docstring pointing users at `MALLOC_ARENA_MAX` for extreme N. If the API surface (docstring) changes, mirror it in `skills/genoray-api/SKILL.md`.
+Append the trade-off table to the baseline report; if net-positive, add a one-paragraph note to the `from_vcf_list` docstring pointing users at `MALLOC_ARENA_MAX` for extreme N. If the API surface (docstring) changes, mirror it in `skills/genoray/SKILL.md`.
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add docs/superpowers/plans/2026-07-18-svar2-from-vcf-list-ram-cross-contig-baseline.md python/genoray/_svar2.py skills/genoray-api/SKILL.md
+git add docs/superpowers/plans/2026-07-18-svar2-from-vcf-list-ram-cross-contig-baseline.md python/genoray/_svar2.py skills/genoray/SKILL.md
 git commit -m "docs(svar2): record MALLOC_ARENA_MAX trade-off for large from_vcf_list cohorts (#120)"
 ```
 
@@ -421,7 +421,7 @@ git commit -m "perf(svar2): window the from_vcf_list per-contig gather to bound 
 
 **Files:**
 - Modify: `docs/superpowers/plans/2026-07-18-svar2-from-vcf-list-ram-cross-contig-baseline.md` (final results)
-- Modify: `skills/genoray-api/SKILL.md` (only if any public kwarg changed)
+- Modify: `skills/genoray/SKILL.md` (only if any public kwarg changed)
 
 **Interfaces:** Consumes all prior tasks. Produces the #120 close-out evidence: peak RSS < 64 GB at N=7,089 (or the honest gap + next lever).
 

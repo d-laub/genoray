@@ -41,7 +41,7 @@ pytest, prek/ruff.
 - **Commit convention:** Conventional Commits (`feat:`, `fix:`, `refactor:`,
   `test:`, `docs:`, `perf:`). Never edit `CHANGELOG.md` — commitizen owns it.
 - **Public API rule:** any change to a name reachable from `import genoray`
-  without an underscore MUST update `skills/genoray-api/SKILL.md` in the same
+  without an underscore MUST update `skills/genoray/SKILL.md` in the same
   change. Task 6 covers this.
 - **New tuning constants must carry their provenance.** `W_TARGET`,
   `MERGE_RESERVE_DIV`, `UNITS_TARGET_CHUNKS`, `PENDING_BUDGET_CHUNKS` are
@@ -1698,7 +1698,7 @@ git commit -m "feat(svar2): expose reader_workers on from_vcf and the write CLI"
 ### Task 6: Update the installable API skill
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md` (line 256 signature, the `threads`
+- Modify: `skills/genoray/SKILL.md` (line 256 signature, the `threads`
   bullet at 305-312, the shared-CLI-options paragraph at ~1045)
 
 **Interfaces:**
@@ -1711,7 +1711,7 @@ change. `reader_workers` is such a name.
 
 - [ ] **Step 1: Update the `from_vcf` signature line**
 
-At `skills/genoray-api/SKILL.md:256`, insert `reader_workers=None,`
+At `skills/genoray/SKILL.md:256`, insert `reader_workers=None,`
 immediately after `threads=None,` in the signature string.
 
 - [ ] **Step 2: Correct the `threads` bullet**
@@ -1794,7 +1794,7 @@ floor because it is honoured or refused rather than degraded, and give the
 - [ ] **Step 5: Verify nothing else in SKILL.md still claims there is no knob**
 
 ```bash
-rg -n "no separate knob|reader_workers|--reader-workers" skills/genoray-api/SKILL.md
+rg -n "no separate knob|reader_workers|--reader-workers" skills/genoray/SKILL.md
 ```
 
 Expected: no `no separate knob` hit remains. Do NOT expect exactly three
@@ -1806,7 +1806,7 @@ mention is TRUE, not that they number three.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(skill): document reader_workers on from_vcf and write vcf"
 ```
 
@@ -1899,7 +1899,7 @@ def test_explicit_reader_workers_matches_the_derived_default(
 
 - [ ] **Step 3: Pin the documented `max_mem` floors against the planner**
 
-Task 6 rewrites `skills/genoray-api/SKILL.md`'s published `max_mem` floor
+Task 6 rewrites `skills/genoray/SKILL.md`'s published `max_mem` floor
 figures. Those numbers came from a hand evaluation of the RAM law and nothing
 stops them drifting silently the next time a coefficient or the per-`w` charge
 moves -- which is exactly how they became wrong in the first place. Add a test
@@ -1908,7 +1908,7 @@ to `src/budget.rs`'s `mod tests` that pins them to the planner itself:
 ```rust
 #[test]
 fn the_documented_max_mem_floors_match_the_planner() {
-    // These three figures are published in skills/genoray-api/SKILL.md. If
+    // These three figures are published in skills/genoray/SKILL.md. If
     // this test fails, the law changed and that document is now lying to
     // users about how much memory they need -- update BOTH.
     //

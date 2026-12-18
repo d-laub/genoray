@@ -28,7 +28,7 @@ staying green. There is exactly **one** deliberate public-surface change — fol
 is landed **in lockstep** with a matching update to the downstream GenVarLoader
 `svar2-m6b-kernel` branch (see [Downstream coordination](#downstream-coordination)).
 
-**No `skills/genoray-api/SKILL.md` change.** Every symbol touched is a `genoray_core` Rust
+**No `skills/genoray/SKILL.md` change.** Every symbol touched is a `genoray_core` Rust
 name, not reachable via `import genoray`. The Python public API is untouched.
 
 ## Downstream coordination
@@ -194,5 +194,5 @@ lockstep.
 1. **Behavior-preserving**, gated on the existing test suites staying green — except the one
    scoped `gather_haps_readbound` signature change, which is source-compatible-by-coordination
    (all known call sites updated in lockstep).
-2. **No `import genoray` public-API change** → no `skills/genoray-api/SKILL.md` update.
+2. **No `import genoray` public-API change** → no `skills/genoray/SKILL.md` update.
 3. **Small, reviewable PRs** — no god-branch; commit sequence above.

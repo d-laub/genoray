@@ -9,7 +9,7 @@
 `SparseVar.annotate_mutations` passes the variant index to `classify_variants`
 without converting `POS` from 1-based to 0-based. `SparseVar.index.POS` is stored
 **1-based** (preserved from the source VCF, and documented as such in
-`skills/genoray-api/SKILL.md:188`), but `classify_variants` uses `POS` directly as
+`skills/genoray/SKILL.md:188`), but `classify_variants` uses `POS` directly as
 a 0-based reference coordinate. Every variant's reference context is therefore
 fetched one base to the right.
 

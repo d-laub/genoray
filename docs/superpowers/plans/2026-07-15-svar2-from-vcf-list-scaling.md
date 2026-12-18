@@ -14,7 +14,7 @@
 - **Rust tests:** `pixi run test-rust` == `cargo test --no-default-features --features conversion`. Never plain `cargo test` (pyo3 `extension-module` fails to link: `undefined symbol: _Py_Dealloc`).
 - **NFS build guard:** `export CARGO_TARGET_DIR=/tmp/genoray-cargo-$$` before any cargo/commit that triggers cargo hooks (NFS `target/` bus-errors the lint-env cargo hooks).
 - **prek hooks** must be installed before committing/pushing (`pixi run prek-install`).
-- **Public-surface rule:** any change reachable from `import genoray` without underscores (kwargs, defaults' documented semantics, return shapes) requires the **same PR** to update `python/genoray/_svar2.py` docstrings **and** `skills/genoray-api/SKILL.md`.
+- **Public-surface rule:** any change reachable from `import genoray` without underscores (kwargs, defaults' documented semantics, return shapes) requires the **same PR** to update `python/genoray/_svar2.py` docstrings **and** `skills/genoray/SKILL.md`.
 - **Commit convention:** Conventional Commits (`feat:`/`fix:`/`docs:`/`chore:`/`perf:`). Never edit `CHANGELOG.md`.
 - **dhat isolation:** the `#[global_allocator]` and `dhat::Profiler` live only behind the `dhat-heap` cargo feature and only in the bench binary — never compiled into the shipped `_core` cdylib.
 
@@ -31,7 +31,7 @@
 - `tests/test_svar2_from_vcf_list_parity.py` — `hash_store` helper + golden-hash parity gate (Task 4).
 - `python/genoray/_svar2.py` — `from_vcf_list` `chunk_size` budget default (Task 6); `max_mem` knob (Task 8).
 - `src/vcf_list_reader.rs` — frontier min-heap (Task 7); staged/parallel merge (Task 9).
-- `skills/genoray-api/SKILL.md` — public-surface updates (Tasks 6, 8).
+- `skills/genoray/SKILL.md` — public-surface updates (Tasks 6, 8).
 - `docs/superpowers/plans/2026-07-15-svar2-from-vcf-list-scaling-baseline.md` — recorded baseline numbers (Task 5).
 
 ---
@@ -581,7 +581,7 @@ This task is investigation, not TDD. Do not change library code.
 
 **Files:**
 - Modify: `python/genoray/_svar2.py` (`from_vcf_list` signature + body, ~line 832 and ~line 979)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Test: `tests/test_svar2_from_vcf_list.py` (add one test)
 
 **Interfaces:**
@@ -625,14 +625,14 @@ Update the docstring: `chunk_size` now "defaults to a memory-budget-derived valu
 Run: `pixi run pytest tests/test_svar2_from_vcf_list.py tests/test_svar2_from_vcf_list_parity.py -v`
 Expected: PASS (parity green ⇒ output unchanged).
 
-- [ ] **Step 5: Update `skills/genoray-api/SKILL.md`**
+- [ ] **Step 5: Update `skills/genoray/SKILL.md`**
 
 Update the `from_vcf_list` entry's `chunk_size` description to match the new default semantics (budget-derived when omitted).
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray-api/SKILL.md
+git add python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray/SKILL.md
 git commit -m "perf(svar2): budget-derive from_vcf_list chunk_size so dense RAM is flat in N"
 ```
 
@@ -703,7 +703,7 @@ git commit -m "perf(svar2): frontier min-heap makes from_vcf_list merge selectio
 
 ### Task 8: `max_mem` memory-budget knob (public API)
 
-Add `max_mem: int | str | None` to `from_vcf_list` (parse via the existing memory-string helper in `_utils`), sizing `chunk_size` (and, if Task 9 lands, the merge batch size / max-open-files) from it. Update the docstring, `skills/genoray-api/SKILL.md`, and add a test asserting a small `max_mem` yields a smaller `chunk_size`. Document the resulting peak-RAM model. **Gate:** worth doing regardless, but its knobs depend on which Phase 3 fixes land.
+Add `max_mem: int | str | None` to `from_vcf_list` (parse via the existing memory-string helper in `_utils`), sizing `chunk_size` (and, if Task 9 lands, the merge batch size / max-open-files) from it. Update the docstring, `skills/genoray/SKILL.md`, and add a test asserting a small `max_mem` yields a smaller `chunk_size`. Document the resulting peak-RAM model. **Gate:** worth doing regardless, but its knobs depend on which Phase 3 fixes land.
 
 ### Task 9: Staged / parallel k-way merge (R2 + S2) — CONDITIONAL
 

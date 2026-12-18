@@ -21,7 +21,7 @@
   - Add `_subset_var_idxs_and_recompute_af(out_path, n_total, n_out, ploidy, with_dosages)` — bincount MAC over `variant_idxs.npy`, remap surviving ids in place, return `(survivor_rows, af)`.
   - Rework `from_vcf` and `from_pgen`: new params, resolution, per-contig keep dispatch, deferred index + MAC-drop finalize.
   - Rework `_process_contig_vcf` (add `caller_samples`, per-contig `keep_local`) and `_process_contig_pgen` (add `sample_subset`).
-- **Modify** `skills/genoray-api/SKILL.md`, `CHANGELOG.md` — public-API + changelog.
+- **Modify** `skills/genoray/SKILL.md`, `CHANGELOG.md` — public-API + changelog.
 - **Create** `tests/test_svar_from_subset.py` — end-to-end + equivalence-oracle tests.
 
 No new modules.
@@ -1198,7 +1198,7 @@ git commit -m "test(svar): error paths + dosage coverage for conversion subsetti
 
 **Files:**
 - Modify: `genoray/_svar.py` (`from_vcf`, `from_pgen` docstrings)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `CHANGELOG.md`
 
 ### - [ ] Step 8.1: Add docstring sections for the new params
@@ -1228,7 +1228,7 @@ In both `from_vcf` and `from_pgen`, extend the `Parameters` section. Add verbati
 
 ### - [ ] Step 8.2: Update SKILL.md
 
-In `skills/genoray-api/SKILL.md`, find the SparseVar quick-reference block (around the `SparseVar.from_pgen("out.svar", ...)` example near line 142 and the filter note near line 145) and add a line documenting the new kwargs. Add after the existing `from_vcf`/`from_pgen` filter note:
+In `skills/genoray/SKILL.md`, find the SparseVar quick-reference block (around the `SparseVar.from_pgen("out.svar", ...)` example near line 142 and the filter note near line 145) and add a line documenting the new kwargs. Add after the existing `from_vcf`/`from_pgen` filter note:
 
 ```markdown
 - `SparseVar.from_vcf` / `from_pgen` accept `regions=`, `samples=`,
@@ -1253,7 +1253,7 @@ Expected: both signatures show `regions`, `samples`, `merge_overlapping`, `regio
 ### - [ ] Step 8.5: Commit
 
 ```bash
-git add genoray/_svar.py skills/genoray-api/SKILL.md CHANGELOG.md
+git add genoray/_svar.py skills/genoray/SKILL.md CHANGELOG.md
 git commit -m "docs(svar): document conversion subsetting on from_vcf/from_pgen"
 ```
 

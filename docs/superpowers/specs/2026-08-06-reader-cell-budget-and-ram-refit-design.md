@@ -337,6 +337,6 @@ Bit-identity is the whole safety argument for change (1).
 
 No public name changes: `PACK_WINDOW`, `NORMALIZE_BATCH_RECORDS`,
 `PARALLEL_MIN_VARIANTS`, `PresenceMasks`, and `_auto_chunk_size` are all
-private. `RamLaw::PGEN`'s *values* change, and `skills/genoray-api/SKILL.md`
+private. `RamLaw::PGEN`'s *values* change, and `skills/genoray/SKILL.md`
 does not document them. No SKILL.md update is required — to be re-checked
 against the final diff rather than assumed.

@@ -153,7 +153,7 @@ carries the subset that applies to its source (e.g. no `--ploidy` on `pgen`).
 
 ### 4. Skill docs
 
-`skills/genoray-api/SKILL.md` updated in the same PR (repo rule): new public
+`skills/genoray/SKILL.md` updated in the same PR (repo rule): new public
 `DosageField`, `from_pgen(dosages=)`, `from_svar1(fields=)`, and the new CLI
 surface (`write vcf` / `write pgen` / `write svar1`, `write-svar1`).
 

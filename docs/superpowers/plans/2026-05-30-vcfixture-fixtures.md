@@ -800,5 +800,5 @@ Expected: PASS, exit 0.
 ## Self-Review notes
 
 - **Spec coverage:** §1 worktrees → Tasks 0.1–0.2; §2 dependency → 0.3 + 5.3; §3 fixtures → 1.1; §4 generation/untracking → 1.2–1.4; §5 oracle adapter → 2.1; §6 conftest → 2.2; §7 migration phases → 3.1–3.2 (dense) + 4.1–4.4 (everywhere it fits); §8 verification → 1.3/1.4 step 1 + 5.1; §9 non-goals (no SKILL.md change, plink2 stays in shell, no new fixtures) honored throughout.
-- **No public API change** → `skills/genoray-api/SKILL.md` intentionally untouched.
+- **No public API change** → `skills/genoray/SKILL.md` intentionally untouched.
 - **Type consistency:** oracle functions `genos`/`phasing`/`dosages`/`split_phased` are defined once in Task 2.1 and used by those exact names in Tasks 2.1–4.x. `FIXTURES` dict and per-fixture builder names match between 1.1 and all consumers.

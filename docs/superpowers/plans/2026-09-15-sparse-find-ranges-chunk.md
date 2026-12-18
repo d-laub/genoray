@@ -39,7 +39,7 @@ parity oracle.
   bug.
 - Commits follow Conventional Commits. Do not edit `CHANGELOG.md` or bump the
   version.
-- No public API changes: `skills/genoray-api/SKILL.md` must NOT be modified.
+- No public API changes: `skills/genoray/SKILL.md` must NOT be modified.
 - Build/test commands: `pixi run test-rust` (Rust), `pixi run test` (Python; it
   regenerates test data first), `pixi run pytest tests/test_svar2_ranges.py` for
   a single file. `prek` hooks run `cargo fmt`, `cargo clippy`, `ruff` and

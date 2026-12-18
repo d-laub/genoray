@@ -234,7 +234,7 @@ separate work — see the LP-envelope discipline in
 
 ## Public API impact
 
-`skills/genoray-api/SKILL.md` must gain `reader_workers` on `from_vcf` and on
+`skills/genoray/SKILL.md` must gain `reader_workers` on `from_vcf` and on
 the `genoray write` CLI, per the repo's public-name rule.
 
 ## Deferred

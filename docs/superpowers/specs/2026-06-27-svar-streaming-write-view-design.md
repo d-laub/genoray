@@ -100,7 +100,7 @@ Per the chosen verification strategy (guard test that the streaming path never m
 
 ## Docs / skill impact
 
-No expected public-API change: lazy index is internal, `.index` is preserved as a collect-on-demand cached property. Per `CLAUDE.md`, re-check during implementation; update `skills/genoray-api/SKILL.md` only if a public name, return shape, or documented behavior changes.
+No expected public-API change: lazy index is internal, `.index` is preserved as a collect-on-demand cached property. Per `CLAUDE.md`, re-check during implementation; update `skills/genoray/SKILL.md` only if a public name, return shape, or documented behavior changes.
 
 ## File touchpoints (anticipated)
 

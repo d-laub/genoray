@@ -88,7 +88,7 @@ Only after Phase 2. Profile each writer end to end, including its distinct reade
 
 ## Public API impact
 
-No public-API change is expected (a concurrency bug fix + internal throughput work). If any name reachable from `import genoray` without underscores changes, `skills/genoray-api/SKILL.md` **must** be updated in the same PR (per repo policy). The spec notes the gate; it is likely a no-op here.
+No public-API change is expected (a concurrency bug fix + internal throughput work). If any name reachable from `import genoray` without underscores changes, `skills/genoray/SKILL.md` **must** be updated in the same PR (per repo policy). The spec notes the gate; it is likely a no-op here.
 
 ## Out of scope
 

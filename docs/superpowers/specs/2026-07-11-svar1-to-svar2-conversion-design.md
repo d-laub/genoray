@@ -208,7 +208,7 @@ writer from #1 at the granularity #1 prescribes. Fill in here at that point:
 
 ## Documentation / housekeeping
 
-- `skills/genoray-api/SKILL.md` — new public `SparseVar2.from_svar1` classmethod
+- `skills/genoray/SKILL.md` — new public `SparseVar2.from_svar1` classmethod
   (mandatory per the repo public-API rule in `CLAUDE.md`).
 - CHANGELOG entry (Conventional Commits `feat:`).
 - Reconcile the SVAR2 roadmap docs.

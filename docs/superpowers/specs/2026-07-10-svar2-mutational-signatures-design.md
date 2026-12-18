@@ -229,7 +229,7 @@ reference). No changes to the refit code.
 
 ## Documentation / housekeeping
 
-- Update `skills/genoray-api/SKILL.md` — this adds public `SparseVar2` methods and
+- Update `skills/genoray/SKILL.md` — this adds public `SparseVar2` methods and
   a `from_vcf` kwarg (mandatory per the repo's public-API rule in `CLAUDE.md`).
 - CHANGELOG entry (Conventional Commits `feat:`).
 - Bump `MUTCAT_VERSION` if the codebook or code semantics change (they should

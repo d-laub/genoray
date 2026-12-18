@@ -16,7 +16,7 @@
 - **Rust test command:** `pixi run bash -lc 'cargo test --no-default-features'` — the `--no-default-features` flag is REQUIRED or the pyo3 test binary fails to link with `undefined symbol: _Py_Dealloc`. Lint gate: `cargo clippy --no-default-features` + `cargo fmt`.
 - **Commit style:** Conventional Commits (`feat:`/`fix:`/`refactor:`/`docs:`). End every commit body with `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
 - **prek hooks** must be installed (`pixi run prek-install`) before committing; hooks run `cargo fmt/check/clippy`, `pyrefly`, and `commitizen`.
-- **Public-surface rule:** only Task A4 touches public surface (annotations on already-public `SparseVar2` batch methods); it updates `skills/genoray-api/SKILL.md` in the same commit.
+- **Public-surface rule:** only Task A4 touches public surface (annotations on already-public `SparseVar2` batch methods); it updates `skills/genoray/SKILL.md` in the same commit.
 - **SP-7 coexistence:** Task A1 must update *every* current `SENTINELS[...]` site in `_mutcat.py`; SP-7's later oracle relocation carries the new name along. No ordering dependency.
 
 ---
@@ -192,7 +192,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
 
 **Files:**
 - Modify: `python/genoray/_svar2_batch.py` (add TypedDicts; annotate `overlap_batch` :22, `read_ranges` :50, `find_ranges` :71, `gather_ranges` :108)
-- Modify: `skills/genoray-api/SKILL.md` (document the field-name/dtype contract near the batch-method section, ~:275-283)
+- Modify: `skills/genoray/SKILL.md` (document the field-name/dtype contract near the batch-method section, ~:275-283)
 
 **Interfaces:**
 - Produces: `BatchResult` and `RangesBundle` TypedDicts. `overlap_batch`/`read_ranges`/`gather_ranges` → `BatchResult`; `find_ranges` → `RangesBundle` with `out: Mapping[str, np.ndarray] | None`.
@@ -253,7 +253,7 @@ Expected: PASS (identifies and runs the svar2 batch-query tests; if the `-k` fil
 
 - [ ] **Step 4: Update the SKILL**
 
-In `skills/genoray-api/SKILL.md`, near the batch-method docs (~:275-283), add a short line stating the returned-dict field contract, e.g.:
+In `skills/genoray/SKILL.md`, near the batch-method docs (~:275-283), add a short line stating the returned-dict field contract, e.g.:
 ```markdown
   These methods return a plain dict with a fixed field set (`BatchResult`):
   `vk_pos`/`vk_key`/`vk_off`, `dense_pos`/`dense_key`/`dense_range`/`dense_present`,
@@ -266,7 +266,7 @@ In `skills/genoray-api/SKILL.md`, near the batch-method docs (~:275-283), add a 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add python/genoray/_svar2_batch.py skills/genoray-api/SKILL.md
+git add python/genoray/_svar2_batch.py skills/genoray/SKILL.md
 git commit -m "refactor(svar2): TypedDict the batch-query dict contracts
 
 Adds BatchResult/RangesBundle TypedDicts for the SparseVar2 batch methods.

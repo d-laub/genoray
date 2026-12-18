@@ -17,7 +17,7 @@
 - **Join identity is `(POS, ILEN, ALT-bytes)`** — never the packed `var_key` (long-INS keys are allocation-order-dependent and unstable across files).
 - **Absent site → hom-ref `0`; within-file `./.` → missing `-1`.** These are distinct.
 - **Reference flows to the downstream `ChunkAssembler`** (needed for `signatures`; re-normalization is an idempotent no-op). Construct it exactly as `from_vcf` does.
-- **Public-API docs are mandatory in this PR:** any task that changes the `from_vcf_list` surface updates `skills/genoray-api/SKILL.md` and adds/extends the `## Unreleased` entry in `CHANGELOG.md` (per repo `CLAUDE.md`).
+- **Public-API docs are mandatory in this PR:** any task that changes the `from_vcf_list` surface updates `skills/genoray/SKILL.md` and adds/extends the `## Unreleased` entry in `CHANGELOG.md` (per repo `CLAUDE.md`).
 - **MVP concurrency:** the list pipeline processes contigs **sequentially** (`concurrent_chroms = 1`) to bound open file descriptors to ≈ N. Cross-contig parallelism (subject to `RLIMIT_NOFILE`) and hierarchical batched merge are explicit future work — do not attempt them here.
 - **Spec:** `docs/superpowers/specs/2026-07-12-svar2-from-vcf-list-design.md`.
 
@@ -427,7 +427,7 @@ The public API. Resolve `sources`, validate single-sample-ness, derive the sampl
 **Files:**
 - Modify: `python/genoray/_svar2.py` (add `from_vcf_list` classmethod + module-level `_resolve_vcf_sources` helper, after `from_pgen` ~line 289)
 - Create: `tests/test_svar2_from_vcf_list.py`
-- Modify: `skills/genoray-api/SKILL.md`, `CHANGELOG.md`
+- Modify: `skills/genoray/SKILL.md`, `CHANGELOG.md`
 
 **Interfaces:**
 - Consumes: `_core.run_vcf_list_conversion_pipeline`, `_svar2_fields._resolve_fields`, `cyvcf2.VCF`, `natsort.natsorted`, `_ensure_bgzipped`, `_ensure_index`.
@@ -560,13 +560,13 @@ Expected: PASS (6 tests). The multisample test relies on the header having 2 sam
 
 - [ ] **Step 5: Update docs**
 
-In `skills/genoray-api/SKILL.md`, add `from_vcf_list` next to `from_vcf`: signature, single-sample requirement, `sources` forms (dir / manifest / `Sequence`), hom-ref fill, join-on-atom semantics, reference required (for now). In `CHANGELOG.md` under `## Unreleased`, add: `- Added \`SparseVar2.from_vcf_list\` to build one store from many single-sample VCFs/BCFs via a native k-way merge (absent sites filled hom-ref).`
+In `skills/genoray/SKILL.md`, add `from_vcf_list` next to `from_vcf`: signature, single-sample requirement, `sources` forms (dir / manifest / `Sequence`), hom-ref fill, join-on-atom semantics, reference required (for now). In `CHANGELOG.md` under `## Unreleased`, add: `- Added \`SparseVar2.from_vcf_list\` to build one store from many single-sample VCFs/BCFs via a native k-way merge (absent sites filled hom-ref).`
 
 - [ ] **Step 6: Commit**
 
 ```bash
 export CARGO_TARGET_DIR=$CLAUDE_JOB_DIR/tmp/cargo-target
-git add python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray-api/SKILL.md CHANGELOG.md
+git add python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray/SKILL.md CHANGELOG.md
 git commit -m "feat(svar2): SparseVar2.from_vcf_list public API + input resolution"
 ```
 
@@ -648,7 +648,7 @@ git commit -m "test(svar2): bcftools-merge oracle parity for from_vcf_list"
 Forward `info_fields` (first-carrier wins) and `format_fields` (per-sample) through the merge. Extend `NormAtom` to carry pre-resolved scalars; pack them as single-element raw buffers the unchanged `ChunkAssembler` re-resolves trivially.
 
 **Files:**
-- Modify: `src/vcf_list_reader.rs` (NormAtom fields + per-file field resolution + merged buffer construction), `src/lib.rs` (forward `info`/`format` specs instead of empty), `python/genoray/_svar2.py` (forward `info_fields`/`format_fields`, drop the `NotImplementedError`), `tests/test_svar2_from_vcf_list.py`, `skills/genoray-api/SKILL.md`, `CHANGELOG.md`
+- Modify: `src/vcf_list_reader.rs` (NormAtom fields + per-file field resolution + merged buffer construction), `src/lib.rs` (forward `info`/`format` specs instead of empty), `python/genoray/_svar2.py` (forward `info_fields`/`format_fields`, drop the `NotImplementedError`), `tests/test_svar2_from_vcf_list.py`, `skills/genoray/SKILL.md`, `CHANGELOG.md`
 
 **Interfaces:**
 - Consumes: `chunk_assembler::resolve_scalar` (Task 2), `field::FieldSpec`, `field::FieldCategory`.
@@ -699,7 +699,7 @@ Expected: PASS (all, including the earlier tasks' tests).
 Update `SKILL.md` (fields: FORMAT per-sample, INFO first-carrier) and `CHANGELOG.md`. Then:
 ```bash
 export CARGO_TARGET_DIR=$CLAUDE_JOB_DIR/tmp/cargo-target
-git add src/ python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray-api/SKILL.md CHANGELOG.md
+git add src/ python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray/SKILL.md CHANGELOG.md
 git commit -m "feat(svar2): INFO(first-carrier)/FORMAT(per-sample) fields in from_vcf_list"
 ```
 
@@ -710,7 +710,7 @@ git commit -m "feat(svar2): INFO(first-carrier)/FORMAT(per-sample) fields in fro
 Allow `no_reference=True`: skip left-alignment; reconstruct atom REF from the record's own REF (the `ref_seq=None` path already built in Task 1). Downstream `ChunkAssembler` runs with `fasta_path=None` — but only when `no_reference`; with a reference it still receives the fasta.
 
 **Files:**
-- Modify: `python/genoray/_svar2.py` (remove the `no_reference` `NotImplementedError`; pass `None` reference through), `tests/test_svar2_from_vcf_list.py`, `skills/genoray-api/SKILL.md`, `CHANGELOG.md`
+- Modify: `python/genoray/_svar2.py` (remove the `no_reference` `NotImplementedError`; pass `None` reference through), `tests/test_svar2_from_vcf_list.py`, `skills/genoray/SKILL.md`, `CHANGELOG.md`
 
 **Interfaces:**
 - No new symbols. `VcfListRecordSource` already accepts `ref_seq: Option<&[u8]>` (Task 3); the orchestrator already passes `None` when `reference_path` is `None` (Task 4). This task is mostly removing the Python guard + a documented test.
@@ -751,7 +751,7 @@ Expected: PASS.
 Update `SKILL.md` (no_reference caveat) + `CHANGELOG.md`. Then:
 ```bash
 export CARGO_TARGET_DIR=$CLAUDE_JOB_DIR/tmp/cargo-target
-git add python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray-api/SKILL.md CHANGELOG.md
+git add python/genoray/_svar2.py tests/test_svar2_from_vcf_list.py skills/genoray/SKILL.md CHANGELOG.md
 git commit -m "feat(svar2): support no_reference in from_vcf_list"
 ```
 

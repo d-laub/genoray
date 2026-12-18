@@ -15,7 +15,7 @@
 - **Rust tests run with** `pixi run bash -lc 'cargo test --no-default-features --features conversion ...'` — the default-feature pyo3 test binary fails to link (`undefined symbol: _Py_Dealloc`).
 - **On NFS**, set `export CARGO_TARGET_DIR=/tmp/genoray_<uniq>` before any `cargo` invocation (NFS `target/` bus-errors on mmap). `/tmp` is reaped — park bench artifacts in `$CLAUDE_JOB_DIR/tmp`.
 - **`test-rust <arg>` filters by test NAME, not file** — a nonmatching arg vacuously passes 0 tests. Use `--test <file>` or a known test-name substring, and confirm the run count is non-zero.
-- **No public API change** in this plan (`format_by_carrier` is internal; `max_mem`/`chunk_size` already shipped). If any task finds itself touching a name reachable from `import genoray` without an underscore, STOP and update `skills/genoray-api/SKILL.md` in the same commit (repo rule).
+- **No public API change** in this plan (`format_by_carrier` is internal; `max_mem`/`chunk_size` already shipped). If any task finds itself touching a name reachable from `import genoray` without an underscore, STOP and update `skills/genoray/SKILL.md` in the same commit (repo rule).
 - **prek hooks** must be installed (`pixi run prek-install`) before committing.
 
 ---
@@ -512,7 +512,7 @@ Extend the existing bcftools-merge oracle so `from_vcf` (dense grid path) and `f
 
 **Files:**
 - Modify: `tests/test_svar2_from_vcf_list.py:223-...` (`test_from_vcf_list_no_reference_matches_bcftools_merge_oracle`) — or add a sibling `..._with_fields`
-- Reference: `tests/test_svar2_from_vcf_list.py:1-75` (`_ss` helper, `_REF`), `python/genoray/_svar2.py:997-1090` (`from_vcf_list` signature — `format_fields` kwarg), `skills/genoray-api/SKILL.md` (decode field-output convention)
+- Reference: `tests/test_svar2_from_vcf_list.py:1-75` (`_ss` helper, `_REF`), `python/genoray/_svar2.py:997-1090` (`from_vcf_list` signature — `format_fields` kwarg), `skills/genoray/SKILL.md` (decode field-output convention)
 
 **Interfaces:**
 - Consumes: `SparseVar2.from_vcf`/`from_vcf_list(..., format_fields=[...])`, `SparseVar2.decode(contig, ranges)` returning FORMAT field arrays.
@@ -523,7 +523,7 @@ Run:
 ```bash
 sed -n '1,75p;223,300p' tests/test_svar2_from_vcf_list.py
 ```
-Confirm the `_ss(dir, name, sample, rows)` VCF-writer signature, the `_REF` constant, and how the current test calls `decode`. Confirm from the `genoray-api` skill how decoded FORMAT values are keyed in the returned object (e.g. `ro["DP"]` or an annotated field accessor).
+Confirm the `_ss(dir, name, sample, rows)` VCF-writer signature, the `_REF` constant, and how the current test calls `decode`. Confirm from the `genoray` skill how decoded FORMAT values are keyed in the returned object (e.g. `ro["DP"]` or an annotated field accessor).
 
 - [ ] **Step 2: Add a fields+multi-contig oracle test**
 

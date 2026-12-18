@@ -256,7 +256,7 @@ covers targeted deep debugging without widening the API.
 
 `progress` (now functional) and the new `log_level` keyword on every write entry
 point, plus the two new CLI flags, are **public**. Per the project CLAUDE.md, the
-same PR that implements this MUST update `skills/genoray-api/SKILL.md` to document
+same PR that implements this MUST update `skills/genoray/SKILL.md` to document
 `progress`, `log_level`, and the CLI `--progress` / `--log-level` flags.
 
 ## Out of scope (possible follow-ups)

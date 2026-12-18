@@ -290,7 +290,7 @@ worth building later. Runs on the real chr21 data (see `data/README.md`).
 
 ## Documentation / housekeeping
 
-- `skills/genoray-api/SKILL.md` (**mandatory** — all public surface): `concat`,
+- `skills/genoray/SKILL.md` (**mandatory** — all public surface): `concat`,
   `subset_contigs`, `split_by_contig`, `SparseVar2.write_view`, the `reroute`
   parameter, and the new/restructured CLI (`view` = SVAR2, `view svar1` = legacy,
   `concat`, `split`).

@@ -22,7 +22,7 @@ Also included:
 - Mutation catalogues and signature refitting via `cosmic_signatures` and `fit_signatures`.
 - A `genoray index|write|view` CLI for building indices, converting VCF/PGEN to sparse formats, and inspecting variant files.
 
-See the [`genoray-api` skill](skills/genoray-api/SKILL.md) and the [docs](docs/source/api.md) for details.
+See the [`genoray` skill](skills/genoray/SKILL.md) and the [docs](docs/source/api.md) for details.
 
 # Examples
 

@@ -226,7 +226,7 @@ Fixtures: reuse the VCF fixtures the existing conversion tests build from (the
 
 ## Documentation / housekeeping
 
-- `skills/genoray-api/SKILL.md` — document the new public
+- `skills/genoray/SKILL.md` — document the new public
   `SparseVar2.from_svar1` classmethod (mandatory per the repo public-API rule in
   `CLAUDE.md`). Note the field caveat and the "no `ploidy`/`info_fields`" surface.
 - `CHANGELOG.md` — `## Unreleased` entry (Conventional Commits `feat:`), stating

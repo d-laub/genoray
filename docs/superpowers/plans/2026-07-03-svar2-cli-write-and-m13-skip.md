@@ -14,7 +14,7 @@
 - Conventional Commits for every commit (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`).
 - The strict default is preserved: symbolic/breakend ALTs are a hard error unless skip is explicitly opted in. Reference is required unless `--no-reference` / `no_reference=True` is explicitly passed.
 - `rust-htslib = "1.0"` with `default-features = false` (already in `Cargo.toml`); do not add new crates. `index_vcf` uses `rust_htslib::bcf::index::build`.
-- Any public-name change (reachable from `import genoray` without underscores, plus the CLI and the `run_conversion_pipeline` signature) MUST update `skills/genoray-api/SKILL.md` in this same work (Task 6).
+- Any public-name change (reachable from `import genoray` without underscores, plus the CLI and the `run_conversion_pipeline` signature) MUST update `skills/genoray/SKILL.md` in this same work (Task 6).
 - Build after Rust edits with `maturin develop` (inside `pixi s`) before running Python tests. Rust-only tests run with `cargo test`.
 - Work happens in an isolated git worktree under `.claude/worktrees` (created at execution time via superpowers:using-git-worktrees).
 
@@ -1189,7 +1189,7 @@ git commit -m "feat(cli): default 'write' to SVAR2, add 'write svar1' for SVAR 1
 Update the public-API skill doc and tick the roadmap milestone, per the repo's working agreement.
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `docs/roadmap/svar-2.md:225-237` (M13 checkbox + status)
 
 - [ ] **Step 1: Update the roadmap**
@@ -1207,7 +1207,7 @@ In `docs/roadmap/svar-2.md`, change the M13 line (~225) from `- [ ] **M13.` to `
 
 - [ ] **Step 2: Update SKILL.md**
 
-Read `skills/genoray-api/SKILL.md` and add/adjust:
+Read `skills/genoray/SKILL.md` and add/adjust:
 - A `SparseVar2.from_vcf(out, source, reference=None, *, no_reference=False, skip_out_of_scope=False, ploidy=2, chunk_size=25000, threads=None, overwrite=False, long_allele_capacity=...) -> int` entry (returns dropped-ALT count; exactly one of `reference`/`no_reference`; auto-indexes; bgzipped VCF/BCF only).
 - The CLI: `genoray write` now defaults to SVAR2 (`--reference` XOR `--no-reference`, `--ploidy`, `--chunk-size`, `--threads`, `--no-symbolic`/`--no-breakend` coupled → skip, `--overwrite`); `genoray write svar1` for the previous SVAR 1.0 behavior (VCF+PGEN, `--dosages`, `--max-mem`, `--haploid`).
 - Note SVAR2 write is VCF/BCF-only (no PGEN, no dosages, no haploid-collapse yet).
@@ -1216,7 +1216,7 @@ Match the file's existing formatting and section conventions.
 
 - [ ] **Step 3: Verify docs reference nothing stale**
 
-Run: `grep -n "from_vcf\|write svar1\|--no-reference\|skip_out_of_scope\|index_vcf" skills/genoray-api/SKILL.md docs/roadmap/svar-2.md`
+Run: `grep -n "from_vcf\|write svar1\|--no-reference\|skip_out_of_scope\|index_vcf" skills/genoray/SKILL.md docs/roadmap/svar-2.md`
 Expected: the new names appear; no leftover claim that `write` produces SVAR1 by default.
 
 - [ ] **Step 4: Full test sweep**
@@ -1227,7 +1227,7 @@ Expected: all Rust and Python tests green.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md docs/roadmap/svar-2.md
+git add skills/genoray/SKILL.md docs/roadmap/svar-2.md
 git commit -m "docs(svar2): document SparseVar2.from_vcf + CLI write split; tick M13"
 ```
 

@@ -178,7 +178,7 @@ Polars DataFrame emitted. `DBS_PARTNER`, `UNCLASSIFIED`, and `MISSING` are never
 
 ## Docs
 
-Per `CLAUDE.md`, `skills/genoray-api/SKILL.md` is updated in the same PR for the new public
+Per `CLAUDE.md`, `skills/genoray/SKILL.md` is updated in the same PR for the new public
 surface: `genoray.Reference`, `SparseVar.annotate_mutations`, `SparseVar.mutation_matrix`, the
 `mutcat` field and its codebook, the `kind`/`count` parameters, and the documented v1 scope
 limits.

@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - **Behavior-preserving.** No change to any public method's inputs, outputs, shapes, dtypes, or raised errors. Copy `ValueError` message text verbatim.
-- **Zero public-API diff → no SKILL update.** `git diff python/genoray/__init__.py` must be empty; `skills/genoray-api/SKILL.md` untouched. Verify at the end.
+- **Zero public-API diff → no SKILL update.** `git diff python/genoray/__init__.py` must be empty; `skills/genoray/SKILL.md` untouched. Verify at the end.
 - **Leaf modules (`_regions`, `_convert`, `_io`, `_kernels`, `_annotate`) must NOT import `_core`** (no import cycles). `_core` imports from the leaves.
 - **Line numbers in this plan are current-tree orientation refs, not contracts.** Re-locate every symbol by name before moving it (earlier moves shift the file).
 - **Commit convention:** Conventional Commits. End each commit message with `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
@@ -35,7 +35,7 @@ New package `python/genoray/_svar/` replacing the module `python/genoray/_svar.p
 - `_svar/_annotate.py` — `SparseVarAnnotateMixin` (methods `annotate_with_gtf`, `annotate_mutations`, `mutation_matrix`, `assign_signatures`, `cache_afs`, `_load_all_attrs`, `_compute_afs`, `_write_afs`) + module helpers `_empty_annot`, `_get_strand_and_codon_pos`, `_load_gtf`.
 - `_svar/_core.py` — `SparseVarMetadata` (pydantic `BaseModel`), `SparseVar(Generic[_SRT], SparseVarAnnotateMixin)` (open + query + `write_view`).
 
-Unchanged: `python/genoray/__init__.py`, `_svar2*.py`, `skills/genoray-api/SKILL.md`.
+Unchanged: `python/genoray/__init__.py`, `_svar2*.py`, `skills/genoray/SKILL.md`.
 
 ---
 
@@ -129,7 +129,7 @@ Expected: identical pass/skip/xfail counts to Step 1. Numba kernels recompile on
 
 - [ ] **Step 8: Confirm zero public-API diff**
 
-Run: `git diff --stat python/genoray/__init__.py skills/genoray-api/SKILL.md`
+Run: `git diff --stat python/genoray/__init__.py skills/genoray/SKILL.md`
 Expected: empty (both untouched).
 
 - [ ] **Step 9: Lint/type and commit**
@@ -343,7 +343,7 @@ Expected: ruff check, ruff format, pyrefly type-check, cargo fmt/check/clippy, c
 
 Run:
 ```bash
-git diff --stat origin/main -- python/genoray/__init__.py skills/genoray-api/SKILL.md
+git diff --stat origin/main -- python/genoray/__init__.py skills/genoray/SKILL.md
 pixi run python -c "import genoray; from genoray._svar import SparseVar, SparseVarMetadata, dense2sparse; print('OK')"
 ```
 Expected: empty diff on both files; `OK` printed. If either file shows a diff, a public name changed — stop and reconcile (SKILL update would be required, contradicting the spec's zero-diff promise).

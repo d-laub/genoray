@@ -19,7 +19,7 @@
 - Wheel platforms: `linux-64`, `linux-aarch64`, `osx-arm64`, `osx-64`. Runners: `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-14`, `macos-13`. (`ubuntu-24.04-arm` is free on public repos; genoray is public.)
 - Reuse the existing pinned action SHAs where a job is unchanged. `setup-pixi` uses `@v0.9.5` to match `test.yaml`.
 - Commit messages follow Conventional Commits (`ci:`, `chore:` etc.).
-- No public Python API names change → no `skills/genoray-api/SKILL.md` update required.
+- No public Python API names change → no `skills/genoray/SKILL.md` update required.
 
 ---
 

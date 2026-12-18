@@ -156,7 +156,7 @@ After **every** stage, on **both** full datasets:
 
 This is a pure performance change with **no public-API surface change** — return
 shapes, dtypes, mode constants, and coordinate/missing conventions are unchanged. No
-`skills/genoray-api/SKILL.md` update expected. Add a human-readable `CHANGELOG.md`
+`skills/genoray/SKILL.md` update expected. Add a human-readable `CHANGELOG.md`
 entry under `## Unreleased` (do not bump the version by hand). Update the roadmap
 `svar-2.md` if the pipeline/thread-model description changes.
 

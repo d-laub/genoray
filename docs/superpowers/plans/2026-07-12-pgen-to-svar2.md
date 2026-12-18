@@ -14,7 +14,7 @@
 - **Coordinates:** all ranges 0-based, half-open `[start, end)`. `.pvar` POS is 1-based on disk and must be converted to 0-based.
 - **Missing sentinels:** pgenlib allele codes use `-9` for missing; the pipeline's `PendingAtom.gt` convention is `-1`. Map `-9 → -1`.
 - **Ploidy:** PGEN is diploid-only. `ploidy = 2` everywhere on the PGEN path; do not add a `ploidy` parameter to `from_pgen`.
-- **Public API rule (CLAUDE.md):** any change to a name reachable from `import genoray` without an underscore MUST update `skills/genoray-api/SKILL.md` in the same PR.
+- **Public API rule (CLAUDE.md):** any change to a name reachable from `import genoray` without an underscore MUST update `skills/genoray/SKILL.md` in the same PR.
 - **Commits:** Conventional Commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `perf:`). Do **not** bump the version or regenerate `CHANGELOG.md`'s versioned sections by hand — add entries under `## Unreleased` only.
 - **Rust tests must be run as** `pixi run bash -lc 'cargo test --no-default-features <args>'`. With default features the pyo3 test binary fails to link (`undefined symbol: _Py_Dealloc`).
 - **Never background a long `cargo`/`maturin` build.** Run them in the foreground and wait.
@@ -36,7 +36,7 @@
 | `src/types.rs` (unchanged) | `DenseChunk`, `BitGrid3` (already has `truncate_v`). |
 | `python/genoray/_svar2.py` (modify) | `SparseVar2.from_pgen`. |
 | `python/genoray/_cli/__main__.py` (modify) | `genoray write` dispatches on the `.pgen` suffix. |
-| `skills/genoray-api/SKILL.md` (modify) | Document `from_pgen`. |
+| `skills/genoray/SKILL.md` (modify) | Document `from_pgen`. |
 | `CHANGELOG.md` (modify) | `## Unreleased` entry. |
 | `tests/test_svar2_from_pgen.py` (create) | Cross-backend equivalence + error cases. |
 | `tests/test_pvar.rs` (create) | Rust `.pvar` parser tests. |
@@ -1926,7 +1926,7 @@ git commit -m "test(svar2): from_pgen coverage for zstd pvar, multi-contig, no-r
 
 **Files:**
 - Modify: `python/genoray/_cli/__main__.py`
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `CHANGELOG.md`
 - Test: `tests/cli/` (follow the existing CLI test layout)
 
@@ -2010,7 +2010,7 @@ Update the `source` and `chunk_size` docstring entries:
         Ploidy of the samples. Default 2. VCF/BCF only — PGEN is diploid.
 ```
 
-- [ ] **Step 3: Update `skills/genoray-api/SKILL.md`**
+- [ ] **Step 3: Update `skills/genoray/SKILL.md`**
 
 Read the existing `SparseVar2.from_vcf` section and add a sibling `from_pgen` section in the same style, documenting: the signature, that exactly one of `reference`/`no_reference` is required, the absence of `ploidy`, the return value (dropped out-of-scope ALT count), and the four unsupported things (dosages, INFO/FORMAT fields, sample subsetting, PLINK1 `.bed`). Also update the CLI section to note that `genoray write` accepts `.pgen`.
 
@@ -2050,7 +2050,7 @@ Expected: clean.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add python/genoray/_cli/__main__.py skills/genoray-api/SKILL.md CHANGELOG.md tests/cli
+git add python/genoray/_cli/__main__.py skills/genoray/SKILL.md CHANGELOG.md tests/cli
 git commit -m "feat(cli): genoray write accepts .pgen; document from_pgen
 
 The write command's help already claimed VCF/PGEN; make it true. Updates the

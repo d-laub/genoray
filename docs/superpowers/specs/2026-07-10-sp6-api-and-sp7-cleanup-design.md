@@ -118,7 +118,7 @@ built") without naming the private `VCF._load_index`.
 
 ## Part C — SKILL.md (SP-6, mandated in the same PR by CLAUDE.md)
 
-Update `skills/genoray-api/SKILL.md`:
+Update `skills/genoray/SKILL.md`:
 
 - Document `available_samples` as canonical across all four readers; note that VCF/PGEN
   additionally expose `current_samples` + `set_samples()`.

@@ -225,6 +225,6 @@ the contig are opened.
 
 ## Docs (mandatory)
 
-Per `CLAUDE.md`, the same PR updates `skills/genoray-api/SKILL.md` with
+Per `CLAUDE.md`, the same PR updates `skills/genoray/SKILL.md` with
 `from_vcf_list` (signature, `sources` forms, single-sample requirement, hom-ref
 fill, first-carrier INFO) and adds a `## Unreleased` entry to `CHANGELOG.md`.

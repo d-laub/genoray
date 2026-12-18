@@ -17,7 +17,7 @@
 - **`maturin develop --release` before any Python-level repro run** — `pixi run test`/`pytest` does *not* rebuild the Rust `.so`; a stale `.so` silently runs old code. Release `.so` ≈ 4 MB, debug ≈ 79 MB (sanity-check the size).
 - **All commands run in the pixi `default` env:** `pixi run bash -lc '...'`.
 - **Do not commit generated BCF/PGEN fixtures** (large, regenerable) — commit the *generator*, not its output. Add `scripts/from_vcf_livelock/*.bcf` etc. to `.gitignore` if generated in-tree; prefer `$CLAUDE_JOB_DIR/tmp` output paths.
-- **No public API change is expected.** If any name reachable from `import genoray` without underscores changes, `skills/genoray-api/SKILL.md` must be updated in the same commit (repo policy). This plan should not trigger it.
+- **No public API change is expected.** If any name reachable from `import genoray` without underscores changes, `skills/genoray/SKILL.md` must be updated in the same commit (repo policy). This plan should not trigger it.
 
 ---
 

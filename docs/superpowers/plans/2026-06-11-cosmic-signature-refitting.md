@@ -33,7 +33,7 @@
 - **Modify** `genoray/__init__.py` — export `fit_signatures`, `cosmic_signatures`.
 - **Modify** `pyproject.toml` — add `scipy` and `pooch` to runtime `dependencies`.
 - **Modify** `pixi.toml` — add `sigprofilerassignment` to the `sigprofiler` feature for the cross-check test.
-- **Modify** `skills/genoray-api/SKILL.md` — document the new public surface.
+- **Modify** `skills/genoray/SKILL.md` — document the new public surface.
 - **Create** `tests/test_signatures.py` — unit tests for the refit core and loader.
 - **Create** `tests/test_signatures_calibration.py` — SigProfilerAssignment cross-check (`sigprofiler` env).
 - **Create** `tests/data/cosmic_mini.txt` — tiny local reference-signature fixture for loader/parse tests.
@@ -937,11 +937,11 @@ git commit -m "feat(signatures): export fit_signatures and cosmic_signatures"
 ## Task 8: Document the public surface in SKILL.md
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md` (mutation-catalogue section ends ~`:388`)
+- Modify: `skills/genoray/SKILL.md` (mutation-catalogue section ends ~`:388`)
 
 - [ ] **Step 1: Add a "Signature refitting" subsection**
 
-In `skills/genoray-api/SKILL.md`, after the existing `mutation_matrix`
+In `skills/genoray/SKILL.md`, after the existing `mutation_matrix`
 documentation block (around line 388), insert:
 
 ````markdown
@@ -983,13 +983,13 @@ plotting.
 
 - [ ] **Step 2: Verify the doc renders sensibly**
 
-Run: `pixi run python -c "print(open('skills/genoray-api/SKILL.md').read().count('assign_signatures'))"`
+Run: `pixi run python -c "print(open('skills/genoray/SKILL.md').read().count('assign_signatures'))"`
 Expected: prints a number ≥ 2.
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(signatures): document refitting API in SKILL.md"
 ```
 

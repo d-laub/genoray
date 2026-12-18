@@ -12,7 +12,7 @@
 
 - **Conventional Commits** for every commit (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`).
 - **Never edit `CHANGELOG.md`** — commitizen owns it.
-- **Public-API changes MUST update `skills/genoray-api/SKILL.md`** in the same PR (Task 6).
+- **Public-API changes MUST update `skills/genoray/SKILL.md`** in the same PR (Task 6).
 - **Default is `"e"`** — behavior for existing callers must be byte-identical (non-breaking).
 - **Rust tests** run with `pixi run bash -lc 'cargo test --no-default-features --features conversion <name>'` — the bare pyo3 test binary fails to link without `--no-default-features` (undefined `_Py_Dealloc`). The conversion pipeline code is behind `#[cfg(feature = "conversion")]`, so the `conversion` feature is required for these tests.
 - **Guard against the NFS linker bus error**: `export CARGO_TARGET_DIR=/tmp/genoray-checkref-target` before any `cargo`/commit that triggers Rust hooks.
@@ -31,7 +31,7 @@
 - `src/vcf_list_reader.rs` — **modify**: `FileCursor` + `VcfListRecordSource` gain check_ref awareness + `ref_excluded` counters. (Task 4)
 - `python/genoray/_svar2.py` — **modify**: `check_ref: Literal["e","x"] = "e"` kwarg on all four `from_*` methods + a `_validate_check_ref` helper + docstrings. (Tasks 2, 3, 4)
 - `python/genoray/_cli/__main__.py` — **modify**: `--check-ref` flag on `genoray write`. (Task 5)
-- `skills/genoray-api/SKILL.md` — **modify**: document the new kwarg. (Task 6)
+- `skills/genoray/SKILL.md` — **modify**: document the new kwarg. (Task 6)
 - `tests/test_check_ref_e2e.rs` — **create**: Rust e2e for the shared chunk_assembler path (Task 2) + a vcf_list variant (Task 4).
 - `tests/test_svar2_from_vcf.py` — **modify**: Python behavior test (Task 2).
 - `tests/test_svar2_from_vcf_list.py` — **modify**: Python behavior test (Task 4).
@@ -899,17 +899,17 @@ git commit -m "feat: --check-ref flag on genoray write"
 
 ---
 
-## Task 6: Update `skills/genoray-api/SKILL.md`
+## Task 6: Update `skills/genoray/SKILL.md`
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 **Interfaces:**
 - Consumes: the finished public API (Tasks 2-5).
 
 - [ ] **Step 1: Find where the conversion methods are documented**
 
-Run: `grep -n "from_vcf\|from_pgen\|from_svar1\|from_vcf_list\|skip_out_of_scope\|no_reference" skills/genoray-api/SKILL.md`
+Run: `grep -n "from_vcf\|from_pgen\|from_svar1\|from_vcf_list\|skip_out_of_scope\|no_reference" skills/genoray/SKILL.md`
 
 - [ ] **Step 2: Document `check_ref`**
 
@@ -932,8 +932,8 @@ Re-read the edited sections; confirm the return-value description still says the
 - [ ] **Step 4: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
-git commit -m "docs: document check_ref in genoray-api skill"
+git add skills/genoray/SKILL.md
+git commit -m "docs: document check_ref in genoray skill"
 ```
 
 ---
@@ -976,7 +976,7 @@ Adds a `check_ref` policy to `from_vcf`, `from_pgen`, `from_svar1`, and
 
 One shared `apply_check_ref` helper in `normalize.rs` replaces the two
 `validate_ref(...)?` call sites. Return types and default behavior are
-unchanged (non-breaking). `skills/genoray-api/SKILL.md` updated.
+unchanged (non-breaking). `skills/genoray/SKILL.md` updated.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 EOF

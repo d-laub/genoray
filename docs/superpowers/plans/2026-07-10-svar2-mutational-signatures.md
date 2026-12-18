@@ -16,7 +16,7 @@
 - **Sidecar `u8` values are class-local indices** (`0–95` / `0–82`), NOT the unified code-space offsets. The counter adds the class offset when accumulating.
 - **2-bit ref base uses the existing codec:** `svar2_codec::{pack_snp_keys, unpack_snp_key_at}`, encoding `A=00 C=01 T=10 G=11` (`encode_snp_2bit`). Reuse it; write no new 2-bit packer.
 - **REF from FASTA:** SNP records store no REF; indels are left-aligned to the FASTA. The classifier gets REF from the reference sequence. The counter must NOT need the FASTA.
-- **Public-API rule:** any change reachable from `import genoray` without underscores requires updating `skills/genoray-api/SKILL.md` in the same change (see `CLAUDE.md`).
+- **Public-API rule:** any change reachable from `import genoray` without underscores requires updating `skills/genoray/SKILL.md` in the same change (see `CLAUDE.md`).
 - **Rust test command:** `pixi run -e lint bash -lc 'cargo test --no-default-features --features conversion <filter>'` (the bare `cargo test` fails to link pyo3 — `undefined symbol: _Py_Dealloc`).
 - **Python extension rebuild:** after any Rust change, run `pixi run maturin develop` before Python tests.
 - **Commits:** Conventional Commits. Never run long `cargo`/`maturin` builds in the background — foreground only, or they get abandoned mid-build.
@@ -1641,11 +1641,11 @@ git commit -m "test(mutcat): v1 parity + write-time/post-hoc round-trip"
 ### Task 15: Skill, CHANGELOG, docs
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `CHANGELOG.md`
 - Modify: `docs/source/svar.md` (if it documents SVAR2 methods)
 
-- [ ] **Step 1: Update `skills/genoray-api/SKILL.md`** — add the three `SparseVar2` methods and the `from_vcf(signatures=...)` kwarg, mirroring how v1 `SparseVar.annotate_mutations`/`mutation_matrix`/`assign_signatures` are documented. State: matrices are `MutationType` + per-sample columns; `kind ∈ {SBS96, DBS78, ID83}`; `count ∈ {allele, sample}`; annotation is post-hoc **or** via `from_vcf(signatures=True)`; DBS78 arises only from adjacent same-haplotype SNV pairs (MNVs are atomized).
+- [ ] **Step 1: Update `skills/genoray/SKILL.md`** — add the three `SparseVar2` methods and the `from_vcf(signatures=...)` kwarg, mirroring how v1 `SparseVar.annotate_mutations`/`mutation_matrix`/`assign_signatures` are documented. State: matrices are `MutationType` + per-sample columns; `kind ∈ {SBS96, DBS78, ID83}`; `count ∈ {allele, sample}`; annotation is post-hoc **or** via `from_vcf(signatures=True)`; DBS78 arises only from adjacent same-haplotype SNV pairs (MNVs are atomized).
 
 - [ ] **Step 2: CHANGELOG entry** under the unreleased/next section:
 
@@ -1664,7 +1664,7 @@ Run: `pixi run -e doc bash -lc 'sphinx-build -b html docs/source docs/build/html
 - [ ] **Step 4: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md CHANGELOG.md docs/source/svar.md
+git add skills/genoray/SKILL.md CHANGELOG.md docs/source/svar.md
 git commit -m "docs(mutcat): document SparseVar2 signature API + changelog"
 ```
 
