@@ -2511,3 +2511,46 @@ rebuilds that go through the hot encoder. A further fix needs either a format
 change (callset site lists stored in the compact form, which also removes the
 open cost) or a decode that builds the query output straight from the H
 columns instead of regenerating hot bytes; neither was attempted.
+
+### Fix round 2 (2026-12-18)
+
+Goal: fresh-reader first pass at 0.5x hot throughput (cold time at most 2.0x).
+Not reached on GDC; the gap is down to about 2.4x. Each change below was
+measured on its own (single thread, `RAYON_NUM_THREADS=1`, whole-contig
+decode of GDC chr22, seconds; hot is 1.0 to 1.3).
+
+| change | GDC cold decode before | after |
+|---|---|---|
+| H site rows from a plain `(pos, key)` array built once per list (no per-site compact-list access) | 2.6 | 2.1 |
+| `sites.bin.zst` = one zstd frame of `sites.bin` (open no longer rebuilds the compact list); reader open | 0.14 | 0.02 |
+| flat per-hap sparse lists in `encode_chunk` (hot bytes unchanged) | 2.1 | 1.8 |
+| FORMAT value vectors presized from the call counts (GDC+VAF only) | -- | first pass 2.75x to 2.37x |
+
+Format change (cold only, unreleased): `sites.bin.zst` is now plain zstd of
+`sites.bin` instead of zstd'd delta columns. The compact list compresses as
+well as the columns did: GDC 3.96 MB (was 3.96), kgp22 0.206 MB (was 0.218),
+nocall the same. Whole-store sizes after: kgp22 0.255, nocall 0.277, synth
+0.429, GDC 0.457 (all inside the bars); GDC+VAF 0.506, still over 0.50 by
+0.006 as in round 1. H flag bits 1-7 stay reserved, FORMAT_MINOR stays 4, hot
+store bytes are unchanged.
+
+Fresh-reader first pass, cold/hot time (7 interleaved runs, medians; host load
+160-250 so trust ratios): round 1 -> round 2
+
+| store | round 1 | round 2 | throughput |
+|---|---|---|---|
+| gdc | 3.32 | 2.35 to 2.45 | 0.41x (FAIL, bar 0.5x) |
+| gdcvaf | 3.28 | 2.37 | 0.42x (FAIL) |
+| nocall | 1.87 | 2.18 to 2.20 (noise; round 1 spread 1.2-1.8) | 0.46x (FAIL) |
+| kgp22 | 1.41 | 1.26 to 1.36 | 0.75x |
+| synth | 1.05 | 1.13 to 1.17 | 0.87x |
+
+Profile of what is left on GDC (single thread, share of H decode): site-row
+resolution and column inflate about 30%, call decode about 27%, hot rebuild in
+`encode_chunk` about 35% (from 42% before the flat-list change). Removing the
+rebuild means emitting hot bytes hap-major straight from the H calls
+(counts first for routing, then per-hap runs) and was not attempted; it is the
+next lever and should be worth about a third of the remaining decode time.
+The plain row array is built behind a `OnceLock` by one thread; building it
+with rayon inside the `OnceLock` deadlocks (all pool workers wait on the lock),
+so it stays serial.
