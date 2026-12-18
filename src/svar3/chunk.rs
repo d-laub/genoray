@@ -477,9 +477,30 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
         }
     }
 
-    // Distribute calls into per-hap sparse lists and dense rows.
+    // Distribute calls into per-hap sparse lists (flat, one allocation per
+    // call kind: counts, then offsets, then a fill pass) and dense rows.
     let row_words = n_dense.map(|d| d.div_ceil(64) as usize);
-    let mut sparse: [Vec<Vec<u32>>; 2] = [vec![Vec::new(); n_haps], vec![Vec::new(); n_haps]];
+    let dense_at = |k: usize, i: usize| (flags[k][i >> 6] >> (i & 63)) & 1 == 1;
+    let mut sp_start = [vec![0u32; n_haps + 1], vec![0u32; n_haps + 1]];
+    for (i, s) in sites().enumerate() {
+        for (k, set) in [&s.carriers, &s.missing].into_iter().enumerate() {
+            if !dense_at(k, i) {
+                for &h in set {
+                    sp_start[k][h as usize + 1] += 1;
+                }
+            }
+        }
+    }
+    for st in &mut sp_start {
+        for h in 0..n_haps {
+            st[h + 1] += st[h];
+        }
+    }
+    let mut sp_flat = [
+        vec![0u32; sp_start[0][n_haps] as usize],
+        vec![0u32; sp_start[1][n_haps] as usize],
+    ];
+    let mut fill = [sp_start[0].clone(), sp_start[1].clone()];
     let mut rows = [
         vec![0u64; n_haps * row_words[0]],
         vec![0u64; n_haps * row_words[1]],
@@ -488,7 +509,7 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     let mut fmt = FormatAcc::new(c, n);
     for (i, s) in sites().enumerate() {
         for (k, set) in [&s.carriers, &s.missing].into_iter().enumerate() {
-            let dense = (flags[k][i >> 6] >> (i & 63)) & 1 == 1;
+            let dense = dense_at(k, i);
             if dense {
                 let r = rank[k];
                 for &h in set {
@@ -497,7 +518,9 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
                 rank[k] += 1;
             } else {
                 for &h in set {
-                    sparse[k][h as usize].push(i as u32);
+                    let at = &mut fill[k][h as usize];
+                    sp_flat[k][*at as usize] = i as u32;
+                    *at += 1;
                 }
             }
             if k == 0 {
@@ -505,6 +528,8 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
             }
         }
     }
+    let sparse =
+        |k: usize, h: usize| &sp_flat[k][sp_start[k][h] as usize..sp_start[k][h + 1] as usize];
 
     let mut buf = vec![0u8; HEADER_LEN];
     let mut sec = [(0usize, 0usize); 5];
@@ -532,9 +557,9 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
         for k in 0..2 {
             starts[k].push(total[k]);
             total[k] = total[k]
-                .checked_add(sparse[k][h].len() as u32)
+                .checked_add(sparse(k, h).len() as u32)
                 .expect("too many sparse calls");
-            for &i in &sparse[k][h] {
+            for &i in sparse(k, h) {
                 runs.push(i as u64, b as usize);
             }
             runs.push_bits(
