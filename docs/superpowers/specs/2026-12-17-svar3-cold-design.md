@@ -248,14 +248,19 @@ expanded (plain-row) site lists the H decoder reads (8 bytes per site row):
   the compact list rather than wait. So the transient build memory is inside
   the budget: chunks + plain rows + builds in flight <= the budget.
 - The H decoder reads the compact list instead of building one when the list
-  is over the plain share, when in-flight builds hold the share, or when the
-  list was evicted and rebuilding it would evict another list before half a
-  budget of *first* builds (lists never built before) happened since its
-  eviction. Rebuilds do not count toward that turnover, so lists that do not
-  fit together (several callsets, SNP + indel) cannot thrash: the resident
-  ones stay and the rest are read compact. A sequential genome-wide pass
-  still recycles the share contig by contig (each contig's lists are first
-  builds). Measurements: the cold-tier fix report, "Escalated fix".
+  is over the plain share or when in-flight builds hold the share.
+- Rebuilds are admitted by demand. A list is built on first use. An evicted
+  list that fits beside the resident ones is rebuilt at once. Otherwise each
+  chunk decoded against its compact form adds the chunk's stored bytes to
+  the list's demand; when the demand reaches `REBUILD_DEMAND` (16) times the
+  list's plain bytes, the list is rebuilt, evicting the least recently used
+  lists, and its demand restarts at its next eviction. Lists in use regain
+  the share on every pass (multi-epoch reads are not pinned to whatever was
+  resident), lists nobody asks for lose it, and lists that do not fit
+  together (several callsets, SNP + indel) rebuild at most once per 16x
+  their size of chunks decoded against them, never per chunk: rebuilt bytes
+  x 16 <= that demand. The constant was chosen by measurement (cold-tier fix
+  report, "Escalated fix, round 2").
 
 `with_fields` builds a new `SparseVar3` with its own cache of the same
 budget (not shared with the parent). Each concurrent query task additionally

@@ -1612,7 +1612,9 @@ impl ContigReader3 {
     /// pool's other workers wait on the same entry: no worker is left to run
     /// the nested tasks. Decode workers call this, so the builder must not
     /// use rayon.
-    fn plain_rows(&self, row: u64, class: Class) -> Option<cold::PlainRows> {
+    /// `demand`: the stored size of the chunk being decoded (rebuild
+    /// admission, see [`ChunkCache::get_or_insert_plain`]).
+    fn plain_rows(&self, row: u64, class: Class, demand: u64) -> Option<cold::PlainRows> {
         let (b, _) = self.row_loc(row);
         let j = self.block_callset[b] as usize;
         let l = self.callsets[j].list(class);
@@ -1620,6 +1622,7 @@ impl ContigReader3 {
         self.cache.get_or_insert_plain(
             cold::plain_key(self.cache_owner, j * 2 + class as usize),
             bytes,
+            demand,
             || l.decode_pairs(),
         )
     }
@@ -1641,8 +1644,8 @@ impl ContigReader3 {
                     Codec::Z => z_decode(stored),
                     Codec::H => {
                         let (snp, indel) = (
-                            self.plain_rows(row, Class::Snp),
-                            self.plain_rows(row, Class::Indel),
+                            self.plain_rows(row, Class::Snp, stored.len() as u64),
+                            self.plain_rows(row, Class::Indel, stored.len() as u64),
                         );
                         let ctx = HCtx {
                             snp_rows: snp.as_deref(),

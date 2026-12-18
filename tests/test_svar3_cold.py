@@ -466,21 +466,33 @@ def test_plain_rows_are_evicted_not_first_come(hot, tmp_path):
     _assert_same(_snapshot(hot, fields), _snapshot(small, fields))
 
 
-def test_interleaved_callsets_do_not_rebuild_plain_rows(vcfs, tmp_path):
-    """Two callsets whose site lists do not fit in the plain share together:
-    reads alternating between them build each list a bounded number of times
-    (the evicted one is read compact) and still read like hot."""
+def _two_callset_cold(vcfs, tmp_path) -> tuple[SparseVar3, Path]:
     hot = _write(tmp_path / "h.svar3", vcfs["gt"])
     with pytest.warns(SparseVar3AppendWarning):
         hot.append(vcfs["extra"])
-    out = hot.compress(tmp_path / "c.svar3", codecs=("H",))
+    return hot, hot.compress(tmp_path / "c.svar3", codecs=("H",))
+
+
+def _plain_total(out: Path) -> tuple[int, int]:
+    """(bytes, count) of every plain site list of the store."""
     probe = SparseVar3(out, chunk_cache="512MiB")
     for c in probe.contigs:
         probe.decode(c, [(0, 1300)])
     _, total, n_lists = probe._cache._plain_stats()
     assert n_lists == 2 * 2 * len(probe.contigs), "every list was built once"
+    return total, n_lists
+
+
+def test_interleaved_callsets_rebuild_by_demand(vcfs, tmp_path):
+    """Two callsets whose site lists do not fit in the plain share together:
+    reads alternating between them rebuild an evicted list only after
+    compact reads worth REBUILD_DEMAND times its size, and read like hot."""
+    from genoray import _core
+
+    hot, out = _two_callset_cold(vcfs, tmp_path)
+    total, n_lists = _plain_total(out)
     # Plain share = half the budget: about one contig's lists, not two.
-    budget = total // len(probe.contigs)
+    budget = total // 2
     small = SparseVar3(out, chunk_cache=budget)
     reg = [(0, 400), (390, 1300)]
     for _ in range(5):
@@ -491,9 +503,31 @@ def test_interleaved_callsets_do_not_rebuild_plain_rows(vcfs, tmp_path):
                 assert _cells(got, []) == _cells(want, [])
     _, plain, builds = small._cache._plain_stats()
     assert plain <= budget // 2
-    # Measured 15 for 8 lists: each first build, plus one return per list
-    # licensed by the other contig's first builds; thrashing would be hundreds.
-    assert builds <= 3 * n_lists, builds
+    rebuilt, demand = small._cache._rebuild_stats()
+    assert builds > n_lists and rebuilt > 0, "evicted lists in use come back"
+    assert _core.SVAR3_REBUILD_DEMAND * rebuilt <= demand
+
+
+def test_plain_share_is_not_pinned_across_passes(vcfs, tmp_path):
+    """After every list has been built, later genome-wide passes still
+    rebuild the lists they use (on demand) instead of reading compact for
+    the object's life."""
+    from genoray import _core
+
+    _, out = _two_callset_cold(vcfs, tmp_path)
+    total, n_lists = _plain_total(out)
+    sv = SparseVar3(out, chunk_cache=total // 2)
+    per_pass = []
+    for _ in range(3):
+        for c in sv.contigs:
+            sv.decode(c, [(0, 400), (390, 1300)])
+        per_pass.append(sv._cache._plain_stats()[2])
+    assert per_pass[0] >= n_lists // 2
+    assert per_pass[1] > per_pass[0] and per_pass[2] > per_pass[1], per_pass
+    owners, _, _ = sv._cache._plain_stats()
+    assert owners == [len(sv.contigs) - 1], "the last contig holds the share"
+    rebuilt, demand = sv._cache._rebuild_stats()
+    assert _core.SVAR3_REBUILD_DEMAND * rebuilt <= demand
 
 
 def test_rewrite_refuses_output_containing_source(hot, tmp_path):

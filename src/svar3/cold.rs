@@ -44,6 +44,11 @@ impl TryFrom<u8> for Codec {
     }
 }
 
+/// Compact-read demand (stored chunk bytes decoded against an evicted list)
+/// that admits rebuilding the list, as a multiple of the list's plain bytes.
+/// Chosen by measurement (cold-tier fix report, "Escalated fix, round 2").
+pub const REBUILD_DEMAND: u64 = 16;
+
 /// A decoded (hot) chunk is never larger than this; same order as H's bound
 /// (`cold_h::MAX_RAW_TOTAL`). The writer's real chunks are KB to a few MB.
 pub(crate) const MAX_HOT: u64 = 256 << 20;
@@ -177,14 +182,14 @@ struct State {
     /// Plain lists being built now, and their total bytes (reserved).
     building: HashSet<Key>,
     building_bytes: u64,
-    /// Evicted plain lists -> `fresh` at their eviction.
+    /// Evicted plain lists -> demand (stored chunk bytes) served from the
+    /// compact list since their eviction.
     evicted: HashMap<Key, u64>,
-    /// Running total of bytes of first builds (lists never built before).
-    /// Rebuilds do not count, so lists that keep evicting each other cannot
-    /// license each other's rebuilds.
-    fresh: u64,
-    /// Plain-list builds started (test hook).
+    /// Test hooks: plain-list builds started; bytes of rebuilds admitted by
+    /// demand; demand counted toward evicted lists' rebuilds.
     builds: u64,
+    demand_rebuilt: u64,
+    compact_demand: u64,
 }
 
 impl State {
@@ -210,14 +215,19 @@ impl State {
 ///   build memory is inside the budget. Another task wanting the same list
 ///   meanwhile does not wait: it decodes against the compact list.
 /// - The H decoder reads the compact list row by row instead of building it
-///   when the list is over the plain share, when builds in flight hold the
-///   share, or when it was evicted and rebuilding it would evict another
-///   list before `B / 2` of *first* builds (lists never built before) have
-///   happened since. Rebuilds do not count toward that turnover, so lists
-///   that do not fit together (several callsets, SNP + indel) cannot thrash:
-///   in steady state the resident ones stay and the rest are read compact.
-///   A sequential genome-wide pass still recycles the share contig by
-///   contig, since each new contig's lists are first builds.
+///   when the list is over the plain share, or when builds in flight hold
+///   the share.
+/// - Rebuilds are admitted by demand. A list never built before is built on
+///   first use. An evicted list that fits without evicting another is
+///   rebuilt at once. Otherwise it is read compact, and each such read adds
+///   its demand (the stored bytes of the chunk being decoded) to the list's
+///   count; once the count reaches [`REBUILD_DEMAND`] times the list's plain
+///   bytes, the list is rebuilt (evicting the least recently used lists)
+///   and the count restarts at its next eviction. So a list in use regains
+///   the share after a bounded amount of compact work, lists nobody asks
+///   for lose it, and lists that do not fit together (several callsets,
+///   SNP + indel) rebuild at most once per `REBUILD_DEMAND x` list bytes of
+///   chunks decoded against them, never per chunk.
 ///
 /// A reader that is mid-decode keeps its entries alive past eviction.
 #[derive(Debug)]
@@ -292,6 +302,14 @@ impl ChunkCache {
         (owners, g.plain.bytes, g.builds)
     }
 
+    /// Bytes of rebuilds admitted by demand, and the demand counted toward
+    /// evicted lists' rebuilds: `REBUILD_DEMAND x` the first is at most the
+    /// second. Test hook.
+    pub fn rebuild_stats(&self) -> (u64, u64) {
+        let g = self.lock();
+        (g.demand_rebuilt, g.compact_demand)
+    }
+
     /// The decoded bytes of `key`: cached, or produced by `f` (run outside
     /// the lock, so a slow decode does not block other rows; two threads
     /// racing on a row both decode, harmlessly). An entry that does not fit
@@ -328,11 +346,14 @@ impl ChunkCache {
     /// lock, see the type doc), or `None`, without calling `f`, when the
     /// caller should read the compact list instead: `bytes` (the size of the
     /// rows) cannot be reserved within the plain share, the list is being
-    /// built by another task, or it was evicted too recently.
+    /// built by another task, or it was evicted and its compact-read demand
+    /// has not yet reached [`REBUILD_DEMAND`] x `bytes`. `demand` is the
+    /// stored size of the chunk the caller is decoding.
     pub fn get_or_insert_plain(
         &self,
         key: Key,
         bytes: u64,
+        demand: u64,
         f: impl FnOnce() -> Vec<(u32, u32)>,
     ) -> Option<PlainRows> {
         if bytes > self.plain_cap {
@@ -346,14 +367,21 @@ impl ChunkCache {
             if g.building.contains(&key) {
                 return None;
             }
-            let fits = g.plain_used() + bytes <= self.plain_cap;
-            let rebuild = match g.evicted.get(&key) {
-                Some(&at) if !fits && g.fresh - at < self.plain_cap => return None,
-                Some(_) => true,
-                None => false,
-            };
             if g.building_bytes + bytes > self.plain_cap {
                 return None; // in-flight builds hold the share
+            }
+            let fits = g.plain_used() + bytes <= self.plain_cap;
+            if let Some(seen) = g.evicted.get_mut(&key) {
+                if !fits {
+                    *seen = seen.saturating_add(demand);
+                    let wait = *seen < REBUILD_DEMAND.saturating_mul(bytes);
+                    g.compact_demand += demand;
+                    if wait {
+                        return None;
+                    }
+                    g.demand_rebuilt += bytes;
+                }
+                g.evicted.remove(&key);
             }
             // Room among the plain rows, evicting resident lists.
             while g.plain_used() + bytes > self.plain_cap {
@@ -361,13 +389,7 @@ impl ChunkCache {
                     .plain
                     .pop_oldest()
                     .expect("resident plain rows fill the gap");
-                let at = g.fresh;
-                g.evicted.insert(old, at);
-            }
-            if rebuild {
-                g.evicted.remove(&key);
-            } else {
-                g.fresh += bytes;
+                g.evicted.insert(old, 0);
             }
             // And in the whole budget, evicting chunks.
             while g.chunks.bytes + g.plain_used() + bytes > self.max_bytes
@@ -523,10 +545,10 @@ mod tests {
         let rows = |n: usize| move || vec![(1u32, 2u32); n];
         let (a, b) = (plain_key(0, 0), plain_key(1, 0));
         assert!(
-            c.get_or_insert_plain(a, 48, rows(6)).is_none(),
+            c.get_or_insert_plain(a, 48, 1, rows(6)).is_none(),
             "over the share"
         );
-        assert_eq!(c.get_or_insert_plain(a, 40, rows(5)).unwrap().len(), 5);
+        assert_eq!(c.get_or_insert_plain(a, 40, 1, rows(5)).unwrap().len(), 5);
         // Chunks fill the rest of the budget and never evict plain rows.
         for r in 0..8 {
             c.get_or_insert((0, r), || row_bytes(r as usize)).unwrap();
@@ -534,38 +556,47 @@ mod tests {
         assert_eq!(c.resident_bytes(), 80);
         assert_eq!(c.plain_stats(), (vec![0], 40, 1));
         // A second list evicts the first (LRU among plain lists).
-        assert!(c.get_or_insert_plain(b, 40, rows(5)).is_some());
+        assert!(c.get_or_insert_plain(b, 40, 1, rows(5)).is_some());
         assert_eq!(c.plain_stats(), (vec![1], 40, 2));
         assert!(c.resident_bytes() <= 80);
     }
 
     #[test]
-    fn evicted_list_is_not_rebuilt_until_the_share_turns_over() {
+    fn evicted_list_is_rebuilt_on_demand() {
         let c = ChunkCache::new(80); // plain share 40
         let rows = |n: usize| move || vec![(0u32, 0u32); n];
         let k = |i: usize| plain_key(0, i);
-        // a and b do not fit together: alternate between them.
-        for _ in 0..10 {
-            c.get_or_insert_plain(k(0), 24, rows(3));
-            c.get_or_insert_plain(k(1), 24, rows(3));
+        let need = REBUILD_DEMAND * 24;
+        // Every list built once, then a and b alternate: they do not fit
+        // together.
+        c.get_or_insert_plain(k(0), 24, 1, rows(3));
+        c.get_or_insert_plain(k(1), 24, 1, rows(3)); // evicts a
+        assert_eq!(c.plain_stats().2, 2);
+        // a is read compact until its demand reaches REBUILD_DEMAND x 24.
+        let mut served = 0;
+        while c.get_or_insert_plain(k(0), 24, 4, rows(3)).is_none() {
+            served += 4;
+            assert!(served < need + 4, "a never came back");
         }
-        assert_eq!(c.plain_stats().2, 2, "a is read compact after its eviction");
-        // a was evicted when 24 bytes of first builds had happened; a new
-        // list (first build) brings that to 48 >= 40, so a may come back.
-        c.get_or_insert_plain(k(2), 24, rows(3));
-        assert!(c.get_or_insert_plain(k(0), 24, rows(3)).is_some());
-        // Rebuilds do not license each other: b and the new list stay out.
-        for _ in 0..10 {
-            for i in 0..3 {
-                c.get_or_insert_plain(k(i), 24, rows(3));
-            }
+        assert_eq!(served + 4, need.max(4).div_ceil(4) * 4);
+        assert_eq!(c.plain_stats(), (vec![0], 24, 3));
+        // b, evicted by a's return, needs its own demand.
+        assert!(c.get_or_insert_plain(k(1), 24, 4, rows(3)).is_none());
+        // Alternating one chunk at a time: one rebuild per `need` of demand
+        // per list, not one per chunk.
+        for _ in 0..100 {
+            c.get_or_insert_plain(k(0), 24, 4, rows(3));
+            c.get_or_insert_plain(k(1), 24, 4, rows(3));
         }
-        assert_eq!(c.plain_stats().2, 4);
+        let builds = c.plain_stats().2;
+        assert!(builds <= 3 + 2 * 100 * 4 / need + 2, "{builds}");
+        let (rebuilt, demand) = c.rebuild_stats();
+        assert!(REBUILD_DEMAND * rebuilt <= demand, "{rebuilt} {demand}");
         // A list that fits beside the resident ones is rebuilt freely.
         let big = ChunkCache::new(200);
         for _ in 0..3 {
-            big.get_or_insert_plain(k(0), 24, rows(3));
-            big.get_or_insert_plain(k(1), 24, rows(3));
+            big.get_or_insert_plain(k(0), 24, 1, rows(3));
+            big.get_or_insert_plain(k(1), 24, 1, rows(3));
         }
         assert_eq!(big.plain_stats().2, 2);
     }
@@ -574,19 +605,19 @@ mod tests {
     fn one_build_per_list_at_a_time() {
         let c = ChunkCache::new(1000);
         let k = plain_key(0, 0);
-        let inner = c.get_or_insert_plain(k, 8, || {
+        let inner = c.get_or_insert_plain(k, 8, 1, || {
             // Another task asks for the list mid-build: compact fallback.
-            assert!(c.get_or_insert_plain(k, 8, || unreachable!()).is_none());
+            assert!(c.get_or_insert_plain(k, 8, 1, || unreachable!()).is_none());
             // Builds in flight count against the plain share (500).
             assert!(
-                c.get_or_insert_plain(plain_key(0, 1), 496, || unreachable!())
+                c.get_or_insert_plain(plain_key(0, 1), 496, 1, || unreachable!())
                     .is_none()
             );
             vec![(0, 0)]
         });
         assert!(inner.is_some());
         assert_eq!(c.plain_stats().2, 1);
-        assert!(c.get_or_insert_plain(k, 8, || unreachable!()).is_some());
+        assert!(c.get_or_insert_plain(k, 8, 1, || unreachable!()).is_some());
     }
 
     #[test]
@@ -594,10 +625,13 @@ mod tests {
         let c = ChunkCache::new(100);
         let k = plain_key(0, 0);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            c.get_or_insert_plain(k, 40, || panic!("boom"))
+            c.get_or_insert_plain(k, 40, 1, || panic!("boom"))
         }));
         assert!(r.is_err());
-        assert!(c.get_or_insert_plain(k, 40, || vec![(0, 0); 5]).is_some());
+        assert!(
+            c.get_or_insert_plain(k, 40, 1, || vec![(0, 0); 5])
+                .is_some()
+        );
     }
 
     #[test]
@@ -613,11 +647,11 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(
-            c.get_or_insert_plain(plain_key(0, 0), 80, || vec![(0, 0); 10])
+            c.get_or_insert_plain(plain_key(0, 0), 80, 1, || vec![(0, 0); 10])
                 .is_none()
         );
         assert!(
-            c.get_or_insert_plain(plain_key(0, 0), 48, || vec![(0, 0); 6])
+            c.get_or_insert_plain(plain_key(0, 0), 48, 1, || vec![(0, 0); 6])
                 .is_some()
         );
         assert_eq!(c.plain_stats(), (vec![0], 48, 1));

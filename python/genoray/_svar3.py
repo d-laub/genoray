@@ -100,11 +100,14 @@ class SparseVar3:
             decode against (8 bytes per site): those take at most half the
             budget, counting lists being built, and evict each other
             least-recently-used (so a genome-wide pass recycles them);
-            decoded chunks use the rest. Each list is built by one thread at
-            a time. A list that does not fit, is being built, or was evicted
-            recently is read in compact form instead (slower per chunk, but
-            no repeated rebuilds), so chunks, site lists and builds in
-            flight together stay within the budget.
+            decoded chunks use the rest, so chunks, site lists and builds in
+            flight together stay within the budget. Each list is built by
+            one thread at a time; meanwhile, and for a list too big for half
+            the budget, chunks read the compact form instead (slower per
+            chunk). An evicted list that no longer fits is rebuilt only once
+            chunks decoded against its compact form reach 16 times its size
+            (stored bytes), so lists in use come back on every pass while
+            lists that keep evicting each other are not rebuilt per chunk.
             Each concurrent query task also keeps the chunks it is reading
             (up to 64 decoded chunks) alive past eviction, so peak memory can
             exceed the budget by that much per concurrent task. `with_fields`

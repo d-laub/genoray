@@ -1293,6 +1293,13 @@ impl PyChunkCache3 {
         self.0.plain_stats()
     }
 
+    /// Bytes of plain-list rebuilds admitted by demand, and the demand
+    /// (stored chunk bytes) counted toward evicted lists' rebuilds. Test hook.
+    #[pyo3(name = "_rebuild_stats")]
+    fn rebuild_stats(&self) -> (u64, u64) {
+        self.0.rebuild_stats()
+    }
+
     /// Bytes resident now (decoded chunks plus plain site rows). Test hook.
     #[pyo3(name = "_resident_bytes")]
     fn resident_bytes(&self) -> u64 {
