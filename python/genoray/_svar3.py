@@ -10,7 +10,6 @@ the commit point.
 from __future__ import annotations
 
 import json
-import shutil
 import warnings
 from dataclasses import dataclass
 from os import PathLike
@@ -217,10 +216,15 @@ class SparseVar3:
         `"cold"`: every callset site list is compressed (`compress` did this
         for the whole store). `"mixed"`: some are not, e.g. after `append`
         added a hot callset to a cold store; `compress` it again to make it
-        cold (already-cold chunks are copied as they are).
+        cold (already-cold chunks are copied as they are). A site list of
+        256 MiB or more is never compressed (`compress` leaves it as
+        `sites.bin`), so it does not count against `"cold"`.
         """
         lists: list[Path] = []
         any_cold_chunk = False
+        # `compress` keeps a list of at least MAX_HOT bytes as `sites.bin`
+        # (the decoders refuse larger frames); it is not "hot" data.
+        max_hot = 256 << 20
         for c in self.contigs:
             cdir = self.path / c
             codec = cdir / "chunk_codec.bin"
@@ -228,7 +232,9 @@ class SparseVar3:
                 any_cold_chunk |= bool(np.fromfile(codec, dtype=np.uint8).any())
             for i in range(len(self._meta["callsets"])):
                 for cls in ("snp", "indel"):
-                    lists.append(cdir / "callsets" / str(i) / cls / "sites.bin")
+                    p = cdir / "callsets" / str(i) / cls / "sites.bin"
+                    if not (p.exists() and p.stat().st_size >= max_hot):
+                        lists.append(p)
         cold_lists = sum(not p.exists() for p in lists)
         if not any_cold_chunk and cold_lists == 0:
             return "hot"
@@ -1759,15 +1765,18 @@ class SparseVar3:
     ) -> Path:
         """Run a whole-store rewrite `run(output)` into a cleared `output`."""
         out = Path(output)
-        if out.exists() and out.resolve() == self.path.resolve():
+        src, dst = self.path.resolve(), out.resolve()
+        if dst == src:
             raise ValueError("cannot write in place (output == source)")
+        if src.is_relative_to(dst) or dst.is_relative_to(src):
+            raise ValueError(
+                f"output {out} and source {self.path} must not contain one another "
+                "(overwriting would delete the source)"
+            )
         out = _check_out(out, overwrite)
         _clear_out(out)
-        try:
-            run(str(out))
-        except BaseException:
-            shutil.rmtree(out, ignore_errors=True)
-            raise
+        # The Rust rewrite removes a partial output it created itself.
+        run(str(out))
         return out
 
     def write_view(

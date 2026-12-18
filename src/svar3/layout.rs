@@ -35,7 +35,9 @@
 //!   non-decreasing in write order), and readers must not parse it.
 //! - A tile `t >= block_ntiles[b]` is also an empty chunk.
 //! - A non-empty chunk is `chunks.bin[offset .. offset + len]`, parsed with
-//!   `svar3::chunk::ChunkView::parse`. Offsets and lengths are multiples of 8.
+//!   `svar3::chunk::ChunkView::parse`. In a hot-only store, offsets and lengths are
+//!   multiples of 8; in a cold store (`chunk_codec.bin`) they are arbitrary
+//!   byte offsets and lengths of the stored (encoded) bytes.
 //!
 //! `chunk_crc32.bin` (present iff `meta.features` has `chunk_checksum`)
 //! holds, parallel to `chunk_len.bin`, the CRC-32 (IEEE 802.3 polynomial,

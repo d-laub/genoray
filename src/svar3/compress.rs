@@ -17,7 +17,12 @@
 //! Compress keeps a hot chunk hot when no enabled codec makes it smaller (ties
 //! go to the lower codec id), when it is over [`MAX_HOT`] (the decoders refuse
 //! larger frames), or, for H, when [`h_encode`] cannot round-trip it. A chunk
-//! already cold is copied as stored.
+//! already cold is copied as stored, after it decodes to bytes matching its
+//! CRC-32 when the source has `chunk_checksum`.
+//!
+//! The source is locked (shared with no writer) for the whole rewrite, so a
+//! concurrent append fails instead of changing the tree being copied. On
+//! failure the output directory is removed if this call created it.
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -40,9 +45,14 @@ use super::write::{
     write_synced,
 };
 
-/// Chunk rows encoded per parallel batch (bounds memory to a batch of
-/// chunks, KB to a few MB each).
-const BATCH_ROWS: usize = 512;
+/// Stored bytes (from `chunk_len`) per parallel encode batch: bounds the
+/// memory of a batch to about this plus the decoded/encoded forms of its
+/// chunks. A single chunk larger than this forms a batch of its own.
+const BATCH_BYTES: u64 = 64 << 20;
+
+/// Bytes of plain site rows a rewrite may keep per contig (the H decoder
+/// reads the compact lists row by row beyond this).
+const PLAIN_ROWS_BYTES: u64 = 1 << 30;
 
 /// What a rewrite does to each chunk and site list.
 #[derive(Clone, Copy)]
@@ -101,12 +111,31 @@ fn rewrite_store(
     mode: Mode,
     threads: Option<usize>,
 ) -> Result<(), ConversionError> {
+    // Held for the whole rewrite: a concurrent append would otherwise change
+    // the tree under `copy_tree` and the chunk reads.
+    let _src_lock = StoreLock::acquire_for_read(src)?;
     let src_meta =
         Meta3::load(src).map_err(io_err(format!("read {}", layout::meta_json(src).display())))?;
     src_meta
         .check_writable()
         .map_err(io_err(format!("{}", src.display())))?;
+    let created = !out.exists();
     create_dir(out)?;
+    let res = rewrite_into(&src_meta, src, out, mode, threads);
+    if res.is_err() && created {
+        // Only what this call created: `out` did not exist before it.
+        let _ = fs::remove_dir_all(out);
+    }
+    res
+}
+
+fn rewrite_into(
+    src_meta: &Meta3,
+    src: &Path,
+    out: &Path,
+    mode: Mode,
+    threads: Option<usize>,
+) -> Result<(), ConversionError> {
     let _lock = StoreLock::acquire(out)?;
     if layout::meta_json(out).exists() {
         return Err(input(format!("{} already holds a store", out.display())));
@@ -119,7 +148,7 @@ fn rewrite_store(
         .expect("build SVAR3 cold pool");
     let mut meta = src_meta.clone();
     for contig in &src_meta.contigs {
-        let end = rewrite_contig(src, out, &src_meta, contig, mode, &pool)?;
+        let end = rewrite_contig(src, out, src_meta, contig, mode, &pool)?;
         meta.committed
             .get_mut(contig)
             .ok_or_else(|| input(format!("contig {contig:?} has no committed lengths")))?
@@ -189,8 +218,15 @@ fn encode_row(
             reader.check_hot_crc(row, &hot).map_err(read)?;
             Ok((Codec::Hot, hot.to_vec()))
         }
-        // Already cold: copied as stored.
-        Mode::Compress { .. } if src_codec != Codec::Hot => Ok((src_codec, stored.to_vec())),
+        // Already cold: copied as stored, after its decoded bytes pass the
+        // CRC when the source has checksums.
+        Mode::Compress { .. } if src_codec != Codec::Hot => {
+            if reader.has_chunk_checksums() {
+                let hot = reader.hot_chunk(row).map_err(read)?;
+                reader.check_hot_crc(row, &hot).map_err(read)?;
+            }
+            Ok((src_codec, stored.to_vec()))
+        }
         // Hot, and over what the decoders accept: stays hot.
         Mode::Compress { .. } if stored.len() as u64 > MAX_HOT => {
             reader.check_hot_crc(row, stored).map_err(read)?;
@@ -217,6 +253,24 @@ fn encode_row(
     }
 }
 
+/// Consecutive index ranges over `lens` whose sums stay within `budget`, each
+/// holding at least one element (so one oversize element gets its own range).
+fn batch_ranges(lens: &[u64], budget: u64) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut acc) = (0, 0u64);
+    for (i, &len) in lens.iter().enumerate() {
+        if i > start && acc + len > budget {
+            out.push(start..i);
+            (start, acc) = (i, 0);
+        }
+        acc += len;
+    }
+    if start < lens.len() {
+        out.push(start..lens.len());
+    }
+    out
+}
+
 /// Rewrite one contig; returns the new `chunks.bin` length.
 fn rewrite_contig(
     src: &Path,
@@ -232,10 +286,11 @@ fn rewrite_contig(
         src,
         contig,
         meta,
-        // Chunks are read once: nothing to cache.
+        // Chunks are read once: no decoded chunks are kept, only the plain
+        // site rows the H decoder reads.
         OpenOptions3 {
             verify_checksums: false,
-            cache: Arc::new(ChunkCache::new(0)),
+            cache: Arc::new(ChunkCache::plain_only(PLAIN_ROWS_BYTES)),
         },
     )
     .map_err(io_err(format!("open contig {contig:?}")))?;
@@ -258,7 +313,14 @@ fn rewrite_contig(
         File::create(&chunks_path).map_err(io_err(format!("create {}", chunks_path.display())))?,
     );
     let mut end = 0u64;
-    for batch in order.chunks(BATCH_ROWS) {
+    // An unreadable row counts 0; `encode_row` reports it.
+    let lens_in_order: Vec<u64> = order
+        .iter()
+        .map(|&r| reader.chunk_bytes(r).map_or(0, |b| b.len() as u64))
+        .collect();
+    let batches = batch_ranges(&lens_in_order, BATCH_BYTES);
+    for range in batches {
+        let batch = &order[range];
         let encoded: Vec<_> = pool.install(|| {
             batch
                 .par_iter()
@@ -362,4 +424,18 @@ pub fn contig_is_cold(
             .into_iter()
             .any(|c| p.callset_sites_zst(j, c).exists())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::batch_ranges;
+
+    #[test]
+    fn batches_cut_at_the_byte_budget() {
+        assert!(batch_ranges(&[], 10).is_empty());
+        assert_eq!(batch_ranges(&[4, 4, 4, 4, 4], 10), vec![0..2, 2..4, 4..5]);
+        // An oversize element is a batch of its own; a zero follows it in a new range.
+        assert_eq!(batch_ranges(&[0, 50, 0, 3, 3], 10), vec![0..1, 1..2, 2..5]);
+        assert_eq!(batch_ranges(&[10, 10], 10), vec![0..1, 1..2]);
+    }
 }

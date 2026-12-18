@@ -439,3 +439,170 @@ def test_chunk_cache_budget_is_store_wide(hot, tmp_path):
     # with_fields builds its own cache of the same budget.
     assert small.with_fields([])._cache is not small._cache
     assert SparseVar3(out, chunk_cache=0)._cache._resident_bytes() == 0
+
+
+def test_rewrite_refuses_output_containing_source(hot, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    src = SparseVar3(shutil.copytree(hot.path, work / "s.svar3"))
+    for out in (work, work / "s.svar3" / "inner"):
+        with pytest.raises(ValueError, match="contain"):
+            src.compress(out, overwrite=True)
+        with pytest.raises(ValueError, match="contain"):
+            src.decompress(out, overwrite=True)
+    assert (work / "s.svar3" / "meta.json").is_file()
+    assert src.verify() == hot.verify()
+
+
+def test_storage_ignores_lists_too_big_to_compress(hot, tmp_path):
+    cold = SparseVar3(hot.compress(tmp_path / "c.svar3"))
+    assert cold.storage == "cold"
+    zst = next(cold.path.rglob("sites.bin.zst"))
+    big = zst.with_name("sites.bin")
+    with big.open("wb") as f:  # sparse: `compress` leaves lists >= 256 MiB hot
+        f.truncate(256 << 20)
+    zst.unlink()
+    assert cold.storage == "cold"
+    big.unlink()
+
+
+def test_rewrite_locks_source_and_cleans_up(hot, tmp_path):
+    import fcntl
+
+    out = tmp_path / "out.svar3"
+    with (hot.path / ".lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(OSError, match="another process"):
+            hot.compress(out)
+        with pytest.raises(OSError, match="another process"):
+            hot.decompress(out)
+    assert not out.exists()
+    # An output that already exists is left alone on a refused overwrite.
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "x").write_text("x")
+    with pytest.raises(FileExistsError):
+        hot.compress(keep)
+    assert (keep / "x").read_text() == "x"
+
+
+def test_compress_checks_crc_of_cold_chunks(vcfs, tmp_path):
+    h1 = _write(tmp_path / "h1.svar3", vcfs["gt"])
+    cold = SparseVar3(h1.compress(tmp_path / "c.svar3", codecs=("Z",)))
+    _flip_last_byte(cold.path / "chr2" / "chunks.bin")
+    with pytest.raises(Exception, match=r"chr2.*row \d+|row \d+.*chr2"):
+        cold.compress(tmp_path / "again.svar3")
+    assert not (tmp_path / "again.svar3").exists()
+
+
+def _sparse_vcf(path: Path, n_sites: int, step: int, only: list[str]) -> Path:
+    rng = random.Random(3)
+    bld = VcfBuilder(samples=SAMPLES, contigs=[(c, None) for c in CONTIGS]).fmt("GT")
+    for contig in only:
+        for i in range(n_sites):
+            gts = [
+                f"{int(rng.random() < 0.3)}|{int(rng.random() < 0.3)}" for _ in SAMPLES
+            ]
+            bld.record(contig, 2 + i * step, ref="A", alt=[Seq("C")], gt=gts)
+    return bld.write(path, bgzip=True, index=True)
+
+
+def _decode_all(sv: SparseVar3, end: int) -> dict:
+    out: dict = {}
+    for c in sv.contigs:
+        out[c, "cells"] = _cells(sv.decode(c, [(0, end)]), [])
+        out[c, "counts"] = sv.region_counts(c, [(0, end)])
+    return out
+
+
+def test_contig_without_sites_for_a_callset(vcfs, tmp_path):
+    base = _write(tmp_path / "h.svar3", vcfs["gt"])
+    with pytest.warns(SparseVar3AppendWarning):
+        base.append(_extra_chr1_only(tmp_path))
+    cold = SparseVar3(base.compress(tmp_path / "c.svar3"))
+    assert cold.storage == "cold"
+    _assert_same(_decode_all(cold, 1300), _decode_all(base, 1300))
+    assert cold.verify() == base.verify()
+    _assert_same(_snapshot(base, []), _snapshot(cold, []))
+    back = SparseVar3(cold.decompress(tmp_path / "d.svar3"))
+    _assert_same(_snapshot(base, []), _snapshot(back, []))
+
+
+def _extra_chr1_only(tmp: Path) -> Path:
+    rng = random.Random(5)
+    names = ["t0", "t1"]
+    bld = VcfBuilder(samples=names, contigs=[(c, None) for c in CONTIGS]).fmt("GT")
+    for pos in sorted(rng.sample(range(2, 1200), 20)):
+        bld.record(
+            "chr1",
+            pos,
+            ref="A",
+            alt=[Seq("G")],
+            gt=[f"{rng.randint(0, 1)}|{rng.randint(0, 1)}" for _ in names],
+        )
+    return bld.write(tmp / "chr1only.vcf.gz", bgzip=True, index=True)
+
+
+def test_many_chunk_rows_keep_order(tmp_path):
+    vcf = _sparse_vcf(tmp_path / "m.vcf.gz", 300, 8, ["chr1", "chr2"])
+    out = tmp_path / "m.svar3"
+    SparseVar3.from_vcf(out, vcf, tile_size=8, block_size=BLOCK)
+    hot = SparseVar3(out)
+    rows = {
+        c: (hot.path / c / "chunk_offset.bin").stat().st_size // 8 for c in hot.contigs
+    }
+    assert all(r > 512 for r in rows.values()), rows
+    cold = SparseVar3(hot.compress(tmp_path / "c.svar3", threads=3))
+    _assert_same(_decode_all(cold, 2500), _decode_all(hot, 2500))
+    back = cold.decompress(tmp_path / "d.svar3", threads=2)
+    for c in hot.contigs:
+        for n in HOT_FILES:
+            assert _digest(back / c / n) == _digest(hot.path / c / n), (c, n)
+
+
+def test_cold_view_call_filter_with_fields(vcfs, tmp_path):
+    from genoray import CallFilter
+
+    hot = _write(tmp_path / "h.svar3", vcfs["dp"], format_fields=["DP"])
+    cold = SparseVar3(hot.compress(tmp_path / "c.svar3"))
+    regions = [("chr1", 0, 1300), ("chr2", 0, 1300)]
+    cf = CallFilter("DP", ">", 10)
+    hot.write_view(
+        regions, SAMPLES, tmp_path / "vh.svar3", fields=["DP"], call_filter=cf
+    )
+    cold.write_view(
+        regions, SAMPLES, tmp_path / "vc.svar3", fields=["DP"], call_filter=cf
+    )
+    vh, vc = SparseVar3(tmp_path / "vh.svar3"), SparseVar3(tmp_path / "vc.svar3")
+    assert vc.storage == "hot"
+    _assert_same(_snapshot(vh, ["DP"]), _snapshot(vc, ["DP"]))
+
+
+def test_cold_fields_checksums_and_eviction(vcfs, tmp_path):
+    hot = _write(tmp_path / "h.svar3", vcfs["dp"], format_fields=["DP"])
+    cold = hot.compress(tmp_path / "c.svar3")
+    want = _snapshot(hot, ["DP"])
+    sv = SparseVar3(cold, fields=["DP"], verify_checksums=True, chunk_cache=1)
+    for _ in range(2):
+        _assert_same(want, _snapshot(sv, ["DP"]))
+    assert sv._cache._resident_bytes() <= 1
+
+
+def test_compress_hardlinked_subset_then_append(vcfs, tmp_path):
+    hot = _write(tmp_path / "h.svar3", vcfs["gt"])
+    cold = SparseVar3(hot.compress(tmp_path / "c.svar3"))
+    cold.subset_contigs(tmp_path / "link.svar3", ["chr1"], mode="hardlink")
+    link = SparseVar3(tmp_path / "link.svar3")
+    assert link.storage == "cold"
+    before = _snapshot(link, [])
+    with pytest.raises(ValueError, match="hardlinked"):
+        link.append(vcfs["extra"])
+    # A recompressed copy owns its files, so it takes the append.
+    again = SparseVar3(link.compress(tmp_path / "again.svar3"))
+    _assert_same(before, _snapshot(again, []))
+    with pytest.warns(SparseVar3AppendWarning):
+        again.append(vcfs["extra"])
+    assert again.storage == "mixed"
+    again.verify()
+    # The hardlinked store is untouched.
+    _assert_same(before, _snapshot(SparseVar3(tmp_path / "link.svar3"), []))

@@ -134,6 +134,8 @@ impl Lru {
 #[derive(Debug)]
 pub struct ChunkCache {
     max_bytes: u64,
+    /// Plain rows only: decoded chunks are never kept.
+    plain_only: bool,
     inner: Mutex<Lru>,
     next_owner: AtomicU32,
     /// Bytes reserved by plain-row expansions.
@@ -144,9 +146,20 @@ impl ChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         ChunkCache {
             max_bytes,
+            plain_only: false,
             inner: Mutex::new(Lru::default()),
             next_owner: AtomicU32::new(0),
             plain_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// A cache that keeps no decoded chunks, only plain site rows (up to
+    /// `max_plain` bytes): for one-pass readers (store rewrites).
+    pub fn plain_only(max_plain: u64) -> Self {
+        ChunkCache {
+            plain_only: true,
+            // `reserve_plain` allows half of `max_bytes`.
+            ..ChunkCache::new(max_plain.saturating_mul(2))
         }
     }
 
@@ -157,6 +170,9 @@ impl ChunkCache {
 
     /// Bytes the decoded chunks may use: the budget less plain rows.
     fn limit(&self) -> u64 {
+        if self.plain_only {
+            return 0;
+        }
         self.max_bytes
             .saturating_sub(self.plain_bytes.load(Ordering::Relaxed))
     }

@@ -179,6 +179,23 @@ impl StoreLock {
             .truncate(false)
             .open(&path)
             .map_err(io_err(format!("open {}", path.display())))?;
+        Self::lock(store, &path, file)
+    }
+
+    /// [`Self::acquire`] for a store that is only read (a rewrite's source):
+    /// an existing lock file is opened read-only (`flock` needs no write
+    /// access), so a read-only store can still be locked against writers; a
+    /// store without one is locked as `acquire` does.
+    pub fn acquire_for_read(store: &Path) -> Result<Self, ConversionError> {
+        let path = super::layout::lock_file(store);
+        match File::open(&path) {
+            Ok(file) => Self::lock(store, &path, file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::acquire(store),
+            Err(e) => Err(io_err(format!("open {}", path.display()))(e)),
+        }
+    }
+
+    fn lock(store: &Path, path: &Path, file: File) -> Result<Self, ConversionError> {
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(fs::TryLockError::WouldBlock) => Err(ConversionError::Io {
