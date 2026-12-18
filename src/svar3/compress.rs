@@ -88,24 +88,28 @@ fn input(m: impl Into<String>) -> ConversionError {
     ConversionError::Input(m.into())
 }
 
-/// `p` with symlinks and `..` resolved; the part below its deepest existing
-/// ancestor is appended as given.
+/// `p` absolute, with symlinks, `.` and `..` resolved component by
+/// component: an existing prefix is canonicalized, and below it (no
+/// symlinks can exist there) `..` drops the previous component.
 fn resolve(p: &Path) -> std::io::Result<PathBuf> {
-    let abs = std::path::absolute(p)?;
-    let mut base = abs.as_path();
-    let mut rest = Vec::new();
-    loop {
-        match base.canonicalize() {
-            Ok(c) => return Ok(rest.into_iter().rev().fold(c, |acc, n| acc.join(n))),
-            Err(_) => match (base.parent(), base.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_owned());
-                    base = parent;
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for c in std::path::absolute(p)?.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => cur.push(c),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(n) => {
+                cur.push(n);
+                if let Ok(real) = cur.canonicalize() {
+                    cur = real;
                 }
-                _ => return Ok(abs),
-            },
+            }
         }
     }
+    Ok(cur)
 }
 
 /// Refuse an `out` that is, contains, or lies inside `src`: removing an old
@@ -516,6 +520,11 @@ mod tests {
             src.join("inner"),
             src.join("new/deeper"),
             d.path().join(".").join("s.svar3"),
+            // `x` does not exist: `..` is collapsed lexically.
+            src.join("x/.."),
+            d.path().join("x/.."),
+            src.join("missing/../inner"),
+            d.path().join("missing/../s.svar3"),
         ] {
             assert!(check_disjoint(&src, &out).is_err(), "{}", out.display());
         }
