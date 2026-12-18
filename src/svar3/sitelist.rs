@@ -515,38 +515,51 @@ impl<'a> SiteList<'a> {
     /// Every row's `(pos, key)`, in order, as pairs (one pass, no columns).
     pub fn decode_pairs(&self) -> Vec<(u32, u32)> {
         let mut out = Vec::with_capacity(self.n_rows());
+        self.for_each_row(|pos, key| out.push((pos, key)));
+        out
+    }
+
+    /// Every row's `(pos, key)`, in order.
+    pub fn decode_all(&self) -> (Vec<u32>, Vec<u32>) {
+        self.decode_pairs().into_iter().unzip()
+    }
+
+    /// `f(pos, key)` for every row, in order. Same values as
+    /// [`Self::pos_at`] / [`Self::key_at`] (also on corrupt lists), but the
+    /// high parts are walked bit by bit instead of selected per row, so a
+    /// row costs O(1) instead of a scan over the block's high words.
+    fn for_each_row(&self, mut f: impl FnMut(u32, u32)) {
         for blk in 0..self.l.n_blocks as usize {
             let h = self.head(blk);
+            let low = self.b.get(h.low..).unwrap_or(&[]);
+            let hb = self.b.get(h.high..h.high + 8 * h.n_high).unwrap_or(&[]);
+            let (mut w, mut x) = (0usize, word(hb, 0));
             for j in 0..self.block_rows(blk) {
+                // The j-th set bit of the high part (none left: 0, as
+                // `pos_in`).
+                while x == 0 && w + 1 < h.n_high {
+                    w += 1;
+                    x = word(hb, w);
+                }
+                let hi = if x == 0 || h.n_high == 0 {
+                    0
+                } else {
+                    let at = w as u32 * 64 + x.trailing_zeros();
+                    x &= x - 1;
+                    at.saturating_sub(j as u32)
+                };
+                let pos = h.first.wrapping_add(
+                    hi.checked_shl(h.l).unwrap_or(0) | bits(low, j * h.l as usize, h.l),
+                );
                 let idx = self.idx_in(&h, j);
                 let key = if idx < self.l.n_dict {
                     rd_u32(self.b, self.l.dict + 4 * idx as usize)
                 } else {
                     0
                 };
-                out.push((self.pos_in(&h, j), key));
+                f(pos, key);
             }
         }
-        out
-    }
-
-    /// Every row's `(pos, key)`, in order.
-    pub fn decode_all(&self) -> (Vec<u32>, Vec<u32>) {
-        let n = self.n_rows();
-        let (mut pos, mut key) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        for blk in 0..self.l.n_blocks as usize {
-            let h = self.head(blk);
-            for j in 0..self.block_rows(blk) {
-                pos.push(self.pos_in(&h, j));
-                let idx = self.idx_in(&h, j);
-                key.push(if idx < self.l.n_dict {
-                    rd_u32(self.b, self.l.dict + 4 * idx as usize)
-                } else {
-                    0
-                });
-            }
-        }
-        (pos, key)
     }
 
     /// First position of block `blk` (for callers bounding a scan).
@@ -910,7 +923,9 @@ mod tests {
                 for i in 0..v.n_rows() {
                     let _ = (v.pos_at(i), v.key_at(i));
                 }
-                let _ = v.decode_all();
+                let rows: Vec<(u32, u32)> =
+                    (0..v.n_rows()).map(|i| (v.pos_at(i), v.key_at(i))).collect();
+                prop_assert_eq!(v.decode_pairs(), rows);
                 let _ = v.lower_bound(0, 12345);
                 let _ = v.row_of(5, 1, 3);
                 let mut c = v.cursor(0);
