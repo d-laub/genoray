@@ -94,13 +94,17 @@ class SparseVar3:
             whole store at once.
         chunk_cache: Memory budget (bytes, or a string such as `"512MiB"`)
             of the cache of decoded chunks of a cold store (see `compress`);
-            hot chunks are memory-mapped and never cached. The budget is
+            hot chunks are memory-mapped and never cached (only dictionary
+            chunks' pattern masks are). The budget is
             store-wide: one cache, shared by all contigs of this object. It
             also covers the expanded site lists that cold haplotype chunks
-            decode against (8 bytes per site): those take at most half the
-            budget, counting lists being built, and evict each other
-            least-recently-used (so a genome-wide pass recycles them);
-            decoded chunks use the rest, so chunks, site lists and builds in
+            decode against (8 bytes per site), and the decoded pattern masks
+            of hap-dictionary chunks (hot or cold; recomputed on a miss).
+            Site lists, lists being built and pattern masks together take at
+            most half the budget; lists evict each other least-recently-used
+            (so a genome-wide pass recycles them), masks evict each other
+            and give way to lists, and masks never evict lists. Decoded
+            chunks use the rest, so chunks, site lists, masks and builds in
             flight together stay within the budget. Each list is built by
             one thread at a time; meanwhile, and for a list too big for half
             the budget, chunks read the compact form instead (slower per

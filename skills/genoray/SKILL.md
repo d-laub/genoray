@@ -1600,8 +1600,10 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     (int bytes or a memory string; `0` caches nothing; `ValueError` on junk).
     The budget is store-wide: one cache shared by all contigs of the object,
     and it also covers the expanded site lists cold haplotype chunks decode
-    against (8 bytes per site; at most half the budget, including lists
-    being built, one build per list at a time; a list too big for that, or
+    against (8 bytes per site) plus the pattern masks of hap-dictionary
+    chunks (hot or cold; a miss recomputes; masks evict each other and give
+    way to lists, never evict lists) (lists, builds in flight and masks: at most half the
+    budget; one build per list at a time; a list too big for that, or
     being built, is read in compact form; an evicted list that no longer
     fits is rebuilt once chunks decoded against its compact form reach 16x
     its size, so lists in use come back after compact reads worth 16x their

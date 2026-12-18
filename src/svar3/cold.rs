@@ -10,8 +10,8 @@
 //! the rebuilt bytes.
 //!
 //! The reader decodes a cold chunk on first touch into a [`ChunkCache`], a
-//! byte-bounded LRU of decoded chunks (and H's plain site rows) shared by
-//! all the contig readers of a store.
+//! byte-bounded LRU of decoded chunks (plus H's plain site rows and the
+//! hap-dictionary pattern masks) shared by all the contig readers of a store.
 //! Hot (mmapped) chunks never touch it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -115,6 +115,15 @@ pub fn sites_decode(zst: &[u8]) -> Result<Vec<u8>, String> {
 /// Site-list plain rows use the reserved rows of [`plain_key`].
 type Key = (u32, u64);
 
+/// Cache key of a pattern-mask entry: (owner, chunk-index row, window).
+pub type MaskKey = (u32, u64, u32);
+
+/// A dictionary window's decoded pattern masks ([`ChunkCache::get_or_insert_masks`]).
+pub type PatMasks = Arc<[u64]>;
+
+/// Fixed per-entry overhead charged on top of a mask's words.
+const MASK_OVERHEAD: u64 = 32;
+
 /// A site list's rows as plain `(pos, key)`.
 pub type PlainRows = Arc<[(u32, u32)]>;
 
@@ -122,6 +131,12 @@ pub type PlainRows = Arc<[(u32, u32)]>;
 /// Counts down from `u64::MAX`, far above any chunk-index row.
 pub fn plain_key(owner: u32, list: usize) -> Key {
     (owner, u64::MAX - list as u64)
+}
+
+impl Weigh for PatMasks {
+    fn weigh(&self) -> u64 {
+        std::mem::size_of_val(&**self) as u64 + MASK_OVERHEAD
+    }
 }
 
 /// Resident size of a cached value.
@@ -193,10 +208,86 @@ impl<V: Weigh + Clone> Lru<V> {
     }
 }
 
+/// Multiply-rotate hasher (Fx) for [`MaskKey`]: a lookup per probed window
+/// per slab makes SipHash a measurable part of a dictionary slab.
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// The pattern masks, with the recency of each (a tick stamped on every
+/// hit). Hits are the hot operation, so they only stamp; eviction, rare
+/// (only past the share), scans for the oldest.
+#[derive(Debug, Default)]
+struct MaskLru {
+    map: HashMap<MaskKey, (PatMasks, u64), std::hash::BuildHasherDefault<FxHasher>>,
+    tick: u64,
+    bytes: u64,
+}
+
+impl std::fmt::Debug for FxHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FxHasher")
+    }
+}
+
+impl MaskLru {
+    fn touch(&mut self, key: MaskKey) -> Option<PatMasks> {
+        let (v, t) = self.map.get_mut(&key)?;
+        self.tick += 1;
+        *t = self.tick;
+        Some(v.clone())
+    }
+
+    /// Evict the least recently used entries until `incoming` more bytes fit
+    /// within `room`. One sort per call, and at least an eighth of the
+    /// entries go, so a churning cache pays O(log n) per insert amortized,
+    /// not a scan.
+    fn make_room(&mut self, room: u64, incoming: u64) {
+        if self.bytes + incoming <= room {
+            return;
+        }
+        let mut by_age: Vec<(u64, MaskKey)> = self.map.iter().map(|(k, (_, t))| (*t, *k)).collect();
+        by_age.sort_unstable();
+        let min_drop = by_age.len().div_ceil(8);
+        for (i, (_, key)) in by_age.into_iter().enumerate() {
+            if i >= min_drop && self.bytes + incoming <= room {
+                break;
+            }
+            let (v, _) = self.map.remove(&key).expect("key just listed");
+            self.bytes -= v.weigh();
+        }
+    }
+
+    fn insert(&mut self, key: MaskKey, v: PatMasks) {
+        self.tick += 1;
+        self.bytes += v.weigh();
+        if let Some((old, _)) = self.map.insert(key, (v, self.tick)) {
+            self.bytes -= old.weigh();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     chunks: Lru<Arc<[u8]>>,
     plain: Lru<PlainRows>,
+    masks: MaskLru,
     /// Plain lists being built now, and their total bytes (reserved).
     building: HashSet<Key>,
     building_bytes: u64,
@@ -215,6 +306,12 @@ impl State {
     fn plain_used(&self) -> u64 {
         self.plain.bytes + self.building_bytes
     }
+
+    /// Bytes held by the plain share's tenants: plain rows (resident or
+    /// being built) and pattern masks. Chunks get the rest of the budget.
+    fn held(&self) -> u64 {
+        self.plain_used() + self.masks.bytes
+    }
 }
 
 /// Byte-bounded cache shared by all the contig readers of one store (each
@@ -224,10 +321,21 @@ impl State {
 /// queries: decoded cold chunks, and the plain-row expansions of site lists
 /// that the H codec decodes against (cold design §7).
 ///
-/// - Plain rows (resident plus builds in flight) never exceed `B / 2`, the
-///   plain share, so they cannot crowd chunks out, and a chunk insert never
-///   evicts plain rows. Plain lists evict each other least recently used.
-///   Chunks use the rest of `B`, least recently used.
+/// - Plain rows (resident plus builds in flight) and hap-dictionary pattern
+///   masks together never exceed `B / 2`, the plain share, so chunks always
+///   keep at least the other half, and a chunk insert never evicts plain
+///   rows or masks. A mask insert evicts the oldest chunks if the chunks,
+///   plain rows and masks together would pass `B`. Plain lists evict each
+///   other least recently used.
+///   Masks (one entry per dictionary window, keyed `(owner, row, window)`)
+///   evict each other least recently used (in batches), are never cached past what the
+///   plain rows leave of the share (they never evict plain rows), and are
+///   evicted first when a plain list needs the room: a mask is a cache over
+///   validated pattern data, so a miss just decodes again. Chunks use the
+///   rest of `B`, least recently used.
+/// - A mask is decoded outside the lock; that transient buffer (one
+///   window's masks, per decoding task) is not counted, unlike a plain
+///   list build, which is reserved.
 /// - A list is built by one task at a time, outside the cache lock, with its
 ///   bytes reserved against the plain share before it starts: transient
 ///   build memory is inside the budget. Another task wanting the same list
@@ -304,10 +412,15 @@ impl ChunkCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Bytes currently resident (decoded chunks plus plain rows).
+    /// Bytes currently resident (decoded chunks, plain rows, pattern masks).
     pub fn resident_bytes(&self) -> u64 {
         let g = self.lock();
-        g.chunks.bytes + g.plain.bytes
+        g.chunks.bytes + g.plain.bytes + g.masks.bytes
+    }
+
+    /// Bytes of pattern masks resident. Test hook.
+    pub fn mask_bytes(&self) -> u64 {
+        self.lock().masks.bytes
     }
 
     /// Owner ids with resident plain rows, their total bytes, and the number
@@ -351,13 +464,59 @@ impl ChunkCache {
             return Ok(hit);
         }
         let len = data.len() as u64;
-        let room = self.max_bytes - g.plain_used();
+        let room = self.max_bytes - g.held();
         if len > room {
             return Ok(data);
         }
         while g.chunks.bytes + len > room && g.chunks.pop_oldest().is_some() {}
         g.chunks.insert(key, data.clone());
         Ok(data)
+    }
+
+    /// The cached pattern masks of window `key`, if resident.
+    pub fn peek_masks(&self, key: MaskKey) -> Option<PatMasks> {
+        self.lock().masks.touch(key)
+    }
+
+    /// The pattern masks of dictionary window `key` (`bytes` is their size
+    /// in bytes, as [`Weigh`] counts them), cached or decoded by `f` (outside
+    /// the lock; two tasks racing on a window both decode, harmlessly), or
+    /// `None`, without calling `f`, when they cannot be held: `bytes` does
+    /// not fit in the plain share beside the plain rows. Evicts least
+    /// recently used masks to make room, and then the oldest chunks if the
+    /// total passes the budget; never plain rows.
+    pub fn get_or_insert_masks(
+        &self,
+        key: MaskKey,
+        bytes: usize,
+        f: impl FnOnce() -> Result<Box<[u64]>, ChunkError>,
+    ) -> Result<Option<PatMasks>, ChunkError> {
+        let bytes = bytes as u64 + MASK_OVERHEAD;
+        {
+            let mut g = self.lock();
+            if let Some(hit) = g.masks.touch(key) {
+                return Ok(Some(hit));
+            }
+            if bytes > self.plain_cap.saturating_sub(g.plain_used()) {
+                return Ok(None);
+            }
+        }
+        let m: PatMasks = f()?.into();
+        debug_assert_eq!(m.weigh(), bytes);
+        let mut g = self.lock();
+        if let Some(hit) = g.masks.touch(key) {
+            return Ok(Some(hit));
+        }
+        let room = self.plain_cap.saturating_sub(g.plain_used());
+        if bytes > room {
+            return Ok(Some(m)); // plain rows grew meanwhile: use, not keep
+        }
+        g.masks.make_room(room, bytes);
+        g.masks.insert(key, m.clone());
+        // Chunks may fill the whole budget while masks are small: give back
+        // what the masks now hold.
+        while g.chunks.bytes + g.held() > self.max_bytes && g.chunks.pop_oldest().is_some() {}
+        Ok(Some(m))
     }
 
     /// The plain rows of the list `key`, cached or built by `f` (outside the
@@ -401,6 +560,11 @@ impl ChunkCache {
                 }
                 g.evicted.remove(&key);
             }
+            // Masks give way to the list first.
+            if g.held() + bytes > self.plain_cap {
+                let keep = self.plain_cap.saturating_sub(g.plain_used() + bytes);
+                g.masks.make_room(keep, 0);
+            }
             // Room among the plain rows, evicting resident lists.
             while g.plain_used() + bytes > self.plain_cap {
                 let old = g
@@ -410,7 +574,7 @@ impl ChunkCache {
                 g.evicted.insert(old, 0);
             }
             // And in the whole budget, evicting chunks.
-            while g.chunks.bytes + g.plain_used() + bytes > self.max_bytes
+            while g.chunks.bytes + g.held() + bytes > self.max_bytes
                 && g.chunks.pop_oldest().is_some()
             {}
             g.building.insert(key);
@@ -673,6 +837,119 @@ mod tests {
                 .is_some()
         );
         assert_eq!(c.plain_stats(), (vec![0], 48, 1));
+    }
+
+    fn mask(n: usize) -> impl FnOnce() -> Result<Box<[u64]>, ChunkError> {
+        move || Ok(vec![n as u64; n].into_boxed_slice())
+    }
+
+    #[test]
+    fn masks_share_the_plain_share_and_evict() {
+        let c = ChunkCache::new(400); // plain share 200
+        let sz = MASK_OVERHEAD as usize;
+        let k = |w: u32| (0u32, 0u64, w);
+        // 8 words = 64 bytes + overhead = 96 each: two fit in 200.
+        for w in 0..3 {
+            assert_eq!(
+                c.get_or_insert_masks(k(w), 64, mask(8))
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                8
+            );
+        }
+        assert_eq!(c.mask_bytes(), 2 * (64 + sz as u64));
+        assert!(c.peek_masks(k(0)).is_none(), "oldest evicted");
+        assert!(c.peek_masks(k(2)).is_some());
+        // A hit does not call the decoder.
+        c.get_or_insert_masks(k(2), 64, || unreachable!()).unwrap();
+        // Over the share: not cached, decoder not called.
+        assert!(
+            c.get_or_insert_masks(k(9), 400, || unreachable!())
+                .unwrap()
+                .is_none()
+        );
+        // A plain list evicts masks first and keeps the total within budget.
+        assert!(
+            c.get_or_insert_plain(plain_key(0, 0), 160, 1, || vec![(0, 0); 20])
+                .is_some()
+        );
+        assert_eq!(c.mask_bytes(), 0);
+        assert!(c.resident_bytes() <= 400);
+        // Masks never evict plain rows: no room left, not cached.
+        assert!(
+            c.get_or_insert_masks(k(5), 64, || unreachable!())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(c.plain_stats().1, 160);
+        // Chunks keep their half.
+        for r in 0..50 {
+            c.get_or_insert((0, r), || row_bytes(r as usize)).unwrap();
+        }
+        assert!(c.resident_bytes() <= 400);
+    }
+
+    #[test]
+    fn masks_evict_chunks_to_stay_within_the_budget() {
+        let c = ChunkCache::new(100);
+        for r in 0..10 {
+            c.get_or_insert((0, r), || row_bytes(r as usize)).unwrap();
+        }
+        assert_eq!(c.resident_bytes(), 100);
+        // 18 words = 18 * 8 + 32 = 176 > the share (50): not cached.
+        assert!(
+            c.get_or_insert_masks((0, 0, 0), 144, mask(18))
+                .unwrap()
+                .is_none()
+        );
+        // 1 word = 8 + 32 = 40 fits the share: chunks give way.
+        assert!(
+            c.get_or_insert_masks((0, 0, 1), 8, mask(1))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(c.mask_bytes(), 40);
+        assert!(c.resident_bytes() <= 100, "{}", c.resident_bytes());
+        // Chunks keep at least their half.
+        assert!(c.resident_bytes() - c.mask_bytes() >= 50);
+    }
+
+    #[test]
+    fn mask_churn_stays_bounded_and_correct() {
+        let c = ChunkCache::new(40_000); // mask share 20_000
+        let n = 5000u32;
+        for w in 0..n {
+            let m = c
+                .get_or_insert_masks((0, 0, w), 8, || Ok(vec![w as u64].into_boxed_slice()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(m[0], w as u64);
+            assert!(c.mask_bytes() <= 20_000);
+        }
+        // Recent windows are resident; whatever is resident is intact.
+        assert_eq!(c.peek_masks((0, 0, n - 1)).unwrap()[0], (n - 1) as u64);
+        let mut held = 0;
+        for w in 0..n {
+            if let Some(m) = c.peek_masks((0, 0, w)) {
+                assert_eq!(m[0], w as u64);
+                held += 1;
+            }
+        }
+        assert_eq!(c.mask_bytes(), held * 40);
+        assert!(held > 400, "{held}");
+    }
+
+    #[test]
+    fn mask_decode_error_is_not_cached() {
+        let c = ChunkCache::new(1000);
+        let k = (0, 0, 0);
+        assert!(
+            c.get_or_insert_masks(k, 8, || Err(ChunkError::Corrupt("x")))
+                .is_err()
+        );
+        assert!(c.peek_masks(k).is_none());
+        assert_eq!(c.mask_bytes(), 0);
     }
 
     #[test]

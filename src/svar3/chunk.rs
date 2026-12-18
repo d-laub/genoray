@@ -1319,6 +1319,14 @@ impl FormatCols<'_> {
 }
 
 impl<'a> ChunkView<'a> {
+    /// Address of the viewed bytes (identity check in reader tests).
+    #[cfg(test)]
+    pub(crate) fn bytes_ptr(&self) -> *const u8 {
+        self.bytes.as_ptr()
+    }
+}
+
+impl<'a> ChunkView<'a> {
     /// Parse and structurally validate a chunk. Corrupt or truncated bytes
     /// give `Err`, never a panic.
     ///

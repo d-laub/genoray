@@ -1304,7 +1304,14 @@ impl PyChunkCache3 {
         self.0.rebuild_stats()
     }
 
-    /// Bytes resident now (decoded chunks plus plain site rows). Test hook.
+    /// Bytes of hap-dictionary pattern masks resident now. Test hook.
+    #[pyo3(name = "_mask_bytes")]
+    fn mask_bytes(&self) -> u64 {
+        self.0.mask_bytes()
+    }
+
+    /// Bytes resident now (decoded chunks, plain site rows, pattern masks).
+    /// Test hook.
     #[pyo3(name = "_resident_bytes")]
     fn resident_bytes(&self) -> u64 {
         self.0.resident_bytes()

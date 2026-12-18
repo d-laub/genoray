@@ -373,3 +373,36 @@ def test_hapdict_cold_store_ops(tmp_path: Path, data, hd: SparseVar3):
         a = sv.decode(contig, regs, regions_overlap="pos")
         b = src.decode(contig, regs, regions_overlap="pos")
         assert _cells(a) == _cells(b)
+
+
+def _slabs(sv: SparseVar3, positions) -> list[np.ndarray]:
+    """Repeated slabs over every contig: the first of a row decodes only the
+    probed sites, later ones fill the pattern-mask cache."""
+    return [sv.dense_slab(c, positions) for _ in range(3) for c in sv.contigs]
+
+
+@pytest.mark.filterwarnings("ignore:no intervals found:UserWarning")
+def test_pattern_masks_are_charged_to_the_chunk_cache(data, hd: SparseVar3):
+    """Pattern masks live in the store-wide `chunk_cache` budget: resident
+    bytes (chunks + plain rows + masks) never exceed it across contigs, and
+    any budget, even one too small for a single mask, reads correctly."""
+    pos = np.arange(0, 10 + STEP * N_SITES, 7)
+    want = _slabs(hd, pos)
+    big = SparseVar3(hd.path, chunk_cache="512MiB")
+    _slabs(big, pos)
+    held = big._cache._mask_bytes()
+    assert held > 0, "no pattern masks were cached"
+    assert big._cache._resident_bytes() >= held
+    # Masks get at most half the budget: half of what they need evicts some.
+    budget = held
+    small = SparseVar3(hd.path, chunk_cache=budget)
+    for got, exp in zip(_slabs(small, pos), want):
+        np.testing.assert_array_equal(got, exp)
+        assert small._cache._resident_bytes() <= budget
+    assert 0 < small._cache._mask_bytes() <= budget // 2
+    # No room at all, or less than one mask: still correct, nothing resident.
+    for tiny in (0, 1, 64):
+        sv = SparseVar3(hd.path, chunk_cache=tiny)
+        for got, exp in zip(_slabs(sv, pos), want):
+            np.testing.assert_array_equal(got, exp)
+        assert sv._cache._resident_bytes() <= tiny
