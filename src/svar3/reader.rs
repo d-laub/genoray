@@ -936,9 +936,32 @@ struct CallsetSites {
     info: Vec<Option<Bytes>>,
     /// Largest `del_len` over the indel list (computed on first use).
     max_del: OnceLock<u32>,
+    /// Each list's rows as plain `(pos, key)`, built on the first cold H
+    /// decode (None above [`PLAIN_ROWS_MAX`] rows).
+    plain: [OnceLock<Option<PlainRows>>; 2],
 }
 
+/// A site list's rows as `(pos, key)`.
+type PlainRows = Box<[(u32, u32)]>;
+
+/// Lists longer than this are not expanded to plain rows (8 bytes a row).
+const PLAIN_ROWS_MAX: usize = 1 << 26;
+
 impl CallsetSites {
+    /// `class`'s list as plain `(pos, key)` rows, or None when it is too long
+    /// (the H decoder then reads the compact list row by row).
+    fn plain(&self, class: Class) -> Option<&[(u32, u32)]> {
+        self.plain[class as usize]
+            .get_or_init(|| {
+                let l = self.list(class);
+                (l.n_rows() <= PLAIN_ROWS_MAX).then(|| {
+                    let (p, k) = l.decode_all();
+                    p.into_iter().zip(k).collect()
+                })
+            })
+            .as_deref()
+    }
+
     #[inline]
     fn list(&self, class: Class) -> SiteList<'_> {
         self.layout[class as usize].view(self.sites[class as usize].get())
@@ -1380,6 +1403,7 @@ impl ContigReader3 {
                 layout,
                 info,
                 max_del: OnceLock::new(),
+                plain: [OnceLock::new(), OnceLock::new()],
             });
         }
         let site_ids = if callsets.len() > 1 && meta.has_site_ids_map() {
@@ -1589,9 +1613,22 @@ impl ContigReader3 {
         HCtx {
             snp: cs.list(Class::Snp),
             indel: cs.list(Class::Indel),
+            snp_rows: None,
+            indel_rows: None,
             tile_start: (t * self.tile_size as u64) as u32,
             ploidy: self.ploidy,
             format_is_float: &self.format_is_float,
+        }
+    }
+
+    /// [`Self::row_ctx`] for decoding: with the lists as plain rows.
+    pub(crate) fn row_ctx_dec(&self, row: u64) -> HCtx<'_> {
+        let (b, _) = self.row_loc(row);
+        let cs = &self.callsets[self.block_callset[b] as usize];
+        HCtx {
+            snp_rows: cs.plain(Class::Snp),
+            indel_rows: cs.plain(Class::Indel),
+            ..self.row_ctx(row)
         }
     }
 
@@ -1610,7 +1647,7 @@ impl ContigReader3 {
             .get_or_insert(row, || {
                 match codec {
                     Codec::Z => z_decode(stored),
-                    Codec::H => h_decode(stored, &self.row_ctx(row)),
+                    Codec::H => h_decode(stored, &self.row_ctx_dec(row)),
                     Codec::Hot => unreachable!("hot rows return above"),
                 }
                 .map_err(|e| ReadError::chunk(row, e))

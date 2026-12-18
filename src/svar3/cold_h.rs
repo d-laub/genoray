@@ -47,6 +47,9 @@ use super::sitelist::SiteList;
 pub struct HCtx<'a> {
     pub snp: SiteList<'a>,
     pub indel: SiteList<'a>,
+    /// The lists as plain rows when the decoder may use them.
+    pub snp_rows: Option<&'a [(u32, u32)]>,
+    pub indel_rows: Option<&'a [(u32, u32)]>,
     pub tile_start: u32,
     pub ploidy: u8,
     pub format_is_float: &'a [bool],
@@ -275,12 +278,25 @@ impl Raw {
 
 /// `(pos, key, dup)` of site-list row `row`. Duplicate (pos, key) rows are
 /// adjacent, so `dup` is 0 unless the previous row repeats this one; only then
-/// is the run's start searched for (a bisection per site would dominate chunk
-/// decode).
-fn row_site(list: &SiteList, row: u32) -> Result<(u32, u32, u32), ChunkError> {
+/// is the run's start searched for. `plain` (the list as `(pos, key)` rows)
+/// saves the compact list's several cache lines per row, which dominate chunk
+/// decode.
+fn row_site(
+    list: &SiteList,
+    plain: Option<&[(u32, u32)]>,
+    row: u32,
+) -> Result<(u32, u32, u32), ChunkError> {
     let row = row as usize;
     if row >= list.n_rows() {
         return Err(bad("h: row past site list"));
+    }
+    if let Some(p) = plain.filter(|p| p.len() == list.n_rows()) {
+        let (pos, key) = p[row];
+        let mut dup = 0;
+        while dup < row && p[row - dup - 1] == (pos, key) {
+            dup += 1;
+        }
+        return Ok((pos, key, dup as u32));
     }
     let (pos, key) = (list.pos_at(row), list.key_at(row));
     let dup = if row > 0 && (list.pos_at(row - 1), list.key_at(row - 1)) == (pos, key) {
@@ -491,12 +507,16 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
 
     // Sites. Column 1 holds SNP rows, indel originals, then continuation rows.
     let mut r = Rd::new(&raw.sites);
-    let originals = |r: &mut Rd, list: &SiteList, n: u32| -> Result<Vec<SiteIn>, ChunkError> {
+    let originals = |r: &mut Rd,
+                     list: &SiteList,
+                     plain: Option<&[(u32, u32)]>,
+                     n: u32|
+     -> Result<Vec<SiteIn>, ChunkError> {
         let mut row = 0u32;
         (0..n)
             .map(|_| {
                 row = row.checked_add(r.u32()?).ok_or(bad("h: row"))?;
-                let (pos, key, dup) = row_site(list, row)?;
+                let (pos, key, dup) = row_site(list, plain, row)?;
                 let off = pos
                     .checked_sub(ctx.tile_start)
                     .ok_or(bad("h: site before tile"))?;
@@ -504,11 +524,11 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
             })
             .collect()
     };
-    let mut snp = originals(&mut r, &ctx.snp, raw.n_snp)?;
-    let orig = originals(&mut r, &ctx.indel, raw.n_orig)?;
+    let mut snp = originals(&mut r, &ctx.snp, ctx.snp_rows, raw.n_snp)?;
+    let orig = originals(&mut r, &ctx.indel, ctx.indel_rows, raw.n_orig)?;
     let mut indel: Vec<SiteIn> = (0..raw.n_cont)
         .map(|_| {
-            let (pos, key, dup) = row_site(&ctx.indel, r.u32()?)?;
+            let (pos, key, dup) = row_site(&ctx.indel, ctx.indel_rows, r.u32()?)?;
             let off = i32::try_from(pos as i64 - ctx.tile_start as i64)
                 .ok()
                 .filter(|&o| o < 0)
@@ -700,6 +720,8 @@ mod tests {
         let sl = SiteListLayout::parse(&fx.snp).unwrap();
         let il = SiteListLayout::parse(&fx.indel).unwrap();
         f(&HCtx {
+            snp_rows: None,
+            indel_rows: None,
             snp: sl.view(&fx.snp),
             indel: il.view(&fx.indel),
             tile_start: TILE,
