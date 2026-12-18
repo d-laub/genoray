@@ -1671,6 +1671,11 @@ pub fn write_callset(
     }
     let ploidy = meta.ploidy as usize;
     let block_size = meta.block_size;
+    if ploidy > u8::MAX as usize {
+        return Err(ConversionError::Input(format!(
+            "SVAR3 supports ploidy up to 255; got {ploidy}"
+        )));
+    }
     if ploidy == 0
         || meta.tile_size == 0
         || block_size == 0
@@ -1962,7 +1967,7 @@ fn convert_with_commit(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::svar3::chunk::{CallKind, ChunkView};
     use crate::svar3::meta::Missingness;
@@ -1973,7 +1978,7 @@ mod tests {
     /// (0-based pos, REF, ALT, per-hap allele: 1 alt, 0 ref, -1 missing).
     type Rec<'a> = (i64, &'a [u8], &'a [u8], Vec<i32>);
 
-    fn build_bcf(path: &Path, chrom: &str, samples: &[&str], recs: &[Rec]) {
+    pub(crate) fn build_bcf(path: &Path, chrom: &str, samples: &[&str], recs: &[Rec]) {
         let mut header = Header::new();
         header.push_record(format!("##contig=<ID={chrom},length=100000>").as_bytes());
         header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">");
@@ -2365,6 +2370,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("block_size"));
+    }
+
+    #[test]
+    fn rejects_ploidy_above_255() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut meta = Meta3::new(256, 100, 256, Missingness::Recorded);
+        let err = write_callset(
+            Vec::new(),
+            tmp.path(),
+            &mut meta,
+            params(&SAMPLES),
+            &EventSink::disabled(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ploidy up to 255"), "{err}");
     }
 
     /// Append writes only past the committed lengths, adds rows for the new

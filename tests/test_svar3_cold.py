@@ -7,6 +7,7 @@ compares query results against the hot source.
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 import shutil
 import subprocess
@@ -742,3 +743,57 @@ def test_batch_boundaries_keep_order(hot, tmp_path):
     for c in hot.contigs:
         for n in HOT_FILES:
             assert _digest(back / c / n) == _digest(hot.path / c / n), (c, n)
+
+
+# --- malformed cold inputs are refused, not read -----------------------------
+
+
+def _strip_cold_feature(store: Path) -> None:
+    meta = json.loads((store / "meta.json").read_text())
+    meta["features"]["required"].remove("cold_chunks")
+    (store / "meta.json").write_text(json.dumps(meta))
+
+
+def test_cold_files_without_the_feature_are_refused(hot, tmp_path):
+    out = hot.compress(tmp_path / "c.svar3")
+    _strip_cold_feature(out)
+    with pytest.raises(OSError, match="cold_chunks"):
+        SparseVar3(out)._reader(out_contig(out))
+
+
+def out_contig(store: Path) -> str:
+    return sorted(p.parent.name for p in store.glob("*/chunk_len.bin"))[0]
+
+
+def test_corrupt_sites_zst_is_an_error(hot, tmp_path):
+    out = hot.compress(tmp_path / "c.svar3")
+    contig = out_contig(out)
+    zst = next((out / contig).rglob("sites.bin.zst"))
+    zst.write_bytes(b"not a zstd frame")
+    with pytest.raises(OSError, match=r"sites\.bin\.zst"):
+        SparseVar3(out)._reader(contig)
+
+
+def test_missing_site_list_names_both_files(hot, tmp_path):
+    out = hot.compress(tmp_path / "c.svar3")
+    contig = out_contig(out)
+    next((out / contig).rglob("sites.bin.zst")).unlink()
+    with pytest.raises(OSError, match=r"sites\.bin\b.*sites\.bin\.zst"):
+        SparseVar3(out)._reader(contig)
+
+
+def test_sites_bin_beats_a_sibling_zst(hot, tmp_path):
+    out = hot.compress(tmp_path / "c.svar3")
+    fields = _fields(hot)
+    want = _snapshot(hot, fields)
+    for zst in out.rglob("sites.bin.zst"):
+        # A stale sibling `sites.bin` (the valid list) wins over the `.zst`.
+        zst.with_suffix("").write_bytes(_decode_zst(zst.read_bytes()))
+        zst.write_bytes(b"ignored: sites.bin wins")
+    _assert_same(want, _snapshot(SparseVar3(out), fields))
+
+
+def _decode_zst(b: bytes) -> bytes:
+    import zstandard
+
+    return zstandard.ZstdDecompressor().decompress(b)

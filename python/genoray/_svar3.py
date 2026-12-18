@@ -1697,7 +1697,9 @@ class SparseVar3:
         site-index deltas and entropy-codes them, which wins where zstd of
         the hot bytes does not (e.g. large cohorts of rare variants). A chunk that is already cold is copied as it is, so
         compressing a `"mixed"` store (see `storage`) only encodes the hot
-        part. Queries read a cold store unchanged, decoding a chunk the first
+        part. A chunk over the H decoder's bounds (more than 2**22
+        haplotypes or sites, or more than 256 MiB decoded) never gets `"H"`
+        and falls back to `"Z"` (or hot): a ratio cost only. Queries read a cold store unchanged, decoding a chunk the first
         time it is touched (`chunk_cache`); `decompress` restores the hot
         layout. The output declares the required format feature
         `cold_chunks`: older genoray versions refuse it by name.

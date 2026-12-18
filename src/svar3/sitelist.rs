@@ -83,7 +83,8 @@ fn rd_u32(b: &[u8], at: usize) -> u32 {
 /// u64 word `w` of `b` (0 past the end).
 #[inline]
 fn word(b: &[u8], w: usize) -> u64 {
-    b.get(w * 8..w * 8 + 8)
+    let at = w.checked_mul(8);
+    at.and_then(|at| b.get(at..at.checked_add(8)?))
         .map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -297,13 +298,16 @@ impl SiteListLayout {
             return Err("site list header counts disagree".into());
         }
         let dict = HEADER;
-        let heads = dict + (4 * n_dict as usize).next_multiple_of(8);
-        let data = heads + HEAD * n_blocks as usize;
-        let want = (n_words as u128) * 8 + data as u128;
+        // u64 arithmetic: `4 * n_dict` can exceed `usize` on 32-bit targets.
+        let heads64 = dict as u64 + (4 * n_dict as u64).next_multiple_of(8);
+        let data64 = heads64 + HEAD as u64 * n_blocks as u64;
+        let want = (n_words as u128) * 8 + data64 as u128;
         let len = b.len() as u128;
         if len != want && !(has_ext && len > want && (len - want).is_multiple_of(8)) {
             return Err(format!("site list is {} bytes, expected {want}", b.len()));
         }
+        // `data64 <= b.len()`, so both fit `usize`.
+        let (heads, data) = (heads64 as usize, data64 as usize);
         let l = SiteListLayout {
             n_rows,
             n_dict,

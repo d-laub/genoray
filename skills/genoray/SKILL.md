@@ -1591,7 +1591,9 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     shrinks stays hot, an already-cold chunk is copied as stored. Output bytes
     do not depend on `threads`. `sv.decompress(output, *, overwrite=False,
     threads=None) -> Path` writes the hot layout back (byte-identical chunk
-    files for a store the writer made). Both raise `FileExistsError` on an
+    files for a store the writer made). A chunk over H's bounds (more than
+    2**22 haplotypes or sites, or more than 256 MiB decoded) never gets `"H"`
+    and falls back to `"Z"` or hot (ratio cost only). Both raise `FileExistsError` on an
     existing `output` and `ValueError` if `output` is the source.
   - Every query reads a cold store like the hot one; chunks decode on first
     touch into a byte-bounded cache: `SparseVar3(path, chunk_cache="512MiB")`

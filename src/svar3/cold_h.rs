@@ -96,7 +96,8 @@ fn put(buf: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-/// LEB128 reader over one decoded column.
+/// LEB128 reader over one decoded column. Refuses non-canonical (padded)
+/// varints: every column is written by [`put`], which emits the shortest form.
 struct Rd<'a> {
     b: &'a [u8],
     at: usize,
@@ -118,6 +119,11 @@ impl<'a> Rd<'a> {
             }
             v |= part << shift;
             if b & 0x80 == 0 {
+                // The writer ([`put`]) never emits a final group of 0 after
+                // a continuation, so a padded varint is a corrupt column.
+                if b == 0 && shift > 0 {
+                    return Err(bad("h: non-canonical varint"));
+                }
                 return Ok(v);
             }
         }
@@ -573,7 +579,7 @@ fn read_field(col: &[u8], is_float: bool, n_calls: usize) -> Result<Vec<u32>, Ch
     }
     match coding {
         FIELD_PLAIN if is_float => {
-            if body.len() != 4 * n_calls {
+            if body.len() as u64 != 4 * n_calls as u64 {
                 return Err(bad("h: field column length"));
             }
             Ok(body
@@ -1001,6 +1007,27 @@ mod tests {
             roundtrip(c);
         }
 
+        /// Indel rows crowded onto a few (pos, key) pairs: long runs of
+        /// duplicate rows, with and without FORMAT fields.
+        #[test]
+        fn h_roundtrip_many_duplicate_indel_rows(
+            seed in any::<u64>(),
+            n_haps in 1u32..30,
+            n_indel in 1usize..40,
+            fields in any::<bool>(),
+        ) {
+            let mut c = if fields {
+                gen_chunk_with_fields(seed, n_haps, 4, n_indel)
+            } else {
+                gen_chunk(seed, n_haps, 4, n_indel)
+            };
+            for s in c.indel.iter_mut().filter(|s| s.cont_start.is_none()) {
+                s.pos_off %= 3;
+                s.key = del_key(1 + s.key % 2);
+            }
+            roundtrip(c);
+        }
+
         #[test]
         fn field_codings_roundtrip(
             vals in proptest::collection::vec(any::<u32>(), 1..300),
@@ -1368,6 +1395,56 @@ mod tests {
         roundtrip(c);
     }
 
+    /// A signaling NaN goes through the staged f64 path (`f32 as f64 as f32`
+    /// quiets it). H must then refuse the chunk (the caller keeps the hot or Z
+    /// bytes), never decode it to different bytes; quiet and negative NaNs
+    /// round trip.
+    #[test]
+    fn h_signaling_nan_is_refused_or_exact() {
+        let float_chunk = |bits: Vec<u32>| {
+            let mut c = base(
+                4,
+                vec![
+                    row(1, 0, vec![0, 1, 3], vec![2]),
+                    row(4, 1, vec![2], vec![]),
+                ],
+                vec![],
+            );
+            c.format = vec![FormatIn {
+                is_float: true,
+                values: vec![bits[..3].to_vec(), bits[3..].to_vec()],
+            }];
+            c
+        };
+        roundtrip(float_chunk(vec![
+            0x7fc0_0000,
+            0xffc0_0001,
+            0x7fc0_1234,
+            0xffff_ffff,
+        ]));
+        let snan = [0x7fa0_0001u32, 0xffa0_0002, 0x7f80_0001, 0xff80_0001];
+        assert!(snan.iter().all(|&b| f32::from_bits(b).is_nan()));
+        for b in snan {
+            let fx = fixture(float_chunk(vec![1, 2, b, 3]));
+            let hot = encode_chunk(&fx.chunk);
+            with_ctx(&fx, |ctx| match h_encode(&hot, ctx, 3) {
+                Ok(stored) => assert_eq!(h_decode(&stored, ctx).unwrap(), hot, "{b:#x}"),
+                Err(e) => assert!(matches!(e, ChunkError::Corrupt(_)), "{b:#x}"),
+            });
+        }
+    }
+
+    #[test]
+    fn non_canonical_varints_are_refused() {
+        assert_eq!(Rd::new(&[0x81, 0x01]).u64().unwrap(), 129);
+        assert_eq!(Rd::new(&[0x00]).u64().unwrap(), 0);
+        // 1 written with a padding group; the same value, but not what
+        // `put` writes.
+        for padded in [&[0x81u8, 0x00][..], &[0x80, 0x80, 0x00]] {
+            assert!(matches!(Rd::new(padded).u64(), Err(ChunkError::Corrupt(_))));
+        }
+    }
+
     #[test]
     fn h_empty_chunk_and_no_extras() {
         roundtrip(base(8, vec![], vec![]));
@@ -1441,7 +1518,10 @@ mod tests {
             raw.extras.clear();
             put(&mut raw.extras, 1);
             put(&mut raw.extras, u32::MAX as u64);
-            let _ = h_decode(&raw.pack(3).unwrap(), ctx);
+            // A valid writer may store any u32 `del_len` for an indel row
+            // (it is an arbitrary per-row value, not derived from the
+            // key), so this is a chunk like any other: it must decode.
+            assert!(h_decode(&raw.pack(3).unwrap(), ctx).is_ok());
             // Same on an SNP row (rejected).
             raw.extras.clear();
             put(&mut raw.extras, 0);
@@ -1451,11 +1531,11 @@ mod tests {
                 Err(ChunkError::Corrupt(_))
             ));
             // Continuation rows in a different order are a valid chunk
-            // (the tiler orders them by key, not by row), never a panic.
+            // (the tiler orders them by key, not by row): they decode.
             let mut raw = Raw::parse(&stored).unwrap();
             let n = raw.sites.len();
             raw.sites.swap(n - 1, n - 2);
-            let _ = h_decode(&raw.pack(3).unwrap(), ctx);
+            assert!(h_decode(&raw.pack(3).unwrap(), ctx).is_ok());
             // A zstd bomb whose declared size exceeds the header's counts.
             let mut raw = Raw::parse(&stored).unwrap();
             raw.sites = vec![0; 1 << 22];
