@@ -503,6 +503,13 @@ def test_rewrite_refuses_output_containing_source(hot, tmp_path):
             src.compress(out, overwrite=True)
         with pytest.raises(ValueError, match="contain"):
             src.decompress(out, overwrite=True)
+        # The Rust rewrite refuses too, for callers that skip the Python check.
+        from genoray import _core
+
+        with pytest.raises(ValueError, match="contain"):
+            _core.svar3_compress(str(src.path), str(out), ["Z"], 3, None, True)
+        with pytest.raises(ValueError, match="contain"):
+            _core.svar3_decompress(str(src.path), str(out), None, True)
     assert (work / "s.svar3" / "meta.json").is_file()
     assert src.verify() == hot.verify()
 

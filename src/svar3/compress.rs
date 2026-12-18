@@ -26,7 +26,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
@@ -88,6 +88,45 @@ fn input(m: impl Into<String>) -> ConversionError {
     ConversionError::Input(m.into())
 }
 
+/// `p` with symlinks and `..` resolved; the part below its deepest existing
+/// ancestor is appended as given.
+fn resolve(p: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(p)?;
+    let mut base = abs.as_path();
+    let mut rest = Vec::new();
+    loop {
+        match base.canonicalize() {
+            Ok(c) => return Ok(rest.into_iter().rev().fold(c, |acc, n| acc.join(n))),
+            Err(_) => match (base.parent(), base.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name.to_owned());
+                    base = parent;
+                }
+                _ => return Ok(abs),
+            },
+        }
+    }
+}
+
+/// Refuse an `out` that is, contains, or lies inside `src`: removing an old
+/// `out` (overwrite) or a failed partial one would delete the source.
+fn check_disjoint(src: &Path, out: &Path) -> Result<(), ConversionError> {
+    let io = |p: &Path| io_err(format!("resolve {}", p.display()));
+    let (s, o) = (
+        resolve(src).map_err(io(src))?,
+        resolve(out).map_err(io(out))?,
+    );
+    if s.starts_with(&o) || o.starts_with(&s) {
+        return Err(input(format!(
+            "output {} and source {} must not contain one another \
+             (overwriting would delete the source)",
+            out.display(),
+            src.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Write a cold copy of the store `src` at `out`: each hot chunk takes the
 /// smallest of the hot bytes and its encoding under every codec in `codecs`
 /// (ties to the lower id), site lists become `sites.bin.zst`, and the store
@@ -137,6 +176,7 @@ fn rewrite_store(
         overwrite,
         batch_bytes,
     } = opts;
+    check_disjoint(src, out)?;
     // Held for the whole rewrite, shared with other readers: a concurrent
     // append would otherwise change the tree under `copy_tree` and the chunk
     // reads.
@@ -463,7 +503,25 @@ pub fn contig_is_cold(
 
 #[cfg(test)]
 mod tests {
-    use super::batch_ranges;
+    use super::{batch_ranges, check_disjoint};
+
+    #[test]
+    fn output_and_source_must_be_disjoint() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("s.svar3");
+        std::fs::create_dir(&src).unwrap();
+        for out in [
+            src.clone(),
+            d.path().to_path_buf(),
+            src.join("inner"),
+            src.join("new/deeper"),
+            d.path().join(".").join("s.svar3"),
+        ] {
+            assert!(check_disjoint(&src, &out).is_err(), "{}", out.display());
+        }
+        assert!(check_disjoint(&src, &d.path().join("s2.svar3")).is_ok());
+        assert!(check_disjoint(&src, &d.path().join("new/o.svar3")).is_ok());
+    }
 
     #[test]
     fn batches_cut_at_the_byte_budget() {
