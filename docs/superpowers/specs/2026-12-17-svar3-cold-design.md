@@ -240,6 +240,10 @@ expanded (plain-row) site lists the H decoder reads (8 bytes per site row):
 
 - Plain rows, resident plus builds in flight, are capped at half the budget
   (the plain share); decoded chunks use the rest and never evict plain rows.
+  Hap-dictionary pattern masks (one entry per window, keyed `(owner, row,
+  window)`) are charged to the same share: they evict each other least
+  recently used, give way to plain lists, and never evict plain rows or
+  chunks; a miss recomputes them, so there is no demand tracking.
   Plain lists evict each other least recently used (a genome-wide pass
   recycles them across contigs).
 - A list is built by one task at a time, outside the cache lock (and without

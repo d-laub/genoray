@@ -178,7 +178,7 @@ use rayon::prelude::*;
 use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode_snp_2bit};
 
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
-use super::cold::{self, ChunkCache, Codec, z_decode};
+use super::cold::{self, ChunkCache, Codec, PatMasks, z_decode};
 use super::cold_h::{HCtx, h_decode};
 use super::hapdict::{DictView, Win};
 use super::layout::Paths3;
@@ -1123,16 +1123,11 @@ pub struct ContigReader3 {
     /// (`ChunkView::run_has_trusted`). Memory is one pointer per row plus
     /// `n_haps / 8` bytes per row a slab has touched.
     hap_validated: Vec<OnceLock<Box<[AtomicU64]>>>,
-    /// Per hap-dictionary chunk row, allocated on first use: each decoded
-    /// pattern's local carrier and missing bit sets ([`PatCache`]), shared by
-    /// every later slab.
-    pat_masks: Vec<OnceLock<PatCache>>,
     /// Per row: set by the row's first dictionary slab. The first slab decodes
     /// only the probed sites of each pattern; later slabs fill and use
-    /// `pat_masks`, which pays for itself only when a pattern is reused.
+    /// the store-wide cached pattern masks ([`ChunkCache::get_or_insert_masks`]),
+    /// which pays for itself only when a pattern is reused.
     pat_warm: Vec<std::sync::atomic::AtomicBool>,
-    /// Bytes of masks held; past [`PAT_MASK_BUDGET`] patterns decode per call.
-    pat_mask_bytes: std::sync::atomic::AtomicUsize,
     /// Multi-callset stores: the site-id map for the store's callset count
     /// (`site_ids/{n}.bin`, [`super::site_ids`]), if written.
     site_ids: Option<(Bytes, SiteIdLayout)>,
@@ -1454,11 +1449,9 @@ impl ContigReader3 {
             ilen_prefix_start,
             validated: (0..rows).map(|_| AtomicBool::new(false)).collect(),
             hap_validated: (0..rows).map(|_| OnceLock::new()).collect(),
-            pat_masks: (0..rows).map(|_| OnceLock::new()).collect(),
             pat_warm: (0..rows)
                 .map(|_| std::sync::atomic::AtomicBool::new(false))
                 .collect(),
-            pat_mask_bytes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -3263,14 +3256,6 @@ struct SlabWindow {
 
 const NO_PROBE: u16 = u16::MAX;
 
-/// Budget of the reader's decoded pattern masks (bytes).
-const PAT_MASK_BUDGET: usize = 1 << 28;
-
-/// A chunk's decoded windows: per window, every pattern's window-local
-/// carrier bit set then missing bit set (`2 * ceil(S / 64)` words per
-/// pattern, [`Win::decode_all`]), decoded (and so validated) on first use.
-type PatCache = Box<[OnceLock<Box<[u64]>>]>;
-
 impl SlabWindows {
     fn new(d: &DictView<'_>, sites: &[SlabSite]) -> Self {
         let s = d.log2_s();
@@ -3501,47 +3486,31 @@ impl ContigReader3 {
     }
 
     /// Window `win` of dictionary row `row` decoded into its patterns' local
-    /// bit sets ([`Win::decode_all`]), from the row's cache. The window is
-    /// decoded and cached only when `fill` and the request selects at least
-    /// as many of the block's haps (`n_sel`) as the window has patterns, so
-    /// patterns are reused on average; else, or past the budget, `None`.
-    fn win_masks<'a, const NW: usize>(
-        &'a self,
+    /// bit sets ([`Win::decode_all`]), from the store-wide [`ChunkCache`].
+    /// The window is decoded and cached only when `fill` and the request
+    /// selects at least as many of the block's haps (`n_sel`) as the window
+    /// has patterns, so patterns are reused on average; else, or when the
+    /// cache cannot hold it, `None` (the caller decodes from the block).
+    fn win_masks<const NW: usize>(
+        &self,
         row: usize,
-        d: &DictView<'_>,
         w: &Win<'_>,
         win: u32,
         n_sel: usize,
         fill: bool,
-    ) -> Result<Option<&'a [u64]>, ChunkError> {
-        if let Some(m) = self.pat_masks[row]
-            .get()
-            .and_then(|ws| ws[win as usize].get())
-        {
-            return Ok(Some(m));
-        }
+    ) -> Result<Option<PatMasks>, ChunkError> {
         let u = w.n_patterns() as usize;
-        if !fill || n_sel < u {
-            return Ok(None);
-        }
         let words = u * 2 * NW;
-        let bytes = 8 * words + 32;
-        if self.pat_mask_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > PAT_MASK_BUDGET {
-            self.pat_mask_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            return Ok(None);
+        let key = (self.cache_owner, row as u64, win);
+        // A resident window is used even by a request that would not fill it.
+        if !fill || n_sel < u {
+            return Ok(self.cache.peek_masks(key));
         }
-        let mut m = vec![0u64; words];
-        if let Err(e) = w.decode_all::<NW>(&mut m) {
-            self.pat_mask_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(e);
-        }
-        let wins =
-            self.pat_masks[row].get_or_init(|| (0..d.n_win()).map(|_| OnceLock::new()).collect());
-        if wins[win as usize].set(m.into_boxed_slice()).is_err() {
-            // Another task filled it first.
-            self.pat_mask_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        }
-        Ok(wins[win as usize].get().map(|m| &**m))
+        self.cache.get_or_insert_masks(key, 8 * words, || {
+            let mut m = vec![0u64; words];
+            w.decode_all::<NW>(&mut m)?;
+            Ok(m.into_boxed_slice())
+        })
     }
 
     /// The dictionary part of [`Self::slab_tile`]: haps `part` (block-local
@@ -3580,7 +3549,8 @@ impl ContigReader3 {
             if n_pat == 0 {
                 continue;
             }
-            let masks = self.win_masks::<NW>(row, d, &w, g.win, n_sel, warm)?;
+            let masks: Option<PatMasks> = self.win_masks::<NW>(row, &w, g.win, n_sel, warm)?;
+            let masks = masks.as_deref();
             epoch += 1;
             if stamp.len() <= n_pat {
                 stamp.resize(n_pat + 1, 0);
