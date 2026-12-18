@@ -1573,6 +1573,15 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
   callset site list is `sites.bin.zst`. `compress` adds it, `decompress`
   removes it, `concat`/`subset_contigs`/`split_by_contig` carry it, and
   `write_view` always writes a hot store.
+  SVAR3 stores may also declare the required feature `hap_dict`
+  (format_minor 5; older genoray refuses them by name). The writer picks each
+  chunk's haplotype coding by exact size: a per-window shared-haplotype
+  dictionary when it is at least 5% smaller than the per-haplotype layout
+  (cohorts whose samples share haplotypes), else the per-haplotype layout.
+  The feature is declared iff some chunk is a dictionary chunk; chunks with
+  FORMAT fields never are. It changes no query API or result, and `compress`
+  / `decompress` keep every chunk's coding; `concat` / `subset_contigs` /
+  `split_by_contig` derive it from the contigs they keep.
 - **Cold tier** (`compress` / `decompress` / `storage` / `chunk_cache`).
   - `sv.compress(output, *, codecs=("Z", "H"), level=19, overwrite=False,
     threads=None) -> Path` writes a compressed copy for archival: site lists

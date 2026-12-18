@@ -291,8 +291,7 @@ corpus first.
 
 - New `meta.json` feature **`hap_dict`**, required (parent §6.1): a chunk
   with flag bit 0 cannot be read by a reader that does not know it.
-  `format_minor` 4 **[call]** (next free value after `phasing`; check
-  `meta.rs` when implementing).
+  `format_minor` 5 (`cold_chunks` took 4 when the cold tier shipped first).
 - A store declares `hap_dict` iff at least one of its chunks sets the bit. A
   store with no sharing (GDC) keeps today's features and stays readable by
   older genoray.
@@ -301,10 +300,18 @@ corpus first.
   feature's purpose.
 - `write_view` re-encodes through the writer, so it routes afresh.
   `subset_contigs` / `split_by_contig` / `concat` copy chunks byte for byte
-  and carry the feature from the sources. `concat` of a `hap_dict` source
-  with one without: the output declares it (feature union) **[call]**. The
-  parent rule that `concat` sources agree on features gets this exception,
-  as it has for `phasing`.
+  and derive the feature from the contigs they keep (header-only peeks at
+  each chunk, as for `cold_chunks`), so a subset of a `hap_dict` store whose
+  kept contigs hold no dictionary chunk drops it. The parent rule that
+  `concat` sources agree on features exempts `hap_dict` and `cold_chunks`, as
+  it does `phasing`.
+- Cold tier: `compress` / `decompress` keep every chunk's hot coding. Codec Z
+  is coding-blind. Codec H records the coding in its flags byte (bit 1: the
+  hot chunk is a dictionary chunk; bits 2..5: `log2_s - 3`; bits 5..8 stay
+  reserved), and `h_decode` returns the exact hot bytes, so the hot CRC still
+  holds. A cold store with dictionary chunks declares `hap_dict` as well as
+  `cold_chunks`; a build that knows only `cold_chunks` refuses it by name
+  (and would reject H flag bit 1 anyway).
 - CRC-32 is over chunk bytes and needs no change.
 
 ## 7. Write path

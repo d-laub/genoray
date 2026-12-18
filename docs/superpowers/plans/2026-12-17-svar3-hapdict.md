@@ -17,9 +17,9 @@
 - Windows are over the chunk's global site index (SNP class, then indel class), `[k*S, (k+1)*S)`; they ignore the class boundary (spec §4).
 - Choice per chunk: smallest exact bit cost; ties → legacy, then smaller `S` (spec §7). Never picked when the chunk has FORMAT fields (spec §5.6).
 - Output byte-identical at any thread count (spec §4).
-- Feature name `hap_dict`, **required**; `FORMAT_MINOR` 3 → 4 (`src/svar3/meta.rs:48`). Declared iff some chunk sets the flag (spec §6).
+- Feature name `hap_dict`, **required**; `FORMAT_MINOR` 4 → 5 (`cold_chunks` is 4) (`src/svar3/meta.rs:48`). Declared iff some chunk sets the flag (spec §6).
 - `concat`/`compose_meta`: feature union for `hap_dict`, like `phasing` (spec §6).
-- No public API change. `skills/genoray-api/SKILL.md` gains one "Format versions" line (Task 2).
+- No public API change. `skills/genoray/SKILL.md` gains one "Format versions" line (Task 2).
 - Conventional Commits; never edit `CHANGELOG.md`; no behavior-changing environment variables.
 - Rebuild the extension before Python tests: `pixi run maturin develop --release`. Rust tests: `pixi run -e lint test-rust` (or `cargo test --no-default-features --features conversion`).
 
@@ -70,19 +70,19 @@
 ### Task 2: `hap_dict` format feature
 
 **Files:**
-- Modify: `src/svar3/meta.rs` (constants, `KNOWN_REQUIRED`, `FORMAT_MINOR`, `declare_hap_dict`), `src/svar3/view.rs:1250` (`compose_meta` union), `skills/genoray-api/SKILL.md` (Format versions line)
+- Modify: `src/svar3/meta.rs` (constants, `KNOWN_REQUIRED`, `FORMAT_MINOR`, `declare_hap_dict`), `src/svar3/view.rs:1250` (`compose_meta` union), `skills/genoray/SKILL.md` (Format versions line)
 - Test: `tests/test_svar3_format.py`, unit test in `meta.rs`
 
 **Interfaces:**
-- Produces: `pub const FEATURE_HAP_DICT: &str = "hap_dict";` in `meta.rs`; `KNOWN_REQUIRED = &[FEATURE_HAP_DICT]`; `pub fn declare_hap_dict(&mut self)` on `Meta3` (adds to `features.required` once, sets `format_minor = max(format_minor, 4)`); `pub fn has_hap_dict(&self) -> bool`.
+- Produces: `pub const FEATURE_HAP_DICT: &str = "hap_dict";` in `meta.rs`; `KNOWN_REQUIRED = &[FEATURE_HAP_DICT]`; `pub fn declare_hap_dict(&mut self)` on `Meta3` (adds to `features.required` once, sets `format_minor = max(format_minor, 5)`); `pub fn has_hap_dict(&self) -> bool`.
 
 - [ ] **Step 1: Write the failing tests:**
-  - Rust `meta.rs`: `declare_hap_dict_is_idempotent` (twice → one entry in `required`, `format_minor == 4`).
+  - Rust `meta.rs`: `declare_hap_dict_is_idempotent` (twice → one entry in `required`, `format_minor == 5`).
   - Python `test_svar3_format.py::test_hap_dict_required_feature_is_known`: edit a store's `meta.json` to add `"hap_dict"` to `required`; `SparseVar3(store)` opens without error (today: refused as unknown).
   - Python `test_svar3_format.py::test_concat_unions_hap_dict`: two single-contig stores, one with `hap_dict` added to `required` via `_edit_meta`; `SparseVar3.concat(out, [a, b])` succeeds and `out/meta.json` `features.required == ["hap_dict"]`.
   - Update `test_new_store_declares_minor_and_checksum` only if a store from that fixture now uses the dictionary (Task 5 decides; leave as is here).
 - [ ] **Step 2: Run** `pixi run maturin develop --release && pixi run pytest tests/test_svar3_format.py -k "hap_dict"` → FAIL.
-- [ ] **Step 3: Implement** the constants and methods; `FORMAT_MINOR = 4`; in `compose_meta`, remove `hap_dict` from the must-match comparison and declare it on the output if any source has it (mirror the `phasing` exception at `view.rs:1201`/`1267`). Add to SKILL.md "Format versions": "SVAR3 stores may declare the required feature `hap_dict` (format_minor 4, genoray ≥ the release that ships it); older genoray refuses them by name."
+- [ ] **Step 3: Implement** the constants and methods; `FORMAT_MINOR = 5`; in `compose_meta`, remove `hap_dict` from the must-match comparison and declare it on the output if any source has it (mirror the `phasing` exception at `view.rs:1201`/`1267`). Add to SKILL.md "Format versions": "SVAR3 stores may declare the required feature `hap_dict` (format_minor 5, genoray ≥ the release that ships it); older genoray refuses them by name."
 - [ ] **Step 4: Run** the Step 2 command and `cargo test ... svar3::meta` → PASS.
 - [ ] **Step 5: Commit** `feat(svar3): hap_dict required feature`.
 
@@ -123,7 +123,7 @@
   - `choose_legacy_when_private`: every carrier private to one hap (GDC-like) → `Legacy`.
   - `choose_ties_prefer_legacy_then_smaller_s`: a hand-built case where two `S` cost the same → the smaller `log2_s`.
   - `legacy_cost_matches_len`: `legacy_cost_bits` equals 8 × the legacy chunk's `hap_index` + `hap_runs` + `site_subidx` dense-part bytes.
-  - Python `test_svar3_write.py::test_shared_haplotypes_declare_hap_dict`: a `vcfixture` VCF with 32 samples whose phased haplotypes copy 3 founders over 300 SNPs → store `meta.json` has `"hap_dict"` in `features.required` and `format_minor == 4`; a VCF with only private singletons → no `hap_dict`, `required == []`.
+  - Python `test_svar3_write.py::test_shared_haplotypes_declare_hap_dict`: a `vcfixture` VCF with 32 samples whose phased haplotypes copy 3 founders over 300 SNPs → store `meta.json` has `"hap_dict"` in `features.required` and `format_minor == 5`; a VCF with only private singletons → no `hap_dict`, `required == []`.
 - [ ] **Step 2: Run** the Rust tests and `pixi run maturin develop --release && pixi run pytest tests/test_svar3_write.py -k hap_dict` → FAIL.
 - [ ] **Step 3: Implement** `choose_coding`: skip the dictionary when `!c.format.is_empty()`; else cost legacy and each `log2_s`; ties → legacy, then smaller `log2_s`. The writer calls `Meta3::declare_hap_dict` iff any chunk it wrote passes `chunk_uses_hap_dict`; same in `write_view` and `append`.
 - [ ] **Step 4: Run** the Step 2 commands → PASS.
