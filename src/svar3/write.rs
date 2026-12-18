@@ -185,10 +185,12 @@ impl StoreLock {
     /// A shared lock on a store that is only read (a rewrite's source): many
     /// readers hold it at once, a writer (`acquire`) is excluded, and it is
     /// refused while a writer holds the store. An existing lock file is
-    /// opened read-only (`flock` needs no write access). A store that is
-    /// read-only with no lock file (creating it fails with a permission or
-    /// read-only-filesystem error) cannot be written either, so it is not
-    /// locked: `Ok(None)`.
+    /// opened read-only (`flock` needs no write access). With no lock file
+    /// and no right to create one (a permission or read-only-filesystem
+    /// error), there is nothing to lock: `Ok(None)`, and the read is
+    /// unguarded. That is safe only while no one else writes the store: we
+    /// cannot write it, but a process with more rights (another user, or a
+    /// read-write mount) could still start an append during the read.
     pub fn acquire_for_read(store: &Path) -> Result<Option<Self>, ConversionError> {
         let path = super::layout::lock_file(store);
         let file = match File::open(&path) {
