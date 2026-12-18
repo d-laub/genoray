@@ -904,6 +904,7 @@ class SparseVar3:
         threads: int | None = None,
         overwrite: bool = False,
         check_ref: Literal["e", "x"] = "e",
+        skip_out_of_scope: bool = False,
         progress: bool = False,
         log_level: str | int = "info",
         max_mem: int | str | None = None,
@@ -914,7 +915,7 @@ class SparseVar3:
 
         Missing genotypes (`.`) are recorded, so the store's `missingness` is
         `"recorded"`. Returns the number of out-of-scope (symbolic/breakend)
-        ALTs dropped; `skip_out_of_scope` is not exposed yet, so this is 0.
+        ALTs dropped (0 unless `skip_out_of_scope`).
 
         Args:
             out: Store directory to create.
@@ -939,6 +940,9 @@ class SparseVar3:
             overwrite: Replace an existing `out` (it is deleted first).
             check_ref: `"e"` raises on a REF/FASTA mismatch, `"x"` drops the
                 record. Ignored without a reference.
+            skip_out_of_scope: Drop symbolic (`<DEL>`, `<INS>`, ...) and
+                breakend ALTs instead of raising on the first one. SVAR3 is
+                short-read only, so neither can be stored.
             progress: Render live progress.
             log_level: Minimum severity for write-time log lines (see
                 `SparseVar2.from_vcf`).
@@ -964,6 +968,7 @@ class SparseVar3:
             samples=samples,
             threads=threads,
             check_ref=check_ref,
+            skip_out_of_scope=skip_out_of_scope,
             max_mem=max_mem,
             info_fields=info_fields,
             format_fields=format_fields,
@@ -997,6 +1002,7 @@ class SparseVar3:
         threads: int | None = None,
         overwrite: bool = False,
         check_ref: Literal["e", "x"] = "e",
+        skip_out_of_scope: bool = False,
         progress: bool = False,
         log_level: str | int = "info",
         max_mem: int | str | None = None,
@@ -1014,8 +1020,8 @@ class SparseVar3:
         missing, not unknown), while an in-file `.` call is recorded as
         missing. `missingness` is `"recorded"`. Contigs are converted one at
         a time; every input file is open at once per contig. Returns the
-        number of out-of-scope (symbolic/breakend) ALTs dropped (0: they are
-        not skipped yet).
+        number of out-of-scope (symbolic/breakend) ALTs dropped (0 unless
+        `skip_out_of_scope`).
 
         Args:
             out: Store directory to create.
@@ -1042,6 +1048,9 @@ class SparseVar3:
                 input check passed).
             check_ref: `"e"` raises on a REF/FASTA mismatch, `"x"` drops the
                 record. Ignored without a reference.
+            skip_out_of_scope: Drop symbolic (`<DEL>`, `<INS>`, ...) and
+                breakend ALTs instead of raising on the first one. SVAR3 is
+                short-read only, so neither can be stored.
             progress: Render live progress.
             log_level: Minimum severity for write-time log lines.
             max_mem: Whole-process byte budget (int or e.g. `"64GiB"`); sizes
@@ -1062,6 +1071,7 @@ class SparseVar3:
             merge_overlapping=merge_overlapping,
             threads=threads,
             check_ref=check_ref,
+            skip_out_of_scope=skip_out_of_scope,
             max_mem=max_mem,
             info_fields=info_fields,
             format_fields=format_fields,
@@ -1094,6 +1104,7 @@ class SparseVar3:
         threads: int | None = None,
         overwrite: bool = False,
         check_ref: Literal["e", "x"] = "e",
+        skip_out_of_scope: bool = False,
         progress: bool = False,
         log_level: str | int = "info",
         max_mem: int | str | None = None,
@@ -1103,7 +1114,8 @@ class SparseVar3:
         Genotypes are read through `pgenlib`, as `SparseVar2.from_pgen`.
         pgenlib's missing genotype (`-1` from `PGEN.read`) is recorded as
         missing, so `missingness` is `"recorded"`. PGEN is diploid (no
-        `ploidy`). Returns the number of out-of-scope ALTs dropped (0).
+        `ploidy`). Returns the number of out-of-scope (symbolic/breakend)
+        ALTs dropped (0 unless `skip_out_of_scope`).
 
         Args:
             out: Store directory to create.
@@ -1132,6 +1144,9 @@ class SparseVar3:
                 input check passed).
             check_ref: `"e"` raises on a REF/FASTA mismatch, `"x"` drops the
                 record. Ignored without a reference.
+            skip_out_of_scope: Drop symbolic (`<DEL>`, `<INS>`, ...) and
+                breakend ALTs instead of raising on the first one. SVAR3 is
+                short-read only, so neither can be stored.
             progress: Render live progress.
             log_level: Minimum severity for write-time log lines.
             max_mem: Whole-process byte budget for the concurrency planner
@@ -1149,6 +1164,7 @@ class SparseVar3:
             dosages=dosages,
             threads=threads,
             check_ref=check_ref,
+            skip_out_of_scope=skip_out_of_scope,
             max_mem=max_mem,
         )
         _clear_out(out)
@@ -1471,7 +1487,8 @@ class SparseVar3:
                 rows for the new samples; one without stays without.
 
         Returns:
-            The number of out-of-scope ALTs dropped (0, as `from_*`).
+            The number of out-of-scope ALTs dropped (0 unless
+            `skip_out_of_scope`, as `from_*`).
 
         Raises:
             ValueError: before anything is written, if a sample is already in
@@ -2241,6 +2258,7 @@ def _vcf_job(
     samples: str | Sequence[str] | PathLike | None = None,
     threads: int | None = None,
     check_ref: Literal["e", "x"] = "e",
+    skip_out_of_scope: bool = False,
     max_mem: int | str | None = None,
     info_fields: Sequence[str | InfoField] | None = None,
     format_fields: Sequence[str | FormatField] | None = None,
@@ -2308,6 +2326,7 @@ def _vcf_job(
                 tile_size=tile_size,
                 block_size=block_size,
                 check_ref=check_ref,
+                skip_out_of_scope=skip_out_of_scope,
                 log_level=level,
                 receiver=rx,
                 append=append,
@@ -2325,6 +2344,7 @@ def _vcf_list_job(
     merge_overlapping: bool = False,
     threads: int | None = None,
     check_ref: Literal["e", "x"] = "e",
+    skip_out_of_scope: bool = False,
     max_mem: int | str | None = None,
     info_fields: Sequence[str | InfoField] | None = None,
     format_fields: Sequence[str | FormatField] | None = None,
@@ -2407,6 +2427,7 @@ def _vcf_list_job(
                 tile_size=tile_size,
                 block_size=block_size,
                 check_ref=check_ref,
+                skip_out_of_scope=skip_out_of_scope,
                 log_level=level,
                 receiver=rx,
                 append=append,
@@ -2426,6 +2447,7 @@ def _pgen_job(
     dosages: Sequence[DosageField] | None = None,
     threads: int | None = None,
     check_ref: Literal["e", "x"] = "e",
+    skip_out_of_scope: bool = False,
     max_mem: int | str | None = None,
 ) -> _Job:
     """`from_pgen`'s input checks and its writer call (PGEN is diploid)."""
@@ -2515,6 +2537,7 @@ def _pgen_job(
                 tile_size=tile_size,
                 block_size=block_size,
                 check_ref=check_ref,
+                skip_out_of_scope=skip_out_of_scope,
                 log_level=level,
                 receiver=rx,
                 append=append,
