@@ -10,6 +10,7 @@
 //!     ├── chunks.bin                  # append-only; chunks back to back
 //!     ├── chunk_offset.bin            # u64 LE, ragged block-major (decision 1)
 //!     ├── chunk_len.bin               # u32 LE, parallel to chunk_offset.bin
+//!     ├── chunk_codec.bin             # optional (feature cold_chunks): u8 codec per row (cold.rs)
 //!     ├── chunk_crc32.bin             # optional (feature chunk_checksum): u32 LE, parallel
 //!     ├── block_ntiles.bin            # u32 LE, one per block: its row count
 //!     ├── ilen_prefix.bin             # optional, packed rows (decision 2; see below)
@@ -34,7 +35,9 @@
 //!   non-decreasing in write order), and readers must not parse it.
 //! - A tile `t >= block_ntiles[b]` is also an empty chunk.
 //! - A non-empty chunk is `chunks.bin[offset .. offset + len]`, parsed with
-//!   `svar3::chunk::ChunkView::parse`. Offsets and lengths are multiples of 8.
+//!   `svar3::chunk::ChunkView::parse`. In a hot-only store, offsets and lengths are
+//!   multiples of 8; in a cold store (`chunk_codec.bin`) they are arbitrary
+//!   byte offsets and lengths of the stored (encoded) bytes.
 //!
 //! `chunk_crc32.bin` (present iff `meta.features` has `chunk_checksum`)
 //! holds, parallel to `chunk_len.bin`, the CRC-32 (IEEE 802.3 polynomial,
@@ -113,6 +116,8 @@ pub fn meta_json_tmp(store: &Path) -> PathBuf {
 pub const CHUNKS_BIN: &str = "chunks.bin";
 pub const CHUNK_OFFSET_BIN: &str = "chunk_offset.bin";
 pub const CHUNK_LEN_BIN: &str = "chunk_len.bin";
+pub const SITES_BIN_ZST: &str = "sites.bin.zst";
+pub const CHUNK_CODEC_BIN: &str = "chunk_codec.bin";
 pub const CHUNK_CRC32_BIN: &str = "chunk_crc32.bin";
 pub const BLOCK_NTILES_BIN: &str = "block_ntiles.bin";
 pub const ILEN_PREFIX_BIN: &str = "ilen_prefix.bin";
@@ -147,6 +152,12 @@ impl Paths3 {
 
     pub fn chunk_len_bin(&self) -> PathBuf {
         self.contig_dir.join(CHUNK_LEN_BIN)
+    }
+
+    /// `chunk_codec.bin` (feature `cold_chunks`): one codec id per chunk row;
+    /// absent means every chunk is hot.
+    pub fn chunk_codec_bin(&self) -> PathBuf {
+        self.contig_dir.join(CHUNK_CODEC_BIN)
     }
 
     /// `chunk_crc32.bin` (feature `chunk_checksum`).
@@ -204,6 +215,12 @@ impl Paths3 {
     /// sorted by `(pos, key)` ([`crate::svar3::sitelist`]).
     pub fn callset_sites_bin(&self, callset: usize, class: crate::svar3::chunk::Class) -> PathBuf {
         self.callset_class_dir(callset, class).join("sites.bin")
+    }
+
+    /// `callsets/{i}/{class}/sites.bin.zst`: the cold form of
+    /// [`Self::callset_sites_bin`] ([`crate::svar3::cold::sites_encode`]).
+    pub fn callset_sites_zst(&self, callset: usize, class: crate::svar3::chunk::Class) -> PathBuf {
+        self.callset_class_dir(callset, class).join(SITES_BIN_ZST)
     }
 
     /// `site_ids/`: the site-id maps of a multi-callset store.

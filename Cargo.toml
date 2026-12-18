@@ -51,8 +51,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 svar2-codec = { path = "svar2-codec" }
 thiserror = "2"
-# .pvar.zst decompression for the PGEN record source. BSD-3/MIT; no plink-ng code.
-zstd = { version = "0.13", optional = true }
+# .pvar.zst decompression for the PGEN record source (BSD-3/MIT; no plink-ng
+# code) and SVAR3 cold chunks (query core must read them, so not conversion-gated).
+zstd = "0.13"
 # Heap profiling for the from_vcf_list bench binary only (gated behind `dhat-heap`,
 # never compiled into the shipped _core cdylib).
 dhat = { version = "0.3", optional = true }
@@ -70,7 +71,7 @@ pyo3 = { version = "0.29", features = ["auto-initialize"] }
 # `conversion` pulls in rust-htslib and gates the VCF→svar2 write/convert
 # pipeline. Off => query-only core (what gvl links as a path-dep).
 default = ["conversion", "extension-module"]
-conversion = ["dep:rust-htslib", "dep:zstd", "dep:tracing", "dep:tracing-subscriber"]
+conversion = ["dep:rust-htslib", "dep:tracing", "dep:tracing-subscriber"]
 extension-module = ["pyo3/extension-module"]
 # abi3 (stable ABI) is opt-in ONLY at wheel-build time (`maturin build --features
 # abi3`) so lint hooks (default features) and `cargo test --no-default-features`

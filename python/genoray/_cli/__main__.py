@@ -990,6 +990,20 @@ write.command(_svar3_cli.svar3_write)
 view.command(_svar3_cli.view_svar3, name="svar3")
 app.command(_svar3_cli.append, name="append")
 
+compress = App(
+    name="compress",
+    help="Write a cold (compressed) copy of a store (SVAR3 via `compress svar3`).",
+)
+app.command(compress)
+compress.command(_svar3_cli.compress_svar3, name="svar3")
+
+decompress = App(
+    name="decompress",
+    help="Write a hot copy of a cold store (SVAR3 via `decompress svar3`).",
+)
+app.command(decompress)
+decompress.command(_svar3_cli.decompress_svar3, name="svar3")
+
 
 @app.command
 def concat(

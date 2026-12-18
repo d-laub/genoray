@@ -60,6 +60,8 @@
 
 use std::ops::Range;
 
+use rayon::prelude::*;
+
 use super::pack::BitWriter;
 
 /// Rows per block.
@@ -140,48 +142,25 @@ pub fn encode(pos: &[u32], key: &[u32]) -> Vec<u8> {
     dict.sort_unstable();
     dict.dedup();
     let n_blocks = pos.len().div_ceil(ROWS_PER_BLOCK);
+    // Blocks are independent and word-aligned, so encode them in parallel (a
+    // site list is millions of rows on a biobank contig; `compress` and the
+    // writers build it once) and concatenate: each block's `word_off` is the
+    // words before it.
+    let blocks: Vec<(Vec<u8>, Vec<u64>)> = pos
+        .par_chunks(ROWS_PER_BLOCK)
+        .zip(key.par_chunks(ROWS_PER_BLOCK))
+        .map(|(bp, bk)| encode_block(bp, bk, &dict))
+        .collect();
     let mut heads = Vec::with_capacity(n_blocks * HEAD);
     let mut data = BitWriter::default();
-    for (bp, bk) in pos.chunks(ROWS_PER_BLOCK).zip(key.chunks(ROWS_PER_BLOCK)) {
-        let m = bp.len() as u32;
-        let first = bp[0];
-        let span = bp[bp.len() - 1] - first;
-        let l = if span / m == 0 {
-            0
-        } else {
-            bit_width(span / m) - 1
-        };
-        let idx: Vec<u32> = bk
-            .iter()
-            .map(|k| dict.binary_search(k).unwrap() as u32)
-            .collect();
-        let (imin, imax) = (*idx.iter().min().unwrap(), *idx.iter().max().unwrap());
-        let iw = bit_width(imax - imin);
+    for (head, words) in &blocks {
         let word_off = u32::try_from(data.words.len()).expect("site list exceeds u32 words");
-        let lmask = (1u64 << l) - 1;
-        for &p in bp {
-            data.push((p - first) as u64 & lmask, l as usize);
-        }
-        pad(&mut data);
-        let n_high_bits = (span >> l) as usize + bp.len();
-        let mut high = vec![0u64; n_high_bits.div_ceil(64)];
-        for (j, &p) in bp.iter().enumerate() {
-            let b = ((p - first) >> l) as usize + j;
-            high[b >> 6] |= 1 << (b & 63);
-        }
-        let n_high = u8::try_from(high.len()).expect("high part exceeds 255 words");
-        for w in high {
-            data.push(w, 64);
-        }
-        for &i in &idx {
-            data.push((i - imin) as u64, iw as usize);
-        }
-        pad(&mut data);
-        heads.extend_from_slice(&first.to_le_bytes());
+        heads.extend_from_slice(&head[..4]);
         heads.extend_from_slice(&word_off.to_le_bytes());
-        heads.extend_from_slice(&imin.to_le_bytes());
-        heads.extend_from_slice(&[l as u8, iw as u8, n_high, 0]);
+        heads.extend_from_slice(&head[4..]);
+        data.words.extend_from_slice(words);
     }
+    data.n_bits = 64 * data.words.len();
     let mut out = Vec::with_capacity(
         HEADER + (4 * dict.len()).next_multiple_of(8) + heads.len() + 8 * data.words.len(),
     );
@@ -201,6 +180,50 @@ pub fn encode(pos: &[u32], key: &[u32]) -> Vec<u8> {
         out.extend_from_slice(&w.to_le_bytes());
     }
     out
+}
+
+/// One block's head (`first`, then `imin`, `l`, `iw`, `n_high`, 0, with the
+/// `word_off` slot left out) and its bitstream words.
+fn encode_block(bp: &[u32], bk: &[u32], dict: &[u32]) -> (Vec<u8>, Vec<u64>) {
+    let mut data = BitWriter::default();
+    let m = bp.len() as u32;
+    let first = bp[0];
+    let span = bp[bp.len() - 1] - first;
+    let l = if span / m == 0 {
+        0
+    } else {
+        bit_width(span / m) - 1
+    };
+    let idx: Vec<u32> = bk
+        .iter()
+        .map(|k| dict.binary_search(k).unwrap() as u32)
+        .collect();
+    let (imin, imax) = (*idx.iter().min().unwrap(), *idx.iter().max().unwrap());
+    let iw = bit_width(imax - imin);
+    let lmask = (1u64 << l) - 1;
+    for &p in bp {
+        data.push((p - first) as u64 & lmask, l as usize);
+    }
+    pad(&mut data);
+    let n_high_bits = (span >> l) as usize + bp.len();
+    let mut high = vec![0u64; n_high_bits.div_ceil(64)];
+    for (j, &p) in bp.iter().enumerate() {
+        let b = ((p - first) >> l) as usize + j;
+        high[b >> 6] |= 1 << (b & 63);
+    }
+    let n_high = u8::try_from(high.len()).expect("high part exceeds 255 words");
+    for w in high {
+        data.push(w, 64);
+    }
+    for &i in &idx {
+        data.push((i - imin) as u64, iw as usize);
+    }
+    pad(&mut data);
+    let mut head = Vec::with_capacity(HEAD - 4);
+    head.extend_from_slice(&first.to_le_bytes());
+    head.extend_from_slice(&imin.to_le_bytes());
+    head.extend_from_slice(&[l as u8, iw as u8, n_high, 0]);
+    (head, data.words)
 }
 
 /// Pad the bitstream to a whole word.
@@ -489,23 +512,54 @@ impl<'a> SiteList<'a> {
         self.row_of_in(0..self.n_rows(), pos, key, dup)
     }
 
+    /// Every row's `(pos, key)`, in order, as pairs (one pass, no columns).
+    pub fn decode_pairs(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(self.n_rows());
+        self.for_each_row(|pos, key| out.push((pos, key)));
+        out
+    }
+
     /// Every row's `(pos, key)`, in order.
     pub fn decode_all(&self) -> (Vec<u32>, Vec<u32>) {
-        let n = self.n_rows();
-        let (mut pos, mut key) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        self.decode_pairs().into_iter().unzip()
+    }
+
+    /// `f(pos, key)` for every row, in order. Same values as
+    /// [`Self::pos_at`] / [`Self::key_at`] (also on corrupt lists), but the
+    /// high parts are walked bit by bit instead of selected per row, so a
+    /// row costs O(1) instead of a scan over the block's high words.
+    fn for_each_row(&self, mut f: impl FnMut(u32, u32)) {
         for blk in 0..self.l.n_blocks as usize {
             let h = self.head(blk);
+            let low = self.b.get(h.low..).unwrap_or(&[]);
+            let hb = self.b.get(h.high..h.high + 8 * h.n_high).unwrap_or(&[]);
+            let (mut w, mut x) = (0usize, word(hb, 0));
             for j in 0..self.block_rows(blk) {
-                pos.push(self.pos_in(&h, j));
+                // The j-th set bit of the high part (none left: 0, as
+                // `pos_in`).
+                while x == 0 && w + 1 < h.n_high {
+                    w += 1;
+                    x = word(hb, w);
+                }
+                let hi = if x == 0 || h.n_high == 0 {
+                    0
+                } else {
+                    let at = w as u32 * 64 + x.trailing_zeros();
+                    x &= x - 1;
+                    at.saturating_sub(j as u32)
+                };
+                let pos = h.first.wrapping_add(
+                    hi.checked_shl(h.l).unwrap_or(0) | bits(low, j * h.l as usize, h.l),
+                );
                 let idx = self.idx_in(&h, j);
-                key.push(if idx < self.l.n_dict {
+                let key = if idx < self.l.n_dict {
                     rd_u32(self.b, self.l.dict + 4 * idx as usize)
                 } else {
                     0
-                });
+                };
+                f(pos, key);
             }
         }
-        (pos, key)
     }
 
     /// First position of block `blk` (for callers bounding a scan).
@@ -869,7 +923,9 @@ mod tests {
                 for i in 0..v.n_rows() {
                     let _ = (v.pos_at(i), v.key_at(i));
                 }
-                let _ = v.decode_all();
+                let rows: Vec<(u32, u32)> =
+                    (0..v.n_rows()).map(|i| (v.pos_at(i), v.key_at(i))).collect();
+                prop_assert_eq!(v.decode_pairs(), rows);
                 let _ = v.lower_bound(0, 12345);
                 let _ = v.row_of(5, 1, 3);
                 let mut c = v.cursor(0);

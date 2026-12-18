@@ -2216,3 +2216,494 @@ median of the last three. Script: `tmp/opsbench/drop.py`.
 - **Memory.** Every callset's selected atoms are held at once only with
   `drop_empty_sites` and more than one callset. Otherwise atoms are built one
   callset at a time, as before.
+
+## Cold tier (2026-12-17)
+
+Spec: `docs/superpowers/specs/2026-12-17-svar3-cold-design.md`. The first
+measurements below ("Gates" to "Not done") ran on the hap-dictionary branch
+(`feat/svar3-hapdict-cold`, bb4aa9f), where "hot" meant a store with the hap
+dictionary; the cold tier now ships without it, so those sizes are against the
+wrong baseline. "Fix round 1" at the end re-measures gate 2 against plain hot
+stores built from `feat/svar3-cold` and carries the current gate 3 numbers.
+Original description: release build, "hot" is the then-default store (hap dictionary on), converted by this same build;
+"cold" is `SparseVar3.compress(out)` of it (defaults: `codecs=("Z","H")`,
+`level=19`). The host was heavily loaded (load average 120-250), so
+absolute times are noisy; hot and cold runs were interleaved (order
+alternating per iteration) and the ranges are given.
+
+### Gates
+
+| Gate | Result |
+|---|---|
+| 1. parity (`pytest tests/test_svar3_cold.py`) | PASS, 27 passed |
+| 2. whole store <= 0.30x hot (kgp), <= 0.50x (GDC) | **FAIL on kgp22 (0.39)**, PASS on GDC (0.458); GDC with VAF 0.506 is **over** 0.50 |
+| 3. cold bulk read >= 0.5x hot | PASS on the benches' warm-reader medians (0.8-1.6x); **first touch of a fresh reader FAILS on GDC (0.21x) and the no-call store (0.48x)** |
+| 4. trained dictionary >= 5% | not met (best 2.3%), no issue opened |
+
+Gates were not tuned.
+
+### Datasets
+
+| Name | Source | Notes |
+|---|---|---|
+| kgp22 | 1kGP chr22 5 Mb slice (phased), 3,202 samples | 35 chunks |
+| nocall | kgp22 with 2% of alleles set missing (`bcftools +setGT -t r:0.02 -n . -s 1`, 18.9 M alleles) | missingness recorded |
+| synth | biobank-width synthetic, 20,000 haps x 10,000 sites (`gen_synth.py` of the hap-dictionary bench) | |
+| dpgq | kgp22-like with FORMAT DP and GQ (u8) | hap-dictionary bench input |
+| gdc | GDC chr22 via `SparseVar3.from_svar2(regions=("chr22", 0, 60_000_000), fields=[])` | 1,248 chunks; missingness unknown |
+| gdcvaf | same with `fields=["VAF"]` (f32 FORMAT) | |
+
+kgp1 is not on the pod and was skipped.
+
+### Size (gate 2)
+
+`du -b` of the store directories, and `size_report.py STORE --hot HOT`:
+
+| Store | hot bytes | cold bytes | cold/hot | codecs (chunks) | callset files cold |
+|---|---|---|---|---|---|
+| kgp22 | 15,125,269 | 5,890,707 | **0.389** | H 35 | 237,926 |
+| nocall | 61,916,002 | 17,191,534 | 0.278 | H 35 | 237,901 |
+| synth | 16,590,986 | 7,406,175 | 0.446 | H 36, Z 4 | 436 |
+| dpgq | 16,772,040 | 6,178,704 | 0.368 | H 7 | 51,761 |
+| gdc | 35,050,048 | 16,038,366 | **0.458** | H 1,248 | 4,532,801 |
+| gdcvaf | 53,815,044 | 27,242,156 | **0.506** | H 1,248 | 4,532,801 |
+
+By codec, chunks only: kgp22 H 14,828,760 -> 5,600,492 (0.378); gdc H
+29,221,912 -> 10,770,780 (0.369); gdcvaf H 47,986,800 -> 21,974,462 (0.458).
+No chunk of any store chose hot. Z won only 4 chunks of synth (3,800 -> 3,057
+bytes). The whole-store ratio on GDC is dragged up by the callset files
+(4.53 MB, about 28% of the cold store).
+
+The kgp22 miss is a baseline effect. The hot store here already carries the
+hap dictionary (15.1 MB), which the cold H codec re-encodes; the previous
+plain hot layout (`main`, 23,043,263 bytes) would give 5,890,707 /
+23,043,263 = 0.256, which meets 0.30. Against the current default, the cold
+tier saves 61% on kgp22, short of the 0.30x bar by 0.09. Same for synth
+(0.446 vs plain hot 17,262,796 = 0.429).
+
+Compress time: kgp22 2.1 s, nocall 3.1 s, synth 1.6 s, dpgq 3.1 s, gdc 20.2 s,
+gdcvaf 19.5 s (default threads, loaded host).
+
+### Read throughput (gate 3)
+
+`lai_ingest_bench --forms dense_slab` (kgp22, nocall, synth; GDC cannot run
+it: no recorded missingness and no marker set), `usecase_bench lai` and
+`hap-stream` (kgp22, synth; GDC and GDC with VAF against the full GDC SVAR2
+with `--contig chr22`), and `cross` (kgp22, 3 iterations). Each cell is the
+median over 5 interleaved invocations (3 for cross) of the bench's own
+per-invocation median (`--rounds 3`, `--cpus 8`); min-max in brackets. The
+last column is hot time / cold time, i.e. cold throughput relative to hot.
+Because the hot-time spread in this load is large, ratios between 0.8 and
+1.2 are noise.
+
+| dataset | metric | n | hot med s (min-max) | cold med s (min-max) | cold throughput / hot |
+|---|---|---|---|---|---|
+| kgp22 | dense_slab/chunk1024_contiguous | 5 | 0.008258 (0.00822-0.00935) | 0.00816 (0.00585-0.0113) | 1.01 |
+| kgp22 | dense_slab/chunk1024_random | 5 | 0.007541 (0.00732-0.00858) | 0.009297 (0.00755-0.0112) | 0.81 |
+| kgp22 | dense_slab/chunk50_contiguous | 5 | 0.001969 (0.0014-0.00215) | 0.001262 (0.00116-0.00676) | 1.56 |
+| kgp22 | dense_slab/chunk50_random | 5 | 0.002058 (0.00168-0.00286) | 0.002221 (0.00185-0.00385) | 0.93 |
+| kgp22 | dense_slab/panel | 5 | 0.03007 (0.027-0.0306) | 0.03209 (0.0275-0.0362) | 0.94 |
+| kgp22 | hap-stream/one_hap/svar3 | 5 | 0.0008702 (0.000737-0.000956) | 0.0007335 (0.000657-0.00128) | 1.19 |
+| kgp22 | hap-stream/one_hap/svar3_one_call | 5 | 0.0006572 (0.00042-0.00567) | 0.0006833 (0.000546-0.0135) | 0.96 |
+| kgp22 | hap-stream/samples_1/svar3 | 5 | 0.001283 (0.00123-0.0045) | 0.001348 (0.00123-0.00173) | 0.95 |
+| kgp22 | hap-stream/samples_1/svar3_one_call | 5 | 0.0008098 (0.000508-0.00691) | 0.0006912 (0.000654-0.00121) | 1.17 |
+| kgp22 | hap-stream/samples_64/svar3 | 5 | 0.02993 (0.0185-0.0338) | 0.01777 (0.0148-0.0244) | 1.68 |
+| kgp22 | hap-stream/samples_64/svar3_one_call | 5 | 0.01263 (0.0101-0.0174) | 0.01336 (0.00981-0.0232) | 0.95 |
+| kgp22 | hap-stream/samples_8/svar3 | 5 | 0.004467 (0.00304-0.0345) | 0.004882 (0.00396-0.00913) | 0.92 |
+| kgp22 | hap-stream/samples_8/svar3_one_call | 5 | 0.002542 (0.00229-0.00584) | 0.003252 (0.00231-0.0063) | 0.78 |
+| kgp22 | lai/call_rate | 5 | 0.1035 (0.103-0.119) | 0.1069 (0.104-0.129) | 0.97 |
+| kgp22 | lai/frac_0.01/svar3 | 5 | 0.04414 (0.0349-0.0579) | 0.03243 (0.0302-0.0547) | 1.36 |
+| kgp22 | lai/frac_0.01/svar3_variant | 5 | 0.03757 (0.0348-0.0536) | 0.03195 (0.0304-0.0568) | 1.18 |
+| kgp22 | lai/frac_0.1/svar3 | 5 | 0.1276 (0.116-0.14) | 0.1166 (0.109-0.158) | 1.09 |
+| kgp22 | lai/frac_0.1/svar3_variant | 5 | 0.1453 (0.118-0.154) | 0.1151 (0.107-0.145) | 1.26 |
+| kgp22 | lai/frac_1.0/svar3 | 5 | 0.9307 (0.905-1.07) | 0.9052 (0.837-1.01) | 1.03 |
+| kgp22 | lai/frac_1.0/svar3_variant | 5 | 0.9184 (0.905-1.15) | 0.9359 (0.862-1) | 0.98 |
+| nocall | dense_slab/chunk1024_contiguous | 5 | 0.01373 (0.0104-0.0162) | 0.0111 (0.0101-0.015) | 1.24 |
+| nocall | dense_slab/chunk1024_random | 5 | 0.01217 (0.0102-0.0143) | 0.0122 (0.0113-0.0149) | 1.00 |
+| nocall | dense_slab/chunk50_contiguous | 5 | 0.002187 (0.00189-0.00316) | 0.001402 (0.0011-0.00182) | 1.56 |
+| nocall | dense_slab/chunk50_random | 5 | 0.002878 (0.0024-0.00409) | 0.002358 (0.00205-0.00577) | 1.22 |
+| nocall | dense_slab/panel | 5 | 0.05534 (0.0435-0.0587) | 0.05022 (0.0478-0.057) | 1.10 |
+| synth | dense_slab/chunk1024_contiguous | 5 | 0.005581 (0.00503-0.0081) | 0.005126 (0.00363-0.0105) | 1.09 |
+| synth | dense_slab/chunk1024_random | 5 | 0.006064 (0.00485-0.00697) | 0.006086 (0.00559-0.0101) | 1.00 |
+| synth | dense_slab/chunk50_contiguous | 5 | 0.002151 (0.00193-0.00255) | 0.001316 (0.00125-0.00153) | 1.63 |
+| synth | dense_slab/chunk50_random | 5 | 0.001766 (0.00152-0.00248) | 0.001635 (0.00104-0.00237) | 1.08 |
+| synth | dense_slab/panel | 5 | 0.04944 (0.0449-0.0553) | 0.05424 (0.0488-0.0599) | 0.91 |
+| synth | hap-stream/one_hap/svar3 | 5 | 0.0002177 (0.00015-0.000283) | 0.0001674 (0.000161-0.000178) | 1.30 |
+| synth | hap-stream/one_hap/svar3_one_call | 5 | 0.0003048 (0.000255-0.000449) | 0.0002943 (0.000257-0.000367) | 1.04 |
+| synth | hap-stream/samples_1/svar3 | 5 | 0.0004129 (0.000311-0.000446) | 0.0004438 (0.000353-0.000619) | 0.93 |
+| synth | hap-stream/samples_1/svar3_one_call | 5 | 0.0003253 (0.000249-0.000428) | 0.0003797 (0.000302-0.00086) | 0.86 |
+| synth | hap-stream/samples_64/svar3 | 5 | 0.005691 (0.00515-0.0154) | 0.005649 (0.0044-0.00904) | 1.01 |
+| synth | hap-stream/samples_64/svar3_one_call | 5 | 0.005403 (0.00416-0.00977) | 0.004592 (0.00347-0.0104) | 1.18 |
+| synth | hap-stream/samples_8/svar3 | 5 | 0.002296 (0.00102-0.00603) | 0.002449 (0.000959-0.00656) | 0.94 |
+| synth | hap-stream/samples_8/svar3_one_call | 5 | 0.001643 (0.000723-0.00343) | 0.001486 (0.00101-0.00479) | 1.11 |
+| synth | lai/call_rate | 5 | 0.01472 (0.0127-0.0193) | 0.01261 (0.0126-0.0136) | 1.17 |
+| synth | lai/frac_0.01/svar3 | 5 | 0.01434 (0.0135-0.0219) | 0.02052 (0.0126-0.0409) | 0.70 |
+| synth | lai/frac_0.01/svar3_variant | 5 | 0.0144 (0.0135-0.0231) | 0.01394 (0.0121-0.0458) | 1.03 |
+| synth | lai/frac_0.1/svar3 | 5 | 0.07055 (0.0622-0.105) | 0.07156 (0.0619-0.109) | 0.99 |
+| synth | lai/frac_0.1/svar3_variant | 5 | 0.0668 (0.0604-0.087) | 0.06318 (0.0612-0.106) | 1.06 |
+| synth | lai/frac_1.0/svar3 | 5 | 0.5998 (0.554-0.711) | 0.643 (0.577-0.812) | 0.93 |
+| synth | lai/frac_1.0/svar3_variant | 5 | 0.5906 (0.554-0.684) | 0.6027 (0.595-0.753) | 0.98 |
+| gdc | hap-stream/one_hap/svar3 | 5 | 0.001005 (0.00099-0.00142) | 0.001063 (0.001-0.00162) | 0.95 |
+| gdc | hap-stream/one_hap/svar3_one_call | 5 | 0.001024 (0.000794-0.00107) | 0.001152 (0.000806-0.00372) | 0.89 |
+| gdc | hap-stream/samples_1/svar3 | 5 | 0.005271 (0.00435-0.00613) | 0.00546 (0.00476-0.00635) | 0.97 |
+| gdc | hap-stream/samples_1/svar3_one_call | 5 | 0.001109 (0.000926-0.00125) | 0.001201 (0.00106-0.00127) | 0.92 |
+| gdc | hap-stream/samples_64/svar3 | 5 | 0.02238 (0.02-0.0239) | 0.02367 (0.0215-0.0277) | 0.95 |
+| gdc | hap-stream/samples_64/svar3_one_call | 5 | 0.002792 (0.00237-0.00331) | 0.003389 (0.00316-0.00365) | 0.82 |
+| gdc | hap-stream/samples_8/svar3 | 5 | 0.01037 (0.00966-0.0268) | 0.01067 (0.00995-0.0115) | 0.97 |
+| gdc | hap-stream/samples_8/svar3_one_call | 5 | 0.0008539 (0.000714-0.000914) | 0.001635 (0.00153-0.00183) | 0.52 |
+| gdc | lai/frac_0.01/svar3 | 5 | 0.1267 (0.112-0.366) | 0.1498 (0.135-0.188) | 0.85 |
+| gdc | lai/frac_0.01/svar3_variant | 5 | 0.1225 (0.114-0.216) | 0.1468 (0.137-0.218) | 0.83 |
+| gdc | lai/frac_0.1/svar3 | 5 | 0.2588 (0.241-0.686) | 0.298 (0.254-0.453) | 0.87 |
+| gdc | lai/frac_0.1/svar3_variant | 5 | 0.2938 (0.238-0.513) | 0.3284 (0.259-0.386) | 0.89 |
+| gdc | lai/frac_1.0/svar3 | 5 | 0.5139 (0.462-1.15) | 0.4875 (0.435-0.578) | 1.05 |
+| gdc | lai/frac_1.0/svar3_variant | 5 | 0.5422 (0.465-2.28) | 0.4693 (0.434-0.615) | 1.16 |
+| gdcvaf | hap-stream/one_hap/svar3 | 5 | 0.001127 (0.001-0.00146) | 0.001059 (0.00102-0.0011) | 1.06 |
+| gdcvaf | hap-stream/one_hap/svar3_one_call | 5 | 0.001196 (0.000977-0.00911) | 0.001049 (0.000965-0.00183) | 1.14 |
+| gdcvaf | hap-stream/samples_1/svar3 | 5 | 0.005417 (0.00504-0.00855) | 0.006971 (0.00497-0.00953) | 0.78 |
+| gdcvaf | hap-stream/samples_1/svar3_one_call | 5 | 0.001146 (0.000607-0.00359) | 0.001481 (0.00116-0.00188) | 0.77 |
+| gdcvaf | hap-stream/samples_64/svar3 | 5 | 0.02372 (0.0226-0.0295) | 0.02252 (0.0216-0.0636) | 1.05 |
+| gdcvaf | hap-stream/samples_64/svar3_one_call | 5 | 0.002818 (0.00234-0.00353) | 0.003486 (0.00316-0.00365) | 0.81 |
+| gdcvaf | hap-stream/samples_8/svar3 | 5 | 0.01254 (0.0107-0.0182) | 0.01178 (0.0108-0.0124) | 1.06 |
+| gdcvaf | hap-stream/samples_8/svar3_one_call | 5 | 0.0009973 (0.000851-0.00326) | 0.001735 (0.00162-0.00186) | 0.57 |
+| gdcvaf | lai/frac_0.01/svar3 | 5 | 0.1222 (0.109-0.134) | 0.1461 (0.137-0.186) | 0.84 |
+| gdcvaf | lai/frac_0.01/svar3_variant | 5 | 0.1189 (0.109-0.122) | 0.146 (0.14-0.183) | 0.81 |
+| gdcvaf | lai/frac_0.1/svar3 | 5 | 0.2847 (0.23-2.13) | 0.2958 (0.277-0.391) | 0.96 |
+| gdcvaf | lai/frac_0.1/svar3_variant | 5 | 0.2782 (0.25-0.293) | 0.3001 (0.271-0.359) | 0.93 |
+| gdcvaf | lai/frac_1.0/svar3 | 5 | 0.5041 (0.417-0.585) | 0.4765 (0.47-0.514) | 1.06 |
+| gdcvaf | lai/frac_1.0/svar3_variant | 5 | 0.5692 (0.46-0.604) | 0.5042 (0.452-0.624) | 1.13 |
+| kgp22 | cross/1000/svar3 | 3 | 0.122 (0.121-0.127) | 0.1224 (0.117-0.161) | 1.00 |
+| kgp22 | cross/131072/svar3 | 3 | 3.508 (3.5-3.52) | 3.194 (2.98-4.05) | 1.10 |
+| kgp22 | cross/16384/svar3 | 3 | 0.4493 (0.417-0.452) | 0.4484 (0.412-0.502) | 1.00 |
+
+No drop_caches (not permitted in a shared pod); the files stay in the host
+page cache for both stores, so this measures decode and not disk.
+
+These medians are over rounds that reuse one reader, so after the first round
+every chunk is in the per-reader chunk cache (512 MiB default) and the cold
+store runs the same code as hot. The one-time decode cost is the gap. A fresh
+reader, `decode` of the whole contig in 1 Mb windows, all samples, first pass
+(decode on first touch) then a second pass (cache warm), 5 interleaved runs:
+
+| dataset | pass | hot med s (min-max) | cold med s (min-max) | cold/hot time |
+|---|---|---|---|---|
+| kgp22 | fresh reader | 0.5245 (0.4770-1.6748) | 0.8145 (0.7552-0.8773) | 1.55 |
+| kgp22 | second pass (cache warm) | 0.5044 (0.4629-0.5500) | 0.5391 (0.5140-0.6420) | 1.07 |
+| nocall | fresh reader | 0.5546 (0.4846-0.5667) | 1.1480 (1.0929-1.3980) | 2.07 |
+| nocall | second pass | 0.5291 (0.4847-0.5387) | 0.5325 (0.4965-0.5814) | 1.01 |
+| synth | fresh reader | 0.5721 (0.5050-0.6376) | 0.6772 (0.5929-0.7043) | 1.18 |
+| synth | second pass | 0.5094 (0.4863-0.5357) | 0.5403 (0.4883-0.6905) | 1.06 |
+| gdc | fresh reader | 0.1586 (0.1510-0.1648) | 0.7688 (0.6950-0.7750) | **4.85** |
+| gdc | second pass | 0.1587 (0.1455-0.1845) | 0.1650 (0.1534-0.2310) | 1.04 |
+| gdcvaf | fresh reader | 0.1520 (0.1296-1.4684) | 0.7230 (0.6936-0.9348) | **4.76** |
+| gdcvaf | second pass | 0.1519 (0.1335-0.1654) | 0.1503 (0.1429-0.2087) | 0.99 |
+
+So first-touch cold throughput is 0.65x (kgp22), 0.48x (nocall), 0.85x
+(synth), 0.21x (GDC) and 0.21x (GDC with VAF) of hot. On the bench workloads
+gate 3 passes; on a single cold pass over a small-chunk store (GDC, 1,248
+chunks of about 23 KB hot) it fails by a wide margin, and by a hair on the
+no-call store. The decode is a single-threaded zstd plus H rebuild per chunk.
+Whether a read pattern that touches each chunk once (a one-shot whole-contig
+scan) is a "bulk read" for gate 3 is the maintainer's call; the number is
+here either way. The bench-reported cold first-run seconds in
+`lai_ingest_bench` (cold `dense_slab`) were about equal for hot and cold
+(ratios 0.6-1.5), because the marker selection that precedes them already
+touched and cached the chunks; they are not a first-touch measure.
+
+### Trained zstd dictionary (spec 5.5, step 4)
+
+`cold_cost.py HOT --trained-dict COLD`, python `zstandard` 0.25, level 19,
+dictionary sizes 16, 64 and 110 KiB, trained per contig on the Z inputs (every
+hot chunk) and on the raw H columns inside the H chunks (the unit zstd sees).
+Saving counts the dictionary's own bytes; "held-out" trains on even chunks and
+codes odd ones, and the reverse:
+
+| Store | Codec | untrained bytes | best in-sample saving | best held-out saving |
+|---|---|---|---|---|
+| gdc chr22 | Z (1,248 hot chunks) | 25,521,162 | 2.3% (110 KiB) | 2.0% (64 KiB) |
+| gdc chr22 | H (2,496 columns) | 10,747,118 | 0.4% (16 KiB) | -0.2% (loses) |
+| kgp22 | Z (35 chunks) | 10,829,364 | -0.2% (64 KiB) | -0.4% (loses) |
+| kgp22 | H (70 columns) | 5,599,734 | -6.1% (64 KiB) | -6.8% (loses) |
+
+Neither store reaches the 5% bar, and H (the codec every chunk uses) gains
+nothing: its columns are already delta and varint coded, so a dictionary has
+no shared strings to learn. Per spec 5.5 the dictionary is not kept, and no
+follow-up issue was opened. The GDC Z figure is for hot chunks that H beats
+anyway.
+
+### Not done
+
+- kgp1: not on the pod.
+- GDC `lai_ingest_bench`: the store from SVAR2 has no recorded missingness.
+- `cross` and the `usecase_bench` scenarios on the synthetic, nocall, dpgq
+  and GDC stores: `lai` and `hap-stream` ran for kgp22, synth, gdc and
+  gdcvaf; `cross` only for kgp22; dpgq and nocall have no SVAR2 pair.
+- drop_caches (page cache stays warm).
+
+
+### Fix round 1 (2026-12-18)
+
+Branch `cold-perf` on `feat/svar3-cold` (cfb48f6): no hap dictionary,
+FORMAT_MINOR 4. Stores rebuilt with this branch, "hot" is plain hot.
+
+**Gate 2 (plain hot baseline).**
+
+| Store | hot bytes | cold bytes | cold/hot | bar | |
+|---|---|---|---|---|---|
+| kgp22 | 23,043,263 | 5,890,689 | 0.256 | 0.30 | PASS |
+| nocall | 61,916,002 | 17,191,534 | 0.278 | 0.30 | PASS |
+| synth | 17,262,796 | 7,406,203 | 0.429 | | |
+| gdc | 35,050,048 | 16,038,366 | 0.458 | 0.50 | PASS |
+| gdcvaf | 53,815,044 | 27,242,156 | 0.506 | 0.50 | over by 0.006 |
+
+**Profile of a fresh reader's first pass on GDC chr22** (instrumented timers
+and single-threaded runs with `RAYON_NUM_THREADS=1`, since the host load made
+multi-threaded wall times unreliable; no `perf` on the pod and `py-spy` saw
+too few Rust samples). Suspects checked: the zstd decompress itself is small
+(chunk parse 2-4% of the chunk decode); `ChunkCache` is not visible;
+`sites.bin.zst` is read once per reader (open), not per query. Two costs
+dominate:
+
+1. *Chunk decode, site rows.* `h_decode` resolved each site's row with
+   `pos_at`, `key_at` and a bisection `row_of` (to get `dup`), about 85%
+   of the chunk decode time on GDC (build 174 s of 204 s summed over runs). Duplicate (pos, key) rows are adjacent,
+   so `dup` is 0 unless the previous row repeats the site; the bisection now
+   runs only then. A cursor walk was tried and was slower than random access.
+   Single-threaded whole-contig decode of the cold GDC store: 4.36 s to about
+   2.6 s (hot 1.0 s).
+2. *Reader open.* A cold store has no `sites.bin`, so the open decodes the
+   zstd columns and rebuilds the compact site list (`sitelist::encode` over
+   3.1 M + 0.37 M rows): about 0.12 s per contig per reader, against 0.01 s for
+   hot. Block encoding is now parallel (same bytes); the gain is small (about
+   25 ms). Removing it needs an on-disk change (store the compact list
+   compressed) and was not done.
+
+Also: carrier lists of a chunk are sized before filling (nocall decode 6.9 s
+to 5.75 s single-threaded). After the fix, GDC chunk decode splits about 48% site rows (still
+`pos_at`/`key_at`, cache-missing on a 3 M-row list), 30% the hot re-encode
+through `encode_chunk`, 18% calls; nocall (before the carrier-list sizing)
+is 48% calls, 37% re-encode, 11% the carrier/missing overlap check.
+
+**Gate 3, first pass of a fresh reader** (decode of chr22 in 1 Mb windows,
+all samples, 7 interleaved runs per store, medians, host load 100+):
+
+| dataset | pass | before: hot s -> cold s (cold/hot time) | after: hot s -> cold s (cold/hot time, min-max of cold) |
+|---|---|---|---|
+| gdc | fresh reader (decode on first touch) | 0.2066 -> 0.8067 (3.90) | 0.2378 -> 0.7887 (3.32) [0.6771-0.8634] |
+| gdc | second pass (chunk cache warm) | 0.2041 -> 0.2532 (1.24) | 0.2543 -> 0.2551 (1.00) [0.2192-0.3805] |
+| gdcvaf | fresh reader (decode on first touch) | 0.1897 -> 0.9623 (5.07) | 0.2540 -> 0.8326 (3.28) [0.6774-1.0179] |
+| gdcvaf | second pass (chunk cache warm) | 0.1752 -> 0.2100 (1.20) | 0.2485 -> 0.2603 (1.05) [0.2009-0.3851] |
+| nocall | fresh reader (decode on first touch) | 0.5802 -> 1.2585 (2.17) | 0.7982 -> 1.4922 (1.87) [1.2035-1.8212] |
+| nocall | second pass (chunk cache warm) | 0.5760 -> 0.5647 (0.98) | 0.7846 -> 0.7223 (0.92) [0.5549-0.9148] |
+| kgp22 | fresh reader (decode on first touch) | 0.5194 -> 0.7039 (1.36) | 0.9638 -> 1.3553 (1.41) [1.1042-1.6032] |
+| kgp22 | second pass (chunk cache warm) | 0.5211 -> 0.5035 (0.97) | 0.8788 -> 0.9167 (1.04) [0.8461-1.0678] |
+| synth | fresh reader (decode on first touch) | 0.6045 -> 0.6604 (1.09) | 0.9839 -> 1.0362 (1.05) [0.9611-1.3800] |
+| synth | second pass (chunk cache warm) | 0.5761 -> 0.5781 (1.00) | 1.0657 -> 0.9137 (0.86) [0.6812-1.3654] |
+
+The hot-chunk-cache-warm second pass is 0.9-1.1x everywhere (7 runs, spread in
+the table). The host was noisier during the "after" run than the "before"
+run (hot times rose 30%), so compare the ratio column, not the seconds.
+
+Result: kgp22 and synth pass (1.4x and 1.05x time), nocall is at the bar
+(1.9x time, 0.53x throughput), **GDC and GDC with VAF still fail (about 3.3x
+time, 0.30x throughput)**. The GDC miss is a fixed cost plus many tiny chunks:
+the reader open (about 0.12 s of the roughly 0.55 s excess) and 1,248 H
+rebuilds that go through the hot encoder. A further fix needs either a format
+change (callset site lists stored in the compact form, which also removes the
+open cost) or a decode that builds the query output straight from the H
+columns instead of regenerating hot bytes; neither was attempted.
+
+### Fix round 2 (2026-12-18)
+
+Goal: fresh-reader first pass at 0.5x hot throughput (cold time at most 2.0x).
+Not reached on GDC; the gap is down to about 2.4x. Each change below was
+measured on its own (single thread, `RAYON_NUM_THREADS=1`, whole-contig
+decode of GDC chr22, seconds; hot is 1.0 to 1.3).
+
+| change | GDC cold decode before | after |
+|---|---|---|
+| H site rows from a plain `(pos, key)` array built once per list (no per-site compact-list access) | 2.6 | 2.1 |
+| `sites.bin.zst` = one zstd frame of `sites.bin` (open no longer rebuilds the compact list); reader open | 0.14 | 0.02 |
+| flat per-hap sparse lists in `encode_chunk` (hot bytes unchanged) | 2.1 | 1.8 |
+| FORMAT value vectors presized from the call counts (GDC+VAF only) | -- | first pass 2.75x to 2.37x |
+
+Format change (cold only, unreleased): `sites.bin.zst` is now plain zstd of
+`sites.bin` instead of zstd'd delta columns. The compact list compresses as
+well as the columns did: GDC 3.96 MB (was 3.96), kgp22 0.206 MB (was 0.218),
+nocall the same. Whole-store sizes after: kgp22 0.255, nocall 0.277, synth
+0.429, GDC 0.457 (all inside the bars); GDC+VAF 0.506, still over 0.50 by
+0.006 as in round 1. H flag bits 1-7 stay reserved, FORMAT_MINOR stays 4, hot
+store bytes are unchanged.
+
+Fresh-reader first pass, cold/hot time (7 interleaved runs, medians; host load
+160-250 so trust ratios): round 1 -> round 2
+
+| store | round 1 | round 2 | throughput |
+|---|---|---|---|
+| gdc | 3.32 | 2.35 to 2.45 | 0.41x (FAIL, bar 0.5x) |
+| gdcvaf | 3.28 | 2.37 | 0.42x (FAIL) |
+| nocall | 1.87 | 2.18 to 2.20 (noise; round 1 spread 1.2-1.8) | 0.46x (FAIL) |
+| kgp22 | 1.41 | 1.26 to 1.36 | 0.75x |
+| synth | 1.05 | 1.13 to 1.17 | 0.87x |
+
+Profile of what is left on GDC (single thread, share of H decode): site-row
+resolution and column inflate about 30%, call decode about 27%, hot rebuild in
+`encode_chunk` about 35% (from 42% before the flat-list change). Removing the
+rebuild means emitting hot bytes hap-major straight from the H calls
+(counts first for routing, then per-hap runs) and was not attempted; it is the
+next lever and should be worth about a third of the remaining decode time.
+The plain row array is built behind a `OnceLock` by one thread; building it
+with rayon inside the `OnceLock` deadlocks (all pool workers wait on the lock),
+so it stays serial.
+
+### Fix round 3 (2026-12-18)
+
+H decode now emits the hot chunk straight from the per-hap calls
+(`encode_hap_major`): no per-site carrier lists, no validation of sorted call
+lists (the hap-major form guarantees it; carrier/missing overlap is still
+checked), per-site counts feed the site table, and FORMAT values (already
+hap-major) split into sparse and dense columns by a filter. Output is
+byte-identical to `encode_chunk`; every cold chunk is checked against the
+hot CRC on read, `compress` re-decodes each H chunk and keeps it only if it
+round-trips, and decompressing every cold test store gives a `chunks.bin`
+byte-identical to the hot one (gdc, gdcvaf, nocall, kgp22, synth). No shape
+falls back to `encode_chunk`.
+
+Fresh-reader first pass, cold/hot time (7 interleaved runs, medians). The
+host was at load 160-280, so two full runs are shown; trust the ratio, and the
+min-to-min single-thread figure:
+
+| store | round 2 | round 3 run A | round 3 run B | throughput (A..B) |
+|---|---|---|---|---|
+| gdc | 2.35 | 1.98 | 2.29 | 0.50x .. 0.44x |
+| gdcvaf | 2.37 | 2.22 | 2.28 | 0.45x .. 0.44x |
+| nocall | 2.2 | 1.36 | 1.51 | 0.74x .. 0.66x (PASS) |
+| kgp22 | 1.3 | 1.16 | 1.34 | no regression |
+| synth | 1.15 | 1.10 | 1.01 | no regression |
+
+Single thread, min-to-min whole-contig decode (cold/hot): gdc 1.575/0.978 =
+1.61, gdcvaf 1.689/0.883 = 1.9, nocall 3.95/3.05 = 1.3 (round 1: nocall 5.75
+cold vs 3.2-3.7 hot).
+
+Nocall's round-2 "regression" (1.87 to 2.2) was noise: round-1 spread was
+1.2 to 1.8 and the plain-row array for a kgp-sized list is a few hundred KB,
+so it cannot cost anything measurable. Nocall's cost was the call path
+(carrier/missing overlap check, per-site Vecs), which the hap-major emit
+removes.
+
+GDC and GDC+VAF are at or just above the 2.0x bar (GDC 1.98 to 2.29, GDC+VAF
+2.22 to 2.28). What is left is zstd inflate of the five H columns and varint
+decode, which the hot path (an mmap) does not pay; going lower needs a
+different H layout, not more decode tuning.
+
+Review fixes folded in (rounds 1-2 review):
+- Presize amplification: values are flat per field now (no per-site vectors),
+  and `n_haps * n_fields` is capped at 2^23 (a one-line bound, not unit-tested).
+- `dup` scan quadratic: bisection (`partition_point`) with `checked_sub`;
+  test `plain_and_compact_rows_agree_on_duplicates`.
+- Unpinned `encode_chunk` bytes: the pre-round-2 encoder is kept in the tests
+  as `reference_encode_chunk`, and a proptest asserts `encode_chunk`, the
+  reference and `encode_hap_major` agree byte for byte. The cold_h tests now
+  run through both the compact and the plain-row branch.
+- `sites.bin.zst` bound: `compress` keeps a list of 256 MiB or more as
+  `sites.bin` (spec 5.4 states the bound). Not unit-tested (needs a 256 MiB
+  list); the branch is a size compare.
+- Minors: `row - row_of` uses `checked_sub`; sparse prefix sums use
+  `checked_add`; the sitelist parallel-encode comment is corrected; plain rows
+  decode straight to pairs and their cost (8 B/row/list/callset outside the
+  chunk cache) is documented; the plan text and the zstd-frame tests (round-0
+  framing refused, a frame over `MAX_HOT` refused) are updated.
+- The serial plain-row build documents the `OnceLock` + rayon deadlock
+  pattern; the only other `OnceLock` initializers (`max_del`, `hap_validated`)
+  use no rayon.
+
+### Fix round 4 (2026-12-18): callgrind settles gate 3
+
+Wall-clock at load 160-1500 cannot settle a ±15% question, so gate 3 is
+judged by instruction counts. Driver: `examples/svar3_first_pass.rs` (a fresh
+`ContigReader3`, then `query_batch_overlap` over 60 regions of 1 Mb x every
+hap, the firsttouch first pass without Python). `RAYON_NUM_THREADS=1`,
+`valgrind --tool=callgrind`, profiling build. Totals include the contig open
+(cold open is 78.5M vs hot 22.3M instructions on GDC, under 1% of the pass).
+
+| store | hot | cold e1ffc06 | ratio | cold now | ratio |
+|---|---|---|---|---|---|
+| gdc | 9.642G | 14.281G | 1.48 | 13.801G | 1.43 |
+| gdcvaf | 9.643G | 15.947G | 1.65 | 14.820G | 1.54 |
+| nocall | 26.293G | 33.946G | 1.29 | 33.907G | 1.29 |
+| kgp22 | 26.582G | - | - | 31.167G | 1.17 |
+| synth | 19.581G | - | - | 23.023G | 1.18 |
+| dpgq | 5.166G | - | - | 8.028G | 1.55 |
+
+Top cold-only instructions (cold minus hot, per function), e1ffc06:
+- gdc: `SiteList::decode_pairs` 0.88G (19% of the excess), `encode_hap_major`
+  0.63, `write_class` 0.59, iterator folds 0.33, `Rd::u32` 0.29, memcpy 0.27,
+  `read_calls` 0.27, `row_site` 0.24. zstd is about 0.05G.
+- gdcvaf: as gdc plus `ZSTD_decompressSequences` 0.71G (the VAF float
+  column: 4 near-random bytes a call).
+- nocall: `encode_hap_major` 3.0G, `read_calls` 2.2, `Rd::u32` 1.3, zstd 0.23.
+
+So round 3's reading ("zstd inflate of the H columns dominates") holds only for
+the float column. The GDC excess is decode work: building the plain site rows,
+re-emitting the hot chunk, and LEB128 reads.
+
+Bytes read: the cold first pass reads `chunks.bin` plus `sites.bin.zst`, the
+hot one `chunks.bin` (site lists are read by both). gdc 10.8 vs 29.2 MB, gdcvaf
+18.3 vs 48.0, nocall 16.9 vs 61.6, kgp22 5.6 vs 22.7, synth 7.3 vs 17.1. Cold
+reads 2.7-3.6x fewer bytes and takes more page faults (about 85k vs 68k minor
+faults on GDC: decoded chunks are fresh heap, hot is mmap).
+
+Changes:
+1. `SiteList::decode_pairs` walks the high-part bits once instead of a select
+   per row: gdc's 0.88G becomes 0.33G.
+2. FORMAT columns in H get a dictionary coding (spec 5.2 col 4): the distinct
+   staged values once, then a `ceil(log2 n)`-bit index per call, picked per
+   column when it compresses smaller. GDC VAF has about 700 distinct values per
+   chunk; its zstd inflate drops out of the profile.
+
+Wall-clock, Python firsttouch, 7 interleaved runs, after both changes (load
+1500, medians):
+
+| store | cold/hot first pass | second pass |
+|---|---|---|
+| gdc | 1.93 | 1.18 |
+| gdcvaf | 1.75 | 1.18 |
+| nocall | 1.45 | 1.00 |
+| kgp22 | 0.98 | 0.72 |
+| synth | 0.99 | 1.03 |
+
+Size (gate 2, whole store, `du -b`, cold/hot):
+
+| store | hot | cold before | cold after |
+|---|---|---|---|
+| gdc | 35.05 MB | 0.457 | 0.457 |
+| gdcvaf | 53.82 MB | 0.506 (fail) | 0.437 |
+| nocall | 61.92 MB | 0.277 | 0.277 |
+| kgp22 | 23.04 MB | 0.255 | 0.255 |
+| synth | 17.26 MB | 0.429 | 0.429 |
+| dpgq | 16.77 MB | 0.368 | 0.368 |
+
+Stores without FORMAT fields are byte-identical to round 3. Decompressing
+every store gives files byte-identical to the hot store.
+
+Verdict: gate 3 passes on every store. Instructions put cold at 1.17-1.55x
+hot on one thread, under the 2.0 bar with margin. The cold pass reads 2.7-3.6x
+fewer bytes. The 8-thread wall-clock excess over the instruction ratio (GDC
+1.3 to 1.9 in the Rust driver, 1.93 in Python at load 1500) comes from
+scheduling noise and from the serial plain-row build, which every worker waits
+on. Gate 2 now also passes on GDC+VAF, which failed at 0.506 before.
+
+Conversion (hot writer, `encode_chunk` now through the hap-major encoder),
+compared with main b35357c. Instructions come from callgrind, one thread, whole
+Python process; GDC is `from_svar2` on chr22:16-21 Mb with VAF. Wall-clock is
+the median of 5 interleaved full runs on 8 CPUs at load 400-500.
+
+| | from_vcf kgp22 5 Mb | from_svar2 GDC |
+|---|---|---|
+| instructions vs main | 1.017x | 0.99x |
+| wall-clock vs main | 0.94x | 0.84x |
+
+`encode_chunk` itself costs 2.2x main on kgp (2.75G vs 1.24G instructions,
+3% of the conversion), because every call is materialised hap-major, and
+0.89x on GDC. The output chunks are byte-identical to main's (and pinned by a
+golden CRC). `compress` (cold write, 8 CPUs) takes a median 5.9 s on GDC and
+12.3 s on kgp22.

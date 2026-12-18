@@ -126,10 +126,13 @@ const ABSENT: usize = usize::MAX;
 
 /// A site's stored record fields, before the FOR base is subtracted.
 /// Continuation rows have `pos_off` 0 and store 0 counts.
-fn record_fields(s: &SiteIn) -> [u32; N_FIELDS] {
-    let (nc, nm) = match s.cont_start {
-        Some(_) => (0, 0),
-        None => (s.carriers.len() as u32, s.missing.len() as u32),
+/// `counts` is the site's (carrier, missing) counts when `s` does not hold
+/// its calls (the hap-major encoder), else they are taken from `s`.
+fn record_fields(s: &SiteIn, counts: Option<[u32; 2]>) -> [u32; N_FIELDS] {
+    let (nc, nm) = match (s.cont_start, counts) {
+        (Some(_), _) => (0, 0),
+        (None, Some([c, m])) => (c, m),
+        (None, None) => (s.carriers.len() as u32, s.missing.len() as u32),
     };
     [s.pos_off & SB_MASK, s.key, s.del_len, nc, nm, s.dup]
 }
@@ -144,10 +147,14 @@ fn bit_width(v: u32) -> u8 {
 /// Append one class sub-table: its head (widths, `n_cont`, FOR bases), one
 /// record per site (LSB-first, no padding between records), then the
 /// `-cont_start` column of the leading `n_cont` continuation rows.
-fn write_class(buf: &mut Vec<u8>, sites: &[SiteIn]) {
+fn write_class(buf: &mut Vec<u8>, sites: &[SiteIn], counts: Option<&[[u32; 2]]>) {
     let n_cont = sites.partition_point(|s| s.cont_start.is_some());
     debug_assert!(sites[n_cont..].iter().all(|s| s.cont_start.is_none()));
-    let recs: Vec<[u32; N_FIELDS]> = sites.iter().map(record_fields).collect();
+    let recs: Vec<[u32; N_FIELDS]> = sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| record_fields(s, counts.map(|c| c[i])))
+        .collect();
     let mut base = [0u32; N_FIELDS];
     let mut width = [0u8; N_FIELDS];
     if !recs.is_empty() {
@@ -186,9 +193,24 @@ fn write_class(buf: &mut Vec<u8>, sites: &[SiteIn]) {
 }
 
 /// Append the `site_table` section: the SNP sub-table, then the indel one.
-pub(super) fn write_site_table(buf: &mut Vec<u8>, snp: &[SiteIn], indel: &[SiteIn]) {
-    write_class(buf, snp);
-    write_class(buf, indel);
+///
+/// `counts` (one `[n_carrier, n_missing]` per site, SNP rows then indel rows)
+/// replaces the sites' own call lists when they are empty.
+pub(super) fn write_site_table(
+    buf: &mut Vec<u8>,
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    counts: Option<&[[u32; 2]]>,
+) {
+    let (cs, ci) = match counts {
+        Some(c) => {
+            let (a, b) = c.split_at(snp.len());
+            (Some(a), Some(b))
+        }
+        None => (None, None),
+    };
+    write_class(buf, snp, cs);
+    write_class(buf, indel, ci);
 }
 
 /// Number of sub-index entries covering every site's `pos_off`.

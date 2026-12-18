@@ -449,12 +449,11 @@ fn validate_class(sites: &[SiteIn], n_haps: u32, what: &str) {
 
 /// Encode one chunk. Panics if the input breaks an invariant of [`SiteIn`] /
 /// [`ChunkIn`] (unsorted, out-of-range or overlapping carrier/missing calls).
+///
+/// Validates, transposes the per-site calls to hap-major, then hands off to
+/// [`encode_hap_major`] (one encoder; `reference_encode_chunk` in the tests
+/// pins the bytes).
 pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
-    let n_snp = u32::try_from(c.snp.len()).expect("too many SNP sites");
-    let n_indel = u32::try_from(c.indel.len()).expect("too many indel sites");
-    let n = n_snp.checked_add(n_indel).expect("too many sites") as usize;
-    let n_haps = c.n_haps as usize;
-    let b = site_index_width(n as u32) as u8;
     validate_class(&c.snp, c.n_haps, "snp");
     validate_class(&c.indel, c.n_haps, "indel");
     assert!(
@@ -463,112 +462,100 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
             .all(|s| s.del_len == 0 && s.cont_start.is_none()),
         "SNP rows must have del_len 0 and no continuation"
     );
+    let n_haps = c.n_haps as usize;
+    let ploidy = c.ploidy as usize;
+    if !c.format.is_empty() {
+        assert!(
+            ploidy > 0 && n_haps.is_multiple_of(ploidy),
+            "ploidy {ploidy} must divide n_haps {n_haps}"
+        );
+    }
     let sites = || c.snp.iter().chain(&c.indel);
-
-    // Route every (site, kind) and build the dense flag bitsets.
-    let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
-    let mut n_dense = [0u32; 2];
-    for (i, s) in sites().enumerate() {
-        for (k, x) in [s.carriers.len(), s.missing.len()].into_iter().enumerate() {
-            if route_dense(x as u32, n as u32, c.n_haps) {
-                flags[k][i >> 6] |= 1 << (i & 63);
-                n_dense[k] += 1;
-            }
-        }
-    }
-
-    // Distribute calls into per-hap sparse lists and dense rows.
-    let row_words = n_dense.map(|d| d.div_ceil(64) as usize);
-    let mut sparse: [Vec<Vec<u32>>; 2] = [vec![Vec::new(); n_haps], vec![Vec::new(); n_haps]];
-    let mut rows = [
-        vec![0u64; n_haps * row_words[0]],
-        vec![0u64; n_haps * row_words[1]],
-    ];
-    let mut rank = [0usize; 2];
-    let mut fmt = FormatAcc::new(c, n);
-    for (i, s) in sites().enumerate() {
-        for (k, set) in [&s.carriers, &s.missing].into_iter().enumerate() {
-            let dense = (flags[k][i >> 6] >> (i & 63)) & 1 == 1;
-            if dense {
-                let r = rank[k];
-                for &h in set {
-                    rows[k][h as usize * row_words[k] + (r >> 6)] |= 1 << (r & 63);
-                }
-                rank[k] += 1;
-            } else {
-                for &h in set {
-                    sparse[k][h as usize].push(i as u32);
-                }
-            }
-            if k == 0 {
-                fmt.push_site(i, set, dense);
-            }
-        }
-    }
-
-    let mut buf = vec![0u8; HEADER_LEN];
-    let mut sec = [(0usize, 0usize); 5];
-
-    // site_subidx (sub-index columns, then the dense flags)
-    let off = buf.len();
-    let n_sb = n_subblocks(&c.snp, &c.indel);
-    write_subidx(&mut buf, &c.snp, &c.indel, &flags, n_dense, n_sb);
-    sec[SEC_SUB] = (off, buf.len() - off);
-
-    // site_table
-    let off = buf.len();
-    write_site_table(&mut buf, &c.snp, &c.indel);
-    sec[SEC_ST] = (off, buf.len() - off);
-
-    // hap_index + hap_runs
-    let mut starts = [
-        Vec::with_capacity(n_haps),
-        Vec::with_capacity(n_haps),
-        Vec::with_capacity(n_haps),
-    ];
-    let mut total = [0u32; 3];
-    let mut runs = BitWriter::default();
-    for h in 0..n_haps {
-        for k in 0..2 {
-            starts[k].push(total[k]);
-            total[k] = total[k]
-                .checked_add(sparse[k][h].len() as u32)
-                .expect("too many sparse calls");
-            for &i in &sparse[k][h] {
-                runs.push(i as u64, b as usize);
-            }
-            runs.push_bits(
-                &rows[k][h * row_words[k]..(h + 1) * row_words[k]],
-                n_dense[k] as usize,
+    for (f, fi) in c.format.iter().enumerate() {
+        assert_eq!(
+            fi.values.len(),
+            c.snp.len() + c.indel.len(),
+            "format field {f}: values must have one row per site"
+        );
+        for (i, (vals, s)) in fi.values.iter().zip(sites()).enumerate() {
+            assert_eq!(
+                vals.len(),
+                s.carriers.len(),
+                "format field {f} site {i}: values must be parallel to carriers"
             );
         }
-        starts[2].push(total[2]);
-        total[2] = total[2]
-            .checked_add(fmt.n_dense_values(h))
-            .expect("too many dense calls");
     }
-    let off = buf.len();
-    write_hap_index(&mut buf, &starts, total);
-    sec[SEC_HI] = (off, buf.len() - off);
-    let off = buf.len();
-    push_words(&mut buf, &runs.words);
-    sec[SEC_HR] = (off, buf.len() - off);
 
-    // fields
-    let off = buf.len();
-    fmt.write(&mut buf, c.ploidy);
-    sec[SEC_FIELDS] = (off, buf.len() - off);
+    // Transpose to hap-major CSR (count, prefix-sum, fill in site order, so
+    // each hap's sites come out ascending); carrier values follow their call.
+    let csr = |set: fn(&SiteIn) -> &[u32]| -> HapCalls {
+        let mut start = vec![0u32; n_haps + 1];
+        for s in sites() {
+            for &h in set(s) {
+                start[h as usize + 1] += 1;
+            }
+        }
+        for h in 0..n_haps {
+            start[h + 1] = start[h].checked_add(start[h + 1]).expect("too many calls");
+        }
+        HapCalls {
+            site: vec![0; start[n_haps] as usize],
+            start,
+        }
+    };
+    let mut car = csr(|s| &s.carriers);
+    let mut mis = csr(|s| &s.missing);
+    let mut values = vec![vec![0u32; car.site.len()]; c.format.len()];
+    let mut fill = [car.start.clone(), mis.start.clone()];
+    for (i, s) in sites().enumerate() {
+        for (j, &h) in s.carriers.iter().enumerate() {
+            let at = &mut fill[0][h as usize];
+            car.site[*at as usize] = i as u32;
+            for (f, fi) in c.format.iter().enumerate() {
+                values[f][*at as usize] = fi.values[i][j];
+            }
+            *at += 1;
+        }
+        for &h in &s.missing {
+            let at = &mut fill[1][h as usize];
+            mis.site[*at as usize] = i as u32;
+            *at += 1;
+        }
+    }
+    let fields: Vec<(bool, &[u32])> = c
+        .format
+        .iter()
+        .zip(&values)
+        .map(|(fi, v)| (fi.is_float, v.as_slice()))
+        .collect();
+    let counts: Vec<[u32; 2]> = sites()
+        .map(|s| [s.carriers.len() as u32, s.missing.len() as u32])
+        .collect();
+    encode_csr(
+        &c.snp, &c.indel, c.n_haps, c.ploidy, &car, &mis, &fields, &counts,
+    )
+    .unwrap_or_else(|e| panic!("encode_chunk: validated input rejected: {e:?}"))
+}
 
+/// Fill in the header of a chunk whose sections are in `buf`.
+fn seal(
+    mut buf: Vec<u8>,
+    sec: [(usize, usize); 5],
+    n_haps: u32,
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    n_sb: u32,
+    n_dense: [u32; 2],
+) -> Vec<u8> {
+    let (n_snp, n_indel) = (snp.len() as u32, indel.len() as u32);
     // Indel-only: SNP rows have del_len 0 and are never continuation rows.
-    let max_del = c
-        .indel
+    let max_del = indel
         .iter()
         .filter(|s| s.cont_start.is_none())
         .map(|s| s.del_len)
         .max()
         .unwrap_or(0);
-    let cont_reach = c
-        .indel
+    let cont_reach = indel
         .iter()
         .filter_map(|s| s.cont_start.map(|x| x as i64 + 1 + s.del_len as i64))
         .max()
@@ -581,7 +568,7 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     h.extend_from_slice(&VERSION.to_le_bytes());
     h.extend_from_slice(&[0; 2]);
     for v in [
-        c.n_haps, n_snp, n_indel, max_del, cont_reach, n_sb, n_dense[0], n_dense[1],
+        n_haps, n_snp, n_indel, max_del, cont_reach, n_sb, n_dense[0], n_dense[1],
     ] {
         push_u32(&mut h, v);
     }
@@ -592,6 +579,219 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
     debug_assert_eq!(h.len(), HEADER_LEN);
     buf[..HEADER_LEN].copy_from_slice(&h);
     buf
+}
+
+/// Calls of one kind in hap-major (CSR) form: hap `h`'s sites (strictly
+/// ascending chunk site indices) are `site[start[h]..start[h + 1]]`.
+#[derive(Debug, Default)]
+pub(crate) struct HapCalls {
+    pub start: Vec<u32>,
+    pub site: Vec<u32>,
+}
+
+impl HapCalls {
+    #[inline]
+    fn of(&self, h: usize) -> &[u32] {
+        &self.site[self.start[h] as usize..self.start[h + 1] as usize]
+    }
+}
+
+/// [`encode_chunk`] for a chunk given hap-major: `snp` / `indel` carry only
+/// the site metadata (their `carriers` / `missing` are empty), `car` / `mis`
+/// are the calls, and `values[f]` is field `f`'s staged value per carrier call
+/// in `car.site` order. [`encode_chunk`] validates and transposes into this.
+/// Checked here (Err, never a panic): CSR shape (`start` monotone, ending at
+/// `site.len()`), each hap's sites strictly ascending and below the site
+/// count, field lengths, and carrier/missing overlap.
+pub(crate) fn encode_hap_major(
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    n_haps: u32,
+    ploidy: u32,
+    car: &HapCalls,
+    mis: &HapCalls,
+    fields: &[(bool, &[u32])],
+) -> Result<Vec<u8>, ChunkError> {
+    let bad = ChunkError::Corrupt;
+    let n_snp = u32::try_from(snp.len()).map_err(|_| bad("too many SNP sites"))?;
+    let n = n_snp
+        .checked_add(u32::try_from(indel.len()).map_err(|_| bad("too many indel sites"))?)
+        .ok_or(bad("too many sites"))? as usize;
+    let nh = n_haps as usize;
+    for class in [snp, indel] {
+        for (i, s) in class.iter().enumerate() {
+            if i > 0 && class[i - 1].pos_off > s.pos_off {
+                return Err(bad("site table must be sorted by pos_off"));
+            }
+            if let Some(cs) = s.cont_start
+                && (cs >= 0 || s.pos_off != 0 || (i > 0 && class[i - 1].cont_start.is_none()))
+            {
+                return Err(bad("bad continuation row"));
+            }
+        }
+    }
+    if snp.iter().any(|s| s.del_len != 0 || s.cont_start.is_some()) {
+        return Err(bad("SNP rows must have del_len 0 and no continuation"));
+    }
+    for hc in [car, mis] {
+        if hc.start.len() != nh + 1 {
+            return Err(bad("hap-major calls: wrong hap count"));
+        }
+        if hc.start.first() != Some(&0)
+            || hc.start[nh] as usize != hc.site.len()
+            || hc.start.windows(2).any(|w| w[0] > w[1])
+        {
+            return Err(bad("hap-major calls: bad CSR starts"));
+        }
+    }
+    if fields.iter().any(|&(_, v)| v.len() != car.site.len()) {
+        return Err(bad("hap-major calls: field length != carrier calls"));
+    }
+    // Per-site call counts, checking each hap's sites ascend below `n`.
+    let mut counts = vec![[0u32; 2]; n];
+    for (k, hc) in [car, mis].into_iter().enumerate() {
+        for h in 0..nh {
+            let mut next = 0u32; // lowest site the next call may name
+            for &i in hc.of(h) {
+                if i < next || i as usize >= n {
+                    return Err(bad(
+                        "hap-major calls: sites must ascend per hap, below the site count",
+                    ));
+                }
+                counts[i as usize][k] += 1;
+                next = i + 1;
+            }
+        }
+    }
+    encode_csr(snp, indel, n_haps, ploidy, car, mis, fields, &counts)
+}
+
+/// The encoder behind [`encode_hap_major`] and [`encode_chunk`], for input
+/// they have checked; `counts[i]` is site `i`'s (carrier, missing) call
+/// count. Still returns Err (never panics) on overlapping calls or a call
+/// total past `u32`.
+#[allow(clippy::too_many_arguments)]
+fn encode_csr(
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    n_haps: u32,
+    ploidy: u32,
+    car: &HapCalls,
+    mis: &HapCalls,
+    fields: &[(bool, &[u32])],
+    counts: &[[u32; 2]],
+) -> Result<Vec<u8>, ChunkError> {
+    let bad = ChunkError::Corrupt;
+    let n = counts.len();
+    let nh = n_haps as usize;
+    let b = site_index_width(n as u32) as usize;
+    // Routing and dense ranks.
+    let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
+    let mut n_dense = [0u32; 2];
+    // Dense rank of each site (valid where its flag is set), per kind.
+    let mut rank = [vec![0u32; n], vec![0u32; n]];
+    for (i, cnt) in counts.iter().enumerate() {
+        for k in 0..2 {
+            if route_dense(cnt[k], n as u32, n_haps) {
+                flags[k][i >> 6] |= 1 << (i & 63);
+                rank[k][i] = n_dense[k];
+                n_dense[k] += 1;
+            }
+        }
+    }
+    let dense_at = |k: usize, i: usize| (flags[k][i >> 6] >> (i & 63)) & 1 == 1;
+    let row_words = n_dense.map(|d| d.div_ceil(64) as usize);
+
+    let mut buf = vec![0u8; HEADER_LEN];
+    let mut sec = [(0usize, 0usize); 5];
+    let off = buf.len();
+    let n_sb = n_subblocks(snp, indel);
+    write_subidx(&mut buf, snp, indel, &flags, n_dense, n_sb);
+    sec[SEC_SUB] = (off, buf.len() - off);
+    let off = buf.len();
+    write_site_table(&mut buf, snp, indel, Some(counts));
+    sec[SEC_ST] = (off, buf.len() - off);
+
+    // hap_index + hap_runs, hap by hap; FORMAT values split like the calls.
+    let is_float: Vec<bool> = fields.iter().map(|&(f, _)| f).collect();
+    if !fields.is_empty() && (ploidy == 0 || !nh.is_multiple_of(ploidy as usize)) {
+        return Err(bad("ploidy must divide n_haps"));
+    }
+    // Carrier values arrive hap-major, so the sparse and dense value
+    // columns are the order-preserving split of `fields[f].1` by route.
+    let mut sparse_v: Vec<Vec<u32>> = vec![Vec::new(); fields.len()];
+    let mut dense_v: Vec<Vec<u32>> = vec![Vec::new(); fields.len()];
+    let mut starts = [
+        Vec::with_capacity(nh),
+        Vec::with_capacity(nh),
+        Vec::with_capacity(nh),
+    ];
+    let mut total = [0u32; 3];
+    let mut runs = BitWriter::default();
+    let mut row = [vec![0u64; row_words[0]], vec![0u64; row_words[1]]];
+    for h in 0..nh {
+        let (c, m) = (car.of(h), mis.of(h));
+        // A hap is never both carrier and missing at a site.
+        let (mut x, mut y) = (0, 0);
+        while x < c.len() && y < m.len() {
+            match c[x].cmp(&m[y]) {
+                std::cmp::Ordering::Equal => {
+                    return Err(bad("h: carrier and missing call coincide"));
+                }
+                std::cmp::Ordering::Less => x += 1,
+                std::cmp::Ordering::Greater => y += 1,
+            }
+        }
+        for (k, list) in [c, m].into_iter().enumerate() {
+            starts[k].push(total[k]);
+            row[k].fill(0);
+            let mut n_sparse = 0u32;
+            for &i in list {
+                let i = i as usize;
+                if dense_at(k, i) {
+                    let r = rank[k][i] as usize;
+                    row[k][r >> 6] |= 1 << (r & 63);
+                } else {
+                    n_sparse += 1;
+                    runs.push(i as u64, b);
+                }
+            }
+            total[k] = total[k]
+                .checked_add(n_sparse)
+                .ok_or(bad("too many sparse calls"))?;
+            runs.push_bits(&row[k], n_dense[k] as usize);
+        }
+        starts[2].push(total[2]);
+        if !fields.is_empty() {
+            let base = car.start[h] as usize;
+            let mut n_dv = 0u32;
+            for (j, &i) in c.iter().enumerate() {
+                let dense = dense_at(0, i as usize);
+                n_dv += dense as u32;
+                for (f, &(_, vals)) in fields.iter().enumerate() {
+                    let dst = if dense {
+                        &mut dense_v[f]
+                    } else {
+                        &mut sparse_v[f]
+                    };
+                    dst.push(vals[base + j]);
+                }
+            }
+            total[2] = total[2]
+                .checked_add(n_dv)
+                .ok_or(bad("too many dense calls"))?;
+        }
+    }
+    let off = buf.len();
+    write_hap_index(&mut buf, &starts, total);
+    sec[SEC_HI] = (off, buf.len() - off);
+    let off = buf.len();
+    push_words(&mut buf, &runs.words);
+    sec[SEC_HR] = (off, buf.len() - off);
+    let off = buf.len();
+    write_fields(&mut buf, ploidy, &is_float, &sparse_v, &dense_v);
+    sec[SEC_FIELDS] = (off, buf.len() - off);
+    Ok(seal(buf, sec, n_haps, snp, indel, n_sb, n_dense))
 }
 
 /// Write `hap_index`: the totals and widths, then one record of
@@ -613,98 +813,45 @@ fn write_hap_index(buf: &mut Vec<u8>, starts: &[Vec<u32>; 3], total: [u32; 3]) {
     push_words(buf, &w.words);
 }
 
-/// FORMAT values of one chunk being encoded, split like the carriers.
-struct FormatAcc<'c> {
-    fields: &'c [FormatIn],
-    /// Per field, per hap: sparse carrier values in sparse-list order.
-    sparse: Vec<Vec<Vec<u32>>>,
-    /// Per field, per hap: dense carrier values in dense-rank order.
-    dense: Vec<Vec<Vec<u32>>>,
-}
-
-impl<'c> FormatAcc<'c> {
-    fn new(c: &'c ChunkIn, n_sites: usize) -> Self {
-        let n_haps = c.n_haps as usize;
-        let ploidy = c.ploidy as usize;
-        if !c.format.is_empty() {
-            assert!(
-                ploidy > 0 && n_haps.is_multiple_of(ploidy),
-                "ploidy {ploidy} must divide n_haps {n_haps}"
-            );
-        }
-        for (f, fi) in c.format.iter().enumerate() {
-            assert_eq!(
-                fi.values.len(),
-                n_sites,
-                "format field {f}: values must have one row per site"
-            );
-        }
-        FormatAcc {
-            fields: &c.format,
-            sparse: c.format.iter().map(|_| vec![Vec::new(); n_haps]).collect(),
-            dense: c.format.iter().map(|_| vec![Vec::new(); n_haps]).collect(),
-        }
+/// Write the `fields` section from each field's sparse and dense carrier
+/// values, already in hap-major order.
+fn write_fields(
+    buf: &mut Vec<u8>,
+    ploidy: u32,
+    is_float: &[bool],
+    sparse: &[Vec<u32>],
+    dense: &[Vec<u32>],
+) {
+    if is_float.is_empty() {
+        return;
     }
-
-    /// Hap `h`'s dense carrier values (calls), per field; 0 without fields.
-    fn n_dense_values(&self, h: usize) -> u32 {
-        self.dense.first().map_or(0, |d| d[h].len() as u32)
-    }
-
-    /// Site `i`'s carrier values; `dense` iff the site is carrier-dense.
-    fn push_site(&mut self, i: usize, carriers: &[u32], dense: bool) {
-        for (f, fi) in self.fields.iter().enumerate() {
-            let vals = &fi.values[i];
-            assert_eq!(
-                vals.len(),
-                carriers.len(),
-                "format field {f} site {i}: values must be parallel to carriers"
-            );
-            let dst = if dense {
-                &mut self.dense[f]
+    push_u32(buf, is_float.len() as u32);
+    push_u32(buf, ploidy);
+    for ((&is_float, sparse), dense) in is_float.iter().zip(sparse).zip(dense) {
+        let ints = || sparse.iter().chain(dense.iter()).map(|&v| v as i32);
+        let (has_missing, min) = if is_float {
+            (false, 0i32)
+        } else {
+            let miss = ints().any(|v| v == i32::MIN);
+            (miss, ints().filter(|&v| v != i32::MIN).min().unwrap_or(0))
+        };
+        let code = |v: u32| -> u32 {
+            if is_float {
+                v
+            } else if has_missing && v as i32 == i32::MIN {
+                0
             } else {
-                &mut self.sparse[f]
-            };
-            for (&h, &v) in carriers.iter().zip(vals) {
-                dst[h as usize].push(v);
+                (v as i32 as i64 - min as i64) as u32 + has_missing as u32
             }
-        }
-    }
-
-    fn write(self, buf: &mut Vec<u8>, ploidy: u32) {
-        if self.fields.is_empty() {
-            return;
-        }
-        push_u32(buf, self.fields.len() as u32);
-        push_u32(buf, ploidy);
-        for ((fi, sparse), dense) in self.fields.iter().zip(&self.sparse).zip(&self.dense) {
-            let sparse: Vec<u32> = sparse.iter().flatten().copied().collect();
-            let dense: Vec<u32> = dense.iter().flatten().copied().collect();
-            let ints = || sparse.iter().chain(&dense).map(|&v| v as i32);
-            let (has_missing, min) = if fi.is_float {
-                (false, 0i32)
-            } else {
-                let miss = ints().any(|v| v == i32::MIN);
-                (miss, ints().filter(|&v| v != i32::MIN).min().unwrap_or(0))
-            };
-            let code = |v: u32| -> u32 {
-                if fi.is_float {
-                    v
-                } else if has_missing && v as i32 == i32::MIN {
-                    0
-                } else {
-                    (v as i32 as i64 - min as i64) as u32 + has_missing as u32
-                }
-            };
-            buf.push(fi.is_float as u8);
-            buf.push(has_missing as u8);
-            buf.extend_from_slice(&[0; 2]);
-            buf.extend_from_slice(&min.to_le_bytes());
-            let sc: Vec<u32> = sparse.iter().map(|&v| code(v)).collect();
-            let dc: Vec<u32> = dense.iter().map(|&v| code(v)).collect();
-            write_packed(buf, &pack_for(&sc));
-            write_packed(buf, &pack_for(&dc));
-        }
+        };
+        buf.push(is_float as u8);
+        buf.push(has_missing as u8);
+        buf.extend_from_slice(&[0; 2]);
+        buf.extend_from_slice(&min.to_le_bytes());
+        let sc: Vec<u32> = sparse.iter().map(|&v| code(v)).collect();
+        let dc: Vec<u32> = dense.iter().map(|&v| code(v)).collect();
+        write_packed(buf, &pack_for(&sc));
+        write_packed(buf, &pack_for(&dc));
     }
 }
 
@@ -1595,7 +1742,7 @@ impl<const LOC: bool> Iterator for DenseIter<'_, LOC> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
@@ -1626,8 +1773,394 @@ mod tests {
         }
     }
 
+    /// FORMAT values of one chunk being encoded by `reference_encode_chunk`,
+    /// split like the carriers.
+    struct FormatAcc<'c> {
+        fields: &'c [FormatIn],
+        /// Per field, per hap: sparse carrier values in sparse-list order.
+        sparse: Vec<Vec<Vec<u32>>>,
+        /// Per field, per hap: dense carrier values in dense-rank order.
+        dense: Vec<Vec<Vec<u32>>>,
+    }
+
+    impl<'c> FormatAcc<'c> {
+        fn new(c: &'c ChunkIn, n_sites: usize) -> Self {
+            let n_haps = c.n_haps as usize;
+            let ploidy = c.ploidy as usize;
+            if !c.format.is_empty() {
+                assert!(
+                    ploidy > 0 && n_haps.is_multiple_of(ploidy),
+                    "ploidy {ploidy} must divide n_haps {n_haps}"
+                );
+            }
+            for (f, fi) in c.format.iter().enumerate() {
+                assert_eq!(
+                    fi.values.len(),
+                    n_sites,
+                    "format field {f}: values must have one row per site"
+                );
+            }
+            FormatAcc {
+                fields: &c.format,
+                sparse: c.format.iter().map(|_| vec![Vec::new(); n_haps]).collect(),
+                dense: c.format.iter().map(|_| vec![Vec::new(); n_haps]).collect(),
+            }
+        }
+
+        /// Hap `h`'s dense carrier values (calls), per field; 0 without fields.
+        fn n_dense_values(&self, h: usize) -> u32 {
+            self.dense.first().map_or(0, |d| d[h].len() as u32)
+        }
+
+        /// Site `i`'s carrier values; `dense` iff the site is carrier-dense.
+        fn push_site(&mut self, i: usize, carriers: &[u32], dense: bool) {
+            for (f, fi) in self.fields.iter().enumerate() {
+                let vals = &fi.values[i];
+                assert_eq!(
+                    vals.len(),
+                    carriers.len(),
+                    "format field {f} site {i}: values must be parallel to carriers"
+                );
+                let dst = if dense {
+                    &mut self.dense[f]
+                } else {
+                    &mut self.sparse[f]
+                };
+                for (&h, &v) in carriers.iter().zip(vals) {
+                    dst[h as usize].push(v);
+                }
+            }
+        }
+
+        fn write(self, buf: &mut Vec<u8>, ploidy: u32) {
+            let flat = |v: &Vec<Vec<Vec<u32>>>| -> Vec<Vec<u32>> {
+                v.iter()
+                    .map(|f| f.iter().flatten().copied().collect())
+                    .collect()
+            };
+            write_fields(
+                buf,
+                ploidy,
+                &self.fields.iter().map(|f| f.is_float).collect::<Vec<_>>(),
+                &flat(&self.sparse),
+                &flat(&self.dense),
+            );
+        }
+    }
+
+    /// The pre-round-2 `encode_chunk` (one `Vec` per hap), kept as the
+    /// reference the production encoders must match byte for byte.
+    #[allow(clippy::needless_range_loop)]
+    fn reference_encode_chunk(c: &ChunkIn) -> Vec<u8> {
+        let n_snp = u32::try_from(c.snp.len()).expect("too many SNP sites");
+        let n_indel = u32::try_from(c.indel.len()).expect("too many indel sites");
+        let n = n_snp.checked_add(n_indel).expect("too many sites") as usize;
+        let n_haps = c.n_haps as usize;
+        let b = site_index_width(n as u32) as u8;
+        validate_class(&c.snp, c.n_haps, "snp");
+        validate_class(&c.indel, c.n_haps, "indel");
+        assert!(
+            c.snp
+                .iter()
+                .all(|s| s.del_len == 0 && s.cont_start.is_none()),
+            "SNP rows must have del_len 0 and no continuation"
+        );
+        let sites = || c.snp.iter().chain(&c.indel);
+
+        // Route every (site, kind) and build the dense flag bitsets.
+        let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
+        let mut n_dense = [0u32; 2];
+        for (i, s) in sites().enumerate() {
+            for (k, x) in [s.carriers.len(), s.missing.len()].into_iter().enumerate() {
+                if route_dense(x as u32, n as u32, c.n_haps) {
+                    flags[k][i >> 6] |= 1 << (i & 63);
+                    n_dense[k] += 1;
+                }
+            }
+        }
+
+        // Distribute calls into per-hap sparse lists and dense rows (the
+        // original, one Vec per hap).
+        let row_words = n_dense.map(|d| d.div_ceil(64) as usize);
+        let mut sparse: [Vec<Vec<u32>>; 2] = [vec![Vec::new(); n_haps], vec![Vec::new(); n_haps]];
+        let mut rows = [
+            vec![0u64; n_haps * row_words[0]],
+            vec![0u64; n_haps * row_words[1]],
+        ];
+        let mut rank = [0usize; 2];
+        let mut fmt = FormatAcc::new(c, n);
+        for (i, s) in sites().enumerate() {
+            for (k, set) in [&s.carriers, &s.missing].into_iter().enumerate() {
+                let dense = (flags[k][i >> 6] >> (i & 63)) & 1 == 1;
+                if dense {
+                    let r = rank[k];
+                    for &h in set {
+                        rows[k][h as usize * row_words[k] + (r >> 6)] |= 1 << (r & 63);
+                    }
+                    rank[k] += 1;
+                } else {
+                    for &h in set {
+                        sparse[k][h as usize].push(i as u32);
+                    }
+                }
+                if k == 0 {
+                    fmt.push_site(i, set, dense);
+                }
+            }
+        }
+
+        let mut buf = vec![0u8; HEADER_LEN];
+        let mut sec = [(0usize, 0usize); 5];
+
+        // site_subidx (sub-index columns, then the dense flags)
+        let off = buf.len();
+        let n_sb = n_subblocks(&c.snp, &c.indel);
+        write_subidx(&mut buf, &c.snp, &c.indel, &flags, n_dense, n_sb);
+        sec[SEC_SUB] = (off, buf.len() - off);
+
+        // site_table
+        let off = buf.len();
+        write_site_table(&mut buf, &c.snp, &c.indel, None);
+        sec[SEC_ST] = (off, buf.len() - off);
+
+        // hap_index + hap_runs
+        let mut starts = [
+            Vec::with_capacity(n_haps),
+            Vec::with_capacity(n_haps),
+            Vec::with_capacity(n_haps),
+        ];
+        let mut total = [0u32; 3];
+        let mut runs = BitWriter::default();
+        for h in 0..n_haps {
+            for k in 0..2 {
+                starts[k].push(total[k]);
+                total[k] = total[k]
+                    .checked_add(sparse[k][h].len() as u32)
+                    .expect("too many sparse calls");
+                for &i in &sparse[k][h] {
+                    runs.push(i as u64, b as usize);
+                }
+                runs.push_bits(
+                    &rows[k][h * row_words[k]..(h + 1) * row_words[k]],
+                    n_dense[k] as usize,
+                );
+            }
+            starts[2].push(total[2]);
+            total[2] = total[2]
+                .checked_add(fmt.n_dense_values(h))
+                .expect("too many dense calls");
+        }
+        let off = buf.len();
+        write_hap_index(&mut buf, &starts, total);
+        sec[SEC_HI] = (off, buf.len() - off);
+        let off = buf.len();
+        push_words(&mut buf, &runs.words);
+        sec[SEC_HR] = (off, buf.len() - off);
+
+        // fields
+        let off = buf.len();
+        fmt.write(&mut buf, c.ploidy);
+        sec[SEC_FIELDS] = (off, buf.len() - off);
+
+        seal(buf, sec, c.n_haps, &c.snp, &c.indel, n_sb, n_dense)
+    }
+
+    /// `c` hap-major: site metadata only, CSR calls, per-field carrier values.
+    fn hap_major(c: &ChunkIn) -> (Vec<SiteIn>, Vec<SiteIn>, HapCalls, HapCalls, Vec<Vec<u32>>) {
+        let n_haps = c.n_haps as usize;
+        let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
+        let mut car = HapCalls::default();
+        let mut mis = HapCalls::default();
+        let mut vals = vec![Vec::new(); c.format.len()];
+        for h in 0..n_haps {
+            car.start.push(car.site.len() as u32);
+            mis.start.push(mis.site.len() as u32);
+            for (i, s) in sites.iter().enumerate() {
+                if let Ok(j) = s.carriers.binary_search(&(h as u32)) {
+                    car.site.push(i as u32);
+                    for (f, fi) in c.format.iter().enumerate() {
+                        vals[f].push(fi.values[i][j]);
+                    }
+                }
+                if s.missing.binary_search(&(h as u32)).is_ok() {
+                    mis.site.push(i as u32);
+                }
+            }
+        }
+        car.start.push(car.site.len() as u32);
+        mis.start.push(mis.site.len() as u32);
+        let bare = |v: &[SiteIn]| -> Vec<SiteIn> {
+            v.iter()
+                .map(|s| SiteIn {
+                    carriers: vec![],
+                    missing: vec![],
+                    ..s.clone()
+                })
+                .collect()
+        };
+        (bare(&c.snp), bare(&c.indel), car, mis, vals)
+    }
+
+    fn assert_hap_major_identical(c: &ChunkIn) {
+        let (snp, indel, car, mis, vals) = hap_major(c);
+        let fields: Vec<(bool, &[u32])> = c
+            .format
+            .iter()
+            .zip(&vals)
+            .map(|(f, v)| (f.is_float, v.as_slice()))
+            .collect();
+        let got = encode_hap_major(&snp, &indel, c.n_haps, c.ploidy, &car, &mis, &fields).unwrap();
+        assert_eq!(got, encode_chunk(c));
+        assert_eq!(got, reference_encode_chunk(c));
+    }
+
+    proptest::proptest! {
+        /// The hap-major encoder is byte-identical to `encode_chunk`, with and
+        /// without FORMAT fields (sparse and dense routes, missing calls,
+        /// continuation rows, empty haps).
+        #[test]
+        fn hap_major_matches_encode_chunk(
+            seed in proptest::prelude::any::<u64>(),
+            n_haps in 1u32..400,
+            n_snp in 0usize..60,
+            n_indel in 0usize..60,
+            fields in proptest::prelude::any::<bool>(),
+        ) {
+            assert_hap_major_identical(&if fields {
+                gen_chunk_with_fields(seed, n_haps, n_snp, n_indel)
+            } else {
+                gen_chunk(seed, n_haps, n_snp, n_indel)
+            });
+        }
+    }
+
+    /// Golden pin of the hot chunk bytes, independent of the `write_*`
+    /// helpers that `reference_encode_chunk` shares with production: a CRC32
+    /// over `encode_chunk` of fixed generator seeds, with and without FORMAT
+    /// fields. A change here is a hot format change.
+    #[test]
+    fn encode_chunk_golden_crc() {
+        let mut h = crc32fast::Hasher::new();
+        for seed in 0..12u64 {
+            let (n_haps, n_snp, n_indel) =
+                (1 + 37 * seed as u32, 5 * seed as usize, 3 * seed as usize);
+            for c in [
+                gen_chunk(seed, n_haps, n_snp, n_indel),
+                gen_chunk_with_fields(seed, n_haps, n_snp, n_indel),
+            ] {
+                let b = encode_chunk(&c);
+                h.update(&(b.len() as u64).to_le_bytes());
+                h.update(&b);
+            }
+        }
+        assert_eq!(h.finalize(), 261377473, "hot chunk bytes changed");
+    }
+
+    #[test]
+    fn hap_major_edge_shapes() {
+        for (n_haps, n_snp, n_indel) in [
+            (0, 0, 0),
+            (0, 3, 2),
+            (1, 0, 0),
+            (2, 0, 5),
+            (2, 5, 0),
+            (64, 40, 40),
+        ] {
+            assert_hap_major_identical(&gen_chunk(3, n_haps, n_snp, n_indel));
+            assert_hap_major_identical(&gen_chunk_with_fields(3, n_haps, n_snp, n_indel));
+        }
+    }
+
+    #[test]
+    fn hap_major_rejects_overlapping_calls() {
+        let c = gen_chunk(1, 4, 3, 0);
+        let (snp, indel, mut car, mut mis, _) = hap_major(&c);
+        // Hap 0 carries and misses site 0.
+        car.site.insert(0, 0);
+        for st in car.start.iter_mut().skip(1) {
+            *st += 1;
+        }
+        mis.site.insert(0, 0);
+        for st in mis.start.iter_mut().skip(1) {
+            *st += 1;
+        }
+        assert!(encode_hap_major(&snp, &indel, 4, c.ploidy, &car, &mis, &[]).is_err());
+    }
+
+    /// Malformed CSR input is an Err, never a panic (cold H decode feeds this
+    /// from stored bytes).
+    #[test]
+    fn hap_major_rejects_bad_csr() {
+        let c = gen_chunk_with_fields(5, 4, 6, 3);
+        let (snp, indel, car, mis, vals) = hap_major(&c);
+        let fields: Vec<(bool, &[u32])> = c
+            .format
+            .iter()
+            .zip(&vals)
+            .map(|(f, v)| (f.is_float, v.as_slice()))
+            .collect();
+        let enc = |car: &HapCalls, fields: &[(bool, &[u32])]| {
+            encode_hap_major(&snp, &indel, 4, c.ploidy, car, &mis, fields)
+        };
+        assert!(enc(&car, &fields).is_ok());
+        assert!(!car.site.is_empty(), "generator gave no carriers");
+        let mut v = car.start.clone();
+        v[4] += 1; // past site.len()
+        assert!(
+            enc(
+                &HapCalls {
+                    start: v,
+                    site: car.site.clone()
+                },
+                &fields
+            )
+            .is_err()
+        );
+        let mut v = car.start.clone();
+        v[0] = 1; // not starting at 0
+        assert!(
+            enc(
+                &HapCalls {
+                    start: v,
+                    site: car.site.clone()
+                },
+                &fields
+            )
+            .is_err()
+        );
+        let mut s = car.site.clone();
+        s[0] = 9; // n = 9 sites, so out of range
+        assert!(
+            enc(
+                &HapCalls {
+                    start: car.start.clone(),
+                    site: s
+                },
+                &fields
+            )
+            .is_err()
+        );
+        let h = (0..4)
+            .find(|&h| car.of(h).len() >= 2)
+            .expect("generator gave no hap with 2 carriers");
+        let mut s = car.site.clone();
+        s.swap(car.start[h] as usize, car.start[h] as usize + 1); // descending
+        let unsorted = HapCalls {
+            start: car.start.clone(),
+            site: s,
+        };
+        assert!(enc(&unsorted, &fields).is_err());
+        let short: Vec<(bool, &[u32])> = fields.iter().map(|&(f, v)| (f, &v[1..])).collect();
+        assert!(enc(&car, &short).is_err());
+    }
+
     /// [`gen_chunk`] with all three FORMAT fields (int, float, wide int).
-    fn gen_chunk_with_fields(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize) -> ChunkIn {
+    pub(crate) fn gen_chunk_with_fields(
+        seed: u64,
+        n_haps: u32,
+        n_snp: usize,
+        n_indel: usize,
+    ) -> ChunkIn {
         let mut c = gen_chunk(seed, n_haps, n_snp, n_indel);
         c.format = gen_format(&mut Rng(seed), &c.snp, &c.indel, c.ploidy, 3);
         c
@@ -1635,7 +2168,7 @@ mod tests {
 
     /// Random chunk: disjoint carrier/missing sets at a mix of densities so
     /// both routes occur; indel class starts with continuation rows.
-    fn gen_chunk(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize) -> ChunkIn {
+    pub(crate) fn gen_chunk(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize) -> ChunkIn {
         let ploidy = if n_haps.is_multiple_of(2) { 2 } else { 1 };
         gen_chunk_ploidy(seed, n_haps, ploidy, n_snp, n_indel)
     }

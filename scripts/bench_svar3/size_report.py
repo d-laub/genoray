@@ -32,6 +32,13 @@ Reports, summed over contigs:
   overhead, site table, subidx, hap runs, fields, callset, index, ilen_prefix,
   meta): section padding and anything else not attributed.
 
+Cold stores (`chunk_codec.bin`): only hot (id 0) chunks are parsed into the
+section categories above. `by_codec` reports, per codec (hot / Z / H), the
+chunk count and stored bytes; with `--hot HOT_STORE` (the same store before
+`compress`) it adds `hot_bytes` (the bytes the same chunks take in the hot
+store), `chunk_ratio`, and `whole_store_ratio` (`total_bytes` cold / hot, the
+spec §2 goal-2 quantity).
+
 Prints one JSON object; `report()` returns it.
 """
 
@@ -44,6 +51,7 @@ from pathlib import Path
 import numpy as np
 
 HEADER_LEN = 80
+CODEC_NAMES = {0: "hot", 1: "Z", 2: "H"}
 _PACK_HDR = 16
 
 
@@ -198,9 +206,33 @@ def _site_index_width(n: int) -> int:
     return 1 if n <= 2 else int(n - 1).bit_length()
 
 
+def _codecs(cdir: Path, n: int) -> np.ndarray:
+    p = cdir / "chunk_codec.bin"
+    return np.fromfile(p, np.uint8) if p.exists() else np.zeros(n, np.uint8)
+
+
+def _by_codec(cdir: Path, hot_cdir: Path | None) -> dict:
+    lens = np.fromfile(cdir / "chunk_len.bin", np.uint32).astype(np.int64)
+    codec = _codecs(cdir, len(lens))
+    hot = (
+        np.fromfile(hot_cdir / "chunk_len.bin", np.uint32).astype(np.int64)
+        if hot_cdir is not None
+        else None
+    )
+    out = {}
+    for i, name in CODEC_NAMES.items():
+        m = (codec == i) & (lens > 0)
+        d = {"n_chunks": int(m.sum()), "stored_bytes": int(lens[m].sum())}
+        if hot is not None:
+            d["hot_bytes"] = int(hot[m].sum())
+        out[name] = d
+    return out
+
+
 def _contig_report(cdir: Path, tile_size: int) -> dict:
     offs = np.fromfile(cdir / "chunk_offset.bin", np.uint64)
     lens = np.fromfile(cdir / "chunk_len.bin", np.uint32)
+    codec = _codecs(cdir, len(lens))
     ntiles = np.fromfile(cdir / "block_ntiles.bin", np.uint32)
     data = np.memmap(cdir / "chunks.bin", np.uint8, "r")
     buf = memoryview(data)
@@ -208,6 +240,7 @@ def _contig_report(cdir: Path, tile_size: int) -> dict:
         (
             "n_chunks",
             "n_empty_chunks",
+            "n_cold_chunks",
             "header_bytes",
             "hap_index_bytes",
             "site_table_bytes",
@@ -233,6 +266,9 @@ def _contig_report(cdir: Path, tile_size: int) -> dict:
                 r["n_empty_chunks"] += 1
                 continue
             r["n_chunks"] += 1
+            if codec[row - 1] != 0:
+                r["n_cold_chunks"] += 1
+                continue
             h = np.frombuffer(buf, np.uint32, HEADER_LEN // 4, off)
             n_haps, n_snp, n_indel = int(h[2]), int(h[3]), int(h[4])
             sec = h[10:20].reshape(5, 2)
@@ -278,14 +314,23 @@ def _contig_report(cdir: Path, tile_size: int) -> dict:
     return r
 
 
-def report(store: str | Path, svar2: str | Path | None = None) -> dict:
+def report(
+    store: str | Path,
+    svar2: str | Path | None = None,
+    hot: str | Path | None = None,
+) -> dict:
     store = Path(store)
     meta = json.loads((store / "meta.json").read_text())
     tot: dict = {}
     per_contig = {}
     callset = index = ilen = crc = 0
+    by_codec: dict[str, dict[str, int]] = {}
     for c in meta["contigs"]:
         cdir = store / c
+        for name, d in _by_codec(cdir, Path(hot) / c if hot else None).items():
+            acc = by_codec.setdefault(name, dict.fromkeys(d, 0))
+            for k, v in d.items():
+                acc[k] += v
         r = _contig_report(cdir, meta["tile_size"])
         per_contig[c] = r
         for k, v in r.items():
@@ -338,6 +383,15 @@ def report(store: str | Path, svar2: str | Path | None = None) -> dict:
             "meta_bytes",
         )
     )
+    out["by_codec"] = by_codec
+    if hot is not None:
+        hot_total = dir_bytes(Path(hot))
+        out["hot_total_bytes"] = hot_total
+        out["whole_store_ratio"] = total / hot_total
+        for d in by_codec.values():
+            d["chunk_ratio"] = (
+                d["stored_bytes"] / d["hot_bytes"] if d["hot_bytes"] else None
+            )
     if svar2 is not None:
         s2 = dir_bytes(Path(svar2))
         out["svar2_bytes"] = s2
@@ -349,8 +403,9 @@ def main(argv: list[str] | None = None) -> dict:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("store", type=Path)
     p.add_argument("--svar2", type=Path, default=None)
+    p.add_argument("--hot", type=Path, default=None, help="pre-compress store")
     a = p.parse_args(argv)
-    rep = report(a.store, a.svar2)
+    rep = report(a.store, a.svar2, a.hot)
     print(json.dumps(rep, indent=1))
     return rep
 

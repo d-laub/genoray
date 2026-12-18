@@ -77,7 +77,7 @@ use super::sitelist;
 use super::tile::{HapSet, SiteFormat, Tile, Tiler};
 use super::write::{
     ChunkWriter, FormatSpec, IlenPrefix, StoreLock, committed_lens, create_dir, io_err,
-    read_prefix, write_site_ids, write_synced,
+    read_prefix, write_site_ids, write_sites_bin, write_synced,
 };
 
 /// Comparison of a [`CallFilter3`].
@@ -394,9 +394,10 @@ fn read_block(
             "source chunk (block {b}, tile {t}) is corrupt: {e}"
         ))
     };
-    let Some(view) = cx.reader.chunk_at(b, t).map_err(|e| corrupt(&e))? else {
+    let Some(chunk) = cx.reader.chunk_at(b, t).map_err(|e| corrupt(&e))? else {
         return Ok(out);
     };
+    let view = chunk.view();
     let ts = t as u64 * cx.reader.tile_size() as u64;
     let need_cols = !cx.fmt_cols.is_empty() || cx.filter.is_some();
     let cols = if need_cols {
@@ -1006,12 +1007,16 @@ fn view_contig(
                 kept[1].len()
             )));
         }
-        write_synced(
-            &paths.callset_sites_bin(j, Class::Snp),
+        write_sites_bin(
+            &paths,
+            j,
+            Class::Snp,
             &sitelist::encode(&sites.snp_pos, &sites.snp_key),
         )?;
-        write_synced(
-            &paths.callset_sites_bin(j, Class::Indel),
+        write_sites_bin(
+            &paths,
+            j,
+            Class::Indel,
             &sitelist::encode(&sites.indel_pos, &sites.indel_key),
         )?;
         // INFO: the selected rows (SNP, then indel) in the stored dtype.
@@ -1206,6 +1211,15 @@ fn structure_of(meta: &Meta3) -> Result<serde_json::Value, ConversionError> {
         {
             opt.retain(|f| f != super::meta::FEATURE_PHASING);
         }
+        // `cold_chunks` is derived from the kept contigs' own files (see the end
+        // of `compose_meta`), not from the sources' flags.
+        if let Some(req) = o
+            .get_mut("features")
+            .and_then(|f| f.get_mut("required"))
+            .and_then(|f| f.as_array_mut())
+        {
+            req.retain(|f| f != super::meta::FEATURE_COLD_CHUNKS);
+        }
         if let Some(cs) = o.get_mut("callsets").and_then(|c| c.as_array_mut()) {
             for c in cs {
                 if let Some(c) = c.as_object_mut() {
@@ -1253,6 +1267,10 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     let mut contigs = Vec::new();
     let mut minor = 0;
     let mut phasing: Option<Phasing> = None;
+    // (store, contig, callset count) of every kept contig: the features that
+    // describe chunk content are derived from these, not from the sources'
+    // store-level flags.
+    let mut kept: Vec<(&Path, String, usize)> = Vec::new();
     for (store, wanted) in parts {
         let m = Meta3::load(store).map_err(io_err(format!(
             "read {}",
@@ -1286,6 +1304,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
                     "contig {c:?} appears in more than one source; contigs must be disjoint"
                 )));
             }
+            kept.push((store, c.clone(), m.callsets.len()));
             contigs.push((c.clone(), lens.clone()));
         }
         match &mut out {
@@ -1324,6 +1343,14 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     // Contigs of different phase status make a store of `mixed` phase.
     meta.phasing = phasing.unwrap_or_default();
     meta.declare_phasing();
+    // Chunks and site lists are copied verbatim, so the result needs the
+    // reader of exactly what the kept contigs hold.
+    meta.remove_cold_chunks();
+    for (store, c, n_callsets) in &kept {
+        if !meta.has_cold_chunks() && super::compress::contig_is_cold(store, c, *n_callsets)? {
+            meta.declare_cold_chunks();
+        }
+    }
     meta.contigs = contigs.iter().map(|(c, _)| c.clone()).collect();
     meta.committed = contigs.into_iter().collect();
     Ok(meta)

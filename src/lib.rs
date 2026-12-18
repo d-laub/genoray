@@ -1860,6 +1860,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(svar3::py::svar3_compose_meta, m)?)?;
     #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::svar3_compress, m)?)?;
+    #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(svar3::py::svar3_decompress, m)?)?;
+    #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(svar3::py::run_svar3_view, m)?)?;
     // Exported so `_svar2.py`'s `from_vcf_list` `max_mem` -> `chunk_size`
     // derivation reads the vcf_list pipeline's actual concurrency constants
@@ -1871,6 +1875,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "VCF_LIST_DENSE_CHANNEL_CAP",
         crate::orchestrator::VCF_LIST_DENSE_CHANNEL_CAP,
     )?;
+    m.add("SVAR3_MAX_HOT", svar3::cold::MAX_HOT)?;
+    m.add("SVAR3_REBUILD_DEMAND", svar3::cold::REBUILD_DEMAND)?;
     #[cfg(feature = "conversion")]
     m.add(
         "VCF_LIST_CONCURRENT_CHROMS",
@@ -1881,6 +1887,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::py_query::PyContigReader>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyContigReader3>()?;
+    #[cfg(feature = "conversion")]
+    m.add_class::<svar3::py::PyChunkCache3>()?;
     m.add_class::<crate::py_query_ranges::PyRangesQuery>()?;
     m.add_class::<crate::py_svar1_query::PySvar1Reader>()?;
     Ok(())
