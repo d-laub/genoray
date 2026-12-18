@@ -888,9 +888,13 @@ mod tests {
             );
         }
         assert!(row_site(&v, Some(&plain), 7).is_err());
-        // An unsorted list errs or answers; it never underflows or hangs.
-        let bad_plain = vec![(5, 1), (3, 1), (5, 1), (5, 1)];
-        let _ = row_site(&v, Some(&bad_plain), 3);
+        // An unsorted plain list (as long as the compact one, so it is used)
+        // errs or answers; it never underflows or hangs.
+        let bad_plain = vec![(5, 1), (3, 1), (5, 1), (5, 1), (9, 3), (1, 1), (1, 1)];
+        assert_eq!(bad_plain.len(), v.n_rows());
+        for row in 0..bad_plain.len() as u32 {
+            let _ = row_site(&v, Some(&bad_plain), row);
+        }
     }
 
     fn roundtrip(c: ChunkIn) {
