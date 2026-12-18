@@ -34,15 +34,15 @@ ipykernel = "*"
 ipywidgets = "*"
 icecream = "*"
 typing-extensions = "<4.15"
-rust = ">=1.93.1,<1.94"
+rust = ">=1.98.0,<2"
 maturin = ">=1.12.0,<2"
 pip = ">=26.0.1,<27"
 # Build toolchain for the Rust extension: cxx-compiler builds vendored htslib (via
-# hts-sys), clangdev provides libclang for rust-htslib's mandatory bindgen step.
+# hts-sys), libclang provides libclang for rust-htslib's mandatory bindgen step.
 cxx-compiler = "*"
 # Pin libclang: newer majors (e.g. 22) make bindgen 0.69 emit struct layouts that
 # rust-htslib 1.0 doesn't match (nested anon fields). 18 generates compatible bindings.
-clangdev = "18.*"
+libclang = "18.*"
 # The conda compiler uses the conda sysroot, so source-built pypi deps (e.g. pgenlib)
 # need dev headers from conda rather than the system: zlib provides zlib.h.
 zlib = "*"
@@ -81,10 +81,10 @@ bench-svar3-usecase = "python -m scripts.bench_svar3.usecase_bench"
 prek = "*"
 # Toolchain so the cargo fmt/check/clippy hooks can run here without building the
 # editable genoray wheel: rust + python (pyo3 build script) + the htslib build deps.
-rust = ">=1.93.1,<1.94"
+rust = ">=1.98.0,<2"
 python = "*"
 cxx-compiler = "*"
-clangdev = "18.*"
+libclang = "18.*"
 # `cargo test` (test-rust) runs the py_convert unit tests, whose numpy-crate array
 # API imports Python's `numpy` at runtime — needed even though lint builds no wheel.
 numpy = "*"

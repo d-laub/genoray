@@ -41,6 +41,9 @@ Fields = Annotated[list[str] | None, Parameter(name=["--fields", "-f"])]
 Threads = Annotated[int | None, Parameter(name=["--threads", "-@"])]
 MaxMem = Annotated[str | None, Parameter(name="--max-mem")]
 CheckRef = Annotated[Literal["e", "x"], Parameter(name="--check-ref")]
+SkipOutOfScope = Annotated[
+    bool, Parameter(name="--skip-symbolics-and-breakends", negative="")
+]
 Progress = Annotated[bool, Parameter(name="--progress", negative="--no-progress")]
 LogLevel = Annotated[str, Parameter(name="--log-level", validator=_validate_log_level)]
 TileSize = Annotated[int, Parameter(name="--tile-size")]
@@ -79,6 +82,11 @@ def _vcf_fields(fields: list[str] | None) -> tuple[list[str], list[str]]:
     return _parse_cli_field_specs(fields) if fields else ([], [])
 
 
+def _report_dropped(skipped: bool, dropped: int) -> None:
+    if skipped:
+        print(f"Dropped {dropped} out-of-scope (symbolic/breakend) ALT alleles.")
+
+
 @svar3_write.command(name="vcf")
 def write_svar3_vcf(
     source: Path,
@@ -99,6 +107,7 @@ def write_svar3_vcf(
     max_mem: MaxMem = None,
     overwrite: bool = False,
     check_ref: CheckRef = "e",
+    skip_symbolics_and_breakends: SkipOutOfScope = False,
     progress: Progress = False,
     log_level: LogLevel = "info",
 ) -> None:
@@ -130,6 +139,8 @@ def write_svar3_vcf(
         overwrite: Replace an existing output directory.
         check_ref: With --reference: ``e`` (default) aborts on a REF/FASTA
             mismatch, ``x`` drops the record.
+        skip_symbolics_and_breakends: Drop symbolic (``<DEL>``, ``<INS>``, ...)
+            and breakend ALTs instead of erroring; SVAR3 cannot store either.
         progress: Show live write progress.
         log_level: ``off``, ``critical``, ``error``, ``warning``, ``info``
             (default) or ``debug``, or a ``logging`` integer.
@@ -151,6 +162,7 @@ def write_svar3_vcf(
         threads=threads,
         overwrite=overwrite,
         check_ref=check_ref,
+        skip_out_of_scope=skip_symbolics_and_breakends,
         progress=progress,
         log_level=log_level,
         max_mem=max_mem,
@@ -158,14 +170,17 @@ def write_svar3_vcf(
         format_fields=fmt,
     )
     if source.is_file() and (is_bgzf_vcf(source) or source.suffix == ".bcf"):
-        SparseVar3.from_vcf(out, source, reference, samples=samples_arg, **common)
+        dropped = SparseVar3.from_vcf(
+            out, source, reference, samples=samples_arg, **common
+        )
     else:
         if samples_arg is not None:
             raise ValueError(
                 "--samples is not supported for multi-file (vcf-list) input; "
                 "each input file contributes its own sample."
             )
-        SparseVar3.from_vcf_list(out, source, reference, **common)
+        dropped = SparseVar3.from_vcf_list(out, source, reference, **common)
+    _report_dropped(skip_symbolics_and_breakends, dropped)
 
 
 @svar3_write.command(name="vcf-list")
@@ -186,6 +201,7 @@ def write_svar3_vcf_list(
     max_mem: MaxMem = None,
     overwrite: bool = False,
     check_ref: CheckRef = "e",
+    skip_symbolics_and_breakends: SkipOutOfScope = False,
     progress: Progress = False,
     log_level: LogLevel = "info",
 ) -> None:
@@ -207,6 +223,7 @@ def write_svar3_vcf_list(
         max_mem: As ``write svar3 vcf``.
         overwrite: As ``write svar3 vcf``.
         check_ref: As ``write svar3 vcf``.
+        skip_symbolics_and_breakends: As ``write svar3 vcf``.
         progress: As ``write svar3 vcf``.
         log_level: As ``write svar3 vcf``.
     """
@@ -214,7 +231,7 @@ def write_svar3_vcf_list(
 
     regions_arg, _ = _regions_samples(regions, regions_file, None, None)
     info, fmt = _vcf_fields(fields)
-    SparseVar3.from_vcf_list(
+    dropped = SparseVar3.from_vcf_list(
         out,
         sources[0] if len(sources) == 1 else sources,
         reference,
@@ -227,12 +244,14 @@ def write_svar3_vcf_list(
         threads=threads,
         overwrite=overwrite,
         check_ref=check_ref,
+        skip_out_of_scope=skip_symbolics_and_breakends,
         progress=progress,
         log_level=log_level,
         max_mem=max_mem,
         info_fields=info,
         format_fields=fmt,
     )
+    _report_dropped(skip_symbolics_and_breakends, dropped)
 
 
 def _dosage_specs(dosages: list[str] | None):
@@ -270,6 +289,7 @@ def write_svar3_pgen(
     max_mem: MaxMem = None,
     overwrite: bool = False,
     check_ref: CheckRef = "e",
+    skip_symbolics_and_breakends: SkipOutOfScope = False,
     progress: Progress = False,
     log_level: LogLevel = "info",
 ) -> None:
@@ -293,6 +313,7 @@ def write_svar3_pgen(
         max_mem: As ``write svar3 vcf``.
         overwrite: As ``write svar3 vcf``.
         check_ref: As ``write svar3 vcf``.
+        skip_symbolics_and_breakends: As ``write svar3 vcf``.
         progress: As ``write svar3 vcf``.
         log_level: As ``write svar3 vcf``.
     """
@@ -301,7 +322,7 @@ def write_svar3_pgen(
     regions_arg, samples_arg = _regions_samples(
         regions, regions_file, samples, samples_file
     )
-    SparseVar3.from_pgen(
+    dropped = SparseVar3.from_pgen(
         out,
         source,
         reference,
@@ -315,10 +336,12 @@ def write_svar3_pgen(
         threads=threads,
         overwrite=overwrite,
         check_ref=check_ref,
+        skip_out_of_scope=skip_symbolics_and_breakends,
         progress=progress,
         log_level=log_level,
         max_mem=max_mem,
     )
+    _report_dropped(skip_symbolics_and_breakends, dropped)
 
 
 @svar3_write.command(name="svar2")
@@ -469,6 +492,7 @@ def append(
     threads: Threads = None,
     max_mem: MaxMem = None,
     check_ref: CheckRef = "e",
+    skip_symbolics_and_breakends: SkipOutOfScope = False,
     progress: Progress = False,
     log_level: LogLevel = "info",
 ) -> None:
@@ -493,6 +517,7 @@ def append(
         threads: As ``write svar3 vcf``.
         max_mem: As ``write svar3 vcf``.
         check_ref: As ``write svar3 vcf``.
+        skip_symbolics_and_breakends: As ``write svar3 vcf``.
         progress: As ``write svar3 vcf``.
         log_level: As ``write svar3 vcf``.
     """
@@ -508,6 +533,7 @@ def append(
         merge_overlapping=merge_overlapping,
         threads=threads,
         check_ref=check_ref,
+        skip_out_of_scope=skip_symbolics_and_breakends,
         progress=progress,
         log_level=log_level,
         max_mem=max_mem,
@@ -528,12 +554,13 @@ def append(
     sv = SparseVar3(store)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SparseVar3AppendWarning)
-        sv.append(
+        dropped = sv.append(
             source,
             reference,
             source_type="vcf_list" if source_type == "vcf-list" else source_type,
             **kw,
         )
+    _report_dropped(skip_symbolics_and_breakends, dropped)
 
 
 def compress_svar3(

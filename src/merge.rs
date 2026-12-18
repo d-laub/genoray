@@ -726,8 +726,10 @@ mod tests {
         // chunks_exact + from_le_bytes — alignment-agnostic.
         let bytes = std::fs::read(path).unwrap();
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     }
 
@@ -940,8 +942,10 @@ mod tests {
     fn read_i32_bin(path: &Path) -> Vec<i32> {
         let bytes = std::fs::read(path).unwrap();
         bytes
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
             .collect()
     }
 

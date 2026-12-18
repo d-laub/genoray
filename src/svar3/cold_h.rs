@@ -583,8 +583,10 @@ fn read_field(col: &[u8], is_float: bool, n_calls: usize) -> Result<Vec<u32>, Ch
                 return Err(bad("h: field column length"));
             }
             Ok(body
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_le_bytes(b))
                 .collect())
         }
         FIELD_PLAIN => {

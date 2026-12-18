@@ -651,11 +651,9 @@ impl<'a> SiteTable<'a> {
         }
         let (cs, ce) = (f.get(0), f.get(n));
         let span = ce.saturating_sub(cs) as u64;
-        let g = if span == 0 {
-            0
-        } else {
-            ((i.saturating_sub(cs) as u64 * n as u64) / span).min(n as u64 - 1) as u32
-        };
+        let g = (i.saturating_sub(cs) as u64 * n as u64)
+            .checked_div(span)
+            .map_or(0, |q| q.min(n as u64 - 1) as u32);
         // Invariant after galloping: `lo < hi`, `lo == 0 || first[lo] <= i`,
         // and `hi == n || first[hi] > i`.
         let (mut lo, mut hi);

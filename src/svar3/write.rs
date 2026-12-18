@@ -735,8 +735,10 @@ impl IlenPrefix {
                     .map_err(io_err(format!("read {}", spool_path.display())))?;
                 vals.clear();
                 vals.extend(
-                    buf.chunks_exact(4)
-                        .map(|c| i32::from_le_bytes(c.try_into().unwrap())),
+                    buf.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| i32::from_le_bytes(c)),
                 );
                 data.clear();
                 let e = ilen_prefix::pack_row(&vals, off, &mut data);
@@ -1122,8 +1124,10 @@ fn lut_known(
     }
     let lut = read_prefix(&paths.long_alleles_bin(), base.long_alleles)?;
     let offs: Vec<u64> = read_prefix(&paths.long_allele_offsets_bin(), base.long_allele_offsets)?
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| u64::from_le_bytes(c))
         .collect();
     for j in 0..n_callsets {
         let path = if paths.callset_sites_bin(j, Class::Indel).exists() {
@@ -1636,8 +1640,8 @@ fn finalize_fields3(
             let path = paths.callset_info_bin(callset, &f.name);
             let staged = fs::read(&path).map_err(io_err(format!("read {}", path.display())))?;
             let mut out = Vec::with_capacity(staged.len());
-            for b in staged.chunks_exact(4) {
-                let bits = u32::from_le_bytes(b.try_into().unwrap());
+            for &b in staged.as_chunks::<4>().0 {
+                let bits = u32::from_le_bytes(b);
                 encode_staged(&mut out, r, f.stage_is_float(), bits);
             }
             write_synced(&path, &out)?;
@@ -2082,16 +2086,20 @@ pub(crate) mod tests {
     fn read_u32s(p: &Path) -> Vec<u32> {
         fs::read(p)
             .unwrap()
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     }
 
     fn read_u64s(p: &Path) -> Vec<u64> {
         fs::read(p)
             .unwrap()
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c))
             .collect()
     }
 

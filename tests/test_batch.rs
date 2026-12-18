@@ -53,9 +53,9 @@ fn test_overlap_batch_matches_overlap_sample() {
     for (r, &(qs, qe)) in regions.iter().enumerate() {
         for s in 0..2usize {
             let single = overlap_sample(&reader, s, qs, qe);
-            for p in 0..2usize {
+            for (p, want) in single.per_hap.iter().enumerate().take(2) {
                 let got = batch.decode_hap(&reader, r, s, p);
-                assert_eq!(got, single.per_hap[p], "r={r} s={s} p={p}");
+                assert_eq!(&got, want, "r={r} s={s} p={p}");
             }
         }
     }
@@ -254,10 +254,10 @@ proptest! {
         for (r, &(qs, qe)) in regions.iter().enumerate() {
             for s in 0..n_samples {
                 let single = overlap_sample(&reader, s, qs, qe);
-                for p in 0..ploidy {
+                for (p, want) in single.per_hap.iter().enumerate().take(ploidy) {
                     prop_assert_eq!(
                         batch.decode_hap(&reader, r, s, p),
-                        single.per_hap[p].clone(),
+                        want.clone(),
                         "r={} s={} p={}", r, s, p
                     );
                 }

@@ -75,10 +75,9 @@ fn test_decode_batch_matches_overlap_sample_and_counts() {
         for (r, &(qs, qe)) in regions.iter().enumerate() {
             for s in 0..ns {
                 let qr = overlap_sample(&cr, s, qs, qe);
-                for p in 0..pl {
+                for (p, hc) in qr.per_hap.iter().enumerate().take(pl) {
                     let h = (r * ns + s) * pl + p;
                     let (a, b) = (off[h] as usize, off[h + 1] as usize);
-                    let hc = &qr.per_hap[p];
                     let want_pos: Vec<i32> = hc.positions.iter().map(|&x| x as i32).collect();
                     assert_eq!(&pos[a..b], &want_pos[..], "pos hap {h}");
                     assert_eq!(&ilen[a..b], &hc.ilens[..], "ilen hap {h}");

@@ -28,7 +28,7 @@ pub const ILEN_SHIFT: u32 = 27;
 /// 2-bit code → ALT base. `A=00 C=01 T=10 G=11`. `T`/`G` are swapped vs. the
 /// obvious alphabetical order — the values are an implementation detail of this
 /// crate and carry no meaning outside it.
-pub const BASES: [u8; 4] = [b'A', b'C', b'T', b'G'];
+pub const BASES: [u8; 4] = *b"ACTG";
 
 /// Bare 2-bit ALT code for the SNP stream: `A=00 C=01 T=10 G=11`. Branchless
 /// `(base >> 1) & 3` — no lookup, no match.

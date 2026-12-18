@@ -1360,7 +1360,11 @@ impl ContigReader3 {
                 }
                 let data = Bytes::open(&p.ilen_prefix_bin(), len)?;
                 let dir = Bytes::open(&p.ilen_prefix_dir_bin(), dir_len)?;
-                let mut e = dir.get().chunks_exact(super::ilen_prefix::DIR_ENTRY);
+                let mut e = dir
+                    .get()
+                    .as_chunks::<{ super::ilen_prefix::DIR_ENTRY }>()
+                    .0
+                    .iter();
                 for (b, &n) in block_ntiles.iter().enumerate() {
                     for t in 0..=n {
                         let entry = e.next().expect("length checked above");

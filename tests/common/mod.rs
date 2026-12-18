@@ -105,7 +105,9 @@ pub fn read_u32_bin(path: &Path) -> Vec<u32> {
     // bytemuck::cast_slice's TargetAlignmentGreater check.
     let bytes = std::fs::read(path).expect("read u32 bin");
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -234,7 +236,7 @@ pub fn arb_records(n_haps: usize) -> impl Strategy<Value = Vec<OwnedRecord>> {
         1..8, // 1..7 records; empty contigs are covered by the degenerate tests
     )
     .prop_map(move |specs| {
-        const BASES: [u8; 4] = [b'A', b'C', b'T', b'G'];
+        const BASES: [u8; 4] = *b"ACTG";
         let mut pos: i64 = 100;
         let mut out = Vec::new();
         for (kind, anchor, snp_alt, tail, gt, gap) in specs {
