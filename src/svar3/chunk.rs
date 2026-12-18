@@ -528,8 +528,13 @@ pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
         .zip(&values)
         .map(|(fi, v)| (fi.is_float, v.as_slice()))
         .collect();
-    encode_hap_major(&c.snp, &c.indel, c.n_haps, c.ploidy, &car, &mis, &fields)
-        .unwrap_or_else(|e| panic!("encode_chunk: validated input rejected: {e:?}"))
+    let counts: Vec<[u32; 2]> = sites()
+        .map(|s| [s.carriers.len() as u32, s.missing.len() as u32])
+        .collect();
+    encode_csr(
+        &c.snp, &c.indel, c.n_haps, c.ploidy, &car, &mis, &fields, &counts,
+    )
+    .unwrap_or_else(|e| panic!("encode_chunk: validated input rejected: {e:?}"))
 }
 
 /// Fill in the header of a chunk whose sections are in `buf`.
@@ -613,7 +618,6 @@ pub(crate) fn encode_hap_major(
         .checked_add(u32::try_from(indel.len()).map_err(|_| bad("too many indel sites"))?)
         .ok_or(bad("too many sites"))? as usize;
     let nh = n_haps as usize;
-    let b = site_index_width(n as u32) as usize;
     for class in [snp, indel] {
         for (i, s) in class.iter().enumerate() {
             if i > 0 && class[i - 1].pos_off > s.pos_off {
@@ -639,26 +643,49 @@ pub(crate) fn encode_hap_major(
         {
             return Err(bad("hap-major calls: bad CSR starts"));
         }
-        if (0..nh).any(|h| {
-            let l = hc.of(h);
-            l.windows(2).any(|w| w[0] >= w[1]) || l.last().is_some_and(|&i| i as usize >= n)
-        }) {
-            return Err(bad(
-                "hap-major calls: sites must ascend per hap, below the site count",
-            ));
-        }
     }
     if fields.iter().any(|&(_, v)| v.len() != car.site.len()) {
         return Err(bad("hap-major calls: field length != carrier calls"));
     }
-
-    // Per-site call counts, routing, dense ranks.
+    // Per-site call counts, checking each hap's sites ascend below `n`.
     let mut counts = vec![[0u32; 2]; n];
     for (k, hc) in [car, mis].into_iter().enumerate() {
-        for &i in &hc.site {
-            counts[i as usize][k] += 1;
+        for h in 0..nh {
+            let mut next = 0u32; // lowest site the next call may name
+            for &i in hc.of(h) {
+                if i < next || i as usize >= n {
+                    return Err(bad(
+                        "hap-major calls: sites must ascend per hap, below the site count",
+                    ));
+                }
+                counts[i as usize][k] += 1;
+                next = i + 1;
+            }
         }
     }
+    encode_csr(snp, indel, n_haps, ploidy, car, mis, fields, &counts)
+}
+
+/// The encoder behind [`encode_hap_major`] and [`encode_chunk`], for input
+/// they have checked; `counts[i]` is site `i`'s (carrier, missing) call
+/// count. Still returns Err (never panics) on overlapping calls or a call
+/// total past `u32`.
+#[allow(clippy::too_many_arguments)]
+fn encode_csr(
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    n_haps: u32,
+    ploidy: u32,
+    car: &HapCalls,
+    mis: &HapCalls,
+    fields: &[(bool, &[u32])],
+    counts: &[[u32; 2]],
+) -> Result<Vec<u8>, ChunkError> {
+    let bad = ChunkError::Corrupt;
+    let n = counts.len();
+    let nh = n_haps as usize;
+    let b = site_index_width(n as u32) as usize;
+    // Routing and dense ranks.
     let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
     let mut n_dense = [0u32; 2];
     // Dense rank of each site (valid where its flag is set), per kind.
@@ -682,7 +709,7 @@ pub(crate) fn encode_hap_major(
     write_subidx(&mut buf, snp, indel, &flags, n_dense, n_sb);
     sec[SEC_SUB] = (off, buf.len() - off);
     let off = buf.len();
-    write_site_table(&mut buf, snp, indel, Some(&counts));
+    write_site_table(&mut buf, snp, indel, Some(counts));
     sec[SEC_ST] = (off, buf.len() - off);
 
     // hap_index + hap_runs, hap by hap; FORMAT values split like the calls.
