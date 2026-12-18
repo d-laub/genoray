@@ -26,7 +26,12 @@ N_OUT_OF_SCOPE = 3
 def _vcf(path: Path, samples: list[str], *, out_of_scope: bool) -> Path:
     """chr1 SNVs and an indel, plus (if asked) a <DEL>, a <DUP> next to an
     in-scope SNV ALT at one site, and a breakend."""
-    b = VcfBuilder(samples=samples, contigs=[("chr1", 1_000_000)]).fmt("GT")
+    b = (
+        VcfBuilder(samples=samples, contigs=[("chr1", 1_000_000)])
+        .fmt("GT")
+        .info("SVLEN")
+        .info("SVCLAIM")
+    )
     gts = ["0|1", "1|1", "1|0", "0|0"]
 
     def gt(i: int) -> list[str]:
@@ -34,10 +39,24 @@ def _vcf(path: Path, samples: list[str], *, out_of_scope: bool) -> Path:
 
     b.record("chr1", 101, ref="A", alt=[Seq("C")], gt=gt(0))
     if out_of_scope:
-        b.record("chr1", 200, ref="T", alt=[Sym.deletion()], gt=gt(1))
+        b.record(
+            "chr1",
+            200,
+            ref="T",
+            alt=[Sym.deletion()],
+            gt=gt(1),
+            info={"SVLEN": [50], "SVCLAIM": ["D"]},
+        )
         # Multi-allelic: the SNV ALT is kept, the <DUP> ALT is dropped.
         multi = ["1|2", "2|0", "0|1"][: len(samples)]
-        b.record("chr1", 300, ref="G", alt=[Seq("A"), Sym.duplication()], gt=multi)
+        b.record(
+            "chr1",
+            300,
+            ref="G",
+            alt=[Seq("A"), Sym.duplication()],
+            gt=multi,
+            info={"SVLEN": [None, 30], "SVCLAIM": [None, "DJ"]},
+        )
         b.record("chr1", 400, ref="C", alt=[Bnd("C[chr1:5000[")], gt=gt(3))
     else:
         # The multi-allelic's kept SNV ALT; calls of the dropped ALT read as
@@ -150,10 +169,10 @@ def _run(argv):
 
 def test_cli_write_svar3_vcf(tmp_path: Path, vcfs):
     full, in_scope = vcfs
-    out = tmp_path / "cli.svar3"
-    r = _run(["write", "svar3", "vcf", full, out])
+    r = _run(["write", "svar3", "vcf", full, tmp_path / "err.svar3"])
     assert r.returncode != 0
     assert "out of scope" in r.stderr
+    out = tmp_path / "cli.svar3"
     r = _run(["write", "svar3", "vcf", full, out, "--skip-symbolics-and-breakends"])
     assert r.returncode == 0, r.stderr
     assert f"Dropped {N_OUT_OF_SCOPE} out-of-scope" in r.stdout
