@@ -273,15 +273,22 @@ impl Raw {
     }
 }
 
-/// `(pos, key, dup)` of site-list row `row`.
+/// `(pos, key, dup)` of site-list row `row`. Duplicate (pos, key) rows are
+/// adjacent, so `dup` is 0 unless the previous row repeats this one; only then
+/// is the run's start searched for (a bisection per site would dominate chunk
+/// decode).
 fn row_site(list: &SiteList, row: u32) -> Result<(u32, u32, u32), ChunkError> {
     let row = row as usize;
     if row >= list.n_rows() {
         return Err(bad("h: row past site list"));
     }
     let (pos, key) = (list.pos_at(row), list.key_at(row));
-    let first = list.row_of(pos, key, 0).ok_or(bad("h: site list"))?;
-    Ok((pos, key, (row - first) as u32))
+    let dup = if row > 0 && (list.pos_at(row - 1), list.key_at(row - 1)) == (pos, key) {
+        row - list.row_of(pos, key, 0).ok_or(bad("h: site list"))?
+    } else {
+        0
+    };
+    Ok((pos, key, dup as u32))
 }
 
 /// `del_len` the tiler gives a site of `class` with `key`.
@@ -532,6 +539,16 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
     // Calls and FORMAT values.
     let mut values: Vec<Vec<Vec<u32>>> = vec![vec![Vec::new(); n_sites as usize]; n_fields];
     let mut rds: Vec<Rd> = raw.fields.iter().map(|c| Rd::new(c)).collect();
+    // Size each site's carrier list first: pushing into 100k+ growing Vecs
+    // is allocator- and cache-bound.
+    let mut counts = vec![0u32; n_sites as usize];
+    read_calls(&raw.calls, raw.n_haps, n_sites, |_, i| {
+        counts[i as usize] += 1;
+        Ok(())
+    })?;
+    for (s, &c) in snp.iter_mut().chain(indel.iter_mut()).zip(&counts) {
+        s.carriers.reserve_exact(c as usize);
+    }
     read_calls(&raw.calls, raw.n_haps, n_sites, |h, i| {
         let s = if (i as usize) < n_snp {
             &mut snp[i as usize]

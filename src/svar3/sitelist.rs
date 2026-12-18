@@ -60,6 +60,8 @@
 
 use std::ops::Range;
 
+use rayon::prelude::*;
+
 use super::pack::BitWriter;
 
 /// Rows per block.
@@ -140,48 +142,24 @@ pub fn encode(pos: &[u32], key: &[u32]) -> Vec<u8> {
     dict.sort_unstable();
     dict.dedup();
     let n_blocks = pos.len().div_ceil(ROWS_PER_BLOCK);
+    // Blocks are independent and word-aligned, so encode them in parallel
+    // (a cold store rebuilds both site lists on every reader open) and
+    // concatenate: each block's `word_off` is the words before it.
+    let blocks: Vec<(Vec<u8>, Vec<u64>)> = pos
+        .par_chunks(ROWS_PER_BLOCK)
+        .zip(key.par_chunks(ROWS_PER_BLOCK))
+        .map(|(bp, bk)| encode_block(bp, bk, &dict))
+        .collect();
     let mut heads = Vec::with_capacity(n_blocks * HEAD);
     let mut data = BitWriter::default();
-    for (bp, bk) in pos.chunks(ROWS_PER_BLOCK).zip(key.chunks(ROWS_PER_BLOCK)) {
-        let m = bp.len() as u32;
-        let first = bp[0];
-        let span = bp[bp.len() - 1] - first;
-        let l = if span / m == 0 {
-            0
-        } else {
-            bit_width(span / m) - 1
-        };
-        let idx: Vec<u32> = bk
-            .iter()
-            .map(|k| dict.binary_search(k).unwrap() as u32)
-            .collect();
-        let (imin, imax) = (*idx.iter().min().unwrap(), *idx.iter().max().unwrap());
-        let iw = bit_width(imax - imin);
+    for (head, words) in &blocks {
         let word_off = u32::try_from(data.words.len()).expect("site list exceeds u32 words");
-        let lmask = (1u64 << l) - 1;
-        for &p in bp {
-            data.push((p - first) as u64 & lmask, l as usize);
-        }
-        pad(&mut data);
-        let n_high_bits = (span >> l) as usize + bp.len();
-        let mut high = vec![0u64; n_high_bits.div_ceil(64)];
-        for (j, &p) in bp.iter().enumerate() {
-            let b = ((p - first) >> l) as usize + j;
-            high[b >> 6] |= 1 << (b & 63);
-        }
-        let n_high = u8::try_from(high.len()).expect("high part exceeds 255 words");
-        for w in high {
-            data.push(w, 64);
-        }
-        for &i in &idx {
-            data.push((i - imin) as u64, iw as usize);
-        }
-        pad(&mut data);
-        heads.extend_from_slice(&first.to_le_bytes());
+        heads.extend_from_slice(&head[..4]);
         heads.extend_from_slice(&word_off.to_le_bytes());
-        heads.extend_from_slice(&imin.to_le_bytes());
-        heads.extend_from_slice(&[l as u8, iw as u8, n_high, 0]);
+        heads.extend_from_slice(&head[4..]);
+        data.words.extend_from_slice(words);
     }
+    data.n_bits = 64 * data.words.len();
     let mut out = Vec::with_capacity(
         HEADER + (4 * dict.len()).next_multiple_of(8) + heads.len() + 8 * data.words.len(),
     );
@@ -201,6 +179,50 @@ pub fn encode(pos: &[u32], key: &[u32]) -> Vec<u8> {
         out.extend_from_slice(&w.to_le_bytes());
     }
     out
+}
+
+/// One block's head (`first`, then `imin`, `l`, `iw`, `n_high`, 0, with the
+/// `word_off` slot left out) and its bitstream words.
+fn encode_block(bp: &[u32], bk: &[u32], dict: &[u32]) -> (Vec<u8>, Vec<u64>) {
+    let mut data = BitWriter::default();
+    let m = bp.len() as u32;
+    let first = bp[0];
+    let span = bp[bp.len() - 1] - first;
+    let l = if span / m == 0 {
+        0
+    } else {
+        bit_width(span / m) - 1
+    };
+    let idx: Vec<u32> = bk
+        .iter()
+        .map(|k| dict.binary_search(k).unwrap() as u32)
+        .collect();
+    let (imin, imax) = (*idx.iter().min().unwrap(), *idx.iter().max().unwrap());
+    let iw = bit_width(imax - imin);
+    let lmask = (1u64 << l) - 1;
+    for &p in bp {
+        data.push((p - first) as u64 & lmask, l as usize);
+    }
+    pad(&mut data);
+    let n_high_bits = (span >> l) as usize + bp.len();
+    let mut high = vec![0u64; n_high_bits.div_ceil(64)];
+    for (j, &p) in bp.iter().enumerate() {
+        let b = ((p - first) >> l) as usize + j;
+        high[b >> 6] |= 1 << (b & 63);
+    }
+    let n_high = u8::try_from(high.len()).expect("high part exceeds 255 words");
+    for w in high {
+        data.push(w, 64);
+    }
+    for &i in &idx {
+        data.push((i - imin) as u64, iw as usize);
+    }
+    pad(&mut data);
+    let mut head = Vec::with_capacity(HEAD - 4);
+    head.extend_from_slice(&first.to_le_bytes());
+    head.extend_from_slice(&imin.to_le_bytes());
+    head.extend_from_slice(&[l as u8, iw as u8, n_high, 0]);
+    (head, data.words)
 }
 
 /// Pad the bitstream to a whole word.

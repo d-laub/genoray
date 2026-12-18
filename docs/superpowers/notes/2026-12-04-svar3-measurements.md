@@ -2219,9 +2219,13 @@ median of the last three. Script: `tmp/opsbench/drop.py`.
 
 ## Cold tier (2026-12-17)
 
-Spec: `docs/superpowers/specs/2026-12-17-svar3-cold-design.md`. Branch
-`feat/svar3-hapdict-cold` at bb4aa9f, release build. "hot" below is the
-current default store (hap dictionary on), converted by this same build;
+Spec: `docs/superpowers/specs/2026-12-17-svar3-cold-design.md`. The first
+measurements below ("Gates" to "Not done") ran on the hap-dictionary branch
+(`feat/svar3-hapdict-cold`, bb4aa9f), where "hot" meant a store with the hap
+dictionary; the cold tier now ships without it, so those sizes are against the
+wrong baseline. "Fix round 1" at the end re-measures gate 2 against plain hot
+stores built from `feat/svar3-cold` and carries the current gate 3 numbers.
+Original description: release build, "hot" is the then-default store (hap dictionary on), converted by this same build;
 "cold" is `SparseVar3.compress(out)` of it (defaults: `codecs=("Z","H")`,
 `level=19`). The host was heavily loaded (load average 120-250), so
 absolute times are noisy; hot and cold runs were interleaved (order
@@ -2434,3 +2438,76 @@ anyway.
   and GDC stores: `lai` and `hap-stream` ran for kgp22, synth, gdc and
   gdcvaf; `cross` only for kgp22; dpgq and nocall have no SVAR2 pair.
 - drop_caches (page cache stays warm).
+
+
+### Fix round 1 (2026-12-18)
+
+Branch `cold-perf` on `feat/svar3-cold` (cfb48f6): no hap dictionary,
+FORMAT_MINOR 4. Stores rebuilt with this branch, "hot" is plain hot.
+
+**Gate 2 (plain hot baseline).**
+
+| Store | hot bytes | cold bytes | cold/hot | bar | |
+|---|---|---|---|---|---|
+| kgp22 | 23,043,263 | 5,890,689 | 0.256 | 0.30 | PASS |
+| nocall | 61,916,002 | 17,191,534 | 0.278 | 0.30 | PASS |
+| synth | 17,262,796 | 7,406,203 | 0.429 | | |
+| gdc | 35,050,048 | 16,038,366 | 0.458 | 0.50 | PASS |
+| gdcvaf | 53,815,044 | 27,242,156 | 0.506 | 0.50 | over by 0.006 |
+
+**Profile of a fresh reader's first pass on GDC chr22** (instrumented timers
+and single-threaded runs with `RAYON_NUM_THREADS=1`, since the host load made
+multi-threaded wall times unreliable; no `perf` on the pod and `py-spy` saw
+too few Rust samples). Suspects checked: the zstd decompress itself is small
+(chunk parse 2-4% of the chunk decode); `ChunkCache` is not visible;
+`sites.bin.zst` is read once per reader (open), not per query. Two costs
+dominate:
+
+1. *Chunk decode, site rows.* `h_decode` resolved each site's row with
+   `pos_at`, `key_at` and a bisection `row_of` (to get `dup`), about 85%
+   of the chunk decode time on GDC (build 174 s of 204 s summed over runs). Duplicate (pos, key) rows are adjacent,
+   so `dup` is 0 unless the previous row repeats the site; the bisection now
+   runs only then. A cursor walk was tried and was slower than random access.
+   Single-threaded whole-contig decode of the cold GDC store: 4.36 s to about
+   2.6 s (hot 1.0 s).
+2. *Reader open.* A cold store has no `sites.bin`, so the open decodes the
+   zstd columns and rebuilds the compact site list (`sitelist::encode` over
+   3.1 M + 0.37 M rows): about 0.12 s per contig per reader, against 0.01 s for
+   hot. Block encoding is now parallel (same bytes); the gain is small (about
+   25 ms). Removing it needs an on-disk change (store the compact list
+   compressed) and was not done.
+
+Also: carrier lists of a chunk are sized before filling (nocall decode 6.9 s
+to 5.75 s single-threaded). After the fix, GDC chunk decode splits about 48% site rows (still
+`pos_at`/`key_at`, cache-missing on a 3 M-row list), 30% the hot re-encode
+through `encode_chunk`, 18% calls; nocall (before the carrier-list sizing)
+is 48% calls, 37% re-encode, 11% the carrier/missing overlap check.
+
+**Gate 3, first pass of a fresh reader** (decode of chr22 in 1 Mb windows,
+all samples, 7 interleaved runs per store, medians, host load 100+):
+
+| dataset | pass | before: hot s -> cold s (cold/hot time) | after: hot s -> cold s (cold/hot time, min-max of cold) |
+|---|---|---|---|
+| gdc | fresh reader (decode on first touch) | 0.2066 -> 0.8067 (3.90) | 0.2378 -> 0.7887 (3.32) [0.6771-0.8634] |
+| gdc | second pass (chunk cache warm) | 0.2041 -> 0.2532 (1.24) | 0.2543 -> 0.2551 (1.00) [0.2192-0.3805] |
+| gdcvaf | fresh reader (decode on first touch) | 0.1897 -> 0.9623 (5.07) | 0.2540 -> 0.8326 (3.28) [0.6774-1.0179] |
+| gdcvaf | second pass (chunk cache warm) | 0.1752 -> 0.2100 (1.20) | 0.2485 -> 0.2603 (1.05) [0.2009-0.3851] |
+| nocall | fresh reader (decode on first touch) | 0.5802 -> 1.2585 (2.17) | 0.7982 -> 1.4922 (1.87) [1.2035-1.8212] |
+| nocall | second pass (chunk cache warm) | 0.5760 -> 0.5647 (0.98) | 0.7846 -> 0.7223 (0.92) [0.5549-0.9148] |
+| kgp22 | fresh reader (decode on first touch) | 0.5194 -> 0.7039 (1.36) | 0.9638 -> 1.3553 (1.41) [1.1042-1.6032] |
+| kgp22 | second pass (chunk cache warm) | 0.5211 -> 0.5035 (0.97) | 0.8788 -> 0.9167 (1.04) [0.8461-1.0678] |
+| synth | fresh reader (decode on first touch) | 0.6045 -> 0.6604 (1.09) | 0.9839 -> 1.0362 (1.05) [0.9611-1.3800] |
+| synth | second pass (chunk cache warm) | 0.5761 -> 0.5781 (1.00) | 1.0657 -> 0.9137 (0.86) [0.6812-1.3654] |
+
+The hot-chunk-cache-warm second pass is 0.9-1.1x everywhere (7 runs, spread in
+the table). The host was noisier during the "after" run than the "before"
+run (hot times rose 30%), so compare the ratio column, not the seconds.
+
+Result: kgp22 and synth pass (1.4x and 1.05x time), nocall is at the bar
+(1.9x time, 0.53x throughput), **GDC and GDC with VAF still fail (about 3.3x
+time, 0.30x throughput)**. The GDC miss is a fixed cost plus many tiny chunks:
+the reader open (about 0.12 s of the roughly 0.55 s excess) and 1,248 H
+rebuilds that go through the hot encoder. A further fix needs either a format
+change (callset site lists stored in the compact form, which also removes the
+open cost) or a decode that builds the query output straight from the H
+columns instead of regenerating hot bytes; neither was attempted.
