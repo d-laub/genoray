@@ -33,9 +33,20 @@ A = ["a", "b"]
 B = ["c", "d"]
 
 
-def _write(tmp: Path, name: str, samples: list[str], recs=RECS, joint=False) -> Path:
+def _write(
+    tmp: Path,
+    name: str,
+    samples: list[str],
+    recs=RECS,
+    joint=False,
+    dp: bool = False,
+) -> Path:
+    """`dp` adds a FORMAT/DP field; a store built with it selected is always
+    legacy-coded (FORMAT fields rule out the hap dictionary)."""
     contigs = sorted({r[0] for r in recs})
     bld = VcfBuilder(samples=samples, contigs=[(c, None) for c in contigs]).fmt("GT")
+    if dp:
+        bld = bld.fmt("DP", Number.ONE, Type.INTEGER)
     for contig, pos, ref, alt, gts in recs:
         if not joint and not any(s in gts for s in samples):
             continue
@@ -45,6 +56,7 @@ def _write(tmp: Path, name: str, samples: list[str], recs=RECS, joint=False) -> 
             ref=ref,
             alt=[Seq(alt)],
             gt=[gts.get(s, "0|0") for s in samples],
+            **({"DP": [10 + i for i in range(len(samples))]} if dp else {}),
         )
     return bld.write(tmp / f"{name}.vcf.gz", bgzip=True, index=True)
 

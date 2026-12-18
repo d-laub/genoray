@@ -78,6 +78,24 @@ pub fn z_decode(stored: &[u8]) -> Result<Vec<u8>, ChunkError> {
     Ok(out)
 }
 
+/// Whether the chunk stored as `stored` under `codec` is a hap-dictionary
+/// chunk, without decoding it: the hot header flag, the H flags byte, or (Z)
+/// the first 8 bytes of the zstd stream. An empty chunk is not.
+pub fn stored_uses_hap_dict(codec: Codec, stored: &[u8]) -> Result<bool, ChunkError> {
+    use std::io::Read;
+    match codec {
+        Codec::Hot => Ok(super::chunk::chunk_uses_hap_dict(stored)),
+        Codec::H => Ok(super::cold_h::stored_is_dict(stored)),
+        Codec::Z => {
+            let mut head = Vec::with_capacity(8);
+            zstd::Decoder::new(stored)
+                .and_then(|d| d.take(8).read_to_end(&mut head))
+                .map_err(|_| ChunkError::Corrupt("z: bad zstd frame"))?;
+            Ok(super::chunk::chunk_uses_hap_dict(&head))
+        }
+    }
+}
+
 /// Compress a callset `sites.bin` (cold design §5.4): one zstd frame of the
 /// bytes, so opening a cold store is a decompression and no rebuild. (The
 /// compact list's blocks compress as well as delta columns do, see the

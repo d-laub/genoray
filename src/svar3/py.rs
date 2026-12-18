@@ -268,6 +268,7 @@ pub fn run_svar3_conversion(
                 Path::new(&output_dir),
                 &mut meta,
                 WriteParams {
+                    hap_coding: None,
                     samples: samples.clone(),
                     sources: vec![vcf_path.clone()],
                     fasta: reference_path.clone(),
@@ -401,6 +402,7 @@ pub fn run_svar3_vcf_list_conversion(
                 Path::new(&output_dir),
                 &mut meta,
                 WriteParams {
+                    hap_coding: None,
                     samples: samples.clone(),
                     sources: vcf_paths.clone(),
                     fasta: reference_path.clone(),
@@ -567,6 +569,7 @@ pub fn run_svar3_pgen_conversion(
                 Path::new(&output_dir),
                 &mut meta,
                 WriteParams {
+                    hap_coding: None,
                     samples: samples.clone(),
                     sources: vec![pgen_path.clone()],
                     fasta: reference_path.clone(),
@@ -632,6 +635,7 @@ fn convert_unknown(
                 Path::new(output_dir),
                 &mut meta,
                 WriteParams {
+                    hap_coding: None,
                     samples,
                     sources: source_paths,
                     fasta,

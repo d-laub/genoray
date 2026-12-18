@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from genoray import MissingnessUnknownError, SparseVar2, SparseVar3
-from vcfixture import Seq, VcfBuilder
+from vcfixture import Number, Seq, Type, VcfBuilder
 
 from tests.data.fixtures import biallelic
 from tests.test_svar3_robustness import _corrupt_chunks, _corrupt_hap_run
@@ -44,10 +44,13 @@ WANT = np.array(
 )
 
 
-def _vcf(tmp: Path) -> Path:
+def _vcf(tmp: Path, dp: bool = False) -> Path:
     bld = VcfBuilder(samples=SAMPLES, contigs=[("chr1", None)]).fmt("GT")
+    if dp:
+        bld = bld.fmt("DP", Number.ONE, Type.INTEGER)
+    extra = {"DP": [10, 11, 12]} if dp else {}
     for pos, ref, alts, gts in RECS:
-        bld.record("chr1", pos, ref=ref, alt=[Seq(a) for a in alts], gt=gts)
+        bld.record("chr1", pos, ref=ref, alt=[Seq(a) for a in alts], gt=gts, **extra)
     return bld.write(tmp / "slab.vcf.gz", bgzip=True, index=True)
 
 
@@ -240,17 +243,28 @@ def test_corrupt_store_raises_oserror(tmp_path: Path, vcf: Path):
         SparseVar3(out).dense_slab("chr1", POS)
 
 
-def test_corrupt_hap_run_is_lazy(tmp_path: Path, vcf: Path):
-    """Only selected haps' runs are read: corrupting block 0's hap 1 (and so
-    its neighbour) fails slabs over those haps, not over other blocks."""
+@pytest.mark.parametrize("legacy", [False, True], ids=["auto", "legacy"])
+def test_corrupt_hap_run_is_lazy(tmp_path: Path, vcf: Path, legacy: bool):
+    """Only selected haps' runs are read: corrupting block 0's hap 1 (and, in
+    a legacy chunk, its neighbour) fails slabs over that hap, not over other
+    blocks. `legacy` forces the per-haplotype layout with a FORMAT field."""
     out = tmp_path / "s.svar3"
-    SparseVar3.from_vcf(out, vcf, tile_size=TILE, block_size=4)
+    src = _vcf(tmp_path, dp=True) if legacy else vcf
+    SparseVar3.from_vcf(
+        out,
+        src,
+        tile_size=TILE,
+        block_size=4,
+        **({"format_fields": ["DP"]} if legacy else {}),
+    )
+    req = json.loads((out / "meta.json").read_text())["features"]["required"]
+    assert ("hap_dict" in req) != legacy
     sv = SparseVar3(out)
     want = sv.dense_slab("chr1", POS, haplotypes=[4, 5], layout="hap")
-    _corrupt_hap_run(out, "chr1", row=0, hap=1)  # haps 1 and 2 of block 0
+    _corrupt_hap_run(out, "chr1", row=0, hap=1)
     sv = SparseVar3(out)
     with pytest.raises(OSError, match=r"store is corrupt: SVAR3 chunk row \d+"):
-        sv.dense_slab("chr1", POS, haplotypes=[2])
+        sv.dense_slab("chr1", POS, haplotypes=[1])
     got = sv.dense_slab("chr1", POS, haplotypes=[4, 5], layout="hap")
     np.testing.assert_array_equal(got, want)
     np.testing.assert_array_equal(got, WANT[[4, 5]])

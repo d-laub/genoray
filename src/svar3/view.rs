@@ -762,7 +762,7 @@ fn view_contig(
     cx: &ContigViewCx,
     contig: &str,
     regions: &[(u32, u32)],
-) -> Result<CommittedLens, ConversionError> {
+) -> Result<(CommittedLens, bool), ConversionError> {
     let started = std::time::Instant::now();
     cx.sink.contig_start(contig, None);
     let reader = ContigReader3::open(cx.src, contig, cx.src_meta)
@@ -787,6 +787,7 @@ fn view_contig(
         &paths.long_allele_offsets_bin(),
         sc.long_allele_offsets,
     )?;
+    let mut hap_dict = false;
     let ip_on = cx.meta.ilen_prefix;
     let mut base = CommittedLens {
         long_alleles: sc.long_alleles,
@@ -816,6 +817,7 @@ fn view_contig(
     let fmt = FormatSpec {
         ploidy,
         fields: fmt_cols.iter().map(|&(_, f)| f).collect(),
+        coding: None,
     };
     let filter = cx.params.call_filter.as_ref().map(|f| {
         let rf = &cx.src_meta.fields[f.field];
@@ -989,7 +991,7 @@ fn view_contig(
         for tile in &tiles {
             write(tile, &mut cw, &mut ip)?;
         }
-        cw.finish(&paths, &base, 0)?;
+        hap_dict |= cw.finish(&paths, &base, 0)?;
         if let Some(ip) = ip {
             let bases = (
                 base.ilen_prefix.unwrap_or(0),
@@ -1075,7 +1077,7 @@ fn view_contig(
     cx.sink.flush(contig);
     cx.sink
         .contig_done(contig, n_sites, 0, started.elapsed().as_millis() as u64);
-    Ok(base)
+    Ok((base, hap_dict))
 }
 
 /// Write the view of the store at `src` described by `params` as a new
@@ -1177,8 +1179,14 @@ pub fn write_view(
         sink,
     };
     let mut committed = Vec::with_capacity(params.contigs.len());
+    let mut hap_dict = false;
     for (contig, regions) in params.contigs.iter().zip(&params.regions) {
-        committed.push((contig.clone(), view_contig(&cx, contig, regions)?));
+        let (lens, dict) = view_contig(&cx, contig, regions)?;
+        hap_dict |= dict;
+        committed.push((contig.clone(), lens));
+    }
+    if hap_dict {
+        meta.declare_hap_dict();
     }
     for (c, lens) in committed {
         meta.committed.insert(c, lens);
@@ -1211,14 +1219,16 @@ fn structure_of(meta: &Meta3) -> Result<serde_json::Value, ConversionError> {
         {
             opt.retain(|f| f != super::meta::FEATURE_PHASING);
         }
-        // `cold_chunks` is derived from the kept contigs' own files (see the end
-        // of `compose_meta`), not from the sources' flags.
+        // `cold_chunks` and `hap_dict` are derived from the kept contigs' own
+        // files (see the end of `compose_meta`), not from the sources' flags.
         if let Some(req) = o
             .get_mut("features")
             .and_then(|f| f.get_mut("required"))
             .and_then(|f| f.as_array_mut())
         {
-            req.retain(|f| f != super::meta::FEATURE_COLD_CHUNKS);
+            req.retain(|f| {
+                f != super::meta::FEATURE_COLD_CHUNKS && f != super::meta::FEATURE_HAP_DICT
+            });
         }
         if let Some(cs) = o.get_mut("callsets").and_then(|c| c.as_array_mut()) {
             for c in cs {
@@ -1344,11 +1354,15 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     meta.phasing = phasing.unwrap_or_default();
     meta.declare_phasing();
     // Chunks and site lists are copied verbatim, so the result needs the
-    // reader of exactly what the kept contigs hold.
+    // readers of exactly what the kept contigs hold.
     meta.remove_cold_chunks();
-    for (store, c, n_callsets) in &kept {
+    meta.remove_hap_dict();
+    for ((store, c, n_callsets), (_, lens)) in kept.iter().zip(&contigs) {
         if !meta.has_cold_chunks() && super::compress::contig_is_cold(store, c, *n_callsets)? {
             meta.declare_cold_chunks();
+        }
+        if !meta.has_hap_dict() && super::compress::contig_uses_hap_dict(store, c, lens)? {
+            meta.declare_hap_dict();
         }
     }
     meta.contigs = contigs.iter().map(|(c, _)| c.clone()).collect();

@@ -288,6 +288,17 @@ first touch into a cache bounded by `chunk_cache`. The cold store needs a
 genoray that knows the `cold_chunks` format feature. The same operations are
 available as `genoray compress svar3` and `genoray decompress svar3`.
 
+## Shared-haplotype stores
+
+When a cohort's samples share haplotypes, the writer stores a chunk's calls as
+a per-window dictionary of the distinct haplotype patterns (plus one pattern id
+per haplotype and window), when that is at least 5% smaller than the
+per-haplotype layout. The choice is automatic, per chunk, and changes no query
+result. Such a store declares the `hap_dict` format feature (format minor 5):
+a genoray that does not know it refuses the store by name. `compress` and
+`decompress` keep each chunk's coding, so a cold store of dictionary chunks
+needs `hap_dict` as well as `cold_chunks`.
+
 ## Mutational signatures (SBS-96 / DBS-78 / ID-83)
 
 `SparseVar` and its next-gen successor `SparseVar2` both support COSMIC-style

@@ -492,12 +492,25 @@ fn small_store(dir: &Path) -> (std::path::PathBuf, Meta3) {
 fn chunk_validation_is_memoized_per_reader() {
     use std::io::{Seek, SeekFrom, Write};
     let dir = tempdir().unwrap();
-    // Every hap carries every site: with 3 sites and 2-hap blocks, each
-    // site's carriers route dense, so each chunk has n_dense_c = 3.
-    let recs: Vec<_> = [5, 6, 7]
-        .map(|p| rec(p, b"A", b"C", vec![1, 1, 1, 1]))
-        .into();
-    let (store, meta) = store_of(dir.path(), 2, 100, 2, &recs);
+    // Pseudo-random genotypes over 48-hap blocks: each site is carried by
+    // about half of a block (dense), and every hap
+    // differs from the others, so a hap dictionary saves nothing and the
+    // chunks stay legacy (a dictionary chunk has no dense sites).
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let recs: Vec<_> = (0..100i64)
+        .map(|i| {
+            let gt = (0..48)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    ((x >> 33) & 1) as i32
+                })
+                .collect();
+            rec(5 + i, b"A", b"C", gt)
+        })
+        .collect();
+    let (store, meta) = store_of(dir.path(), 24, 1000, 48, &recs);
     let warm = ContigReader3::open(&store, CHROM, &meta).unwrap();
     let want = warm.site_counts(0, 100).unwrap();
     assert!(!want.is_empty());
@@ -518,7 +531,8 @@ fn chunk_validation_is_memoized_per_reader() {
     let all = fs::read(p.chunks_bin()).unwrap();
     let mut hit = 0;
     for (&o, &l) in offs.iter().zip(&lens) {
-        if l == 0 {
+        // Dictionary chunks reuse these header words for their scalars.
+        if l == 0 || all[o as usize + 6] & 1 != 0 {
             continue;
         }
         for at in [o as usize + 32, o as usize + 36] {
@@ -733,13 +747,32 @@ fn corrupt_hap_index_is_err_not_panic() {
     // One tile per block. Hap 0 carries sites 5..8, hap 1 site 8 (so block
     // 0's `sc_start` is [0, 3, 4], wider than 1 bit: entry 1 can exceed the
     // total; with 1-bit entries all-ones could be a valid prefix sum).
-    let recs = vec![
-        rec(5, b"A", b"C", vec![1, 0, 0, 1]),
-        rec(6, b"A", b"C", vec![1, 0, 0, 0]),
-        rec(7, b"A", b"C", vec![1, 0, 0, 0]),
-        rec(8, b"A", b"C", vec![0, 1, 1, 0]),
-    ];
-    let (store, meta) = store_of(dir.path(), 2, 100, 2, &recs);
+    // Hap 0 carries sites 5..8 and hap 1 site 8 (the only sparse calls: block
+    // 0's `sc_start` is [0, 3, 4, ..], wider than 1 bit, so entry 1 can exceed
+    // the total). The other sites are pseudo-random, dense, over 48-hap
+    // blocks: every hap differs from the others, so a hap dictionary saves
+    // nothing and the chunks stay legacy (a dictionary chunk has no
+    // `hap_index` to corrupt).
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut recs: Vec<_> = (5..9i64)
+        .map(|pos| {
+            let mut gt = vec![0; 96];
+            gt[if pos == 8 { 1 } else { 0 }] = 1;
+            rec(pos, b"A", b"C", gt)
+        })
+        .collect();
+    recs.extend((0..96i64).map(|i| {
+        let gt = (0..96)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 33) & 1) as i32
+            })
+            .collect();
+        rec(20 + i, b"A", b"C", gt)
+    }));
+    let (store, meta) = store_of(dir.path(), 48, 1000, 48, &recs);
     let p = Paths3::new(&store, CHROM);
     let (offs, lens) = (
         read_u64s(&p.chunk_offset_bin()),
@@ -754,6 +787,7 @@ fn corrupt_hap_index_is_err_not_panic() {
         }
         // Header: `hap_index` (offset, len) at byte 56.
         let o = o as usize;
+        assert_eq!(all[o + 6] & 1, 0, "chunk must be legacy");
         let at = o + u32::from_le_bytes(all[o + 56..o + 60].try_into().unwrap()) as usize;
         for k in 0..2 {
             // A width-0 column has no bits to set (nothing corrupted).
@@ -787,10 +821,10 @@ fn corrupt_hap_index_is_err_not_panic() {
         let e = e.err().unwrap_or_else(|| panic!("ilen batch hap {hap}"));
         assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
     }
-    reader.query_hap(2, 0, 100, true, &mut out).unwrap();
-    reader.query_batch(&[(0, 3)], &[(0, 100)], true).unwrap();
-    reader.region_ilen(2, 0, 100, &mut out).unwrap();
-    reader.region_ilen_batch(&[(0, 3)], &[(0, 100)]).unwrap();
+    reader.query_hap(50, 0, 100, true, &mut out).unwrap();
+    reader.query_batch(&[(0, 51)], &[(0, 100)], true).unwrap();
+    reader.region_ilen(50, 0, 100, &mut out).unwrap();
+    reader.region_ilen_batch(&[(0, 51)], &[(0, 100)]).unwrap();
 }
 
 // ---------------------------------------------------------------------------

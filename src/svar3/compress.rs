@@ -35,7 +35,7 @@ use crate::error::ConversionError;
 use super::chunk::Class;
 use std::sync::Arc;
 
-use super::cold::{ChunkCache, Codec, MAX_HOT, sites_encode, z_encode};
+use super::cold::{ChunkCache, Codec, MAX_HOT, sites_encode, stored_uses_hap_dict, z_encode};
 use super::cold_h::h_encode;
 use super::layout::{self, Paths3};
 use super::meta::{Meta3, sync_dir};
@@ -503,6 +503,96 @@ pub fn contig_is_cold(
             .into_iter()
             .any(|c| p.callset_sites_zst(j, c).exists())
     }))
+}
+
+/// Map an open file read-only; `None` when it is empty (a zero-length map
+/// fails).
+fn map_file(f: &File, path: &Path) -> Result<Option<memmap2::Mmap>, ConversionError> {
+    let len = f
+        .metadata()
+        .map_err(io_err(format!("stat {}", path.display())))?
+        .len();
+    if len == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the store is not modified while it is being composed.
+    unsafe { memmap2::Mmap::map(f) }
+        .map(Some)
+        .map_err(io_err(format!("map {}", path.display())))
+}
+
+/// Map `path`, which must hold at least `min` bytes (its committed length).
+/// A missing file is only acceptable when `min` is 0.
+fn map_at_least(path: &Path, min: u64) -> Result<Option<memmap2::Mmap>, ConversionError> {
+    let m = match File::open(path) {
+        Ok(f) => map_file(&f, path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && min == 0 => None,
+        Err(e) => return Err(io_err(format!("open {}", path.display()))(e)),
+    };
+    let have = m.as_ref().map_or(0, |b| b.len() as u64);
+    if have < min {
+        return Err(input(format!(
+            "{} has {have} bytes, fewer than its committed {min}",
+            path.display()
+        )));
+    }
+    Ok(m)
+}
+
+/// Whether any chunk of `contig` is a hap-dictionary chunk, read from the
+/// chunk headers only (hot: header flag; H: flags byte; Z: the first bytes
+/// of the frame). `lens` are the contig's committed lengths.
+pub fn contig_uses_hap_dict(
+    store: &Path,
+    contig: &str,
+    lens: &super::meta::CommittedLens,
+) -> Result<bool, ConversionError> {
+    let p = Paths3::new(store, contig);
+    // Row count from the committed metadata (as `read_prefix` did).
+    let rows = (lens.chunk_len / 4) as usize;
+    let offs = map_at_least(&p.chunk_offset_bin(), 8 * rows as u64)?;
+    let ls = map_at_least(&p.chunk_len_bin(), 4 * rows as u64)?;
+    let chunks = map_at_least(&p.chunks_bin(), lens.chunks)?;
+    // Absent: every chunk is hot. Any other failure to read it is an error.
+    let codec_path = p.chunk_codec_bin();
+    let codecs = match File::open(&codec_path) {
+        Ok(f) => {
+            let m = map_file(&f, &codec_path)?;
+            if m.as_ref().map_or(0, |b| b.len()) != rows {
+                return Err(input(format!(
+                    "chunk_codec.bin of {contig} does not match its {rows} rows"
+                )));
+            }
+            m
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_err(format!("open {}", codec_path.display()))(e)),
+    };
+    let (offs, ls, chunks) = (
+        offs.as_deref().unwrap_or(&[]),
+        ls.as_deref().unwrap_or(&[]),
+        chunks.as_deref().unwrap_or(&[]),
+    );
+    for r in 0..rows {
+        // `map_at_least` guarantees `offs` and `ls` cover every row.
+        let len = u32::from_le_bytes(ls[4 * r..4 * r + 4].try_into().unwrap()) as usize;
+        if len == 0 {
+            continue;
+        }
+        let off = u64::from_le_bytes(offs[8 * r..8 * r + 8].try_into().unwrap()) as usize;
+        let stored = off
+            .checked_add(len)
+            .and_then(|end| chunks.get(off..end))
+            .ok_or_else(|| input(format!("chunk row {r} of {contig} runs past chunks.bin")))?;
+        let id = codecs.as_ref().map_or(0, |c| c[r]);
+        let codec = Codec::try_from(id)
+            .ok()
+            .ok_or_else(|| input(format!("chunk row {r} of {contig} has unknown codec {id}")))?;
+        if stored_uses_hap_dict(codec, stored).map_err(|e| input(format!("{contig}: {e}")))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

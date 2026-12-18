@@ -180,6 +180,7 @@ use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::cold::{self, ChunkCache, Codec, z_decode};
 use super::cold_h::{HCtx, h_decode};
+use super::hapdict::{DictView, Win};
 use super::layout::Paths3;
 use super::meta::Meta3;
 use super::site_ids::SiteIdLayout;
@@ -1122,6 +1123,16 @@ pub struct ContigReader3 {
     /// (`ChunkView::run_has_trusted`). Memory is one pointer per row plus
     /// `n_haps / 8` bytes per row a slab has touched.
     hap_validated: Vec<OnceLock<Box<[AtomicU64]>>>,
+    /// Per hap-dictionary chunk row, allocated on first use: each decoded
+    /// pattern's local carrier and missing bit sets ([`PatCache`]), shared by
+    /// every later slab.
+    pat_masks: Vec<OnceLock<PatCache>>,
+    /// Per row: set by the row's first dictionary slab. The first slab decodes
+    /// only the probed sites of each pattern; later slabs fill and use
+    /// `pat_masks`, which pays for itself only when a pattern is reused.
+    pat_warm: Vec<std::sync::atomic::AtomicBool>,
+    /// Bytes of masks held; past [`PAT_MASK_BUDGET`] patterns decode per call.
+    pat_mask_bytes: std::sync::atomic::AtomicUsize,
     /// Multi-callset stores: the site-id map for the store's callset count
     /// (`site_ids/{n}.bin`, [`super::site_ids`]), if written.
     site_ids: Option<(Bytes, SiteIdLayout)>,
@@ -1443,6 +1454,11 @@ impl ContigReader3 {
             ilen_prefix_start,
             validated: (0..rows).map(|_| AtomicBool::new(false)).collect(),
             hap_validated: (0..rows).map(|_| OnceLock::new()).collect(),
+            pat_masks: (0..rows).map(|_| OnceLock::new()).collect(),
+            pat_warm: (0..rows)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+            pat_mask_bytes: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -3213,6 +3229,78 @@ struct SlabSite {
     m_slot: Option<u32>,
 }
 
+/// Place hap column `col`'s calls of `kind` at the probes set in `x`
+/// (probe `64 * wi + j` for bit `j`).
+#[inline(always)]
+fn put_hits(out: SlabOut, col: usize, probes: &[SlabSite], wi: usize, mut x: u64, kind: CallKind) {
+    while x != 0 {
+        let s = &probes[wi * 64 + x.trailing_zeros() as usize];
+        x &= x - 1;
+        match kind {
+            CallKind::Carrier => out.put(col, s.c_lo, s.c_hi, s.c_code),
+            CallKind::Missing => out.put(col, s.m_lo, s.m_hi, SLAB_MISSING),
+        }
+    }
+}
+
+/// A dictionary chunk's probed sites grouped by window, for the window-outer
+/// slab fill: each (hap, window) reads its pattern id once.
+struct SlabWindows {
+    groups: Vec<SlabWindow>,
+}
+
+struct SlabWindow {
+    win: u32,
+    /// The window's sites, as a range of the `SlabSite` list.
+    sites: Range<usize>,
+    /// Probe index (into `sites`' range) per window-local site, `NO_PROBE`
+    /// for a site the slab does not probe.
+    probe_at: Vec<u16>,
+    /// Window-local bit set per kind (carrier, missing) of the sites whose
+    /// calls the slab places.
+    want: [Vec<u64>; 2],
+}
+
+const NO_PROBE: u16 = u16::MAX;
+
+/// Budget of the reader's decoded pattern masks (bytes).
+const PAT_MASK_BUDGET: usize = 1 << 28;
+
+/// A chunk's decoded windows: per window, every pattern's window-local
+/// carrier bit set then missing bit set (`2 * ceil(S / 64)` words per
+/// pattern, [`Win::decode_all`]), decoded (and so validated) on first use.
+type PatCache = Box<[OnceLock<Box<[u64]>>]>;
+
+impl SlabWindows {
+    fn new(d: &DictView<'_>, sites: &[SlabSite]) -> Self {
+        let s = d.log2_s();
+        let nw = (1usize << s).div_ceil(64);
+        let mut groups: Vec<SlabWindow> = Vec::new();
+        for (i, site) in sites.iter().enumerate() {
+            let win = site.idx >> s;
+            match groups.last_mut() {
+                Some(g) if g.win == win => g.sites.end = i + 1,
+                _ => groups.push(SlabWindow {
+                    win,
+                    sites: i..i + 1,
+                    probe_at: vec![NO_PROBE; 1 << s],
+                    want: [vec![0; nw], vec![0; nw]],
+                }),
+            }
+            let g = groups.last_mut().unwrap();
+            let local = (site.idx & ((1 << s) - 1)) as usize;
+            g.probe_at[local] = (i - g.sites.start) as u16;
+            if site.c_lo < site.c_hi {
+                g.want[0][local >> 6] |= 1 << (local & 63);
+            }
+            if site.m_lo < site.m_hi {
+                g.want[1][local >> 6] |= 1 << (local & 63);
+            }
+        }
+        Self { groups }
+    }
+}
+
 /// The output buffer, shared by tasks that write disjoint cells.
 #[derive(Clone, Copy)]
 struct SlabOut {
@@ -3412,6 +3500,143 @@ impl ContigReader3 {
             .collect()
     }
 
+    /// Window `win` of dictionary row `row` decoded into its patterns' local
+    /// bit sets ([`Win::decode_all`]), from the row's cache. The window is
+    /// decoded and cached only when `fill` and the request selects at least
+    /// as many of the block's haps (`n_sel`) as the window has patterns, so
+    /// patterns are reused on average; else, or past the budget, `None`.
+    fn win_masks<'a, const NW: usize>(
+        &'a self,
+        row: usize,
+        d: &DictView<'_>,
+        w: &Win<'_>,
+        win: u32,
+        n_sel: usize,
+        fill: bool,
+    ) -> Result<Option<&'a [u64]>, ChunkError> {
+        if let Some(m) = self.pat_masks[row]
+            .get()
+            .and_then(|ws| ws[win as usize].get())
+        {
+            return Ok(Some(m));
+        }
+        let u = w.n_patterns() as usize;
+        if !fill || n_sel < u {
+            return Ok(None);
+        }
+        let words = u * 2 * NW;
+        let bytes = 8 * words + 32;
+        if self.pat_mask_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > PAT_MASK_BUDGET {
+            self.pat_mask_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let mut m = vec![0u64; words];
+        if let Err(e) = w.decode_all::<NW>(&mut m) {
+            self.pat_mask_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(e);
+        }
+        let wins =
+            self.pat_masks[row].get_or_init(|| (0..d.n_win()).map(|_| OnceLock::new()).collect());
+        if wins[win as usize].set(m.into_boxed_slice()).is_err() {
+            // Another task filled it first.
+            self.pat_mask_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        Ok(wins[win as usize].get().map(|m| &**m))
+    }
+
+    /// The dictionary part of [`Self::slab_tile`]: haps `part` (block-local
+    /// haps checked in range) of dictionary row `row` over the probed sites
+    /// `sites` grouped by window. `NW` is `ceil(S / 64)`, the words of a
+    /// window-local bit set.
+    ///
+    /// Per window, each distinct pattern of the part is decoded once (from
+    /// the window's cached bit sets, [`Self::win_masks`], or from the block,
+    /// which checks it) and ANDed with the window's probed sites; every hap
+    /// with that pattern then places those hits. The window's block is read
+    /// once, its id column sequentially; an id above `U` is an error.
+    #[allow(clippy::too_many_arguments)]
+    fn slab_dict_part<const NW: usize>(
+        &self,
+        row: usize,
+        d: &DictView<'_>,
+        groups: &SlabWindows,
+        sites: &[SlabSite],
+        part: &[(u32, u32)],
+        n_sel: usize,
+        warm: bool,
+        out: SlabOut,
+    ) -> Result<(), ChunkError> {
+        type Bits<const NW: usize> = [[u64; NW]; 2];
+        // Per pattern id of the current window: its hits as bit sets over the
+        // window's probes (carriers, then missing), valid where `stamp` is
+        // the window's `epoch` (so nothing is reset between windows). A
+        // window has at most `64 * NW` probes, one per site.
+        let mut stamp: Vec<u32> = Vec::new();
+        let mut memo: Vec<Bits<NW>> = Vec::new();
+        let mut epoch = 0u32;
+        for g in &groups.groups {
+            let w = d.win(g.win)?;
+            let n_pat = w.n_patterns() as usize;
+            if n_pat == 0 {
+                continue;
+            }
+            let masks = self.win_masks::<NW>(row, d, &w, g.win, n_sel, warm)?;
+            epoch += 1;
+            if stamp.len() <= n_pat {
+                stamp.resize(n_pat + 1, 0);
+                memo.resize(n_pat + 1, [[0; NW]; 2]);
+            }
+            let (stamp, memo) = (&mut stamp[..=n_pat], &mut memo[..=n_pat]);
+            let want: Bits<NW> = std::array::from_fn(|k| std::array::from_fn(|wi| g.want[k][wi]));
+            let probes = &sites[g.sites.clone()];
+            let one_word = probes.len() <= 64;
+            for &(col, local) in part {
+                let pid = w.id(local) as usize;
+                if pid == 0 {
+                    continue;
+                }
+                let (Some(st), Some(me)) = (stamp.get_mut(pid), memo.get_mut(pid)) else {
+                    return Err(ChunkError::Corrupt("hap_runs"));
+                };
+                if *st != epoch {
+                    let m: Bits<NW> = match masks {
+                        Some(c) => {
+                            let c = &c[(pid - 1) * 2 * NW..][..2 * NW];
+                            std::array::from_fn(|k| std::array::from_fn(|wi| c[k * NW + wi]))
+                        }
+                        None => w.decode::<NW>(pid as u32)?,
+                    };
+                    let mut hp: Bits<NW> = [[0; NW]; 2];
+                    for k in 0..2 {
+                        for wi in 0..NW {
+                            let mut x = m[k][wi] & want[k][wi];
+                            while x != 0 {
+                                let j = g.probe_at[wi * 64 + x.trailing_zeros() as usize] as usize;
+                                x &= x - 1;
+                                hp[k][(j >> 6) & (NW - 1)] |= 1 << (j & 63);
+                            }
+                        }
+                    }
+                    *me = hp;
+                    *st = epoch;
+                }
+                let col = col as usize;
+                if one_word {
+                    let (c, m) = (me[0][0], me[1][0]);
+                    put_hits(out, col, probes, 0, c, CallKind::Carrier);
+                    put_hits(out, col, probes, 0, m, CallKind::Missing);
+                } else {
+                    let [c, m] = *me;
+                    for (wi, (c, m)) in c.into_iter().zip(m).enumerate() {
+                        put_hits(out, col, probes, wi, c, CallKind::Carrier);
+                        put_hits(out, col, probes, wi, m, CallKind::Missing);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// One (block, tile) of [`Self::dense_slab`]: markers `marks` (all in
     /// tile `t`) × the block's selection `sel`.
     #[allow(clippy::too_many_arguments)]
@@ -3446,7 +3671,42 @@ impl ContigReader3 {
                 .map(|_| AtomicU64::new(0))
                 .collect()
         });
+        // A dictionary chunk: window-outer, so each window's block is read
+        // once, each distinct pattern is decoded once, and each hap reads one
+        // id per window (not one probe per site).
+        let dict_groups = view.dict_view().map(|d| SlabWindows::new(d, &sites));
+        // Decided once per row and call, not per hap chunk.
+        let warm = self.pat_warm[row as usize].swap(true, Ordering::Relaxed);
         let run_haps = |part: &[(u32, u32)]| -> Result<(), ReadError> {
+            if let (Some(d), Some(groups)) = (view.dict_view(), &dict_groups) {
+                for &(_, local) in part {
+                    if local >= n_local {
+                        return Err(ReadError::Corrupt(format!(
+                            "SVAR3 chunk row {row} has {n_local} haps, block {b} needs {}",
+                            local + 1
+                        )));
+                    }
+                }
+                let f = match d.log2_s() {
+                    ..=6 => Self::slab_dict_part::<1>,
+                    7 => Self::slab_dict_part::<2>,
+                    8 => Self::slab_dict_part::<4>,
+                    _ => Self::slab_dict_part::<8>,
+                };
+                f(
+                    self,
+                    row as usize,
+                    d,
+                    groups,
+                    &sites,
+                    part,
+                    sel.len(),
+                    warm,
+                    out,
+                )
+                .map_err(|e| ReadError::chunk(row, e))?;
+                return Ok(());
+            }
             for &(col, local) in part {
                 if local >= n_local {
                     return Err(ReadError::Corrupt(format!(
@@ -3467,27 +3727,17 @@ impl ContigReader3 {
                     }
                     memo[w].fetch_or(bit, Ordering::Relaxed);
                 }
+                let probe = ChunkView::legacy_probe(&run)
+                    .ok_or_else(|| ReadError::chunk(row, ChunkError::Corrupt("hap_runs")))?;
                 let mut cur = [0u32; 2];
                 for s in &sites {
                     if s.c_lo < s.c_hi
-                        && view.run_has_trusted(
-                            &run,
-                            CallKind::Carrier,
-                            s.idx,
-                            s.c_slot,
-                            &mut cur[0],
-                        )
+                        && probe.has_trusted(CallKind::Carrier, s.idx, s.c_slot, &mut cur[0])
                     {
                         out.put(col as usize, s.c_lo, s.c_hi, s.c_code);
                     }
                     if s.m_lo < s.m_hi
-                        && view.run_has_trusted(
-                            &run,
-                            CallKind::Missing,
-                            s.idx,
-                            s.m_slot,
-                            &mut cur[1],
-                        )
+                        && probe.has_trusted(CallKind::Missing, s.idx, s.m_slot, &mut cur[1])
                     {
                         out.put(col as usize, s.m_lo, s.m_hi, SLAB_MISSING);
                     }
@@ -3707,6 +3957,7 @@ mod tests {
             let store = dir.join("hot");
             let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
             let params = WriteParams {
+                hap_coding: None,
                 samples: SAMPLES.iter().map(|s| s.to_string()).collect(),
                 sources: vec!["in.bcf".into()],
                 fasta: None,

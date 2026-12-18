@@ -161,3 +161,46 @@ def test_overwrite_keeps_store_when_validation_fails(tmp_path: Path, vcf_path: P
 def test_block_size_must_be_multiple_of_ploidy(tmp_path: Path, vcf_path: Path):
     with pytest.raises(ValueError, match="block_size"):
         SparseVar3.from_vcf(tmp_path / "s.svar3", vcf_path, block_size=3)
+
+
+def _founder_vcf(tmp: Path, name: str, *, shared: bool) -> Path:
+    """32 phased samples over 300 SNPs: haplotypes copy 3 founders (`shared`)
+    or each site has one private singleton carrier."""
+    from vcfixture import Seq, VcfBuilder
+
+    samples = [f"s{i}" for i in range(32)]
+    b = VcfBuilder(samples=samples, contigs=[("chr1", None)]).fmt("GT")
+    for site in range(300):
+        if shared:
+            gts = []
+            for s in range(32):
+                a = [int((site * 7 + ((2 * s + p) % 3) * 4) % 5 == 0) for p in (0, 1)]
+                gts.append(f"{a[0]}|{a[1]}")
+        else:
+            gts = ["0|0"] * 32
+            gts[site % 32] = "1|0" if site % 64 < 32 else "0|1"
+        b.record("chr1", 10 + 10 * site, ref="A", alt=[Seq("G")], gt=gts)
+    return b.write(tmp / f"{name}.vcf.gz", bgzip=True, index=True)
+
+
+def test_shared_haplotypes_declare_hap_dict(tmp_path: Path):
+    shared = tmp_path / "shared.svar3"
+    SparseVar3.from_vcf(
+        shared,
+        _founder_vcf(tmp_path, "shared", shared=True),
+        tile_size=4096,
+        block_size=64,
+    )
+    m = _meta(shared)
+    assert "hap_dict" in m["features"]["required"]
+    assert m["format_minor"] >= 5
+
+    private = tmp_path / "private.svar3"
+    SparseVar3.from_vcf(
+        private,
+        _founder_vcf(tmp_path, "private", shared=False),
+        tile_size=4096,
+        block_size=64,
+    )
+    m = _meta(private)
+    assert m["features"]["required"] == []
