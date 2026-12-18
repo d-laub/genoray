@@ -27,7 +27,7 @@
 //! | 24  | u32     | `cont_reach`: max tile-relative end (exclusive) of any    |
 //! |     |         | continuation (indel) row, `cont_start + 1 + del_len`, or 0|
 //! | 28  | u32     | `n_subblocks`: sub-index entries (`SUBBLOCK_BP` bp each)  |
-//! | 32  | u32     | `n_dense_c`: carrier-dense sites (`HAP_DICT`: `row_bits \| (log2_s - 5) << 28`) |
+//! | 32  | u32     | `n_dense_c`: carrier-dense sites (`HAP_DICT`: `(log2_s - 3) << 28`) |
 //! | 36  | u32     | `n_dense_m`: missing-dense sites (`HAP_DICT`: `data_bits`) |
 //! | 40  | u32×2   | `site_subidx` offset, length                              |
 //! | 48  | u32×2   | `site_table` offset, length                               |
@@ -249,7 +249,7 @@ use std::ops::Range;
 
 use super::hapdict::{
     DICT_LOG2_S, DICT_MARGIN_PERMILLE, DictHead, DictView, FLAG_HAP_DICT, MAX_LOG2_S, MIN_LOG2_S,
-    dict_cost_bits, encode_dict,
+    dict_cost_bits, try_encode_dict,
 };
 use super::pack::{BitWriter, PackedView, pack_for, write_packed};
 use super::route::{route_dense, site_index_width};
@@ -568,7 +568,8 @@ pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
     }
     let sites = || c.snp.iter().chain(&c.indel);
     if let HapCoding::Dict { log2_s } = coding {
-        return encode_dict_chunk(&c.snp, &c.indel, c.n_haps, log2_s);
+        return try_encode_dict_chunk(&c.snp, &c.indel, c.n_haps, log2_s)
+            .unwrap_or_else(|e| panic!("encode_chunk: dictionary overflow: {e:?}"));
     }
 
     for (f, fi) in c.format.iter().enumerate() {
@@ -640,13 +641,18 @@ pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
 /// A hap-dictionary chunk of the site-major `snp` / `indel` rows (their
 /// `carriers` / `missing` hold the calls). Panics if `log2_s` is not a
 /// supported window size.
-fn encode_dict_chunk(snp: &[SiteIn], indel: &[SiteIn], n_haps: u32, log2_s: u8) -> Vec<u8> {
+fn try_encode_dict_chunk(
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    n_haps: u32,
+    log2_s: u8,
+) -> Result<Vec<u8>, ChunkError> {
     assert!(
         (MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s),
         "unsupported window size"
     );
     let all: Vec<&SiteIn> = snp.iter().chain(indel).collect();
-    let (head, dir, data) = encode_dict(&all, n_haps, log2_s);
+    let (head, dir, data) = try_encode_dict(&all, n_haps, log2_s)?;
     let mut buf = vec![0u8; HEADER_LEN];
     let mut sec = [(0usize, 0usize); 5];
     let n_sb = n_subblocks(snp, indel);
@@ -663,7 +669,7 @@ fn encode_dict_chunk(snp: &[SiteIn], indel: &[SiteIn], n_haps: u32, log2_s: u8) 
     section(SEC_HI, &|b| b.extend_from_slice(&dir));
     section(SEC_HR, &|b| b.extend_from_slice(&data));
     section(SEC_FIELDS, &|_| {});
-    seal(
+    Ok(seal(
         buf,
         sec,
         n_haps,
@@ -672,7 +678,7 @@ fn encode_dict_chunk(snp: &[SiteIn], indel: &[SiteIn], n_haps: u32, log2_s: u8) 
         FLAG_HAP_DICT,
         n_sb,
         [head.c, head.m],
-    )
+    ))
 }
 
 /// Fill in the header of a chunk whose sections are in `buf`.
@@ -851,7 +857,7 @@ fn encode_dict_hap_major(
         }
     }
     let indel = rows.split_off(n_snp);
-    Ok(encode_dict_chunk(&rows, &indel, n_haps, log2_s))
+    try_encode_dict_chunk(&rows, &indel, n_haps, log2_s)
 }
 
 /// The encoder behind [`encode_hap_major`] and [`encode_chunk`], for input

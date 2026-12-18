@@ -272,13 +272,31 @@ impl DictHead {
 /// | `U_k * w_ix` | pattern index: entry `p - 1` is the end of pattern `p` in the patterns (pattern 1 starts at 0) |
 /// | rest | the patterns, as in the spec's §5.3 |
 pub fn encode_dict(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> (DictHead, Vec<u8>, Vec<u8>) {
+    try_encode_dict(sites, n_haps, log2_s).expect("dictionary data fits u32 offsets")
+}
+
+/// [`encode_dict`], erroring (not panicking) when the data outgrows the
+/// table's u32 byte offsets.
+pub fn try_encode_dict(
+    sites: &[&SiteIn],
+    n_haps: u32,
+    log2_s: u8,
+) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
     assert!((MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s));
+    let mut overflow = false;
     let n_win = sites.len().div_ceil(1usize << log2_s);
     let mut table = Vec::with_capacity(table_bytes(n_win));
     let mut data = BitWriter::default();
     for_each_window(sites, n_haps, log2_s, |w| {
         debug_assert_eq!(data.n_bits % 8, 0);
-        table.extend_from_slice(&u32::try_from(data.n_bits / 8).unwrap().to_le_bytes());
+        let Ok(at) = u32::try_from(data.n_bits / 8) else {
+            overflow = true;
+            return;
+        };
+        if overflow {
+            return;
+        }
+        table.extend_from_slice(&at.to_le_bytes());
         if w.pats.is_empty() {
             return;
         }
@@ -313,10 +331,11 @@ pub fn encode_dict(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> (DictHead, Vec
         data.push(0, data.n_bits.next_multiple_of(8) - data.n_bits);
     });
     table.resize(table_bytes(n_win), 0);
-    let data_bytes = u32::try_from(data.n_bits / 8).unwrap();
+    let data_bytes = u32::try_from(data.n_bits / 8).ok().filter(|_| !overflow);
+    let data_bytes = data_bytes.ok_or(ChunkError::Corrupt("dictionary data too large"))?;
     let head = DictHead::new(log2_s, data_bytes);
     let data = data.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    (head, table, data)
+    Ok((head, table, data))
 }
 
 // --------------------------------------------------------------------- reader

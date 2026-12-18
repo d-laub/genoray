@@ -207,12 +207,23 @@ def _corrupt_dict_hap(b: bytearray, off: int, hap: int) -> None:
     assert hap < n_haps
 
 
-def test_corrupt_hap_run_is_lazy(tmp_path: Path):
+@pytest.mark.parametrize("legacy", [False, True], ids=["auto", "legacy"])
+def test_corrupt_hap_run_is_lazy(tmp_path: Path, legacy: bool):
     """Hap runs are validated when read: a corrupt run raises OSError on a
-    read of that hap; other haps of the same chunk still decode."""
+    read of that hap; other haps of the same chunk still decode. `legacy`
+    forces the per-haplotype layout (a FORMAT field); the auto store holds
+    hap-dictionary chunks."""
     out = tmp_path / "s.svar3"
     # One block holding both samples' 4 haps; chr1 pos 100 is in tile 1.
-    SparseVar3.from_vcf(out, _write(tmp_path, "a", A), tile_size=TILE, block_size=4)
+    SparseVar3.from_vcf(
+        out,
+        _write(tmp_path, "a", A, dp=legacy),
+        tile_size=TILE,
+        block_size=4,
+        **({"format_fields": ["DP"]} if legacy else {}),
+    )
+    req = json.loads((out / "meta.json").read_text())["features"]["required"]
+    assert ("hap_dict" in req) != legacy
     reg = [(64, 128)]
     sv = SparseVar3(out)
     want_a = _cells(sv.decode("chr1", reg, samples=["a"]))

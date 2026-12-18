@@ -46,6 +46,7 @@
 use super::chunk::{
     CallKind, ChunkError, ChunkView, Class, HapCalls, HapCoding, SiteIn, encode_hap_major,
 };
+use super::cold::MAX_HOT;
 use super::hapdict::{MAX_LOG2_S, MIN_LOG2_S};
 use super::sitelist::SiteList;
 
@@ -258,6 +259,17 @@ impl Raw {
             || n_sites * (n_fields as u64 + 1) > MAX_SITE_VECS
         {
             return Err(bad("h: header counts"));
+        }
+        if let HapCoding::Dict { log2_s } = coding {
+            // Re-encoding costs O(windows x haps) even for empty windows, and
+            // the header alone sizes it. A real dictionary chunk has at least
+            // one call per window (sites without calls are not stored), and
+            // every non-empty window spends >= 1 id bit per hap, so
+            // windows x haps is at most the hot chunk's bits, 8 * MAX_HOT.
+            let n_win = n_sites.div_ceil(1u64 << log2_s);
+            if n_win * raw.n_haps as u64 > 8 * MAX_HOT {
+                return Err(bad("h: dictionary window count"));
+            }
         }
         // Tight cap per column: a varint is at most 5 bytes.
         let calls = n_sites * raw.n_haps as u64;
@@ -1276,6 +1288,26 @@ mod tests {
             let mut bad = stored.clone();
             bad[0] |= 2 | (7 << 2);
             assert!(h_decode(&bad, ctx).is_err());
+        });
+    }
+
+    #[test]
+    fn h_dict_header_cannot_demand_unbounded_work() {
+        // A few bytes claiming 2^22 haps x 2^22 sites at window 8: the dict
+        // re-encode would walk 2^19 windows x 2^22 haps. Refused from the
+        // header alone, before any allocation.
+        let fx = fixture(base(6, vec![row(1, 0, vec![0, 5], vec![])], vec![]));
+        with_ctx(&fx, |ctx| {
+            for (log2_s, n) in [(3u8, 1u64 << 22), (8, 1 << 22)] {
+                let mut bad = vec![2 | ((log2_s - MIN_LOG2_S) << 2)];
+                for v in [1u64 << 22, n, 0, 0, 0] {
+                    put(&mut bad, v);
+                }
+                let t = std::time::Instant::now();
+                let e = h_decode(&bad, ctx).unwrap_err();
+                assert!(format!("{e:?}").contains("window count"), "{e:?}");
+                assert!(t.elapsed().as_secs() < 1);
+            }
         });
     }
 
