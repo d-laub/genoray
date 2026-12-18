@@ -294,6 +294,24 @@ pub fn build_svar3_store(
     block_size: u32,
     records: &[OwnedRecord],
 ) -> (std::path::PathBuf, genoray_core::svar3::meta::Meta3) {
+    build_svar3_store_coded(
+        dir, chrom, samples, ploidy, tile_size, block_size, records, None,
+    )
+}
+
+/// [`build_svar3_store`] with every chunk's haplotype coding forced
+/// (`None`: the writer's cheapest-by-cost pick).
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn build_svar3_store_coded(
+    dir: &Path,
+    chrom: &str,
+    samples: &[&str],
+    ploidy: u32,
+    tile_size: u32,
+    block_size: u32,
+    records: &[OwnedRecord],
+    coding: Option<genoray_core::svar3::chunk::HapCoding>,
+) -> (std::path::PathBuf, genoray_core::svar3::meta::Meta3) {
     use genoray_core::svar3::meta::{Meta3, Missingness};
     use genoray_core::svar3::write::convert;
 
@@ -301,7 +319,8 @@ pub fn build_svar3_store(
     write_atom_bcf(&bcf, chrom, samples, records);
     let store = dir.join("store");
     let mut meta = Meta3::new(ploidy, tile_size, block_size, Missingness::Recorded);
-    let (params, source) = svar3_job(&bcf, samples);
+    let (mut params, source) = svar3_job(&bcf, samples);
+    params.hap_coding = coding;
     convert(
         vec![(chrom.to_string(), source)],
         &store,
@@ -384,6 +403,7 @@ fn svar3_job(
     genoray_core::orchestrator::SourceSpec,
 ) {
     let params = genoray_core::svar3::write::WriteParams {
+        hap_coding: None,
         samples: samples.iter().map(|s| s.to_string()).collect(),
         sources: vec![bcf.file_name().unwrap().to_str().unwrap().into()],
         fasta: None,

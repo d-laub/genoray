@@ -42,11 +42,11 @@ pub const FORMAT_VERSION: u32 = 3;
 /// The format revision this writer produces (`meta.format_minor`): the
 /// newest feature a fresh store of this build may declare (1 =
 /// `chunk_checksum`, 2 = `site_ids_map`, 3 = `phasing`, 4 =
-/// `cold_chunks`). Informational only: features
+/// `cold_chunks`, 5 = `hap_dict`). Informational only: features
 /// gate readers. Minor 0 is a store written before features existed; an
 /// append keeps a store's minor, so a minor-0 store appended by this build
 /// declares `site_ids_map`.
-pub const FORMAT_MINOR: u32 = 4;
+pub const FORMAT_MINOR: u32 = 5;
 
 /// Optional feature: `chunk_crc32.bin` holds a CRC-32 of every chunk
 /// ([`super::layout`]); stores without it read the same, unverified.
@@ -74,6 +74,10 @@ pub const FEATURE_SITE_IDS_MAP: &str = "site_ids_map";
 /// non-zero codec, [`super::cold`]) or some `sites.bin.zst` exists. Declared
 /// iff so; older readers refuse the store by name.
 pub const FEATURE_COLD_CHUNKS: &str = "cold_chunks";
+/// Required feature: some chunk stores its site-major data as a haplotype
+/// dictionary (spec 6), hot or inside a cold H chunk. Declared iff some
+/// chunk sets the flag; older readers refuse the store by name.
+pub const FEATURE_HAP_DICT: &str = "hap_dict";
 
 /// Optional feature: `meta.json` carries `phasing` ([`Phasing`], spec 5.5).
 /// Only metadata: no store file changes, so a reader that ignores it reads
@@ -84,7 +88,7 @@ pub const FEATURE_COLD_CHUNKS: &str = "cold_chunks";
 /// [`Phasing::combine`] and declares it.
 pub const FEATURE_PHASING: &str = "phasing";
 /// Required features this build reads.
-pub const KNOWN_REQUIRED: &[&str] = &[FEATURE_COLD_CHUNKS];
+pub const KNOWN_REQUIRED: &[&str] = &[FEATURE_COLD_CHUNKS, FEATURE_HAP_DICT];
 /// Optional features this build reads and writes.
 pub const KNOWN_OPTIONAL: &[&str] = &[
     FEATURE_CHUNK_CHECKSUM,
@@ -426,10 +430,30 @@ impl Meta3 {
         self.format_minor = self.format_minor.max(4);
     }
 
+    /// Whether [`FEATURE_HAP_DICT`] is declared.
+    pub fn has_hap_dict(&self) -> bool {
+        self.features.required.iter().any(|f| f == FEATURE_HAP_DICT)
+    }
+
+    /// Declare [`FEATURE_HAP_DICT`] (a tool that wrote a dictionary chunk)
+    /// and raise `format_minor` to 5. Idempotent.
+    pub fn declare_hap_dict(&mut self) {
+        if !self.has_hap_dict() {
+            self.features.required.push(FEATURE_HAP_DICT.into());
+        }
+        self.format_minor = self.format_minor.max(5);
+    }
+
     /// Drop [`FEATURE_COLD_CHUNKS`] (a tool that rewrote every chunk and site
     /// list hot). Idempotent.
     pub fn remove_cold_chunks(&mut self) {
         self.features.required.retain(|f| f != FEATURE_COLD_CHUNKS);
+    }
+
+    /// Drop [`FEATURE_HAP_DICT`] (a tool that rewrote every chunk without a
+    /// dictionary). Idempotent.
+    pub fn remove_hap_dict(&mut self) {
+        self.features.required.retain(|f| f != FEATURE_HAP_DICT);
     }
 
     /// Atomically write `store/meta.json`: `meta.json.tmp`, fsync, rename
@@ -505,11 +529,24 @@ mod tests {
     #[test]
     fn declare_cold_chunks_is_idempotent() {
         let mut m = sample_meta();
+        m.format_minor = 0;
         m.declare_cold_chunks();
         m.declare_cold_chunks();
         assert_eq!(m.features.required, vec![FEATURE_COLD_CHUNKS.to_string()]);
         assert_eq!(m.format_minor, 4);
         assert!(m.has_cold_chunks());
+        assert!(m.features.unknown_required().is_empty());
+    }
+
+    #[test]
+    fn declare_hap_dict_is_idempotent() {
+        let mut m = sample_meta();
+        m.format_minor = 0;
+        m.declare_hap_dict();
+        m.declare_hap_dict();
+        assert_eq!(m.features.required, vec![FEATURE_HAP_DICT.to_string()]);
+        assert_eq!(m.format_minor, 5);
+        assert!(m.has_hap_dict());
         assert!(m.features.unknown_required().is_empty());
     }
 

@@ -26,8 +26,9 @@
 //!
 //! # Stored layout
 //!
-//! `flags u8` (bit 0: a missing column follows; bits 1..8 are reserved for a
-//! future hot coding: the encoder writes them as 0 and the decoder returns a
+//! `flags u8` (bit 0: a missing column follows; bit 1: the hot chunk is a
+//! hap-dictionary chunk, with window `log2_s = MIN_LOG2_S + bits 2..5`; bits
+//! 5..8 are reserved: the encoder writes them as 0 and the decoder returns a
 //! corruption error if any is set), then LEB128 `n_haps`,
 //! `n_snp`, `n_orig` (non-continuation indel rows), `n_cont`, `n_fields`,
 //! then each column's raw and stored byte lengths, then the columns back to
@@ -42,7 +43,10 @@
 //! few values repeat (GDC's VAF: about 700 distinct per chunk), and it
 //! decodes without inflating 4 bytes a call.
 
-use super::chunk::{CallKind, ChunkError, ChunkView, Class, HapCalls, SiteIn, encode_hap_major};
+use super::chunk::{
+    CallKind, ChunkError, ChunkView, Class, HapCalls, HapCoding, SiteIn, encode_hap_major,
+};
+use super::hapdict::{MAX_LOG2_S, MIN_LOG2_S};
 use super::sitelist::SiteList;
 
 /// Per-chunk context H needs from the store: the chunk's callset site lists
@@ -172,6 +176,14 @@ struct Raw {
     missing: Option<Vec<u8>>,
     fields: Vec<Vec<u8>>,
     extras: Vec<u8>,
+    /// The hot chunk's haplotype coding, rebuilt verbatim by `h_decode`.
+    coding: HapCoding,
+}
+
+/// Whether the H-stored chunk `stored` was a hap-dictionary chunk (flag bit
+/// 1), without parsing it.
+pub fn stored_is_dict(stored: &[u8]) -> bool {
+    stored.first().is_some_and(|f| f & 2 != 0)
 }
 
 impl Raw {
@@ -190,7 +202,11 @@ impl Raw {
             .chain(self.fields.iter().map(|f| &f[..]))
             .chain([&self.extras[..]])
             .collect();
-        let mut out = vec![self.missing.is_some() as u8];
+        let coding_bits = match self.coding {
+            HapCoding::Legacy => 0,
+            HapCoding::Dict { log2_s } => 2 | ((log2_s - MIN_LOG2_S) << 2),
+        };
+        let mut out = vec![self.missing.is_some() as u8 | coding_bits];
         for v in [
             self.n_haps,
             self.n_snp,
@@ -212,19 +228,29 @@ impl Raw {
 
     fn parse(stored: &[u8]) -> Result<Self, ChunkError> {
         let (&flags, rest) = stored.split_first().ok_or(bad("h: empty"))?;
-        // Bits 1..8 are reserved for a future hot coding.
-        if flags > 1 {
-            return Err(bad("h: reserved flag bits set"));
-        }
+        // Bit 1 marks a hap-dictionary chunk, bits 2..5 its window size;
+        // bits 5..8 are reserved.
+        let coding = match flags >> 1 {
+            0 => HapCoding::Legacy,
+            f if f & 1 == 1 && f >> 1 <= MAX_LOG2_S - MIN_LOG2_S => HapCoding::Dict {
+                log2_s: MIN_LOG2_S + (f >> 1),
+            },
+            _ => return Err(bad("h: reserved flag bits set")),
+        };
+        let has_missing = flags & 1 == 1;
         let mut r = Rd::new(rest);
         let mut raw = Raw {
             n_haps: r.u32()?,
             n_snp: r.u32()?,
             n_orig: r.u32()?,
             n_cont: r.u32()?,
+            coding,
             ..Raw::default()
         };
         let n_fields = r.u32()? as usize;
+        if n_fields > 0 && matches!(coding, HapCoding::Dict { .. }) {
+            return Err(bad("h: dictionary chunk with FORMAT fields"));
+        }
         let n_sites = (raw.n_snp as u64) + raw.n_orig as u64 + raw.n_cont as u64;
         if raw.n_haps > MAX_HAPS
             || n_sites > MAX_SITES as u64
@@ -237,7 +263,7 @@ impl Raw {
         let calls = n_sites * raw.n_haps as u64;
         let caps: Vec<u64> = [5 * n_sites, 5 * (calls + raw.n_haps as u64)]
             .into_iter()
-            .chain((flags == 1).then_some(5 * (calls + raw.n_haps as u64)))
+            .chain(has_missing.then_some(5 * (calls + raw.n_haps as u64)))
             .chain((0..n_fields).map(|_| FIELD_CAP_PER_CALL * calls + FIELD_CAP_HEAD))
             .chain([10 * n_sites])
             .collect();
@@ -267,7 +293,7 @@ impl Raw {
         let mut next = || cols.next().unwrap();
         raw.sites = next()?;
         raw.calls = next()?;
-        raw.missing = (flags == 1).then(&mut next).transpose()?;
+        raw.missing = has_missing.then(&mut next).transpose()?;
         raw.fields = (0..n_fields).map(|_| next()).collect::<Result<_, _>>()?;
         raw.extras = next()?;
         drop(cols);
@@ -337,6 +363,7 @@ pub fn h_encode(hot: &[u8], ctx: &HCtx, level: i32) -> Result<Vec<u8>, ChunkErro
     let mut raw = Raw {
         n_haps: v.n_haps(),
         n_snp,
+        coding: v.hap_coding(),
         ..Raw::default()
     };
 
@@ -753,13 +780,17 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
         .zip(&values)
         .map(|(&is_float, v)| (is_float, v.as_slice()))
         .collect();
-    encode_hap_major(&snp, &indel, raw.n_haps, ploidy, &car, &mis, &fields)
+    encode_hap_major(
+        &snp, &indel, raw.n_haps, ploidy, &car, &mis, &fields, raw.coding,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::chunk::tests::{gen_chunk, gen_chunk_with_fields};
-    use super::super::chunk::{ChunkIn, FormatIn, encode_chunk};
+    use super::super::chunk::{
+        ChunkIn, FormatIn, choose_coding, chunk_uses_hap_dict, encode_chunk, encode_chunk_with,
+    };
     use super::super::sitelist::{self, SiteListLayout};
     use super::*;
     use proptest::prelude::*;
@@ -1091,7 +1122,7 @@ mod tests {
             vec![row(5, 1, (0..n_haps).collect(), vec![])],
             vec![],
         ));
-        let hot = encode_chunk(&fx.chunk);
+        let hot = encode_chunk_with(&fx.chunk, HapCoding::Legacy);
         let sl = SiteListLayout::parse(&fx.snp).unwrap();
         let il = SiteListLayout::parse(&fx.indel).unwrap();
         let ctx = |is_float| HCtx {
@@ -1114,6 +1145,80 @@ mod tests {
         );
         let e = h_decode(&stored, &ctx(&is_float)).unwrap_err();
         assert!(format!("{e:?}").contains("too many calls"), "{e:?}");
+    }
+
+    /// A chunk the router sends to the hap dictionary.
+    fn dict_routed() -> ChunkIn {
+        let n_haps = 512;
+        let snp = (0..300u32)
+            .map(|i| {
+                let carriers = (0..n_haps)
+                    .filter(|h| (i * 7 + (h % 4) * 3) % 5 == 0)
+                    .collect();
+                row(i * 10, 1, carriers, vec![])
+            })
+            .collect();
+        base(n_haps, snp, vec![])
+    }
+
+    /// Dictionary chunks (shared haplotypes) round-trip too: H stores calls
+    /// and the hot coding, and decodes to the exact hot bytes.
+    #[test]
+    fn h_hapdict_chunk() {
+        let c = dict_routed();
+        assert!(matches!(choose_coding(&c), HapCoding::Dict { .. }));
+        assert!(chunk_uses_hap_dict(&encode_chunk(&c)));
+        roundtrip(c);
+    }
+
+    /// `stored_uses_hap_dict` reads the dictionary bit from the hot header,
+    /// the H flags byte and the head of a Z frame, for dictionary and legacy
+    /// chunks alike.
+    #[test]
+    fn stored_uses_hap_dict_per_codec() {
+        use super::super::cold::{Codec, stored_uses_hap_dict, z_encode};
+        for want in [true, false] {
+            let mut c = if want {
+                dict_routed()
+            } else {
+                base(8, vec![row(0, 1, vec![1, 2, 3], vec![])], vec![])
+            };
+            if !want {
+                // FORMAT fields force legacy.
+                c.format = vec![FormatIn {
+                    is_float: false,
+                    values: c.snp.iter().map(|s| vec![0; s.carriers.len()]).collect(),
+                }];
+            }
+            let fx = fixture(c);
+            let hot = encode_chunk(&fx.chunk);
+            assert_eq!(chunk_uses_hap_dict(&hot), want);
+            assert_eq!(stored_uses_hap_dict(Codec::Hot, &hot), Ok(want));
+            assert_eq!(stored_uses_hap_dict(Codec::Z, &z_encode(&hot, 3)), Ok(want));
+            with_ctx(&fx, |ctx| {
+                let h = h_encode(&hot, ctx, 3).unwrap();
+                assert_eq!(stored_uses_hap_dict(Codec::H, &h), Ok(want));
+            });
+        }
+        assert!(stored_uses_hap_dict(Codec::Z, b"not zstd").is_err());
+    }
+
+    /// H stores the hot coding, so it is a bijection whatever `choose_coding`
+    /// would pick today: legacy for a chunk the router sends to the
+    /// dictionary, and every supported dictionary window.
+    #[test]
+    fn h_keeps_the_hot_coding() {
+        let fx = fixture(dict_routed());
+        let codings = [HapCoding::Legacy]
+            .into_iter()
+            .chain((MIN_LOG2_S..=MAX_LOG2_S).map(|log2_s| HapCoding::Dict { log2_s }));
+        for coding in codings {
+            let hot = encode_chunk_with(&fx.chunk, coding);
+            with_ctx(&fx, |ctx| {
+                let stored = h_encode(&hot, ctx, 3).unwrap();
+                assert_eq!(h_decode(&stored, ctx).unwrap(), hot, "{coding:?}");
+            });
+        }
     }
 
     #[test]
@@ -1153,15 +1258,24 @@ mod tests {
     #[test]
     fn h_reserved_flag_bits_are_corruption() {
         let fx = fixture(base(6, vec![row(1, 0, vec![0, 5], vec![])], vec![]));
-        let hot = encode_chunk(&fx.chunk);
+        let hot = encode_chunk_with(&fx.chunk, HapCoding::Legacy);
         with_ctx(&fx, |ctx| {
             let stored = h_encode(&hot, ctx, 3).unwrap();
-            assert_eq!(stored[0] & !1, 0, "encoder writes reserved bits as 0");
-            for bit in 1..8 {
+            assert_eq!(stored[0] & !1, 0, "encoder writes a legacy chunk as 0");
+            for bit in 5..8 {
                 let mut bad = stored.clone();
                 bad[0] |= 1 << bit;
                 assert!(h_decode(&bad, ctx).is_err(), "bit {bit}");
             }
+            // Bit 1 (with window bits 2..5) names a hap dictionary: a valid
+            // stored chunk, but not the legacy hot bytes.
+            let mut dict = stored.clone();
+            dict[0] |= 2 | (3 << 2);
+            assert_ne!(h_decode(&dict, ctx).ok(), Some(hot.clone()));
+            // A window past the supported range is corruption.
+            let mut bad = stored.clone();
+            bad[0] |= 2 | (7 << 2);
+            assert!(h_decode(&bad, ctx).is_err());
         });
     }
 

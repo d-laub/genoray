@@ -7,7 +7,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::{OwnedRecord, build_svar3_store};
+use common::{OwnedRecord, build_svar3_store, build_svar3_store_coded};
 use genoray_core::svar3::layout::Paths3;
 use genoray_core::svar3::meta::Meta3;
 use genoray_core::svar3::reader::{
@@ -340,13 +340,30 @@ fn read_u64s(p: &Path) -> Vec<u64> {
 #[test]
 fn corrupt_hap_run_is_err() {
     let dir = tempdir().unwrap();
-    let recs = vec![
-        rec(5, b"A", b"C", vec![1, 0, 0, 1]),
-        rec(6, b"A", b"C", vec![1, 0, 0, 0]),
-        rec(7, b"A", b"C", vec![1, 0, 0, 0]),
-        rec(8, b"A", b"C", vec![0, 1, 1, 0]),
-    ];
-    let (store, meta) = store_of(dir.path(), 2, 100, 2, &recs);
+    // Sites 5..8 are sparse (haps 0 and 1); the rest are pseudo-random dense
+    // sites over 48-hap blocks, so every hap differs from the others, a hap
+    // dictionary saves nothing, and the chunks stay legacy (a dictionary
+    // chunk has no `hap_index` to corrupt).
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut recs: Vec<_> = (5..9i64)
+        .map(|pos| {
+            let mut gt = vec![0; 96];
+            gt[if pos == 8 { 1 } else { 0 }] = 1;
+            rec(pos, b"A", b"C", gt)
+        })
+        .collect();
+    recs.extend((0..96i64).map(|i| {
+        let gt = (0..96)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 33) & 1) as i32
+            })
+            .collect();
+        rec(20 + i, b"A", b"C", gt)
+    }));
+    let (store, meta) = store_of(dir.path(), 48, 1000, 48, &recs);
     let p = Paths3::new(&store, CHROM);
     let (offs, lens) = (
         read_u64s(&p.chunk_offset_bin()),
@@ -359,6 +376,7 @@ fn corrupt_hap_run_is_err() {
     // (3 totals, 3 widths, 1 pad), then the records. Set every record bit
     // to one: hap 0's entries exceed the totals.
     let o = offs[0] as usize;
+    assert_eq!(all[o + 6] & 1, 0, "chunk must be legacy");
     let hi_off = o + u32::from_le_bytes(all[o + 56..o + 60].try_into().unwrap()) as usize;
     let hi_len = u32::from_le_bytes(all[o + 60..o + 64].try_into().unwrap()) as usize;
     for b in &mut all[hi_off + 16..hi_off + hi_len] {
@@ -379,7 +397,7 @@ fn corrupt_hap_run_is_err() {
             assert!(matches!(e, ReadError::Corrupt(_)), "hap {hap}: {e}");
         }
         reader
-            .dense_slab(&pos, None, &[2, 3], SlabLayout::Hap, &mut [0u8; 8])
+            .dense_slab(&pos, None, &[50, 51], SlabLayout::Hap, &mut [0u8; 8])
             .unwrap();
     }
 }
@@ -476,4 +494,206 @@ fn appended_callset_unknown_is_missing() {
             assert_eq!(got, want, "tile {tile} markers {pos:?}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hap dictionary: `dense_slab` equals the legacy coding's.
+
+/// The same calls written with every chunk forced to a dictionary (each
+/// window size) and forced to the legacy coding read identically through
+/// `dense_slab`: random markers (including between sites and inside
+/// deletions), both layouts, random hap selections with repeats (more than
+/// `SLAB_HAP_CHUNK` of them, so the selection is split across tasks), random
+/// `alleles`.
+#[test]
+fn dict_dense_slab_equals_legacy() {
+    use genoray_core::svar3::chunk::{HapCoding, chunk_uses_hap_dict};
+    use genoray_core::svar3::hapdict::{MAX_LOG2_S, MIN_LOG2_S};
+    let mut x = 0xD1B5_4A32_D192_ED03u64;
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) % n
+    };
+    // 90 samples = 180 haps in one block (> 128), copying 6 founders with
+    // sparse flips, no-calls and a few indels.
+    let (n_samples, n_haps) = (90usize, 180usize);
+    let n_sites = 150i64;
+    let founders: Vec<Vec<i32>> = (0..n_sites)
+        .map(|_| (0..6).map(|_| (rnd(4) == 0) as i32).collect())
+        .collect();
+    let recs: Vec<OwnedRecord> = (0..n_sites)
+        .map(|i| {
+            let gt: Vec<i32> = (0..n_haps)
+                .map(|h| match rnd(100) {
+                    0 => -1,
+                    1 => 1 - founders[i as usize][h % 6],
+                    _ => founders[i as usize][h % 6],
+                })
+                .collect();
+            let pos = 10 + 3 * i;
+            if i % 11 == 5 {
+                rec(pos, b"ACC", b"A", gt)
+            } else {
+                rec(pos, b"A", BASES[1 + (i % 3) as usize..][..1].as_ref(), gt)
+            }
+        })
+        .collect();
+    let names: Vec<String> = (0..n_samples).map(|i| format!("s{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let dir = tempdir().unwrap();
+    let mut readers = Vec::new();
+    let codings = std::iter::once(HapCoding::Legacy)
+        .chain((MIN_LOG2_S..=MAX_LOG2_S).map(|log2_s| HapCoding::Dict { log2_s }));
+    for (j, coding) in codings.enumerate() {
+        let d = dir.path().join(format!("s{j}"));
+        fs::create_dir(&d).unwrap();
+        let (store, meta) = build_svar3_store_coded(
+            &d,
+            CHROM,
+            &names,
+            2,
+            200,
+            n_haps as u32,
+            &recs,
+            Some(coding),
+        );
+        // The forced coding really is what is on disk, in every chunk.
+        let p = Paths3::new(&store, CHROM);
+        let (offs, lens) = (
+            read_u64s(&p.chunk_offset_bin()),
+            read_u32s(&p.chunk_len_bin()),
+        );
+        let all = fs::read(p.chunks_bin()).unwrap();
+        let mut n_chunks = 0;
+        for (&o, &l) in offs.iter().zip(&lens).filter(|(_, l)| **l > 0) {
+            n_chunks += 1;
+            let bytes = &all[o as usize..o as usize + l as usize];
+            assert_eq!(
+                chunk_uses_hap_dict(bytes),
+                coding != HapCoding::Legacy,
+                "{coding:?}"
+            );
+        }
+        assert!(n_chunks > 1, "needs several tiles");
+        readers.push(ContigReader3::open(&store, CHROM, &meta).unwrap());
+    }
+    let max_pos = 10 + 3 * n_sites as u32 + 6;
+    let mut seen = [false; 256];
+    for case in 0..40 {
+        let mut pos: Vec<u32> = (0..1 + rnd(120))
+            .map(|_| rnd(max_pos as u64) as u32)
+            .collect();
+        pos.sort_unstable();
+        pos.dedup();
+        let alleles: Option<Vec<u8>> =
+            (case % 2 == 0).then(|| pos.iter().map(|_| BASES[rnd(4) as usize]).collect());
+        let haps: Vec<u32> = (0..1 + rnd(300))
+            .map(|_| rnd(n_haps as u64) as u32)
+            .collect();
+        for layout in [SlabLayout::Site, SlabLayout::Hap] {
+            let mut want = vec![0u8; pos.len() * haps.len()];
+            readers[0]
+                .dense_slab(&pos, alleles.as_deref(), &haps, layout, &mut want)
+                .unwrap();
+            want.iter().for_each(|&c| seen[c as usize] = true);
+            for (r, log2_s) in readers[1..].iter().zip(MIN_LOG2_S..=MAX_LOG2_S) {
+                let mut got = vec![0xAAu8; want.len()];
+                r.dense_slab(&pos, alleles.as_deref(), &haps, layout, &mut got)
+                    .unwrap();
+                assert!(got == want, "case {case} log2_s {log2_s} {layout:?}");
+            }
+        }
+    }
+    for code in [SLAB_ALT, SLAB_MISSING, SLAB_GAP, SLAB_REF] {
+        assert!(seen[code as usize], "code {code} never read");
+    }
+}
+
+/// Every single-byte corruption of a dictionary chunk's first window's
+/// patterns reads the same on every call (the decoded-pattern cache never
+/// holds a pattern its decode rejected, nor changes a result), errs rather
+/// than panics, and at least one such corruption errs.
+#[test]
+fn dict_corrupt_pattern_reads_same_every_call() {
+    use genoray_core::svar3::chunk::{HapCoding, chunk_uses_hap_dict};
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) % n
+    };
+    let (n_samples, n_haps) = (40usize, 80usize);
+    let founders: Vec<Vec<i32>> = (0..40)
+        .map(|_| (0..5).map(|_| (rnd(3) == 0) as i32).collect())
+        .collect();
+    let recs: Vec<OwnedRecord> = (0..40i64)
+        .map(|i| {
+            let gt = (0..n_haps)
+                .map(|h| match rnd(60) {
+                    0 => -1,
+                    1 => 1 - founders[i as usize][h % 5],
+                    _ => founders[i as usize][h % 5],
+                })
+                .collect();
+            rec(10 + 2 * i, b"A", b"C", gt)
+        })
+        .collect();
+    let names: Vec<String> = (0..n_samples).map(|i| format!("s{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let dir = tempdir().unwrap();
+    let (store, meta) = build_svar3_store_coded(
+        dir.path(),
+        CHROM,
+        &names,
+        2,
+        1000,
+        n_haps as u32,
+        &recs,
+        Some(HapCoding::Dict { log2_s: 3 }),
+    );
+    let p = Paths3::new(&store, CHROM);
+    let o = read_u64s(&p.chunk_offset_bin())[0] as usize;
+    let clean = fs::read(p.chunks_bin()).unwrap();
+    assert!(chunk_uses_hap_dict(&clean[o..]));
+    // `hap_runs` (offset, length) at header byte 64; window 0's block starts
+    // it: `w_ix` (6 bits), `w_k` (6), `U` (`w_k`), the id column, the
+    // pattern index, then the patterns, up to window 1's block (the second
+    // `hap_index` entry).
+    let rd = |at: usize| u32::from_le_bytes(clean[at..at + 4].try_into().unwrap()) as usize;
+    let runs = o + rd(o + 64);
+    let end = runs + rd(o + rd(o + 56) + 4);
+    let head = u64::from_le_bytes(clean[runs..runs + 8].try_into().unwrap());
+    let (w_ix, w_k) = ((head & 63) as usize, (head >> 6 & 63) as usize);
+    let u = (head >> 12) as usize & ((1 << w_k) - 1);
+    let pats = runs + (12 + w_k + n_haps * w_k + u * w_ix) / 8;
+    assert!(pats < end, "window 0 has patterns");
+
+    let pos: Vec<u32> = (0..8).map(|i| 10 + 2 * i).collect();
+    let haps: Vec<u32> = (0..n_haps as u32).collect();
+    let read = |r: &ContigReader3, haps: &[u32]| {
+        let mut got = vec![0u8; pos.len() * haps.len()];
+        r.dense_slab(&pos, None, haps, SlabLayout::Hap, &mut got)
+            .map(|()| got)
+            .map_err(|e| e.to_string())
+    };
+    let mut n_err = 0;
+    for at in pats..end {
+        for flip in [0xFFu8, 0x55] {
+            let mut bad = clean.clone();
+            bad[at] ^= flip;
+            fs::write(p.chunks_bin(), &bad).unwrap();
+            let r = ContigReader3::open(&store, CHROM, &meta).unwrap();
+            // A few haps first (fills part of the cache), then all, twice.
+            let first = read(&r, &haps[..3]);
+            let all = read(&r, &haps);
+            assert_eq!(read(&r, &haps[..3]), first, "byte {at} ^ {flip:#x}");
+            assert_eq!(read(&r, &haps), all, "byte {at} ^ {flip:#x}");
+            n_err += all.is_err() as usize;
+        }
+    }
+    assert!(n_err > 0, "no corruption was caught");
+    fs::write(p.chunks_bin(), &clean).unwrap();
 }
