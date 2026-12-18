@@ -863,11 +863,7 @@ mod tests {
             ploidy: fx.chunk.ploidy as u8,
             format_is_float: &is_float,
         };
-        let pairs = |l: &SiteList| -> Vec<(u32, u32)> {
-            let (p, k) = l.decode_all();
-            p.into_iter().zip(k).collect()
-        };
-        let (sp, ip) = (pairs(&sv), pairs(&iv));
+        let (sp, ip) = (sv.decode_pairs(), iv.decode_pairs());
         f(&ctx(None, None));
         f(&ctx(Some(&sp), Some(&ip)))
     }
