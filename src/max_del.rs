@@ -110,8 +110,10 @@ fn dense_max_del_scalar(contig_dir: &Path) -> Result<u32, ConversionError> {
 fn read_keys(path: &Path) -> Result<Vec<u32>, ConversionError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(source) => Err(ConversionError::Io {

@@ -202,8 +202,7 @@ pub fn id83_code(seq: &[u8], pos0: usize, refa: &[u8], alta: &[u8]) -> u8 {
     }
     let sb = if ilen < 5 { ilen } else { 5 };
     let si = sb - 2; // 0..3
-    let rep;
-    if is_del {
+    let rep = if is_del {
         // microhomology (SigProfilerMatrixGenerator): the longer of
         // 3' = longest prefix of unit[..ilen-1] matching the reference right
         //      after the deletion, seq[scan + ilen..]
@@ -228,10 +227,10 @@ pub fn id83_code(seq: &[u8], pos0: usize, refa: &[u8], alta: &[u8]) -> u8 {
         if n_rep == 0 {
             return UNCLASSIFIED; // _REF_MISMATCH
         }
-        rep = n_rep - 1;
+        n_rep - 1
     } else {
-        rep = n_rep;
-    }
+        n_rep
+    };
     let rep = if rep > 5 { 5 } else { rep };
     ID83_LUTS.idr[if is_del { 0 } else { 1 }][si][rep]
 }
@@ -251,7 +250,7 @@ const DBS78_LABELS: [&str; 78] = [
 // Only exercised by the exhaustive test below; not otherwise called from
 // production code, hence the narrow dead_code allow for non-test builds.
 #[allow(dead_code)]
-const BASES_ACGT: [u8; 4] = [b'A', b'C', b'G', b'T'];
+const BASES_ACGT: [u8; 4] = *b"ACGT";
 
 /// ACGT base -> 2-bit index (A=0 C=1 G=2 T=3), for indexing `DBS78_LUT`.
 /// Labels contain only ACGT, so the fallthrough is unreachable.

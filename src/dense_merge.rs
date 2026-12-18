@@ -282,8 +282,10 @@ mod tests {
 
     fn read_u32(path: &Path) -> Vec<u32> {
         let b = fs::read(path).unwrap();
-        b.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect()
     }
 
@@ -453,16 +455,20 @@ mod tests {
     fn read_i32(path: &Path) -> Vec<i32> {
         let bytes = fs::read(path).unwrap();
         bytes
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
             .collect()
     }
 
     fn read_f32(path: &Path) -> Vec<f32> {
         let bytes = fs::read(path).unwrap();
         bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect()
     }
 

@@ -253,8 +253,7 @@ fn scan_file(
 ) -> Result<ScanStats, ConversionError> {
     let bytes = read_staged_bytes(path)?;
     let mut stats = ScanStats::empty();
-    for chunk in bytes.chunks_exact(4) {
-        let arr: [u8; 4] = chunk.try_into().unwrap();
+    for &arr in bytes.as_chunks::<4>().0 {
         let v = decode_elem(arr, is_float);
         if treat_missing && is_staged_missing(v, is_float) {
             stats.has_missing = true;
@@ -459,8 +458,7 @@ fn rewrite_file(
     let width = dtype.width_bytes().unwrap_or(4);
     let n_elems = bytes.len() / 4;
     let mut out = Vec::with_capacity(n_elems * width);
-    for chunk in bytes.chunks_exact(4) {
-        let arr: [u8; 4] = chunk.try_into().unwrap();
+    for &arr in bytes.as_chunks::<4>().0 {
         let v = decode_elem(arr, is_float);
         let is_missing = treat_missing && is_staged_missing(v, is_float);
         encode(&mut out, dtype, v, is_missing);
@@ -649,8 +647,10 @@ mod tests {
         let path = root.join("chr1/fields/info/DP/var_key_snp/values.bin");
         let bytes = read_values_bin(&path);
         let words: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         assert_eq!(words, vec![0u16, 254, 255, u16::MAX]);
     }
@@ -688,8 +688,10 @@ mod tests {
         let bytes = read_values_bin(&path);
         assert_eq!(bytes.len(), 3 * 2);
         let words: Vec<half::f16> = bytes
-            .chunks_exact(2)
-            .map(|c| half::f16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| half::f16::from_le_bytes(c))
             .collect();
         assert_eq!(words[0].to_f32(), 0.0);
         assert_eq!(words[1].to_f32(), 65504.0);
@@ -765,8 +767,10 @@ mod tests {
         let path = root.join("chr1/fields/info/SC2/var_key_snp/values.bin");
         let bytes = read_values_bin(&path);
         let decoded: Vec<i16> = bytes
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
             .collect();
         assert_eq!(decoded, vec![-200i16, 0, 100]);
     }

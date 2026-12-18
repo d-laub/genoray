@@ -20,7 +20,7 @@ use genoray_core::svar3::sitelist::SiteListLayout;
 use proptest::prelude::*;
 use tempfile::tempdir;
 
-const BASES: [u8; 4] = [b'A', b'C', b'T', b'G'];
+const BASES: [u8; 4] = *b"ACTG";
 const CHROM: &str = "chr1";
 
 fn names(prefix: &str, n: usize) -> Vec<String> {

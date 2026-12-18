@@ -17,7 +17,7 @@ use genoray_core::svar3::reader::{
 use proptest::prelude::*;
 use tempfile::tempdir;
 
-const BASES: [u8; 4] = [b'A', b'C', b'T', b'G'];
+const BASES: [u8; 4] = *b"ACTG";
 const CHROM: &str = "chr1";
 
 fn store_of(
@@ -321,16 +321,20 @@ fn empty_and_absent() {
 fn read_u32s(p: &Path) -> Vec<u32> {
     fs::read(p)
         .unwrap()
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
         .collect()
 }
 
 fn read_u64s(p: &Path) -> Vec<u64> {
     fs::read(p)
         .unwrap()
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| u64::from_le_bytes(c))
         .collect()
 }
 

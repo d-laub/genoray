@@ -335,11 +335,7 @@ impl DenseField {
 
     /// Number of samples this buffer covers.
     pub fn num_samples(&self) -> usize {
-        if self.stride == 0 {
-            0
-        } else {
-            self.values.len() / self.stride
-        }
+        self.values.len().checked_div(self.stride).unwrap_or(0)
     }
 }
 

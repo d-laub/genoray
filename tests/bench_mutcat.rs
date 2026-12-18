@@ -49,7 +49,7 @@ struct Owned {
 }
 
 fn make_workload(n_samples: usize, ploidy: usize, n_records: usize) -> Vec<Owned> {
-    const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+    const BASES: [u8; 4] = *b"ACGT";
     let n_haps = n_samples * ploidy;
     let mut rng = Lcg(0x9E3779B97F4A7C15);
     let mut out = Vec::with_capacity(n_records);
