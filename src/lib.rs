@@ -1876,6 +1876,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::orchestrator::VCF_LIST_DENSE_CHANNEL_CAP,
     )?;
     m.add("SVAR3_MAX_HOT", svar3::cold::MAX_HOT)?;
+    #[cfg(feature = "conversion")]
     m.add(
         "VCF_LIST_CONCURRENT_CHROMS",
         crate::orchestrator::VCF_LIST_CONCURRENT_CHROMS,
@@ -1885,6 +1886,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::py_query::PyContigReader>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyContigReader3>()?;
+    #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyChunkCache3>()?;
     m.add_class::<crate::py_query_ranges::PyRangesQuery>()?;
     m.add_class::<crate::py_svar1_query::PySvar1Reader>()?;
