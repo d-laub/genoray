@@ -1286,13 +1286,14 @@ impl PyContigReader3 {
     /// ([`OpenOptions3`]); `ValueError` on a store without checksums.
     /// `cache`: the store-wide decoded-chunk cache of cold stores
     /// (`OpenOptions3::cache`; per-query view caches can pin up to 64
-    /// decoded chunks per concurrent task beyond its budget).
+    /// decoded chunks per concurrent task beyond its budget); omitted: a
+    /// private default-budget cache (one reader used alone).
     #[new]
-    #[pyo3(signature = (store, contig, cache, verify_checksums=false))]
+    #[pyo3(signature = (store, contig, cache=None, verify_checksums=false))]
     fn new(
         store: String,
         contig: String,
-        cache: PyRef<'_, PyChunkCache3>,
+        cache: Option<PyRef<'_, PyChunkCache3>>,
         verify_checksums: bool,
     ) -> PyResult<Self> {
         let store = Path::new(&store);
@@ -1305,7 +1306,7 @@ impl PyContigReader3 {
             .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
         let opts = OpenOptions3 {
             verify_checksums,
-            cache: cache.0.clone(),
+            cache: cache.map_or_else(|| OpenOptions3::default().cache, |c| c.0.clone()),
         };
         let inner = guard(|| ContigReader3::open_with(store, &contig, &meta, opts))?.map_err(
             |e| match e.kind() {
