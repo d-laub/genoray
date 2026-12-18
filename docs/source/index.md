@@ -2,6 +2,7 @@
 :hidden: true
 
 svar
+svar3-format
 api
 ```
 

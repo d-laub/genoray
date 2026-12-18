@@ -299,6 +299,9 @@ a genoray that does not know it refuses the store by name. `compress` and
 `decompress` keep each chunk's coding, so a cold store of dictionary chunks
 needs `hap_dict` as well as `cold_chunks`.
 
+The byte-level layout of an SVAR3 store is specified in
+{doc}`svar3-format`.
+
 ## Mutational signatures (SBS-96 / DBS-78 / ID-83)
 
 `SparseVar` and its next-gen successor `SparseVar2` both support COSMIC-style

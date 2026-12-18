@@ -1289,6 +1289,8 @@ genoray raises standard Python builtins, by category:
 
 ## SparseVar3 (`.svar3`) — quick reference
 
+The on-disk byte layout is specified in `docs/source/svar3-format.md` (published as the "SVAR3 on-disk format" docs page).
+
 `SparseVar3` is the tiled successor to SVAR2: calls are stored per genomic
 tile and haplotype block (`tile_size` bp x `block_size` haplotypes), and
 no-calls (`./.`, `./1`) are recorded separately from calls. Coordinates are
