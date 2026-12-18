@@ -2691,3 +2691,19 @@ fewer bytes. The 8-thread wall-clock excess over the instruction ratio (GDC
 1.3 to 1.9 in the Rust driver, 1.93 in Python at load 1500) comes from
 scheduling noise and from the serial plain-row build, which every worker waits
 on. Gate 2 now also passes on GDC+VAF, which failed at 0.506 before.
+
+Conversion (hot writer, `encode_chunk` now through the hap-major encoder),
+compared with main b35357c. Instructions come from callgrind, one thread, whole
+Python process; GDC is `from_svar2` on chr22:16-21 Mb with VAF. Wall-clock is
+the median of 5 interleaved full runs on 8 CPUs at load 400-500.
+
+| | from_vcf kgp22 5 Mb | from_svar2 GDC |
+|---|---|---|
+| instructions vs main | 1.017x | 0.99x |
+| wall-clock vs main | 0.94x | 0.84x |
+
+`encode_chunk` itself costs 2.2x main on kgp (2.75G vs 1.24G instructions,
+3% of the conversion), because every call is materialised hap-major, and
+0.89x on GDC. The output chunks are byte-identical to main's (and pinned by a
+golden CRC). `compress` (cold write, 8 CPUs) takes a median 5.9 s on GDC and
+12.3 s on kgp22.
