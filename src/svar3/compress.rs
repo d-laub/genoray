@@ -50,8 +50,9 @@ use super::write::{
 /// chunks. A single chunk larger than this forms a batch of its own.
 pub const BATCH_BYTES: u64 = 64 << 20;
 
-/// Bytes of plain site rows a rewrite may keep per contig (the H decoder
-/// reads the compact lists row by row beyond this).
+/// Budget of a rewrite's plain-only cache, per contig: half of it holds
+/// plain site rows (resident and being built); the H decoder reads the
+/// compact lists row by row beyond that.
 const PLAIN_ROWS_BYTES: u64 = 1 << 30;
 
 /// What a rewrite does to each chunk and site list.

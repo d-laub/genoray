@@ -236,9 +236,28 @@ Measure during phase 1 and keep only if it saves at least 5% **[call]**.
 The cache size is an explicit constructor argument, `SparseVar3(path, *,
 chunk_cache: int | str = "512MiB")` **[call]**, never an environment
 variable. The budget is store-wide, not per contig. It also covers the
-expanded (plain-row) site lists the H decoder reads: they are charged to the
-same budget as evictable LRU entries (recycled across contigs by a
-genome-wide pass); a list over half the budget is read in compact form. `with_fields` builds a new `SparseVar3` with its own cache of the same
+expanded (plain-row) site lists the H decoder reads (8 bytes per site row):
+
+- Plain rows, resident plus builds in flight, are capped at half the budget
+  (the plain share); decoded chunks use the rest and never evict plain rows.
+  Plain lists evict each other least recently used (a genome-wide pass
+  recycles them across contigs).
+- A list is built by one task at a time, outside the cache lock (and without
+  rayon, see the reader's deadlock note), its bytes reserved against the
+  plain share first. A task that wants a list being built decodes against
+  the compact list rather than wait. So the transient build memory is inside
+  the budget: chunks + plain rows + builds in flight <= the budget.
+- The H decoder reads the compact list instead of building one when the list
+  is over the plain share, when in-flight builds hold the share, or when the
+  list was evicted and rebuilding it would evict another list before half a
+  budget of *first* builds (lists never built before) happened since its
+  eviction. Rebuilds do not count toward that turnover, so lists that do not
+  fit together (several callsets, SNP + indel) cannot thrash: the resident
+  ones stay and the rest are read compact. A sequential genome-wide pass
+  still recycles the share contig by contig (each contig's lists are first
+  builds). Measurements: the cold-tier fix report, "Escalated fix".
+
+`with_fields` builds a new `SparseVar3` with its own cache of the same
 budget (not shared with the parent). Each concurrent query task additionally
 pins up to 64 decoded chunks past eviction. Batch reads (`decode`, `dense_slab`, `region_counts` over many
 regions) decode the chunks they need in parallel, one task per chunk.

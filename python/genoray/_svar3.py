@@ -97,10 +97,14 @@ class SparseVar3:
             hot chunks are memory-mapped and never cached. The budget is
             store-wide: one cache, shared by all contigs of this object. It
             also covers the expanded site lists that cold haplotype chunks
-            decode against; they are cache entries like chunks, evicted
-            least-recently-used (so a genome-wide pass recycles them), and a
-            list over half the budget is not cached but read in compact
-            form, slower but correct.
+            decode against (8 bytes per site): those take at most half the
+            budget, counting lists being built, and evict each other
+            least-recently-used (so a genome-wide pass recycles them);
+            decoded chunks use the rest. Each list is built by one thread at
+            a time. A list that does not fit, is being built, or was evicted
+            recently is read in compact form instead (slower per chunk, but
+            no repeated rebuilds), so chunks, site lists and builds in
+            flight together stay within the budget.
             Each concurrent query task also keeps the chunks it is reading
             (up to 64 decoded chunks) alive past eviction, so peak memory can
             exceed the budget by that much per concurrent task. `with_fields`

@@ -1286,9 +1286,10 @@ impl PyChunkCache3 {
         Self(std::sync::Arc::new(super::cold::ChunkCache::new(max_bytes)))
     }
 
-    /// Owner ids with resident plain site rows, and their bytes. Test hook.
+    /// Owner ids with resident plain site rows, their bytes, and the number
+    /// of plain-list builds so far. Test hooks.
     #[pyo3(name = "_plain_stats")]
-    fn plain_stats(&self) -> (Vec<u32>, u64) {
+    fn plain_stats(&self) -> (Vec<u32>, u64, u64) {
         self.0.plain_stats()
     }
 

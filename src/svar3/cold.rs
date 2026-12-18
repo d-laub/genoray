@@ -10,10 +10,11 @@
 //! the rebuilt bytes.
 //!
 //! The reader decodes a cold chunk on first touch into a [`ChunkCache`], a
-//! byte-bounded LRU of decoded chunks shared by all threads of a reader.
+//! byte-bounded LRU of decoded chunks (and H's plain site rows) shared by
+//! all the contig readers of a store.
 //! Hot (mmapped) chunks never touch it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -100,81 +101,149 @@ pub fn plain_key(owner: u32, list: usize) -> Key {
     (owner, u64::MAX - list as u64)
 }
 
-#[derive(Debug, Clone)]
-enum Entry {
-    Chunk(Arc<[u8]>),
-    Plain(PlainRows),
+/// Resident size of a cached value.
+trait Weigh {
+    fn weigh(&self) -> u64;
 }
 
-impl Entry {
-    fn bytes(&self) -> u64 {
-        match self {
-            Entry::Chunk(d) => d.len() as u64,
-            Entry::Plain(r) => std::mem::size_of_val(&**r) as u64,
-        }
+impl Weigh for Arc<[u8]> {
+    fn weigh(&self) -> u64 {
+        self.len() as u64
     }
 }
 
-#[derive(Debug, Default)]
-struct Lru {
-    /// key -> (entry, recency tick).
-    map: HashMap<Key, (Entry, u64)>,
+impl Weigh for PlainRows {
+    fn weigh(&self) -> u64 {
+        std::mem::size_of_val(&**self) as u64
+    }
+}
+
+/// A recency-ordered map with a byte count; eviction policy is the caller's.
+#[derive(Debug)]
+struct Lru<V> {
+    /// key -> (value, recency tick).
+    map: HashMap<Key, (V, u64)>,
     /// recency tick -> key, oldest first.
     order: BTreeMap<u64, Key>,
     tick: u64,
     bytes: u64,
 }
 
-impl Lru {
-    fn touch(&mut self, key: Key) -> Option<Entry> {
-        let (data, old) = self.map.get_mut(&key)?;
+impl<V> Default for Lru<V> {
+    fn default() -> Self {
+        Lru {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            tick: 0,
+            bytes: 0,
+        }
+    }
+}
+
+impl<V: Weigh + Clone> Lru<V> {
+    fn touch(&mut self, key: Key) -> Option<V> {
+        let (v, old) = self.map.get_mut(&key)?;
         self.order.remove(old);
         self.tick += 1;
         *old = self.tick;
         self.order.insert(self.tick, key);
-        Some(data.clone())
+        Some(v.clone())
     }
 
-    /// Evict least recently used entries until `bytes + extra <= limit`.
-    fn evict_to(&mut self, limit: u64, extra: u64) {
-        while self.bytes + extra > limit {
-            let Some((_, old)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((d, _)) = self.map.remove(&old) {
-                self.bytes -= d.bytes();
-            }
+    /// Remove the least recently used entry.
+    fn pop_oldest(&mut self) -> Option<Key> {
+        let (_, key) = self.order.pop_first()?;
+        if let Some((v, _)) = self.map.remove(&key) {
+            self.bytes -= v.weigh();
         }
+        Some(key)
     }
 
-    fn insert(&mut self, key: Key, e: Entry, limit: u64) {
-        let len = e.bytes();
-        self.evict_to(limit, len);
+    fn insert(&mut self, key: Key, v: V) {
         self.tick += 1;
         self.order.insert(self.tick, key);
-        self.map.insert(key, (e, self.tick));
-        self.bytes += len;
+        self.bytes += v.weigh();
+        if let Some((old, t)) = self.map.insert(key, (v, self.tick)) {
+            self.order.remove(&t);
+            self.bytes -= old.weigh();
+        }
     }
 }
 
-/// Byte-bounded LRU cache shared by all the contig readers of one store
-/// (each registers an owner id; entries are keyed by `(owner, row)`).
+#[derive(Debug, Default)]
+struct State {
+    chunks: Lru<Arc<[u8]>>,
+    plain: Lru<PlainRows>,
+    /// Plain lists being built now, and their total bytes (reserved).
+    building: HashSet<Key>,
+    building_bytes: u64,
+    /// Evicted plain lists -> `fresh` at their eviction.
+    evicted: HashMap<Key, u64>,
+    /// Running total of bytes of first builds (lists never built before).
+    /// Rebuilds do not count, so lists that keep evicting each other cannot
+    /// license each other's rebuilds.
+    fresh: u64,
+    /// Plain-list builds started (test hook).
+    builds: u64,
+}
+
+impl State {
+    /// Plain bytes resident or being built.
+    fn plain_used(&self) -> u64 {
+        self.plain.bytes + self.building_bytes
+    }
+}
+
+/// Byte-bounded cache shared by all the contig readers of one store (each
+/// registers an owner id; entries are keyed by `(owner, row)`).
 ///
-/// One budget covers everything the store keeps resident across queries:
-/// decoded cold chunks, and the plain-row expansions of site lists that the
-/// H codec decodes against. Both are evictable entries of the same LRU, so a
-/// genome-wide pass recycles them. A plain-row list over half the budget is
-/// not cached (the H decoder reads the compact list row by row instead). A
-/// reader that is mid-decode keeps its entries alive past eviction.
+/// One budget `B` covers everything the store keeps resident across
+/// queries: decoded cold chunks, and the plain-row expansions of site lists
+/// that the H codec decodes against (cold design §7).
+///
+/// - Plain rows (resident plus builds in flight) never exceed `B / 2`, the
+///   plain share, so they cannot crowd chunks out, and a chunk insert never
+///   evicts plain rows. Plain lists evict each other least recently used.
+///   Chunks use the rest of `B`, least recently used.
+/// - A list is built by one task at a time, outside the cache lock, with its
+///   bytes reserved against the plain share before it starts: transient
+///   build memory is inside the budget. Another task wanting the same list
+///   meanwhile does not wait: it decodes against the compact list.
+/// - The H decoder reads the compact list row by row instead of building it
+///   when the list is over the plain share, when builds in flight hold the
+///   share, or when it was evicted and rebuilding it would evict another
+///   list before `B / 2` of *first* builds (lists never built before) have
+///   happened since. Rebuilds do not count toward that turnover, so lists
+///   that do not fit together (several callsets, SNP + indel) cannot thrash:
+///   in steady state the resident ones stay and the rest are read compact.
+///   A sequential genome-wide pass still recycles the share contig by
+///   contig, since each new contig's lists are first builds.
+///
+/// A reader that is mid-decode keeps its entries alive past eviction.
 #[derive(Debug)]
 pub struct ChunkCache {
     max_bytes: u64,
-    /// Largest plain-row list kept.
+    /// The plain share: cap on plain rows resident plus being built.
     plain_cap: u64,
     /// Keep decoded chunks (false: plain rows only).
     keep_chunks: bool,
-    inner: Mutex<Lru>,
+    inner: Mutex<State>,
     next_owner: AtomicU32,
+}
+
+/// Releases a build reservation, also on unwind.
+struct Building<'a> {
+    cache: &'a ChunkCache,
+    key: Key,
+    bytes: u64,
+}
+
+impl Drop for Building<'_> {
+    fn drop(&mut self) {
+        let mut g = self.cache.lock();
+        g.building.remove(&self.key);
+        g.building_bytes -= self.bytes;
+    }
 }
 
 impl ChunkCache {
@@ -183,18 +252,18 @@ impl ChunkCache {
             max_bytes,
             plain_cap: max_bytes / 2,
             keep_chunks: true,
-            inner: Mutex::new(Lru::default()),
+            inner: Mutex::new(State::default()),
             next_owner: AtomicU32::new(0),
         }
     }
 
     /// A cache that keeps no decoded chunks, only plain site rows (up to
-    /// `max_plain` bytes): for one-pass readers (store rewrites).
-    pub fn plain_only(max_plain: u64) -> Self {
+    /// half of `max_bytes`, like [`ChunkCache::new`]): for one-pass readers
+    /// (store rewrites).
+    pub fn plain_only(max_bytes: u64) -> Self {
         ChunkCache {
-            plain_cap: max_plain,
             keep_chunks: false,
-            ..ChunkCache::new(max_plain)
+            ..ChunkCache::new(max_bytes)
         }
     }
 
@@ -203,59 +272,63 @@ impl ChunkCache {
         self.next_owner.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Lru> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Bytes currently resident (decoded chunks plus plain rows).
     pub fn resident_bytes(&self) -> u64 {
-        self.lock().bytes
+        let g = self.lock();
+        g.chunks.bytes + g.plain.bytes
     }
 
-    /// Owner ids with resident plain rows, and their total bytes. Test hook.
-    pub fn plain_stats(&self) -> (Vec<u32>, u64) {
+    /// Owner ids with resident plain rows, their total bytes, and the number
+    /// of plain-list builds so far. Test hook.
+    pub fn plain_stats(&self) -> (Vec<u32>, u64, u64) {
         let g = self.lock();
-        let mut owners = Vec::new();
-        let mut bytes = 0;
-        for (&(o, _), (e, _)) in &g.map {
-            if let Entry::Plain(_) = e {
-                owners.push(o);
-                bytes += e.bytes();
-            }
-        }
+        let mut owners: Vec<u32> = g.plain.map.keys().map(|&(o, _)| o).collect();
         owners.sort_unstable();
         owners.dedup();
-        (owners, bytes)
+        (owners, g.plain.bytes, g.builds)
     }
 
     /// The decoded bytes of `key`: cached, or produced by `f` (run outside
     /// the lock, so a slow decode does not block other rows; two threads
-    /// racing on a row both decode, harmlessly). An entry larger than the
-    /// budget (or any entry, for a plain-only cache) is returned but not
-    /// cached. Evicts least recently used entries to stay within the budget.
+    /// racing on a row both decode, harmlessly). An entry that does not fit
+    /// beside the plain rows (or any entry, for a plain-only cache) is
+    /// returned but not cached. Evicts least recently used chunks to stay
+    /// within the budget.
     pub fn get_or_insert(
         &self,
         key: Key,
         f: impl FnOnce() -> Result<Vec<u8>, ReadError>,
     ) -> Result<Arc<[u8]>, ReadError> {
-        if let Some(Entry::Chunk(hit)) = self.lock().touch(key) {
+        if let Some(hit) = self.lock().chunks.touch(key) {
             return Ok(hit);
         }
         let data: Arc<[u8]> = f()?.into();
-        if !self.keep_chunks || data.len() as u64 > self.max_bytes {
+        if !self.keep_chunks {
             return Ok(data);
         }
         let mut g = self.lock();
-        if let Some(Entry::Chunk(hit)) = g.touch(key) {
+        if let Some(hit) = g.chunks.touch(key) {
             return Ok(hit);
         }
-        g.insert(key, Entry::Chunk(data.clone()), self.max_bytes);
+        let len = data.len() as u64;
+        let room = self.max_bytes - g.plain_used();
+        if len > room {
+            return Ok(data);
+        }
+        while g.chunks.bytes + len > room && g.chunks.pop_oldest().is_some() {}
+        g.chunks.insert(key, data.clone());
         Ok(data)
     }
 
-    /// The plain rows of the list `key`, cached or built by `f`; `None`
-    /// without calling `f` if `bytes` (the size of the rows) is over the
-    /// plain-row cap.
+    /// The plain rows of the list `key`, cached or built by `f` (outside the
+    /// lock, see the type doc), or `None`, without calling `f`, when the
+    /// caller should read the compact list instead: `bytes` (the size of the
+    /// rows) cannot be reserved within the plain share, the list is being
+    /// built by another task, or it was evicted too recently.
     pub fn get_or_insert_plain(
         &self,
         key: Key,
@@ -265,15 +338,57 @@ impl ChunkCache {
         if bytes > self.plain_cap {
             return None;
         }
-        if let Some(Entry::Plain(hit)) = self.lock().touch(key) {
-            return Some(hit);
-        }
+        let guard = {
+            let mut g = self.lock();
+            if let Some(hit) = g.plain.touch(key) {
+                return Some(hit);
+            }
+            if g.building.contains(&key) {
+                return None;
+            }
+            let fits = g.plain_used() + bytes <= self.plain_cap;
+            let rebuild = match g.evicted.get(&key) {
+                Some(&at) if !fits && g.fresh - at < self.plain_cap => return None,
+                Some(_) => true,
+                None => false,
+            };
+            if g.building_bytes + bytes > self.plain_cap {
+                return None; // in-flight builds hold the share
+            }
+            // Room among the plain rows, evicting resident lists.
+            while g.plain_used() + bytes > self.plain_cap {
+                let old = g
+                    .plain
+                    .pop_oldest()
+                    .expect("resident plain rows fill the gap");
+                let at = g.fresh;
+                g.evicted.insert(old, at);
+            }
+            if rebuild {
+                g.evicted.remove(&key);
+            } else {
+                g.fresh += bytes;
+            }
+            // And in the whole budget, evicting chunks.
+            while g.chunks.bytes + g.plain_used() + bytes > self.max_bytes
+                && g.chunks.pop_oldest().is_some()
+            {}
+            g.building.insert(key);
+            g.building_bytes += bytes;
+            g.builds += 1;
+            Building {
+                cache: self,
+                key,
+                bytes,
+            }
+        };
         let rows: PlainRows = f().into();
+        debug_assert_eq!(rows.weigh(), bytes);
         let mut g = self.lock();
-        if let Some(Entry::Plain(hit)) = g.touch(key) {
-            return Some(hit);
-        }
-        g.insert(key, Entry::Plain(rows.clone()), self.max_bytes);
+        g.building.remove(&key);
+        g.building_bytes -= bytes;
+        std::mem::forget(guard);
+        g.plain.insert(key, rows.clone());
         Some(rows)
     }
 }
@@ -404,30 +519,90 @@ mod tests {
 
     #[test]
     fn plain_rows_share_the_budget_and_evict() {
-        let c = ChunkCache::new(80); // plain lists up to 40 bytes
+        let c = ChunkCache::new(80); // plain share 40 bytes
         let rows = |n: usize| move || vec![(1u32, 2u32); n];
         let (a, b) = (plain_key(0, 0), plain_key(1, 0));
         assert!(
             c.get_or_insert_plain(a, 48, rows(6)).is_none(),
-            "over the cap"
+            "over the share"
         );
         assert_eq!(c.get_or_insert_plain(a, 40, rows(5)).unwrap().len(), 5);
-        c.get_or_insert((0, 0), || row_bytes(1)).unwrap();
-        c.get_or_insert((0, 1), || row_bytes(2)).unwrap();
-        assert_eq!(c.resident_bytes(), 60);
-        // A second list evicts the oldest entries, never exceeding the budget.
-        assert!(c.get_or_insert_plain(b, 40, rows(5)).is_some());
-        assert!(c.resident_bytes() <= 80);
-        assert!(c.plain_stats().0.contains(&1));
-        for r in 2..8 {
+        // Chunks fill the rest of the budget and never evict plain rows.
+        for r in 0..8 {
             c.get_or_insert((0, r), || row_bytes(r as usize)).unwrap();
         }
+        assert_eq!(c.resident_bytes(), 80);
+        assert_eq!(c.plain_stats(), (vec![0], 40, 1));
+        // A second list evicts the first (LRU among plain lists).
+        assert!(c.get_or_insert_plain(b, 40, rows(5)).is_some());
+        assert_eq!(c.plain_stats(), (vec![1], 40, 2));
         assert!(c.resident_bytes() <= 80);
     }
 
     #[test]
+    fn evicted_list_is_not_rebuilt_until_the_share_turns_over() {
+        let c = ChunkCache::new(80); // plain share 40
+        let rows = |n: usize| move || vec![(0u32, 0u32); n];
+        let k = |i: usize| plain_key(0, i);
+        // a and b do not fit together: alternate between them.
+        for _ in 0..10 {
+            c.get_or_insert_plain(k(0), 24, rows(3));
+            c.get_or_insert_plain(k(1), 24, rows(3));
+        }
+        assert_eq!(c.plain_stats().2, 2, "a is read compact after its eviction");
+        // a was evicted when 24 bytes of first builds had happened; a new
+        // list (first build) brings that to 48 >= 40, so a may come back.
+        c.get_or_insert_plain(k(2), 24, rows(3));
+        assert!(c.get_or_insert_plain(k(0), 24, rows(3)).is_some());
+        // Rebuilds do not license each other: b and the new list stay out.
+        for _ in 0..10 {
+            for i in 0..3 {
+                c.get_or_insert_plain(k(i), 24, rows(3));
+            }
+        }
+        assert_eq!(c.plain_stats().2, 4);
+        // A list that fits beside the resident ones is rebuilt freely.
+        let big = ChunkCache::new(200);
+        for _ in 0..3 {
+            big.get_or_insert_plain(k(0), 24, rows(3));
+            big.get_or_insert_plain(k(1), 24, rows(3));
+        }
+        assert_eq!(big.plain_stats().2, 2);
+    }
+
+    #[test]
+    fn one_build_per_list_at_a_time() {
+        let c = ChunkCache::new(1000);
+        let k = plain_key(0, 0);
+        let inner = c.get_or_insert_plain(k, 8, || {
+            // Another task asks for the list mid-build: compact fallback.
+            assert!(c.get_or_insert_plain(k, 8, || unreachable!()).is_none());
+            // Builds in flight count against the plain share (500).
+            assert!(
+                c.get_or_insert_plain(plain_key(0, 1), 496, || unreachable!())
+                    .is_none()
+            );
+            vec![(0, 0)]
+        });
+        assert!(inner.is_some());
+        assert_eq!(c.plain_stats().2, 1);
+        assert!(c.get_or_insert_plain(k, 8, || unreachable!()).is_some());
+    }
+
+    #[test]
+    fn panicking_build_releases_its_reservation() {
+        let c = ChunkCache::new(100);
+        let k = plain_key(0, 0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.get_or_insert_plain(k, 40, || panic!("boom"))
+        }));
+        assert!(r.is_err());
+        assert!(c.get_or_insert_plain(k, 40, || vec![(0, 0); 5]).is_some());
+    }
+
+    #[test]
     fn plain_only_keeps_no_chunks() {
-        let c = ChunkCache::plain_only(100);
+        let c = ChunkCache::plain_only(100); // plain share 50
         let calls = AtomicUsize::new(0);
         for _ in 0..2 {
             c.get_or_insert((0, 0), || {
@@ -439,9 +614,13 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(
             c.get_or_insert_plain(plain_key(0, 0), 80, || vec![(0, 0); 10])
+                .is_none()
+        );
+        assert!(
+            c.get_or_insert_plain(plain_key(0, 0), 48, || vec![(0, 0); 6])
                 .is_some()
         );
-        assert_eq!(c.plain_stats(), (vec![0], 80));
+        assert_eq!(c.plain_stats(), (vec![0], 48, 1));
     }
 
     #[test]

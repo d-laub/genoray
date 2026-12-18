@@ -448,21 +448,50 @@ def test_plain_rows_are_evicted_not_first_come(hot, tmp_path):
     fields = _fields(hot)
     probe = SparseVar3(out, chunk_cache="512MiB").with_fields(fields)
     _snapshot(probe, fields)
-    owners, total = probe._cache._plain_stats()
+    owners, total, _ = probe._cache._plain_stats()
     assert len(owners) > 1 and total > 0, "no H chunk needed plain rows"
     per_contig = total // len(owners)
-    # Room for one contig's lists but not all of them (each list must fit in
-    # half the budget).
+    # Plain share (half the budget) has room for one contig's lists but not
+    # all of them.
     small = SparseVar3(out, chunk_cache=3 * per_contig).with_fields(fields)
     contigs = small.contigs
     for c in contigs:
         small.decode(c, [(0, 1300)])
-    owners, plain = small._cache._plain_stats()
+    owners, plain, _ = small._cache._plain_stats()
     last_owner = len(contigs) - 1
     assert last_owner in owners
-    assert len(owners) < len(contigs), "earlier contigs' rows were evicted"
+    assert plain < total, "earlier contigs' rows were evicted"
+    assert plain <= 3 * per_contig // 2, "plain rows stay within half the budget"
     assert small._cache._resident_bytes() <= 3 * per_contig
     _assert_same(_snapshot(hot, fields), _snapshot(small, fields))
+
+
+def test_interleaved_callsets_do_not_rebuild_plain_rows(vcfs, tmp_path):
+    """Two callsets whose site lists do not fit in the plain share together:
+    reads alternating between them build each list a bounded number of times
+    (the evicted one is read compact) and still read like hot."""
+    hot = _write(tmp_path / "h.svar3", vcfs["gt"])
+    with pytest.warns(SparseVar3AppendWarning):
+        hot.append(vcfs["extra"])
+    out = hot.compress(tmp_path / "c.svar3", codecs=("H",))
+    probe = SparseVar3(out, chunk_cache="512MiB")
+    for c in probe.contigs:
+        probe.decode(c, [(0, 1300)])
+    _, total, n_lists = probe._cache._plain_stats()
+    assert n_lists == 2 * 2 * len(probe.contigs), "every list was built once"
+    # Plain share = half the budget: about one contig's lists, not two.
+    budget = total // len(probe.contigs)
+    small = SparseVar3(out, chunk_cache=budget)
+    reg = [(0, 400), (390, 1300)]
+    for _ in range(5):
+        for c in small.contigs:
+            for samples in (["s0", "s1"], ["t0", "t1"], None):
+                got, _ = small.decode(c, reg, samples=samples, missing=True)
+                want, _ = hot.decode(c, reg, samples=samples, missing=True)
+                assert _cells(got, []) == _cells(want, [])
+    _, plain, builds = small._cache._plain_stats()
+    assert plain <= budget // 2
+    assert builds <= 2 * n_lists, builds
 
 
 def test_rewrite_refuses_output_containing_source(hot, tmp_path):

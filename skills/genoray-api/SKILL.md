@@ -1589,8 +1589,10 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     (int bytes or a memory string; `0` caches nothing; `ValueError` on junk).
     The budget is store-wide: one cache shared by all contigs of the object,
     and it also covers the expanded site lists cold haplotype chunks decode
-    against; they are evictable cache entries like chunks (a list over half
-    the budget is read in compact form instead). `with_fields` builds a new object with its own cache of
+    against (8 bytes per site; at most half the budget, including lists
+    being built, one build per list at a time; a list that does not fit, is
+    being built, or was evicted recently is read in compact form instead, so
+    lists are not rebuilt per chunk). `with_fields` builds a new object with its own cache of
     the same budget. Each concurrent query task also pins the chunks it reads (up to 64 decoded
     chunks) past eviction, so peak memory can exceed the budget by that much
     per task. Hot chunks are memory-mapped and never cached.

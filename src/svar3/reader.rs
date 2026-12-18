@@ -1602,9 +1602,10 @@ impl ContigReader3 {
     }
 
     /// `class`'s site list of the callset owning `row` as plain `(pos, key)`
-    /// rows, kept in the shared cache (evictable like a chunk), or `None`
-    /// when the list is over the cache's plain-row cap (the H decoder then
-    /// reads the compact list row by row).
+    /// rows, kept in the shared cache, or `None` when the cache declines to
+    /// build it (over the plain share, being built by another task, or
+    /// evicted too recently; see [`ChunkCache`]): the H decoder then reads
+    /// the compact list row by row.
     ///
     /// Built serially on purpose. Deadlock pattern to avoid: an initializer
     /// that runs `par_iter` (or anything that needs the rayon pool) while the
