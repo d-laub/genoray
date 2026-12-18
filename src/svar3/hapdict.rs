@@ -275,12 +275,26 @@ pub fn encode_dict(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> (DictHead, Vec
     try_encode_dict(sites, n_haps, log2_s).expect("dictionary data fits u32 offsets")
 }
 
-/// [`encode_dict`], erroring (not panicking) when the data outgrows the
-/// table's u32 byte offsets.
+/// [`encode_dict`], erroring (not panicking) when the data outgrows
+/// `MAX_HOT` bytes: a hot chunk over `MAX_HOT` is corrupt by construction
+/// (compress never H-encodes one), and the cap keeps every u32 offset
+/// (table entries, `seal`'s section offsets) in range.
 pub fn try_encode_dict(
     sites: &[&SiteIn],
     n_haps: u32,
     log2_s: u8,
+) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
+    try_encode_dict_capped(sites, n_haps, log2_s, 8 * super::cold::MAX_HOT)
+}
+
+/// [`try_encode_dict`] with the data cap (in bits) as a parameter; stops
+/// writing once a window starts past it, so the output stays within one
+/// window of `cap_bits`.
+fn try_encode_dict_capped(
+    sites: &[&SiteIn],
+    n_haps: u32,
+    log2_s: u8,
+    cap_bits: u64,
 ) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
     assert!((MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s));
     let mut overflow = false;
@@ -289,13 +303,11 @@ pub fn try_encode_dict(
     let mut data = BitWriter::default();
     for_each_window(sites, n_haps, log2_s, |w| {
         debug_assert_eq!(data.n_bits % 8, 0);
-        let Ok(at) = u32::try_from(data.n_bits / 8) else {
+        if overflow || data.n_bits as u64 > cap_bits {
             overflow = true;
             return;
-        };
-        if overflow {
-            return;
         }
+        let at = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
         table.extend_from_slice(&at.to_le_bytes());
         if w.pats.is_empty() {
             return;
@@ -331,8 +343,10 @@ pub fn try_encode_dict(
         data.push(0, data.n_bits.next_multiple_of(8) - data.n_bits);
     });
     table.resize(table_bytes(n_win), 0);
-    let data_bytes = u32::try_from(data.n_bits / 8).ok().filter(|_| !overflow);
-    let data_bytes = data_bytes.ok_or(ChunkError::Corrupt("dictionary data too large"))?;
+    if overflow || data.n_bits as u64 > cap_bits {
+        return Err(ChunkError::Corrupt("dictionary data too large"));
+    }
+    let data_bytes = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
     let head = DictHead::new(log2_s, data_bytes);
     let data = data.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     Ok((head, table, data))
@@ -1007,6 +1021,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn data_past_the_cap_errors() {
+        let owned = founder_sites(300, 64);
+        let sites: Vec<&SiteIn> = owned.iter().collect();
+        let (head, _, data) = try_encode_dict_capped(&sites, 64, 6, u64::MAX).unwrap();
+        let bits = 8 * head.m as u64;
+        assert!(try_encode_dict_capped(&sites, 64, 6, bits).is_ok());
+        // Past the cap the encoder stops early and errs, never finishing.
+        let e = try_encode_dict_capped(&sites, 64, 6, bits / 4).unwrap_err();
+        assert!(format!("{e:?}").contains("too large"), "{e:?}");
+        assert!(data.len() as u64 * 8 >= bits);
     }
 
     #[test]

@@ -28,7 +28,7 @@
 //! |     |         | continuation (indel) row, `cont_start + 1 + del_len`, or 0|
 //! | 28  | u32     | `n_subblocks`: sub-index entries (`SUBBLOCK_BP` bp each)  |
 //! | 32  | u32     | `n_dense_c`: carrier-dense sites (`HAP_DICT`: `(log2_s - 3) << 28`) |
-//! | 36  | u32     | `n_dense_m`: missing-dense sites (`HAP_DICT`: `data_bits`) |
+//! | 36  | u32     | `n_dense_m`: missing-dense sites (`HAP_DICT`: data length in bytes) |
 //! | 40  | u32×2   | `site_subidx` offset, length                              |
 //! | 48  | u32×2   | `site_table` offset, length                               |
 //! | 56  | u32×2   | `hap_index` offset, length                                |

@@ -266,6 +266,8 @@ impl Raw {
             // one call per window (sites without calls are not stored), and
             // every non-empty window spends >= 1 id bit per hap, so
             // windows x haps is at most the hot chunk's bits, 8 * MAX_HOT.
+            // Worst case left: n_haps = 2^22, log2_s = 9 allows about 2^35
+            // word ops and about 512 MB of `for_each_window` scratch.
             let n_win = n_sites.div_ceil(1u64 << log2_s);
             if n_win * raw.n_haps as u64 > 8 * MAX_HOT {
                 return Err(bad("h: dictionary window count"));
