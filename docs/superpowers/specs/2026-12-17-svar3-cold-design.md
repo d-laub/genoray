@@ -156,8 +156,11 @@ Per chunk, columns, each zstd'd separately (column order fixed):
    writer keeps whichever compresses smaller (ties: plain): **plain** (0;
    int as zigzag LEB128, float as its 4 little-endian bytes) or
    **dictionary** (1; LEB128 count of distinct values, the distinct staged
-   values ascending as LEB128 deltas, then each call's index into them in
-   `ceil(log2(count))` bits, LSB-first, zero-padded to a byte). GDC's VAF has
+   values ascending as LEB128 deltas, the first delta taken from 0, then each
+   call's index into them in `ceil(log2(count))` bits, LSB-first,
+   zero-padded to a byte). Dictionary entries are the staged `u32` bit
+   patterns (an int's raw i32 bits, not zigzag; a float's f32 bits). With no
+   carrier calls the column is empty, with no coding byte. GDC's VAF has
    about 700 distinct values per chunk: the dictionary cuts its column from
    11.2 to 7.5 MB on chr22 and decodes without inflating 4 bytes a call
    (fix round 4). The decoder bounds calls × fields by the raw-size cap, since
