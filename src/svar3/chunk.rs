@@ -2010,6 +2010,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Golden pin of the hot chunk bytes, independent of the `write_*`
+    /// helpers that `reference_encode_chunk` shares with production: a CRC32
+    /// over `encode_chunk` of fixed generator seeds, with and without FORMAT
+    /// fields. A change here is a hot format change.
+    #[test]
+    fn encode_chunk_golden_crc() {
+        let mut h = crc32fast::Hasher::new();
+        for seed in 0..12u64 {
+            let (n_haps, n_snp, n_indel) =
+                (1 + 37 * seed as u32, 5 * seed as usize, 3 * seed as usize);
+            for c in [
+                gen_chunk(seed, n_haps, n_snp, n_indel),
+                gen_chunk_with_fields(seed, n_haps, n_snp, n_indel),
+            ] {
+                let b = encode_chunk(&c);
+                h.update(&(b.len() as u64).to_le_bytes());
+                h.update(&b);
+            }
+        }
+        assert_eq!(h.finalize(), 261377473, "hot chunk bytes changed");
+    }
+
     #[test]
     fn hap_major_edge_shapes() {
         for (n_haps, n_snp, n_indel) in [
