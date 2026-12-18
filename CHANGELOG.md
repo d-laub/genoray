@@ -1,3 +1,9 @@
+## 6.5.0 (2026-12-18)
+
+### Feat
+
+- **svar3**: expose skip_out_of_scope on SVAR3 writers and CLI
+
 ## 6.4.0 (2026-12-18)
 
 ### Feat
