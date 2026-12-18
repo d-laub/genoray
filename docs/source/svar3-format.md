@@ -19,7 +19,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in
 | Haplotype | Global haplotype `h = sample * ploidy + p`, `0 <= p < ploidy`. |
 | Alignment | Fixed-layout sections are padded with zero bytes to a multiple of 8 bytes where stated. |
 | Missing | A genotype no-call is not a value: it is a separate per-site, per-haplotype *missing* record (see Section 6.7). |
-| Packed column | A *packed column* is the 16-byte header `base u32, width u8, 3 zero bytes, len u32, 4 zero bytes` followed by `ceil(len * width / 64)` u64 words. Value `j` is `base + bits[j * width, (j + 1) * width)`. `width` MUST be at most 32. `width = 0` means no words and every value equals `base`. Padding bytes MUST be zero. |
+| Packed column | A *packed column* is the 16-byte header `base u32, width u8, 3 zero bytes, len u32, 4 zero bytes` followed by `ceil(len * width / 64)` u64 words. Value `j` is `(base + bits[j * width, (j + 1) * width)) mod 2^32`. `width` MUST be at most 32 (a reader MUST reject more). `width = 0` means no words and every value equals `base`. A writer MUST write zero padding bytes; a reader MAY reject non-zero padding. |
 | Site index width | `siw(n) = 1` if `n <= 2`, else `bit_length(n - 1)` (so `siw(n) = max(1, ceil(log2 n))`). |
 
 ## 2. Directory layout
@@ -60,7 +60,7 @@ store.svar3/
 | `chunk_codec.bin` | Codec id per row (Section 9). | Optional; absent means every row is codec 0 (hot). |
 | `chunk_crc32.bin` | CRC-32 of the hot chunk bytes (Section 8.3). | Present iff feature `chunk_checksum` is declared. |
 | `block_ntiles.bin` | Tiles per block. | Required. |
-| `ilen_prefix.bin`, `ilen_prefix_dir.bin` | Section 8.2. | Present iff `meta.ilen_prefix` is true. |
+| `ilen_prefix.bin`, `ilen_prefix_dir.bin` | Section 8.2. | Present iff the contig's `committed` has the key `ilen_prefix.bin` (Section 8.2). |
 | `callsets/{i}/{snp,indel}/sites.bin[.zst]` | Section 5. | Required per callset and contig, as a pair. |
 | `callsets/{i}/info/{name}.bin` | INFO column, Section 5.4. | One per `meta.fields` entry with category `info`. |
 | `site_ids/{n}.bin` | Section 8.4. | Optional file; see there. |
@@ -77,29 +77,29 @@ their lengths come from the file system.
 
 A UTF-8 JSON object. `meta.json` is the commit point: a writer writes
 `meta.json.tmp`, fsyncs it, renames it over `meta.json`, then fsyncs the
-directory. A reader MUST ignore unknown keys.
+directory. A reader MUST ignore unknown keys. The keys `samples`, `ploidy`, `contigs`, `tile_size`, `block_size`, `missingness`, `fields`, `blocks`, `callsets` and `committed` are required; the others have the defaults stated.
 
 | Key | Type | Meaning |
 |---|---|---|
 | `format_version` | u32 | Major version. MUST be 3. A reader MUST reject any other value, and MUST check this before parsing the rest. |
 | `format_minor` | u32, default 0 | Writer's format revision: 1 `chunk_checksum`, 2 `site_ids_map`, 3 `phasing`, 4 `cold_chunks`, 5 `hap_dict`. Informational; a reader MUST NOT gate on it. |
 | `features` | object `{required: [str], optional: [str]}`; default both empty | Feature names (below). |
-| `samples` | [str] | Sample names, in haplotype order. |
-| `ploidy` | u32 | Haplotypes per sample; at most 255. |
-| `contigs` | [str] | Contig names. |
-| `tile_size` | u32 | Tile width in bp; MUST be greater than 0. |
-| `block_size` | u32 | Haplotypes per block; MUST be greater than 0. |
-| `missingness` | `"recorded"` or `"unknown"` | `recorded`: no-calls are stored as missing records. `unknown`: the source did not distinguish; no missing records exist. |
+| `samples` | [str] | Required. Sample names, in haplotype order. |
+| `ploidy` | u32 | Required. Haplotypes per sample; at most 255. |
+| `contigs` | [str] | Required. Contig names. |
+| `tile_size` | u32 | Required. Tile width in bp; MUST be greater than 0. |
+| `block_size` | u32 | Required. Haplotypes per block; MUST be greater than 0. |
+| `missingness` | `"recorded"` or `"unknown"` | Required. `recorded`: no-calls are stored as missing records. `unknown`: the source did not distinguish; no missing records exist. |
 | `phasing` | `"phased"`, `"unphased"`, `"mixed"`, `"unknown"`; default `"unknown"` | Summary of the source phasing. Informational; calls carry no per-call phase bit. |
-| `ilen_prefix` | bool, default false | The per-contig `ilen_prefix*` files exist. |
-| `fields` | [Field] | Stored INFO and FORMAT fields. |
-| `blocks` | [{`callset`: u32, `n_haps`: u32}] | Every block of the store, in global block order. |
-| `callsets` | [{`first_block`: u32, `n_blocks`: u32, `sources`: [str]}] | Callset `i` owns `blocks[first_block .. first_block + n_blocks]`. `sources` are provenance strings. |
-| `committed` | object: contig to Committed | Committed byte lengths (below). |
+| `ilen_prefix` | bool, default false | Writers set it when the per-contig `ilen_prefix*` files exist. A reader decides presence from `committed`, not from this key. |
+| `fields` | [Field] | Required. Stored INFO and FORMAT fields. |
+| `blocks` | [{`callset`: u32, `n_haps`: u32}] | Required. Every block of the store, in global block order. |
+| `callsets` | [{`first_block`: u32, `n_blocks`: u32, `sources`: [str]}] | Required. Callset `i` owns `blocks[first_block .. first_block + n_blocks]`. `sources` are provenance strings. |
+| `committed` | object: contig to Committed | Required. Committed byte lengths (below). |
 
 `Field` is `{name: str, category: "info" or "format", dtype, default: number or null}`.
 `dtype` is one of `bool`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `f16`, `f32`
-and MUST be concrete. `default`, if non-null, is the value stored for a missing
+and MUST be concrete (the write-time value `auto` MUST NOT appear in a committed store). `default`, if non-null, is the value stored for a missing
 entry.
 
 `Committed` (per contig) is an object of u64 byte lengths with keys
@@ -117,7 +117,7 @@ contig.
 
 A site listed by some callset but not by the callset that owns a block is
 *unknown* for that block's haplotypes. Within one callset a site absent from a
-source file is homozygous reference.
+source file is homozygous reference. Because converters drop atoms with no carrier in the callset (Section 6), a site at which a callset has only no-calls is unknown, not missing, for that callset. A contig absent from a callset's sources has empty site lists in that callset.
 
 ### 3.2 Features and versioning
 
@@ -128,6 +128,8 @@ source file is homozygous reference.
 | `phasing` | optional | `meta.phasing` is meaningful. |
 | `cold_chunks` | required | Some chunk has a non-zero codec, or some site list is `sites.bin.zst`. |
 | `hap_dict` | required | Some hot chunk sets header flag `HAP_DICT`. |
+
+`cold_chunks` and `hap_dict` count as declared only when listed under `required`; `chunk_checksum`, `site_ids_map` and `phasing` count when listed under either.
 
 A writer declares a required feature only if the store uses it. A new store
 declares the optional features `chunk_checksum`, `site_ids_map` and `phasing`.
@@ -148,8 +150,9 @@ of its `pos`. A *chunk* holds the calls of one `(block, tile)` pair on one
 contig.
 
 `block_ntiles.bin` holds one u32 per block in global block order:
-`block_ntiles[b]` is the largest tile index with a chunk written for block `b`
-on this contig, plus one (0 if none). The file size MUST be `4 * n_blocks`.
+`block_ntiles[b]` is, for the callset that owns `b`, one plus the largest tile index
+holding any of that callset's sites on this contig (0 if none). All blocks of a callset
+have the same value; a `(block, tile)` with no calls is an empty row. The file size MUST be `4 * n_blocks`.
 
 The chunk index files have one row per `(block, tile)` with
 `tile < block_ntiles[b]`, ordered block-major (all tiles of block 0, then block
@@ -184,7 +187,7 @@ depends on the class.
 
 ### 5.1 Keys
 
-For class `snp` the key is the ALT base code: A = 0, C = 1, T = 2, G = 3.
+For class `snp` the key is the ALT base code: A = 0, C = 1, T = 2, G = 3. Writers compute it as `(ascii >> 1) & 3`, so lowercase bases map like uppercase and any other byte (for example `N`, which maps to 3) maps lossily; a writer SHOULD exclude non-ACGT bases.
 
 For class `indel` the key is a u32 `k`:
 
@@ -192,7 +195,7 @@ For class `indel` the key is a u32 `k`:
 |---|---|---|
 | `k & 1 == 1` | Long allele | Row `k >> 1` of the long-allele table (Section 8.5). `ilen = len(row) - 1`. |
 | `k & 1 == 0` and bit 31 set | Pure deletion | `ilen = (k as i32) >> 1` (negative); `del_len = -ilen`; ALT is empty after the anchor. |
-| `k & 1 == 0` and bit 31 clear | Inline insertion | `ilen = (k >> 27) & 31`; ALT length is `ilen + 1` (at most 13); ALT base `i` is the 2-bit code (as for SNPs) at bits `[26 - 2i, 25 - 2i]` of `k`. |
+| `k & 1 == 0` and bit 31 clear | Inline insertion | `ilen = (k >> 27) & 31`, which a writer MUST keep at most 12 (genoray's reader clamps larger values to 12); ALT length is `ilen + 1` (at most 13); ALT base `i` is the 2-bit code (as for SNPs) at bits `[26 - 2i, 25 - 2i]` of `k`. |
 
 `del_len` of a site is 0 for every SNP, long allele and inline insertion, and
 `-ilen` for a pure deletion.
@@ -252,8 +255,7 @@ word counts MUST equal `n_words`.
 `sites.bin.zst` is exactly one zstd frame whose decompressed bytes are the
 `sites.bin` layout above. The frame MUST declare its content size, which MUST be
 at most `MAX_HOT` (256 MiB). If both files exist, `sites.bin` wins. A `.zst` list
-is legal only if the `cold_chunks` feature is declared. Files named `pos.bin`
-or `key.bin` are a pre-release layout and MUST be rejected.
+is legal only if the `cold_chunks` feature is declared. If neither `sites.bin` nor `sites.bin.zst` exists but `pos.bin` does, the list is the pre-release layout and MUST be rejected; a stray `pos.bin` or `key.bin` beside a `sites.bin[.zst]` is ignored.
 
 ### 5.4 INFO columns
 
@@ -266,12 +268,14 @@ for unsigned, `i*::MIN` for signed, NaN for floats; `bool` has no sentinel.
 
 ## 6. Chunk encoding
 
-A hot chunk is the stored form of one `(block, tile)`: the sites of every
-callset-listed row whose `pos` is in the tile (plus deletion continuations) that
-have at least one carrier or missing haplotype in the block, and for each
-haplotype of the block its carrier and missing sites. A site with no carrier
-and no missing haplotype in the callset is not written to any chunk of that
-callset. `n_haps` is the block's haplotype count; haplotype `h` of the chunk is
+A hot chunk is the stored form of one `(block, tile)`: the sites of the block's
+callset list whose `pos` is in the tile (plus deletion continuations) that have
+at least one carrier or missing haplotype in the block, and for each haplotype
+of the block its carrier and missing sites. A converter drops any atom with no
+carrier haplotype in the whole callset, even if some haplotypes are no-calls at
+it, so such an atom is in no site list and no chunk. A listed site with no call
+in any block of the callset (possible only in stores derived by subsetting) gets
+one row, with no calls, in the chunk of the callset's first block. `n_haps` is the block's haplotype count; haplotype `h` of the chunk is
 haplotype `h` of the block.
 
 The chunk is: an 80-byte header, then five sections laid out contiguously in the
@@ -314,9 +318,9 @@ minimal (some class has a site in sub-block `n_subblocks - 1`).
 Contents, in order, for class SNP then class indel:
 
 1. Packed column `first` with `n_subblocks + 1` entries: `first[k]` is the
-   class-local row (within the class's rows in this chunk) of the first site in
-   sub-block `k`, `first[n_subblocks]` the class row count. Stored as chunk-wide
-   site indices (the indel class starts at `n_snp`). `first` MUST be
+   chunk-wide site index of the first class row with `pos_off >> 14 >= k` (equal
+   to `first[k + 1]` when sub-block `k` is empty), `first[n_subblocks]` the class
+   end. The indel class starts at `n_snp`. `first` MUST be
    nondecreasing, `first[0]` MUST be the class start and `first[n_subblocks]` the
    class end.
 2. Packed column `rank_c` with `n_subblocks + 1` entries, present iff
@@ -325,7 +329,7 @@ Contents, in order, for class SNP then class indel:
 3. Packed column `rank_m`, same, present iff `n_dense_m > 0`.
 
 Then the dense flag bitsets over all `n_sites` sites (bit `i` is site index
-`i`; bits past `n_sites` MUST be 0):
+`i`; bits past `n_sites` MUST be written as 0; a reader MAY reject otherwise):
 
 | Both kinds present | Only one kind present | Neither |
 |---|---|---|
@@ -362,7 +366,7 @@ fields are in the order `pos`, `key`, `del_len`, `n_carrier`, `n_missing`,
 
 | Field | Meaning |
 |---|---|
-| `pos` | `(base + bits) & 16383`. Full `pos_off = (sb << 14) | that`, with `sb` the sub-block containing the row (from `first`); the site's `pos` is `tile_start + pos_off`. The width of `pos` MUST be at most 14 and its base below 16384. |
+| `pos` | `(base + bits) & 16383`. Full `pos_off = (sb << 14) | that`, with `sb` the largest `k < n_subblocks` such that `first[k] <= i` for the row's chunk-wide site index `i` (continuation rows are in sub-block 0); the site's `pos` is `tile_start + pos_off`. The width of `pos` MUST be at most 14 and its base below 16384. |
 | `key` | The key of Section 5.1. |
 | `del_len` | The site's deletion length (0 for SNPs; the SNP block MUST have width 0 and base 0). |
 | `n_carrier`, `n_missing` | Number of carrier and missing haplotypes of this site in this chunk. 0 on continuation rows. |
@@ -392,8 +396,10 @@ callset's SNP row count.
 Used when `HAP_DICT` is clear. Each haplotype has up to four kinds of entry:
 *sparse carriers*, *dense carrier row*, *sparse missing*, *dense missing row*.
 
-Routing: for each site and each kind with `count` calls in the chunk, the site
-is *dense* for that kind iff `n_haps < count * b_idx` (ties are sparse). A dense
+Routing: for each site (continuation rows included) and each kind, let `count` be
+the number of haplotypes of the chunk with a call of that kind at that site index
+(NOT the site-table `n_carrier` / `n_missing`, which are 0 on continuation rows);
+the site is *dense* for that kind iff `n_haps < count * b_idx` (ties are sparse). A dense
 site contributes one bit to every haplotype's dense row for that kind; a sparse
 site contributes `b_idx` bits per call to the haplotype's sparse list.
 
@@ -433,7 +439,7 @@ and holds, in order:
 `n_sparse_c(h) = sc_start[h + 1] - sc_start[h]` (with the head's total for the
 last), similarly `n_sparse_m`. The section is exactly
 `8 * ceil(((sc_tot + sm_tot) * b_idx + n_haps * (n_dense_c + n_dense_m)) / 64)`
-bytes. A haplotype MUST NOT be both a carrier and missing at a site.
+bytes. A writer MUST NOT mark a haplotype both carrier and missing at a site; a reader MAY reject it (genoray rejects it only when re-encoding an H chunk).
 
 ### 6.5 Haplotype dictionary (`HAP_DICT` set)
 
@@ -508,8 +514,8 @@ haplotype). Missing calls carry no value. Both columns' lengths MUST equal
 With `missingness = "recorded"`, a haplotype that is a no-call at a site has a
 missing record at that site (sparse missing entry, dense missing bit, or a
 pattern's missing set). A site-haplotype pair is either a carrier, missing, or
-neither (homozygous reference / absent); never both carrier and missing. A
-multi-allelic `./.` produces a missing record at every atom of that record.
+neither (homozygous reference / absent); never both carrier and missing (writers MUST NOT produce both). A
+multi-allelic `./.` produces a missing record at every atom of that record that the callset keeps (an atom with at least one carrier in the callset).
 With `missingness = "unknown"`, `sm_tot`, `n_dense_m` and all missing sets are 0.
 
 For a multi-callset store, a site listed by another callset but not by the
@@ -522,15 +528,53 @@ A reader MUST reject a chunk when any of the following hold: bad magic;
 version not 1; a required flag bit it does not know; a section offset or
 length violating Section 6.1; any limit stated in Sections 6.2 to 6.6; sparse
 index lists not strictly ascending or not below `n_sites`; a sparse entry
-naming a site that is dense for that kind; a haplotype both carrier and
-missing at a site; `hap_index` totals disagreeing with `hap_runs` size,
+naming a site that is dense for that kind; `hap_index` totals disagreeing with `hap_runs` size,
 `fields` column lengths, or the dense-row popcounts; a haplotype's run outside
 `hap_runs`; a chunk whose `n_haps` is smaller than the block's local haplotype
-index; a non-zero padding byte where Section 6 requires zero.
+index; a non-zero reserved byte in the `hap_index` head (byte 15), the `site_table` head (byte 7) or `fields` (bytes 2-3 of a field head).
+
+Writers MUST write zero in every padding byte and bit of a chunk and MUST NOT mark a haplotype both carrier and missing at a site; a reader MAY reject a chunk that violates either (genoray checks only the reserved bytes listed above).
 
 A dict chunk additionally: `log2_s` outside `3 ..= 9`, a non-zero low 28 bits of
 `n_dense_c`, a window table whose length is not `pad8(4 * n_win)`, and the
 window and pattern checks of Section 6.5.
+
+### 6.9 Canonical encoding
+
+A chunk is canonical when produced by the following rules. They are required
+for H (Section 9.2) and otherwise describe genoray's writer.
+
+1. Packed columns (`first`, `rank_*`, FORMAT `sparse` / `dense`): `base` is the
+   minimum value, `width = bit_length(max - min)`; an empty column is
+   `base 0, width 0, len 0`. All padding is zero.
+2. `site_table`, per class: the base of `pos`, `key`, `del_len`, `n_carrier`,
+   `n_missing` is the class minimum of each, with width `bit_length(max - base)`;
+   `dup` has base 0 and width `bit_length(max dup)`; `cw = bit_length(max(-cont_start))`;
+   in the SNP class `del_len` has width 0 and base 0.
+3. `first[k]` as in Section 6.2. Dense flag words are interleaved iff both kinds
+   have at least one dense site. `hap_index` widths `w_* = bit_length(total)`.
+4. FORMAT integer fields: `min` is the smallest non-missing value over the
+   chunk's sparse and dense values (0 if none); `has_missing = 1` iff some value
+   is the missing sentinel `i32::MIN`. Float fields: `min 0`, `has_missing 0`.
+5. Row order within a class: continuation rows first, then originals in ascending
+   callset site-list row order, that is `(pos, key, dup)`.
+6. Routing of sites to sparse or dense: Section 6.4. `max_del` and `cont_reach`:
+   Section 6.1 (also for dict chunks).
+7. Dict windows: pattern ids `1 ..= U_k` are assigned by first appearance in
+   haplotype order; `w_k = bit_length(U_k)`; `w_ix = max(1, bit_length(total pattern bits))`;
+   per pattern, carriers are dense iff `n_k < siw(n_k + 1) + c * siw(n_k)` and
+   missing are dense iff `n_k < m * siw(n_k)`, where `c` and `m` are the numbers
+   of carrier and missing local sites of the pattern.
+
+Not part of the canonical form, recorded instead by the chunk itself: whether it
+uses the legacy or the dictionary coding and the window size.
+
+Writer choices (non-normative, to reproduce genoray's output): the site list
+uses `l = bit_length(span / m) - 1` (0 if `span / m == 0`) and
+`n_high = ceil(((span >> l) + m) / 64)`; a dictionary coding is chosen only if at
+least 5 % smaller than legacy, with `log2_s` in 6, 7, 8, ties going to legacy and
+then to the smaller window; an H field column uses the dictionary coding iff its
+zstd size is strictly smaller than the plain coding's.
 
 ## 7. Reading a query
 
@@ -561,7 +605,7 @@ See Section 5.4.
 
 ### 8.2 `ilen_prefix.bin` and `ilen_prefix_dir.bin`
 
-Present iff `meta.ilen_prefix`. For block `b`, haplotype `h` of the block and
+Present iff the contig's `committed` has the key `ilen_prefix.bin`; a writer sets `meta.ilen_prefix` to match, but a reader MUST decide presence from `committed`. If `committed` has `ilen_prefix.bin` but not `ilen_prefix_dir.bin`, the store MUST be rejected. For block `b`, haplotype `h` of the block and
 tile index `t` in `0 ..= block_ntiles[b]`, `P[b][t][h]` is the sum of the full
 `ilen` (ALT length minus REF length, Section 5.1) of every call of haplotype
 `h` at a position in a tile before `t`. A deletion is counted once, in the tile
@@ -577,7 +621,7 @@ indexed by `sum_{b' < b} (block_ntiles[b'] + 1) + t`:
 | 12 | 1 | u8 | `width`, at most 32 |
 | 13 | 3 | bytes | MUST be 0 |
 
-Entry value `j` (haplotype `j` of the block) is `base + bits[j * width, (j + 1) * width)`
+Entry value `j` (haplotype `j` of the block) is `base + bits[j * width, (j + 1) * width)` in wrapping i32 arithmetic,
 of the little-endian u64 words at the offset. `width = 0` means no words and every
 value is `base`. Row words are `ceil(n_haps(b) * width / 64)`; the row MUST lie
 inside `ilen_prefix.bin`. `committed.ilen_prefix_dir` MUST equal `16 * rows_ip`.
@@ -620,9 +664,17 @@ sum of all rows. The file size MUST be exact.
 
 `indel/long_allele_offsets.bin` is `n_long + 1` u64 byte offsets into
 `indel/long_alleles.bin`, nondecreasing, the first 0. Its size MUST be a multiple
-of 8. Row `r` is the byte range `[offsets[r], offsets[r + 1])`, which MUST lie
-inside `long_alleles.bin`; `ilen` of a long-allele site is that range's length
-minus 1. A key naming row `r` requires `r + 1 < n_offsets`.
+of 8; a reader MUST accept an empty offsets file when `long_alleles.bin` is empty.
+Row `r` is the byte range `[offsets[r], offsets[r + 1])`, which MUST lie inside
+`long_alleles.bin`. A key naming row `r` requires `r + 1 < n_offsets`.
+
+Row `r` holds the insertion's full ALT allele bytes as given in the source (the
+anchor base first), unnormalized, so `ilen` of the site is the row length minus 1.
+A writer MUST place an insertion in the table iff its ALT is longer than 13
+bases. When appending, a writer MUST reuse an existing row with identical `pos`
+and bytes instead of adding a new one, so that one site has one key across
+callsets (Section 8.4 identifies sites by key); a new row is appended after the
+committed rows.
 
 ## 9. Cold tier
 
@@ -641,8 +693,11 @@ the `cold_chunks` feature and MUST NOT appear on an empty row. For cold rows,
 `chunk_offset` and `chunk_len` address the stored bytes (arbitrary byte
 offsets and lengths).
 
-Decode limits (a reader MAY refuse beyond these; a writer MUST NOT exceed them
-for codecs it emits):
+Decode limits. They apply only to codecs 1 and 2 and to `sites.bin.zst`: a reader
+MAY refuse a cold chunk beyond them and MUST NOT apply them to hot (codec 0)
+chunks, which may exceed `MAX_HOT` (a writer keeps such a chunk hot). Dictionary
+data (Section 6.5) MUST be at most `MAX_HOT` bytes. A writer MUST NOT exceed them
+for codecs it emits:
 
 | Limit | Value |
 |---|---|
@@ -651,7 +706,7 @@ for codecs it emits):
 | `MAX_SITES` | 2^22 |
 | `MAX_FIELDS` | 64 |
 | `n_sites * (n_fields + 1)` | at most 2^24 |
-| `n_calls * (n_fields + 1)` | at most 2^28 |
+| `n_sites * n_haps * (n_fields + 1)` | at most 2^28 |
 | total raw column bytes (`MAX_RAW_TOTAL`) | 2^28 |
 
 ### 9.1 Z
@@ -684,17 +739,24 @@ The columns MUST consume the chunk exactly. `n_sites = n_snp + n_orig + n_cont`,
 at most `MAX_SITES`; `n_haps` at most `MAX_HAPS`; `n_fields` at most `MAX_FIELDS`;
 a dict chunk MUST have `n_fields = 0` and `n_win * n_haps <= 8 * MAX_HOT`.
 Each column's `raw_len` MUST not exceed: `sites` `5 * n_sites`; `calls` and
-`missing` `5 * (n_calls + n_haps)`; a field `9 * n_calls + 6`; `extras`
-`10 * n_sites`, where `n_calls` is the total number of calls.
+`missing` `5 * (n_sites * n_haps + n_haps)`; a field `9 * n_sites * n_haps + 6`;
+`extras` `10 * n_sites`. The sum of all `raw_len` MUST be at most
+`MAX_RAW_TOTAL`. These are checked from the header, before any column is decoded.
+
+Site indices in `calls`, `missing` and `extras` are hot-chunk site indices
+(Section 6.1): `0 .. n_snp` are the SNP rows in `sites` order;
+`n_snp .. n_snp + n_cont` are the continuation rows in `sites` order; then come
+the `n_orig` indel originals in `sites` order. The `sites` column stores the
+continuation rows last, but they come before the originals in the index space.
 
 Raw columns, all LEB128 varints unless noted:
 
 | Column | Content |
 |---|---|
-| `sites` | `n_snp` SNP rows as deltas into the callset's `snp` list (the first from 0, each later one from the previous original SNP row), then `n_orig` indel original rows likewise into the `indel` list, then `n_cont` continuation rows as ABSOLUTE `indel`-list row numbers (not deltas). |
+| `sites` | `n_snp` SNP rows as deltas into the callset's `snp` list (the first from 0, each later one from the previous original SNP row), then the `n_orig` indel original rows as deltas into the `indel` list, the first from 0 (not from the last SNP row), each later one from the previous indel original, then `n_cont` continuation rows as ABSOLUTE `indel`-list row numbers (not deltas). |
 | `calls` | Per haplotype, in order: a count `c`, then `c` site-index deltas (the first from 0, each later one from the previous; every later delta MUST be greater than 0; the resulting indices MUST be below `n_sites`; `c` MUST not exceed `n_sites`). |
 | `missing` | Same form as `calls`, for missing records. |
-| field `f` | Empty iff there are no carrier calls. Otherwise the first byte is the coding. 0, plain: float is 4 bytes LE per call, integer is a zigzag varint (u32) per call. 1, dictionary: varint `n_dict`, then `n_dict` distinct values ascending as deltas (the first absolute, each later delta greater than 0), then one index per call of `siw(n_dict)` bits, LSB-first, zero-padded to a byte (the padding bits MUST be 0). Values are in the order of `calls`. |
+| field `f` | Empty iff there are no carrier calls. Otherwise the first byte is the coding. 0, plain: float is 4 bytes LE per call, integer is a zigzag varint (u32) per call. 1, dictionary: varint `n_dict`, then `n_dict` distinct values ascending as deltas (the first absolute, each later delta greater than 0), then one index per call of `iw = bit_length(n_dict - 1)` bits (`iw = 0` when `n_dict = 1`, so no index bytes follow), LSB-first, zero-padded to a byte (writers MUST write zero padding bits). The packed index part MUST be exactly `ceil(n_calls * iw / 8)` bytes. `n_dict` MUST be at least 1 and at most `n_calls` and at most the body byte count. Values are in the order of `calls`. |
 | `extras` | Pairs of varints: the delta of the global site index from the previous extra (the first absolute) and a `del_len`. The site index MUST lie in the indel range. |
 
 Rebuilding the rows: a row `r` of a list gives `pos` and `key` from the list, and
@@ -702,12 +764,22 @@ Rebuilding the rows: a row `r` of a list gives `pos` and `key` from the list, an
 `(pos, key)`. A continuation row has `cont_start = pos - tile_start`, which MUST
 be negative. `del_len` is 0 for SNPs and `deletion_len(key)` (Section 5.1) for
 indel rows, except where `extras` lists an exception. The calls give each
-haplotype's carriers. The hot chunk is then the deterministic encoding of
-these rows (routing, sub-index, counts, `max_del`, `cont_reach` are derived).
-A writer emits H only if re-encoding the decoded rows reproduces the original
-hot bytes exactly; byte-exact reconstruction of the hot chunk therefore needs
-the hot encoder rules of Section 6 (choice of legacy or dictionary coding is
-recorded by the `flags` byte).
+haplotype's carriers. The hot chunk is then the canonical encoding of these rows (Section 6.9),
+with the coding and `log2_s` recorded in `flags`.
+
+A reader can decode H straight to rows, calls and FORMAT values without the
+canonical encoder; it needs the encoder only to rebuild the hot bytes (for CRC
+verification and codec-agnostic caching). A writer MUST emit H only for a hot
+chunk that is byte-identical to the canonical encoding of its rows (genoray
+refuses H otherwise, "not a bijection"). A writer that does not reproduce
+Section 6.9 exactly SHOULD emit Z or hot instead.
+
+Further H decode errors: a field dictionary with `n_dict` 0, above `n_calls`, or
+above the body size; an unknown field coding byte; a non-empty field column with
+no calls, or an empty one with calls; a plain float column whose length is not
+`4 * n_calls`; `n_fields` different from the store's FORMAT field count;
+`n_fields > 0` with `ploidy` not dividing `n_haps`; an original row with
+`pos < tile_start`; a row number past the site list; site rows not ascending.
 
 The writer keeps a chunk hot if it is over `MAX_HOT`, keeps the smallest
 stored candidate and breaks ties toward the lower id. A site list of size
@@ -715,23 +787,24 @@ stored candidate and breaks ties toward the lower id. A site list of size
 
 ## 10. Validation summary
 
-A conforming reader MUST reject a store (at open) when:
+A conforming reader MUST refuse to open a contig (and MAY refuse the whole store) when:
 
 1. `format_version != 3`, or `meta.json` fails to parse, or `tile_size` or
    `block_size` is 0, or `ploidy > 255`.
 2. A feature in `features.required` is unknown to it.
-3. A contig is not in `meta.committed`; a file is shorter than its committed
+3. The contig is not in `meta.committed` (that contig is unreadable; others are unaffected); a file is shorter than its committed
    length; `committed.chunk_offset != 8 * rows`; `committed.chunk_len != 4 *
    rows`; `block_ntiles.bin` size is not `4 * n_blocks`; `long_allele_offsets.bin`
    size is not a multiple of 8; `chunk_codec.bin` size is not `rows`; a
    non-empty chunk row lies outside committed `chunks.bin`.
 4. A field has no concrete dtype; an INFO file's size is not `n_rows * width`.
 5. `callsets` ranges fall outside `blocks`; a site list fails Section 5.2; a
-   `.zst` list exists without `cold_chunks`; a legacy `pos.bin` / `key.bin` list
-   exists.
-6. `ilen_prefix` is set and the directory fails Section 8.2.
-7. A non-zero codec appears without `cold_chunks` or on an empty row.
-8. The `site_ids` map, if the feature is declared, the store has more than one
+   `.zst` list exists without `cold_chunks`; no `sites.bin[.zst]` exists but a legacy
+   `pos.bin` does.
+6. `committed` of the contig has `ilen_prefix.bin` and the directory fails Section 8.2.
+7. `chunk_checksum` is declared and `committed.chunk_crc32 != 4 * rows`, or checksum verification is requested without the feature.
+8. A non-zero codec appears without `cold_chunks` or on an empty row.
+9. The `site_ids` map, if the feature is declared, the store has more than one
    callset and the file exists, fails Section 8.4.
 
 A reader MUST reject a chunk when it fails Section 6.8 or, for a cold row, the
@@ -935,7 +1008,7 @@ w_sm 0, w_dv 0`, then one word `0x04` holding `sc_start[0] = 0` (bits 0-1) and
 `fields` (offset 280, 56 bytes): `n_fields 1`, `ploidy 2`, field head
 `kind 1 (float), has_missing 0, min 0`, then the `sparse` column: base
 `0x3f666666` (0.9f), width 21, len 3, and one word of three 21-bit values
-(code minus base: `0` for 0.9, `0x1999a` for both 1.0), then an empty `dense`
+(code minus base: `0` for 0.9, `0x19999a` for both 1.0), then an empty `dense`
 column (base 0, width 0, len 0). The sparse values are in `hap_runs` order:
 haplotype 0's `C` (0.9), haplotype 1's `A` (1.0) and deletion (1.0).
 
