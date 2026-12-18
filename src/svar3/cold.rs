@@ -228,7 +228,8 @@ mod tests {
         // Magic, single-segment descriptor with an 8-byte content size, size.
         let mut big = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
         big.extend_from_slice(&(MAX_HOT + 1).to_le_bytes());
-        assert!(sites_decode(&big).is_err());
+        let e = sites_decode(&big).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
     }
 
     fn row_bytes(n: usize) -> Result<Vec<u8>, ReadError> {
