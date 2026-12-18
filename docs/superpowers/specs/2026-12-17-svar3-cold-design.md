@@ -290,7 +290,7 @@ part of this spec.
 - `SparseVar3.storage -> Literal["hot", "cold", "mixed"]`.
 - CLI: `genoray compress svar3` and `genoray decompress svar3`.
 
-All are public, so the implementing PR updates `skills/genoray-api/SKILL.md`
+All are public, so the implementing PR updates `skills/genoray/SKILL.md`
 (SparseVar3 quick reference, plus the format-versions note for
 `cold_chunks`).
 

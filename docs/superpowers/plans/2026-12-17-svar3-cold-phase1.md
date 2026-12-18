@@ -18,7 +18,7 @@
 - Z = zstd of the hot bytes. The level comes from `compress(level=19)` (spec §5.1).
 - Feature `cold_chunks` is **required**. It is declared iff some chunk's codec is non-zero or some `sites.bin.zst` exists. `FORMAT_MINOR` becomes 4, the value after 3 (spec §6).
 - Cache: `SparseVar3(path, *, chunk_cache: int | str = "512MiB")`, parsed like other memory strings. Never an environment variable (spec §7).
-- Public API exactly as spec §9: `compress(output, *, codecs=("Z", "H"), level=19, overwrite=False, threads=None) -> Path`, `decompress(output, *, overwrite=False, threads=None) -> Path`, `storage -> Literal["hot", "cold", "mixed"]`, and the CLI commands `genoray compress svar3` / `genoray decompress svar3`. `skills/genoray-api/SKILL.md` must be updated (Task 4).
+- Public API exactly as spec §9: `compress(output, *, codecs=("Z", "H"), level=19, overwrite=False, threads=None) -> Path`, `decompress(output, *, overwrite=False, threads=None) -> Path`, `storage -> Literal["hot", "cold", "mixed"]`, and the CLI commands `genoray compress svar3` / `genoray decompress svar3`. `skills/genoray/SKILL.md` must be updated (Task 4).
 - `zstd` becomes a plain (non-optional) dependency in `Cargo.toml`, because the query-only core (`--no-default-features`, which gvl links) must read cold stores.
 - Output bytes are identical at any thread count.
 - Conventional Commits. Never edit `CHANGELOG.md`. No behavior-changing environment variables.
@@ -152,7 +152,7 @@ The two plans touch the same files (`meta.rs`, `chunk.rs`, `reader.rs`), so:
   - `python/genoray/_svar3.py`: `compress`, `decompress`, `storage`, `__init__(..., chunk_cache="512MiB")`
   - `python/genoray/_cli/_svar3.py` and `python/genoray/_cli/__main__.py`: `compress svar3`, `decompress svar3`
   - `src/svar3/view.rs` (`compose_meta`): `cold_chunks` is carried by union. `write_view` writes hot stores only.
-  - `skills/genoray-api/SKILL.md`
+  - `skills/genoray/SKILL.md`
   - `docs/source/svar.md` (one subsection)
 
 **Interfaces:**
