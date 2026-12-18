@@ -22,7 +22,7 @@
 - No new Python runtime dependency. `import genoray` stays light: the new mixin module imports only stdlib + numpy at module scope (mirror `_svar2_mutcat.py`'s deferral discipline).
 - Rust rounding of `|ΔVAF|` must match Python `round(x, 4)`: `(x * 10_000.0).round_ties_even() / 10_000.0`. The ClassIII greedy re-split compares the RAW `|ΔVAF| < vaf_cut` (upstream does; keep the asymmetry).
 - Conventional Commits. Pre-commit/pre-push hooks are installed; run `pixi run -e lint lint` before each commit if you want the same checks locally.
-- Public API addition: `skills/genoray-api/SKILL.md` MUST be updated in the same PR (repo rule). Never touch `CHANGELOG.md`.
+- Public API addition: `skills/genoray/SKILL.md` MUST be updated in the same PR (repo rule). Never touch `CHANGELOG.md`.
 - `pixi run pytest` auto-rebuilds the editable extension via maturin's import hook. If a Rust change does not appear to take effect, run `pixi run maturin develop` once and re-run.
 
 ## File map
@@ -39,7 +39,7 @@
 | `tests/test_svar2_clusters.py` | create: e2e, ordering pin, validation, atomicity, rerun |
 | `tests/test_clusters_calibration.py` | create: upstream parity (skips when not installed) |
 | `pixi.toml` | modify: `sigprofilerclusters` in the sigprofiler feature |
-| `skills/genoray-api/SKILL.md` | modify: document `annotate_clusters` + codebook |
+| `skills/genoray/SKILL.md` | modify: document `annotate_clusters` + codebook |
 
 ---
 
@@ -1630,19 +1630,19 @@ git commit -m "test(clusters): upstream SigProfilerClusters parity oracle"
 ### Task 7: Document the public API
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: Add `annotate_clusters` to the SVAR2 section** (next to `annotate_mutations`/`mutation_matrix`), with: the signature, the `imd_cutoff` float-or-mapping contract, `vaf_field` requirements (FORMAT, 2/4-byte float, missing -> upstream `-1.5` sentinel), the label codebook table, the read-back recipe (`with_fields(["cluster_class"])` + `decode`), the `contigs=` 255-fill behavior, and the note that cutoffs come from the caller (upstream simulation) so the port is label-for-label reproducible with upstream's `imds.pickle`.
 
 - [ ] **Step 2: Verify the docs render as intended.**
 
-Run: `pixi run -e lint prek run --files skills/genoray-api/SKILL.md`
+Run: `pixi run -e lint prek run --files skills/genoray/SKILL.md`
 Expected: clean.
 
 - [ ] **Step 3: Commit.**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(clusters): document annotate_clusters and the cluster_class codebook"
 ```
 

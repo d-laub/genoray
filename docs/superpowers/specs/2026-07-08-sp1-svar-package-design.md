@@ -24,7 +24,7 @@ helper.
 (`genoray.SparseVar`, and the internal `genoray._svar.SparseVar` import path) and all
 observable behavior stay identical, gated on the existing test suite (vcfixture oracle +
 parity tests) staying green. There is **no** public-API change and therefore **no**
-`skills/genoray-api/SKILL.md` update (confirmed at the end).
+`skills/genoray/SKILL.md` update (confirmed at the end).
 
 ## Non-goals (deferred, to avoid scope creep)
 

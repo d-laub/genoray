@@ -57,7 +57,7 @@ def from_pgen(
 - When `regions is None and samples is None`, the code path is byte-identical to
   today (regression-guarded by test).
 
-This is a public-API change → `skills/genoray-api/SKILL.md` must be updated in the
+This is a public-API change → `skills/genoray/SKILL.md` must be updated in the
 same PR (per CLAUDE.md).
 
 ## Architecture
@@ -189,7 +189,7 @@ both VCF and PGEN backends:
 
 ## Docs
 
-- Update `skills/genoray-api/SKILL.md` (new kwargs on `from_vcf`/`from_pgen`).
+- Update `skills/genoray/SKILL.md` (new kwargs on `from_vcf`/`from_pgen`).
 - `CHANGELOG.md` `feat` entry.
 - Docstrings on both methods.
 
@@ -199,7 +199,7 @@ both VCF and PGEN backends:
   `from_vcf`/`from_pgen`; extract `_resolve_kept_rows`; rework
   `_process_contig_vcf` (samples + keep-set) and `_process_contig_pgen`
   (sample_subset); MAC-drop finalize reusing `write_view`'s remap kernels.
-- Modify `skills/genoray-api/SKILL.md`, `CHANGELOG.md`.
+- Modify `skills/genoray/SKILL.md`, `CHANGELOG.md`.
 - Create `tests/test_svar_from_subset.py`.
 
 ## Out of scope

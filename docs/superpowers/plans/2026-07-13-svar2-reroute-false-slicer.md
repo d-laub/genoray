@@ -18,7 +18,7 @@
 - **Python tests:** `pixi run -e py310 pytest <path>`.
 - **Clippy `-D warnings`:** preempt `needless_range_loop` (`.iter().enumerate()`) and `type_complexity` (`#[allow(clippy::type_complexity)]`).
 - **Conventional Commits.**
-- **Public-API rule:** `reroute=False` becomes functional → update `skills/genoray-api/SKILL.md` + `CHANGELOG.md` (Task 5).
+- **Public-API rule:** `reroute=False` becomes functional → update `skills/genoray/SKILL.md` + `CHANGELOG.md` (Task 5).
 - **Match `Svar2Source` overlap semantics exactly** (`src/svar2_source.rs:46-60,110-144`): `Pos` `q_start≤pos<q_end`; `Record` `q_start≤pos≤q_end` + reader window `+1`; `Variant` extent-overlap no POS filter. The `reroute=False` and `reroute=True` variant sets MUST be identical.
 - **No pipeline / no cost model / no `RawRecord`** in this path — it is a direct sidecar slicer. Memory must stay O(output).
 
@@ -31,7 +31,7 @@
 - **Modify** `src/svar2_source.rs` OR a shared module — factor the `OverlapMode` keep predicate so the slicer reuses it verbatim (Task 1, Step 1).
 - **Modify** `python/genoray/_svar2.py` — `write_view(reroute=False)` branch (Task 4).
 - **Test** `tests/test_svar2_slice.rs` (Rust), `tests/test_svar2_write_view.py` (Python).
-- **Modify** `skills/genoray-api/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md` (Task 5).
+- **Modify** `skills/genoray/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md` (Task 5).
 
 ---
 
@@ -219,14 +219,14 @@ git commit -m "feat(svar2): write_view(reroute=False) representation-preserving 
 
 ## Task 5: Docs
 
-**Files:** `skills/genoray-api/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md`
+**Files:** `skills/genoray/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md`
 
 - [ ] **Step 1: `SKILL.md`** — `write_view(reroute=False)` now implemented: representation-preserving, low-memory, carries fields, recomputes `mutcat` from `reference`. Guidance: recommended for somatic/all-rare + memory-constrained; `reroute=True` (default, `"auto"`) is size-optimal; `reroute=False` output can be up to ~6.6% larger for aggressive germline sample-subsets.
 - [ ] **Step 2: `CHANGELOG.md`** `## Unreleased` entry (no version bump).
 - [ ] **Step 3: `docs/roadmap/data-model.md`** M9 — `reroute=False` implemented; note remaining deferred (LUT compaction; `reroute=True` field carry-through; streaming source).
 - [ ] **Step 4: Commit.**
 ```bash
-git add skills/genoray-api/SKILL.md CHANGELOG.md docs/roadmap/data-model.md
+git add skills/genoray/SKILL.md CHANGELOG.md docs/roadmap/data-model.md
 git commit -m "docs(svar2): document write_view(reroute=False)"
 ```
 

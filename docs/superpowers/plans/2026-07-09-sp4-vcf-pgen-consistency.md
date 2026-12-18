@@ -13,7 +13,7 @@
 - **Release:** part of the **genoray 3.0.0** breaking-change wave. Mark every API-breaking commit with `!` and a `BREAKING CHANGE:` footer so `cz bump` resolves to 3.0.0. **Do NOT hand-edit the version** in `pyproject.toml`.
 - **`empty()` contract:** the uniform signature is exactly `empty(n_samples, ploidy, n_variants)` across both backends (matches CLAUDE.md). VCF folds phasing into effective ploidy (`ploidy + phasing`) at the call site.
 - **`_chunk_ranges_with_length` contract:** both backends yield `(data, end, chunk_idxs: NDArray[V_IDX_TYPE])`. `V_IDX_TYPE = np.uint32`.
-- **Public-name changes require a `skills/genoray-api/SKILL.md` update in the same PR** (per `CLAUDE.md`). Public names touched here: `Filter` (new), the `VCF.filter` getter/setter and `VCF(...)` constructor kwargs.
+- **Public-name changes require a `skills/genoray/SKILL.md` update in the same PR** (per `CLAUDE.md`). Public names touched here: `Filter` (new), the `VCF.filter` getter/setter and `VCF(...)` constructor kwargs.
 - **Coordinated repos:** genoray on branch `sp4-vcf-pgen-consistency`; GenVarLoader on branch `svar2-m6b-kernel` (draft PR #266). The `_chunk_ranges_with_length` change is one logical edit split across both — neither is done without the other.
 - **Behavior-preserving tasks** (2, 4, 5, 6, 8, 9) are gated on the existing suite staying green; use `refactor:`/`chore:` commits. **Breaking tasks** (3, 7, 10, 11, 12) get new/updated tests and `!` markers.
 - **Verify commands:** `pixi run pytest` (Python), `pixi run pytest tests/test_vcf.py -q` / `tests/test_pgen.py` for focused runs. Rust is untouched; if a hook runs cargo tests use `--no-default-features`. Ensure prek hooks are installed (`pixi run prek-install`) before committing.
@@ -728,7 +728,7 @@ git commit -m "refactor(vcf): move _oxbow_reader out of the get_record_info over
 **Files:**
 - Modify: `python/genoray/_vcf.py` — add `Filter`; replace `_filter`/`_pl_filter` with `_filter: Filter | None`; constructor + property; delete `_check_filter_pair`
 - Modify: `python/genoray/__init__.py` — export `Filter`
-- Modify: `skills/genoray-api/SKILL.md` — rewrite the Filtering section
+- Modify: `skills/genoray/SKILL.md` — rewrite the Filtering section
 - Modify: `CHANGELOG.md`
 - Test: `tests/test_vcf.py`
 
@@ -812,7 +812,7 @@ In `python/genoray/__init__.py`: add `"Filter"` to `__all__`, add `"Filter": ("g
 
 - [ ] **Step 5: Rewrite the SKILL Filtering section**
 
-In `skills/genoray-api/SKILL.md`, replace the `(filter, pl_filter)` tuple documentation (constructor kwargs, the getter/setter tuple description ~323-334, and the Filtering-guidance block ~362-375) with the `Filter` object:
+In `skills/genoray/SKILL.md`, replace the `(filter, pl_filter)` tuple documentation (constructor kwargs, the getter/setter tuple description ~323-334, and the Filtering-guidance block ~362-375) with the `Filter` object:
 
 ```python
 from genoray import VCF, Filter
@@ -843,7 +843,7 @@ Run: `pixi run pytest tests/test_vcf.py -q`
 Expected: PASS including the new filter tests. Update any existing tests that used `pl_filter=`/tuple filters to the `Filter` object.
 
 ```bash
-git add python/genoray/_vcf.py python/genoray/__init__.py skills/genoray-api/SKILL.md CHANGELOG.md tests/test_vcf.py
+git add python/genoray/_vcf.py python/genoray/__init__.py skills/genoray/SKILL.md CHANGELOG.md tests/test_vcf.py
 git commit -m "feat(vcf)!: replace paired (filter, pl_filter) with a Filter value object
 
 BREAKING CHANGE: VCF filtering uses genoray.Filter(record=, expr=). The
@@ -1070,18 +1070,18 @@ git rev-parse --abbrev-ref HEAD   # confirm sp4-vcf-pgen-consistency
 ### Task 13: SKILL `read(out=)` note + final reconciliation & verification
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `CHANGELOG.md` (tidy the 3.0.0 section)
 
 - [ ] **Step 1: Document the intentional asymmetries**
 
-In `skills/genoray-api/SKILL.md`, add one line each near the VCF/PGEN method docs:
+In `skills/genoray/SKILL.md`, add one line each near the VCF/PGEN method docs:
 - `read(out=...)` is VCF-only (PGEN random-access allocates fresh; no `out=` buffer).
 - Confirm the existing "VCF intentionally has no `read_ranges`" note is still present and correct (it is — do not remove).
 
 - [ ] **Step 2: Verify the SKILL matches the code**
 
-Run: `grep -n "pl_filter\|(filter, pl_filter)" skills/genoray-api/SKILL.md`
+Run: `grep -n "pl_filter\|(filter, pl_filter)" skills/genoray/SKILL.md`
 Expected: no output (all replaced by the `Filter` object in Task 10).
 
 - [ ] **Step 3: Full verification**
@@ -1101,7 +1101,7 @@ Expected: no output (all removed/renamed).
 - [ ] **Step 4: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md CHANGELOG.md
+git add skills/genoray/SKILL.md CHANGELOG.md
 git commit -m "docs(skill): document VCF-only read(out=) and finalize 3.0.0 notes"
 ```
 

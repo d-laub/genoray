@@ -159,7 +159,7 @@ is a future (breaking) release.
   `--check-ref {e,x}` (default `e`) and a closing "Notice" line, mirroring the
   existing `--skip-symbolics-and-breakends` treatment. (`from_vcf_list` and
   `from_svar1` have no CLI entry point today; no CLI change for them.)
-- **`skills/genoray-api/SKILL.md` updated** — required by CLAUDE.md, since a
+- **`skills/genoray/SKILL.md` updated** — required by CLAUDE.md, since a
   public keyword is added to four public methods.
 
 ## Testing

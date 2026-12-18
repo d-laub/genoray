@@ -203,7 +203,7 @@ budget buys concurrency and `chunk_size` keeps its independent
 runtime-explaining fix once in #141 (`3cf4b92`); the `from_pgen` docstring
 states which of the two it follows, in those terms.
 
-This is a public-API change: `skills/genoray-api/SKILL.md` is updated in the
+This is a public-API change: `skills/genoray/SKILL.md` is updated in the
 same PR, per CLAUDE.md.
 
 ## Measurement

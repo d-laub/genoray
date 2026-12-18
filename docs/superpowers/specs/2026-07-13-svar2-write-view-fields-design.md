@@ -163,7 +163,7 @@ change.**
 ## Public API / docs
 
 `fields=` and `reference=` on `write_view` change behavior (were errors/no-ops) →
-`skills/genoray-api/SKILL.md` and `CHANGELOG.md` (`## Unreleased`) MUST be updated
+`skills/genoray/SKILL.md` and `CHANGELOG.md` (`## Unreleased`) MUST be updated
 in the same PR. CLI `genoray view` `--fields`/`--reference` gain real behavior.
 
 ## Non-goals / deferred

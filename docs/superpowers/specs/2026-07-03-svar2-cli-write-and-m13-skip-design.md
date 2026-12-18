@@ -168,7 +168,7 @@ clean move):
 
 ## Surfaces to update (repo rules)
 
-- `skills/genoray-api/SKILL.md` — new `SparseVar2.from_vcf`, the CLI `write` / `write
+- `skills/genoray/SKILL.md` — new `SparseVar2.from_vcf`, the CLI `write` / `write
   svar1` split, the changed `run_conversion_pipeline` signature/return, and the new
   `index_vcf` helper.
 - `docs/roadmap/svar-2.md` — tick M13.

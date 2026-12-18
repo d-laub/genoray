@@ -186,4 +186,4 @@ Existing coverage that must keep passing unchanged:
 
 None. No name reachable from `import genoray` without an underscore changes in
 signature, return shape, dtype, or semantics — `read_ranges` returns the same
-bytes, just faster. `skills/genoray-api/SKILL.md` therefore needs no update.
+bytes, just faster. `skills/genoray/SKILL.md` therefore needs no update.

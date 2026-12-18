@@ -13,7 +13,7 @@
 - Conventional Commits for every commit (`feat:`, `test:`, `refactor:`, `docs:`).
 - Rust tests run via `pixi run test-rust` (= `cargo test --no-default-features --features conversion`). Never plain `cargo test` (pyo3 `extension-module` fails to link a test binary: `undefined symbol: _Py_Dealloc`).
 - Python tests run via `pixi run test` (regenerates fixtures via `gen_from_vcf.sh` first) or `pixi run pytest tests/<file>` for a single file.
-- Public-API rule (`CLAUDE.md`): any new name reachable from `import genoray` without an underscore prefix (here: `InfoField`, `FormatField`, new `from_vcf` kwargs) MUST be reflected in `skills/genoray-api/SKILL.md` in this same effort.
+- Public-API rule (`CLAUDE.md`): any new name reachable from `import genoray` without an underscore prefix (here: `InfoField`, `FormatField`, new `from_vcf` kwargs) MUST be reflected in `skills/genoray/SKILL.md` in this same effort.
 - Do **not** bump the version or edit `CHANGELOG.md`'s versioned sections; accumulate entries under `## Unreleased` only.
 - Scope: scalar-numeric only — header `Number` ∈ {`0` (Flag, INFO-only), `1`, `A`}; header `Type` ∈ {`Integer`, `Float`, `Flag`}. Reject everything else at config time.
 - Storage model is **genotype-aligned (Option A)**: FORMAT values exist only where the genotype has a call (var_key) or in a full per-sample dense column (dense, non-carrier slots = `default`). Non-carrier FORMAT values in var_key-routed variants are dropped by design.
@@ -745,9 +745,9 @@ def test_from_vcf_writes_dosage_field(tmp_path):
 ### Task 12: Docs + changelog
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`, `CHANGELOG.md`, SVAR2 roadmap/data-model docs (`docs/roadmap/*`)
+- Modify: `skills/genoray/SKILL.md`, `CHANGELOG.md`, SVAR2 roadmap/data-model docs (`docs/roadmap/*`)
 
-- [ ] **Step 1:** Add `InfoField`/`FormatField` and the `from_vcf(info_fields=, format_fields=)` kwargs to `skills/genoray-api/SKILL.md` (document scalar-numeric scope, dtype auto-narrow, `default`, and the genotype-aligned non-carrier-drop caveat).
+- [ ] **Step 1:** Add `InfoField`/`FormatField` and the `from_vcf(info_fields=, format_fields=)` kwargs to `skills/genoray/SKILL.md` (document scalar-numeric scope, dtype auto-narrow, `default`, and the genotype-aligned non-carrier-drop caveat).
 - [ ] **Step 2:** Add a `## Unreleased` `feat:` entry to `CHANGELOG.md`.
 - [ ] **Step 3:** Update the SVAR2 on-disk-layout doc with the `fields/{name}/{sub}/values.bin` tree + `meta.json` `fields` schema.
 - [ ] **Step 4: Commit** `docs(svar2): document INFO/FORMAT field write API + layout`.

@@ -67,7 +67,7 @@ function** (`_dense2sparse_with_length`) with a small shared-helper refactor tha
 makes exact cross-backend parity possible.
 
 Out of scope: making any `with_length` symbol public, changing public API,
-touching `skills/genoray-api/SKILL.md` (nothing public changes).
+touching `skills/genoray/SKILL.md` (nothing public changes).
 
 ## Design
 
@@ -223,7 +223,7 @@ cases that VCF and PGEN already have.
    clamp exemption for region D).
 6. Existing `test_svar_internals.py` regression tests still pass after the
    shared-helper refactor (behavior preserved).
-7. No public API change; `skills/genoray-api/SKILL.md` untouched.
+7. No public API change; `skills/genoray/SKILL.md` untouched.
 
 ## Open considerations (non-blocking)
 

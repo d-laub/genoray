@@ -1031,10 +1031,10 @@ Expected: clean (or run `ruff format genoray tests` and re-commit if formatting 
 
 - [ ] **Step 3: Confirm no public API changed**
 
-Verify `genoray/__init__.py` is unchanged and `_dense2sparse_with_length` is private (leading underscore, not exported). `skills/genoray-api/SKILL.md` requires no edit. Confirm:
+Verify `genoray/__init__.py` is unchanged and `_dense2sparse_with_length` is private (leading underscore, not exported). `skills/genoray/SKILL.md` requires no edit. Confirm:
 
 ```bash
-git diff --stat main -- genoray/__init__.py skills/genoray-api/SKILL.md
+git diff --stat main -- genoray/__init__.py skills/genoray/SKILL.md
 ```
 Expected: no output (both unchanged).
 

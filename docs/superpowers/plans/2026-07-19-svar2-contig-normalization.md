@@ -14,7 +14,7 @@
 
 - **Conventional Commits** for every commit (`feat:`, `fix:`, `test:`, `docs:`, `perf:`).
 - **Never edit `CHANGELOG.md`** or bump the version by hand — CI/commitizen owns them.
-- **Public-API docs:** any change to a public name/behavior requires updating `skills/genoray-api/SKILL.md` in the same PR (Task 8).
+- **Public-API docs:** any change to a public name/behavior requires updating `skills/genoray/SKILL.md` in the same PR (Task 8).
 - **Rust tests need `--no-default-features`**: run as `pixi run bash -lc 'cargo test --no-default-features <args>'`, else the PyO3 test binary fails to link (`undefined symbol: _Py_Dealloc`). The contig resolver lives behind the `conversion` feature (it's in `vcf_reader.rs`); build/test it with `--features conversion` **and** run a `cargo check --no-default-features` on `lib.rs` gating if module visibility changes.
 - **NFS `target/` breaks cargo** in this worktree: export a non-NFS target dir for all `cargo`/pre-commit-hook runs — `export CARGO_TARGET_DIR=/tmp/genoray-target-$USER` (or under `$CLAUDE_JOB_DIR/tmp`) before `cargo test`/`git commit`.
 - **`pixi run test` does NOT rebuild the Rust `.so`.** After any Rust change, run `pixi run maturin develop --release` before Python-level verification of that change.
@@ -724,14 +724,14 @@ git commit -m "test(svar2): e2e conversion with mismatched reference FASTA namin
 ## Task 7: Update the public-API skill doc
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 **Interfaces:**
 - Consumes: final behavior from Tasks 1-6.
 
 - [ ] **Step 1: Locate the relevant sections**
 
-Run: `grep -n "decode\|region_counts\|read_ranges\|subset_contigs\|annotate_mutations\|reference\|ContigNormalizer\|contig" skills/genoray-api/SKILL.md`
+Run: `grep -n "decode\|region_counts\|read_ranges\|subset_contigs\|annotate_mutations\|reference\|ContigNormalizer\|contig" skills/genoray/SKILL.md`
 Identify where the `SparseVar2` reader methods and conversion `reference=` are documented.
 
 - [ ] **Step 2: Document the reader-side normalization**
@@ -751,7 +751,7 @@ Near the conversion (`from_vcf`/`from_pgen`/`from_svar1`) `reference=` documenta
 Confirm no existing SKILL.md text claims contig names must match exactly. Then:
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(svar2): SKILL.md — contig-name normalization for readers and reference"
 ```
 

@@ -437,9 +437,9 @@ Expected: PASS (no failures, no errors). The previously-crashing `KeyError: '5:D
 
 - [ ] **Step 2: Confirm no public API / SKILL.md drift**
 
-The fix changes no public name and aligns code with the already-documented convention at `skills/genoray-api/SKILL.md:188` (`svar.index.POS` is 1-based). Confirm no SKILL.md edit is needed:
+The fix changes no public name and aligns code with the already-documented convention at `skills/genoray/SKILL.md:188` (`svar.index.POS` is 1-based). Confirm no SKILL.md edit is needed:
 
-Run: `grep -n "0-based\|1-based" skills/genoray-api/SKILL.md`
+Run: `grep -n "0-based\|1-based" skills/genoray/SKILL.md`
 Expected: existing lines already state POS is 1-based; no change required.
 
 - [ ] **Step 3: Final commit (if any stray changes)**

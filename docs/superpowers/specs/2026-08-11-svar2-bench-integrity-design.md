@@ -105,7 +105,7 @@ same reasoning applies to the new fields: string-valued fields should render
 (the issue's second suggestion). `GENORAY_LOG` is doubly overloaded: Rust reads
 it as a tracing `EnvFilter` (`logging.rs:283`) while Python reads it as a
 four-value log-level override (`_logging.py:102`, documented at
-`skills/genoray-api/SKILL.md:423`). `probe.py`'s current
+`skills/genoray/SKILL.md:423`). `probe.py`'s current
 `genoray::monitor=trace` works *only* because it is not one of those four
 values and so falls through the Python override untouched. Building the fix on
 that coincidence is worse than fixing the visitor, and it leaves every
@@ -318,10 +318,10 @@ No cluster allocation is needed. All three changes are testable locally.
 
 ## 6. Public surface
 
-No importable name changes, so most of `skills/genoray-api/SKILL.md` is
+No importable name changes, so most of `skills/genoray/SKILL.md` is
 unaffected.
 
 One user-visible change: `--log-level info` (and `log_level="info"`) output
 gains ` key=value` suffixes on structured lines. Add a sentence to the
-`log_level` block at `skills/genoray-api/SKILL.md:415-427` recording that
+`log_level` block at `skills/genoray/SKILL.md:415-427` recording that
 structured log lines render their fields.

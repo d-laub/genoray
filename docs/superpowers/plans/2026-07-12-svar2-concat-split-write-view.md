@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - **Targets genoray 3.0.0 (breaking).** `genoray view` becomes SVAR2-only; the current SVAR1 `view` logic moves to `genoray view svar1`, mirroring the existing `genoray write` / `genoray write svar1` group. Do NOT bump the version or edit `CHANGELOG`'s versioned sections by hand — accumulate entries under `## Unreleased`.
-- **Public-API rule:** any change reachable via `import genoray` without a leading underscore (new methods, CLI commands, kwargs) MUST be reflected in `skills/genoray-api/SKILL.md` in the same PR (see repo `CLAUDE.md`).
+- **Public-API rule:** any change reachable via `import genoray` without a leading underscore (new methods, CLI commands, kwargs) MUST be reflected in `skills/genoray/SKILL.md` in the same PR (see repo `CLAUDE.md`).
 - **Conventional Commits** for every commit (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `chore:`).
 - **No `FieldCategory` Python type exists** — field category is `Literal["info","format"]` / bare strings throughout `python/genoray/_svar2_fields.py`.
 - **Rust test invocation:** `pixi run -e lint test-rust` (= `cargo test --no-default-features --features conversion`). New pyfunctions/sources must be gated `#[cfg(feature = "conversion")]` like the existing ones (`src/lib.rs`). Never run bare `cargo test` (pyo3 link error `undefined symbol: _Py_Dealloc`).
@@ -34,7 +34,7 @@
 - **Modify** `python/genoray/_cli/__main__.py` — restructure `view` into an `App` group (`@view.default` = SVAR2, `@view.command(name="svar1")` = legacy), add `concat` and `split` commands.
 - **Create** `scripts/svar2_reroute_spike.py` — the measurement spike (analytic recount + cost-model flip report).
 - **Create** `tests/test_svar2_concat_split.py`, `tests/test_svar2_write_view.py`, `tests/cli/test_view_svar2_cli.py`, and a `tiny_svar2` fixture in `tests/cli/conftest.py`.
-- **Modify** `skills/genoray-api/SKILL.md`, `docs/roadmap/data-model.md`, `CHANGELOG.md`.
+- **Modify** `skills/genoray/SKILL.md`, `docs/roadmap/data-model.md`, `CHANGELOG.md`.
 
 ---
 
@@ -903,9 +903,9 @@ git commit -m "feat(cli)!: genoray view targets SVAR2; legacy SVAR1 under view s
 ## Task 10: Docs — SKILL.md, data-model.md, CHANGELOG
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`, `docs/roadmap/data-model.md`, `CHANGELOG.md`
+- Modify: `skills/genoray/SKILL.md`, `docs/roadmap/data-model.md`, `CHANGELOG.md`
 
-- [ ] **Step 1: Update `skills/genoray-api/SKILL.md`**
+- [ ] **Step 1: Update `skills/genoray/SKILL.md`**
 
 Document (public surface): `SparseVar2.concat` (classmethod), `subset_contigs`, `split_by_contig`, `SparseVar2.write_view` (full signature + `reroute` semantics + `reroute=False` → `NotImplementedError`), and the CLI: `genoray view` (SVAR2), `genoray view svar1` (legacy), `genoray concat`, `genoray split`.
 
@@ -929,7 +929,7 @@ Under "Format constraints and non-goals": mark **M8 (concat/split)** implemented
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/genoray-cargo-$$
-git add skills/genoray-api/SKILL.md docs/roadmap/data-model.md CHANGELOG.md
+git add skills/genoray/SKILL.md docs/roadmap/data-model.md CHANGELOG.md
 git commit -m "docs(svar2): document concat/split + write_view + view CLI restructure"
 ```
 

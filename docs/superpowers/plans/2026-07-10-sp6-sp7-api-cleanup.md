@@ -14,7 +14,7 @@
 - **Run everything inside Pixi:** `pixi run pytest ...`, `pixi run ruff ...`. Never bare `pytest`.
 - **Conventional Commits** required (`feat:`/`fix:`/`refactor:`/`docs:`/`chore:`); commitizen checks it in a pre-commit hook. Breaking changes use `!` (e.g. `feat(api)!: ...`) or a `BREAKING CHANGE:` footer.
 - **prek git hooks must be installed** before committing (`pixi run prek-install`). Hooks run ruff + pyrefly + cargo fmt/clippy + commitizen.
-- **SKILL is mandatory:** any change to a name reachable via `import genoray` without underscores MUST update `skills/genoray-api/SKILL.md` in the same commit (per `CLAUDE.md`).
+- **SKILL is mandatory:** any change to a name reachable via `import genoray` without underscores MUST update `skills/genoray/SKILL.md` in the same commit (per `CLAUDE.md`).
 - **Test gate for every task:** the full genoray suite (`pixi run test`) stays green. `pixi run test` regenerates fixtures via `gen_from_vcf.sh` then runs pytest; for fast inner loops use `pixi run pytest <file>`.
 - **No Rust changes.** The `_core` extension (`src/**/*.rs`) is out of scope; only Python wrappers, docs, and gvl change.
 - **This branch:** `sp6-sp7-api-cleanup` (already created; the spec commit is on it).
@@ -337,14 +337,14 @@ git commit -m "perf(contigs): precompute name_to_index, drop O(n^2) remapper bui
 
 ## Phase 2 — SP-6 public API breaks (genoray side)
 
-Each task here is a public break riding the 3.0.0 bump. Every task that touches a public name updates `skills/genoray-api/SKILL.md` in the same commit.
+Each task here is a public break riding the 3.0.0 bump. Every task that touches a public name updates `skills/genoray/SKILL.md` in the same commit.
 
 ### Task 7: Rename `SparseVar2.samples` → `available_samples`
 
 **Files:**
 - Modify: `python/genoray/_svar2.py` (`self.samples` @44; `n_samples` @55-56; `PyContigReader` construction @49), `python/genoray/_svar2_batch.py` (mixin attr decl @53; `_sample_idxs` @78,80)
 - Modify: `tests/test_svar2_ranges.py` (`sv.samples` @74,76), any other test referencing `sv.samples`
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 **Interfaces:**
 - Produces: `SparseVar2.available_samples: list[str]` (was `samples`). `n_samples` unchanged.
@@ -381,12 +381,12 @@ Expected: PASS.
 
 - [ ] **Step 6: Update SKILL**
 
-In `skills/genoray-api/SKILL.md`, change SVAR2's sample accessor from `.samples` to `.available_samples` and note it is the canonical name shared with VCF/PGEN/SparseVar.
+In `skills/genoray/SKILL.md`, change SVAR2's sample accessor from `.samples` to `.available_samples` and note it is the canonical name shared with VCF/PGEN/SparseVar.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add python/genoray/_svar2.py python/genoray/_svar2_batch.py tests/ skills/genoray-api/SKILL.md
+git add python/genoray/_svar2.py python/genoray/_svar2_batch.py tests/ skills/genoray/SKILL.md
 git commit -m "feat(svar2)!: rename SparseVar2.samples to available_samples"
 ```
 
@@ -395,7 +395,7 @@ git commit -m "feat(svar2)!: rename SparseVar2.samples to available_samples"
 **Files:**
 - Modify: `python/genoray/_svar2_batch.py` (`overlap_batch`→`_overlap_batch` @55; `find_ranges`→`_find_ranges` @104; `gather_ranges`→`_gather_ranges` @141; fix cross-references in docstrings @33,113,147,151)
 - Modify: `tests/test_svar2_ranges.py`, `tests/test_svar2_errors.py`, `tests/test_py_ranges_readbound.py`, `tests/test_ranges_split.rs`-adjacent Python callers
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 **Interfaces:**
 - Produces: `SparseVar2._overlap_batch`, `SparseVar2._find_ranges`, `SparseVar2._gather_ranges` (underscored). Public SVAR2 query surface: `decode`, `region_counts`, `read_ranges`. The Rust `PyContigReader.overlap_batch/find_ranges/gather_ranges` calls **inside** these wrappers keep their names (Rust untouched).
@@ -433,12 +433,12 @@ Expected: PASS.
 
 - [ ] **Step 6: Update SKILL**
 
-In `skills/genoray-api/SKILL.md`, remove `overlap_batch`/`find_ranges`/`gather_ranges` from the public SVAR2 surface. State the SVAR2 user-facing query API is `decode`/`region_counts`/`read_ranges`, and that the underscored `_find_ranges`/`_overlap_batch`/`_gather_ranges` are an internal, gvl-only numpy-dict wire contract not covered by semver.
+In `skills/genoray/SKILL.md`, remove `overlap_batch`/`find_ranges`/`gather_ranges` from the public SVAR2 surface. State the SVAR2 user-facing query API is `decode`/`region_counts`/`read_ranges`, and that the underscored `_find_ranges`/`_overlap_batch`/`_gather_ranges` are an internal, gvl-only numpy-dict wire contract not covered by semver.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add python/genoray/_svar2_batch.py tests/ skills/genoray-api/SKILL.md
+git add python/genoray/_svar2_batch.py tests/ skills/genoray/SKILL.md
 git commit -m "feat(svar2)!: privatize raw-dict FFI methods (overlap_batch/find_ranges/gather_ranges)"
 ```
 
@@ -446,7 +446,7 @@ git commit -m "feat(svar2)!: privatize raw-dict FFI methods (overlap_batch/find_
 
 **Files:**
 - Modify: `python/genoray/__init__.py` (`__all__` @21; `__getattr__` branch @44-49; `TYPE_CHECKING` alias @72)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 **Interfaces:**
 - Produces: `genoray.Reader` no longer exists. `import genoray; genoray.Reader` raises `AttributeError`.
@@ -482,12 +482,12 @@ Expected: PASS; `Reader` absent from the printed `__all__`.
 
 - [ ] **Step 5: Update SKILL**
 
-Remove every `Reader` mention from `skills/genoray-api/SKILL.md` (notably the reader-union line ~:18).
+Remove every `Reader` mention from `skills/genoray/SKILL.md` (notably the reader-union line ~:18).
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add python/genoray/__init__.py tests/test_public_api.py skills/genoray-api/SKILL.md
+git add python/genoray/__init__.py tests/test_public_api.py skills/genoray/SKILL.md
 git commit -m "feat(api)!: drop the Reader type alias (no shared protocol)"
 ```
 
@@ -497,7 +497,7 @@ git commit -m "feat(api)!: drop the Reader type alias (no shared protocol)"
 - Modify: `python/genoray/exprs.py` (`symbolic_ilen`→`_symbolic_ilen` @148; `IndexSchema`→`_IndexSchema` @29; `:func:` xref @112)
 - Modify: `python/genoray/_vcf.py:35`, `python/genoray/_pgen.py:31` (imports); their call sites (`_vcf.py:1086`, `_pgen.py:1077`)
 - Modify: `docs/source/api.md:17` (remove the moot `:exclude-members: IndexSchema`)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 **Interfaces:**
 - Produces: `genoray.exprs._symbolic_ilen(...)`, `genoray.exprs._IndexSchema` (underscored). Public exprs surface is the 7 documented predicates + `ILEN`.
@@ -541,12 +541,12 @@ Expected: PASS.
 
 - [ ] **Step 7: Update SKILL**
 
-In `skills/genoray-api/SKILL.md`, fix the "complete set (currently 7)" exprs claim so it no longer implies `symbolic_ilen`/`IndexSchema` are public; list exactly the public predicates + `ILEN`.
+In `skills/genoray/SKILL.md`, fix the "complete set (currently 7)" exprs claim so it no longer implies `symbolic_ilen`/`IndexSchema` are public; list exactly the public predicates + `ILEN`.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add python/genoray/exprs.py python/genoray/_vcf.py python/genoray/_pgen.py docs/source/api.md tests/test_public_api.py skills/genoray-api/SKILL.md
+git add python/genoray/exprs.py python/genoray/_vcf.py python/genoray/_pgen.py docs/source/api.md tests/test_public_api.py skills/genoray/SKILL.md
 git commit -m "refactor(exprs)!: privatize symbolic_ilen and IndexSchema"
 ```
 
@@ -554,7 +554,7 @@ git commit -m "refactor(exprs)!: privatize symbolic_ilen and IndexSchema"
 
 **Files:**
 - Modify: `python/genoray/_cli/__main__.py` (`write_svar2` signature @66-67; body @108; docstring @95-104)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Test: `tests/test_cli.py` (or the nearest CLI test module)
 
 **Interfaces:**
@@ -621,12 +621,12 @@ Expected: PASS.
 
 - [ ] **Step 6: Update SKILL**
 
-In `skills/genoray-api/SKILL.md`, update the CLI section: `genoray write` uses `--skip-symbolics-and-breakends`; keep the independent `--no-symbolic`/`--no-breakend` documented only under `write svar1`.
+In `skills/genoray/SKILL.md`, update the CLI section: `genoray write` uses `--skip-symbolics-and-breakends`; keep the independent `--no-symbolic`/`--no-breakend` documented only under `write svar1`.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add python/genoray/_cli/__main__.py tests/test_cli.py skills/genoray-api/SKILL.md
+git add python/genoray/_cli/__main__.py tests/test_cli.py skills/genoray/SKILL.md
 git commit -m "feat(cli)!: collapse svar2 write flags to --skip-symbolics-and-breakends"
 ```
 
@@ -726,7 +726,7 @@ git commit -m "docs: broaden README surface, add SVAR2/Reference/signatures auto
 ### Task 14: Close SKILL inventory + subset-idiom rationale
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 **Interfaces:** none (doc), but this is the SP-6 SKILL reconciliation not already folded into Tasks 7-11.
 
@@ -743,13 +743,13 @@ Add a short subsection stating:
 
 - [ ] **Step 3: Verify SKILL has no remaining stale public names**
 
-Run: `pixi run bash -lc 'grep -n "Reader\|symbolic_ilen\|IndexSchema\|overlap_batch\|find_ranges\|gather_ranges\|--no-symbolic\|\.samples\b" skills/genoray-api/SKILL.md'`
+Run: `pixi run bash -lc 'grep -n "Reader\|symbolic_ilen\|IndexSchema\|overlap_batch\|find_ranges\|gather_ranges\|--no-symbolic\|\.samples\b" skills/genoray/SKILL.md'`
 Expected: no hits except (a) `--no-symbolic`/`--no-breakend` under the `write svar1` section, and (b) `_find_ranges`/`_overlap_batch`/`_gather_ranges` if mentioned as private. Fix any stray public reference.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(skill): close inventory gaps, document sample-subset perf rationale"
 ```
 

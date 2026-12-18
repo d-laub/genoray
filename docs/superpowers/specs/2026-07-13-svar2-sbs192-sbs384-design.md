@@ -231,7 +231,7 @@ Python:
 
 ## Docs
 
-- Update `skills/genoray-api/SKILL.md` — the svar2 signatures section: add
+- Update `skills/genoray/SKILL.md` — the svar2 signatures section: add
   SBS192/384, the `annotate_mutations(gtf=...)` kwarg, the strand rule and
   category definitions, the note that write-time `signatures=True` stays
   strand-free (use post-hoc `annotate_mutations(gtf=...)`), and the

@@ -44,7 +44,7 @@ The code moved between the 2026-07-08 audit and this spec (SP-2 landed
    parity tests + Rust proptests) staying green. No new runtime values.
 2. **Public surface.** The only public-surface touch is A4 (type annotations on
    already-public `SparseVar2` batch methods; the dict *contract* is unchanged).
-   That PR updates `skills/genoray-api/SKILL.md` in the same PR per `CLAUDE.md`.
+   That PR updates `skills/genoray/SKILL.md` in the same PR per `CLAUDE.md`.
 3. **Small, reviewable PRs** — two PRs, no god-branch.
 
 ## Cross-project note
@@ -169,7 +169,7 @@ static-checking-only improvement. `out=` stays `RangesBundle | None`; the
 in-place fill logic is untouched.
 
 **SKILL update:** these four methods are documented in
-`skills/genoray-api/SKILL.md`. Add the field-name/dtype contract there
+`skills/genoray/SKILL.md`. Add the field-name/dtype contract there
 (annotations only; dict contract unchanged).
 
 ---

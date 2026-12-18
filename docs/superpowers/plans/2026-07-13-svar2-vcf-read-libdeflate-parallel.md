@@ -15,7 +15,7 @@
 - **Python test command:** `pixi run pytest tests -m "not network"`.
 - **No plink-ng code copied** — plink-ng is GPLv3; algorithm inspiration only. noodles (MIT) is the only read-path code we may depend on directly.
 - **Do not bump the version or edit the changelog version headers by hand** — accumulate human-readable entries under `## Unreleased` in `CHANGELOG.md`; CI cuts the versioned section.
-- **No public-API change expected** — if any public name/shape/dtype changes, `skills/genoray-api/SKILL.md` must be updated in the same change. None is anticipated here.
+- **No public-API change expected** — if any public name/shape/dtype changes, `skills/genoray/SKILL.md` must be updated in the same change. None is anticipated here.
 - **All timing/perf runs on a dedicated `carter-compute` node** (`sbatch -p carter-compute -c 32 --mem=128G` holder + `srun --jobid=<id> --overlap`), never the login node.
 - **Build from the worktree** so code changes take effect: run `maturin develop` with `--manifest-path <worktree>/pyproject.toml` (or `cd <worktree>` first), not the main checkout.
 - **Harness:** `/carter/users/dlaub/svar_bench/` (`BENCH`). Repo reference FASTA `REF=/carter/shared/data/gdc/resources/GRCh38.d1.vd1.fa`. Driver `run_svar2.py <bcf> <out_store> <ref> <threads>`; hasher `storehash.sh <store_dir>`.

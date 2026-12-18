@@ -15,7 +15,7 @@
 - All commits follow Conventional Commits (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`). (from `CLAUDE.md`)
 - Run tests via pixi: `pixi run pytest <path>`. (from `CLAUDE.md`)
 - No change to output bytes, schema, dtypes, or coordinate/missing-value conventions (0-based half-open `[start, end)`; missing genotypes `-1`, dosages `np.nan`).
-- If any public name/shape/behavior reachable from `import genoray` (without underscores) changes, update `skills/genoray-api/SKILL.md` in the same PR. (from `CLAUDE.md`)
+- If any public name/shape/behavior reachable from `import genoray` (without underscores) changes, update `skills/genoray/SKILL.md` in the same PR. (from `CLAUDE.md`)
 - Test data: `tests/data/biallelic.vcf.svar` (fixtures `svar`, `svar_wv` build it; `ddir = Path(__file__).parent / "data"`). `Reference` is already imported in `genoray/_svar.py` (`:36`). `SparseVar.path` is a `pathlib.Path` (`:583`).
 
 ---
@@ -468,7 +468,7 @@ Document the up-front reference validation and confirm no public-API doc drift.
 
 **Files:**
 - Modify: `genoray/_svar.py` — `write_view` docstring (`:1863`-`:1870`, the `reference` parameter)
-- Verify: `skills/genoray-api/SKILL.md`
+- Verify: `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: Add a docstring note for `reference`**
 
@@ -482,7 +482,7 @@ In `write_view`'s docstring `reference` entry, append a sentence:
 
 - [ ] **Step 2: Verify SKILL.md needs no change**
 
-Run: `grep -n "write_view\|in place\|overwrite" skills/genoray-api/SKILL.md`
+Run: `grep -n "write_view\|in place\|overwrite" skills/genoray/SKILL.md`
 Inspect the matches. The changes are timing/safety only — the `write_view` signature, return type, output schema, and coordinate/missing-value conventions are unchanged. The only genuinely new error condition is the self-overwrite `ValueError`. If the SKILL.md `write_view` section enumerates error conditions or documents `overwrite`, add one line noting that `output` must not be the source directory; otherwise leave SKILL.md unchanged.
 
 - [ ] **Step 3: Run the full test suite**

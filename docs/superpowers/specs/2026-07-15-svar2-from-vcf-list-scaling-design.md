@@ -108,7 +108,7 @@ Ordered by confidence and cost; re-measure after each.
    `from_svar1`/`from_pgen`), and reconsider the `tx_dense` depth. *Expected:*
    dense-pipeline RAM flat in N. *Public-surface note:* `chunk_size`'s default
    semantics change (fixed 25k → budget-derived); update the docstring and
-   `skills/genoray-api/SKILL.md`.
+   `skills/genoray/SKILL.md`.
 2. **S1 (high value).** Add a **frontier min-heap** to `VcfListRecordSource` so
    cursor selection is O(log N) instead of O(N) per atom. Must be **byte-identical**
    under the parity fixture (same tie-break/first-min-wins ordering). *Expected:*
@@ -123,7 +123,7 @@ Ordered by confidence and cost; re-measure after each.
 4. **Memory-budget knob.** Expose a `max_mem` (and/or `max_open_files`) parameter
    on `from_vcf_list` per the issue, sizing chunk/batch/tile counts from it, and
    document the resulting peak-RAM model. Public surface → update the docstring
-   and `skills/genoray-api/SKILL.md`.
+   and `skills/genoray/SKILL.md`.
 5. **R3.** Only if dhat flags ledger growth as material.
 
 Each step is its own commit carrying a before/after harness number.

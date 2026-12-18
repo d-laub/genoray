@@ -18,7 +18,7 @@
 - **`pixi run check-core` (`cargo check --no-default-features`) must pass** before each commit that touches `src/`. That is the query-only build gvl links as a path dependency, and CI's Rust job otherwise only builds with `conversion` on.
 - **Commits follow Conventional Commits** (`feat:`, `fix:`, `perf:`, `refactor:`, `test:`, `docs:`). Never edit `CHANGELOG.md` or bump the version by hand.
 - **Never change observable behavior.** Every task in this plan is a pure hoist: the same `(positions, v_ends, max_del, q_start, q_end)` reach `overlap_range`; only the moment the tree is built moves. Any diff in query output or written bytes is a bug in the change, not an accepted consequence.
-- All new/changed types and constructors stay `pub(crate)`. No public Python surface changes, so `skills/genoray-api/SKILL.md` is not touched.
+- All new/changed types and constructors stay `pub(crate)`. No public Python surface changes, so `skills/genoray/SKILL.md` is not touched.
 
 ---
 

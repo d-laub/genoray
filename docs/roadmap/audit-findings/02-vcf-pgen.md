@@ -82,7 +82,7 @@ be treated as a bug, not just a smell.
 - **Effort:** M
 - **Risk:** med
 - **Problem:** Two methods with the same name and role on sibling classes return structurally different tuples: VCF's third element is a count of extension variants; PGEN's is the array of variant indices in the chunk. A downstream consumer (GenVarLoader) cannot treat these interchangeably, which undermines the point of parallel backends.
-- **Recommendation:** Reconcile to a single contract (most likely PGEN's richer `chunk_idxs`, since a count is derivable from it). Update the consumer and `skills/genoray-api/SKILL.md` if this signature is public-facing.
+- **Recommendation:** Reconcile to a single contract (most likely PGEN's richer `chunk_idxs`, since a count is derivable from it). Update the consumer and `skills/genoray/SKILL.md` if this signature is public-facing.
 
 ### [consistency] Copy-pasted "not found in VCF file" warning inside PGEN
 - **Location:** _pgen.py:566, 651, 734, 861 (all say "not found in VCF file")

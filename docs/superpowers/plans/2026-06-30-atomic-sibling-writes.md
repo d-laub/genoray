@@ -879,7 +879,7 @@ git commit -m "fix: write .svar output atomically in write_view via sibling stag
 ### Task 6: Document atomic writes in SKILL.md + full-suite gate
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md` (add a short note)
+- Modify: `skills/genoray/SKILL.md` (add a short note)
 - Test: full suite
 
 **Interfaces:**
@@ -888,7 +888,7 @@ git commit -m "fix: write .svar output atomically in write_view via sibling stag
 
 - [ ] **Step 1: Add the atomic-write note to SKILL.md**
 
-Open `skills/genoray-api/SKILL.md`, find the section covering `write`/`from_vcf`/`from_pgen`/`write_view` (the `.svar` writing docs near the `write_view` progress note at `:300`). Add a short paragraph (place it near the `write_view`/writing docs):
+Open `skills/genoray/SKILL.md`, find the section covering `write`/`from_vcf`/`from_pgen`/`write_view` (the `.svar` writing docs near the `write_view` progress note at `:300`). Add a short paragraph (place it near the `write_view`/writing docs):
 
 ```markdown
 Writes are crash-safe and atomic. `from_vcf`, `from_pgen`, and `write_view` build
@@ -902,7 +902,7 @@ durability guarantee only.
 
 - [ ] **Step 2: Verify no placeholder/stale references**
 
-Run: `grep -n "sibling staging" skills/genoray-api/SKILL.md`
+Run: `grep -n "sibling staging" skills/genoray/SKILL.md`
 Expected: the new note is present.
 
 - [ ] **Step 3: Run the full test suite**
@@ -918,7 +918,7 @@ Expected: clean (or run `ruff format genoray tests` to fix formatting, then re-s
 - [ ] **Step 5: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs: note atomic crash-safe .svar/.gvi writes in SKILL.md"
 ```
 

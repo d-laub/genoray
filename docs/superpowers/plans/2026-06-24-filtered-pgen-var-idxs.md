@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - Coordinate convention: ranges are 0-based, half-open `[start, end)`. Missing genotypes are `-1`. (Unchanged by this work.)
-- `var_idxs()` is a **public** name (reachable via `import genoray` without underscore); its docstring MUST be updated when its contract changes (CLAUDE.md rule). `skills/genoray-api/SKILL.md` must be updated *if* it documents `var_idxs` or its coordinate space.
+- `var_idxs()` is a **public** name (reachable via `import genoray` without underscore); its docstring MUST be updated when its contract changes (CLAUDE.md rule). `skills/genoray/SKILL.md` must be updated *if* it documents `var_idxs` or its coordinate space.
 - Commits follow Conventional Commits (`fix:`, `test:`, `docs:`).
 - With **no** filter, positional == physical — existing unfiltered behavior and the existing `tests/test_pgen.py::test_var_idxs` MUST remain green.
 - `_index["index"]` stays = physical (do NOT rename it): `_svar.py` (`from_pgen`) and `_c_max_idxs` depend on it.
@@ -24,7 +24,7 @@
 - Modify: `genoray/_var_ranges.py:123-148` (`var_indices`)
 - Modify: `genoray/_pgen.py` — add `_var_idxs_phys` helper (after `var_idxs`, ~line 443); switch 5 internal call sites at `:479`, `:546`, `:633`, `:718`, `:853`; update `var_idxs` docstring (`:433-437`)
 - Test: `tests/test_pgen.py` (add `test_filtered_var_idxs_consistent_with_index`)
-- Verify (likely no-op): `skills/genoray-api/SKILL.md`
+- Verify (likely no-op): `skills/genoray/SKILL.md`
 
 **Interfaces:**
 - Consumes: `genoray.exprs.is_snp` (filter expr); `tests._oracle`; `tests.data.fixtures.FIXTURES["biallelic"]`; existing committed fixtures `tests/data/biallelic.pgen` (+ `.pvar`).
@@ -168,9 +168,9 @@ Expected: PASS (including the unchanged `test_var_idxs` — with no filter, posi
 Run: `pixi run pytest tests/test_svar.py tests/test_svar_filtering.py tests/test_svar_from_subset.py -q`
 Expected: PASS — `_svar.py` reads `_index["index"]` (still physical) and never calls `var_idxs()`, so it is unaffected.
 
-- [ ] **Step 10: Verify `skills/genoray-api/SKILL.md`**
+- [ ] **Step 10: Verify `skills/genoray/SKILL.md`**
 
-Run: `grep -n "var_idxs" skills/genoray-api/SKILL.md`
+Run: `grep -n "var_idxs" skills/genoray/SKILL.md`
 Expected: no matches. `var_idxs` is not documented in the skill, so no SKILL.md edit is required (the docstring in Step 6 is the public-facing contract). If the grep *does* return matches, update those lines to state that `var_idxs` returns positional indices into the reader's filtered `_index`.
 
 - [ ] **Step 11: Commit**

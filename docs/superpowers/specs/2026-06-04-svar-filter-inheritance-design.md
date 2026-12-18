@@ -136,7 +136,7 @@ Keep `is_symbolic`. Rewrite its docstring to drop the deleted
 `skip_symbolic_alts` reference and show `filter` / `pl_filter` usage on both VCF
 and PGEN.
 
-### 6. `skills/genoray-api/SKILL.md`
+### 6. `skills/genoray/SKILL.md`
 
 - Remove the `skip_symbolic_alts` kwarg from the VCF / SparseVar quick-reference
   and the `from_vcf` snippet.
@@ -182,7 +182,7 @@ unavailable (consistent with existing `test_svar.py` PGEN handling).
   `_process_contig_vcf` / `_process_contig_pgen` signatures.
 - `genoray/_cli/__main__.py` — `--skip-symbolic-alts` constructs source filter.
 - `genoray/exprs.py` — `is_symbolic` docstring.
-- `skills/genoray-api/SKILL.md` — remove kwarg, document inheritance.
+- `skills/genoray/SKILL.md` — remove kwarg, document inheritance.
 - `tests/test_skip_symbolic_alts.py` — rework to the filter-inheritance tests
   above (rename to `test_svar_filtering.py` if it better reflects the broadened
   scope).

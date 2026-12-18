@@ -46,7 +46,7 @@ sequence below plus pre-release doc finalization.
 ## Release checklist (ordered)
 
 ### 1. Pre-flight — genoray (`svar-2`)
-- [ ] Finalize `skills/genoray-api/SKILL.md`: drop the "read/query API still evolving"
+- [ ] Finalize `skills/genoray/SKILL.md`: drop the "read/query API still evolving"
       hedge on `SparseVar2`; document the now-shipped read/query surface — `decode`,
       `region_counts`, `find_ranges` / `gather_ranges` / `read_ranges` (with `samples=` /
       `out=`), and `from_vcf` (`reference` XOR `no_reference`, `skip_out_of_scope`, returns

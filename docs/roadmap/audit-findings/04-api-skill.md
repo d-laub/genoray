@@ -26,7 +26,7 @@ The `import genoray` surface is broadly coherent and SKILL.md is impressively cu
 - **Recommendation:** Rewrite the README/index.md filter sections to the current schema and steer users to `genoray.exprs` (`is_snp`, `is_biallelic`, etc.) as the primary path, with `pl.col("CHROM"/"POS"/"REF"/"ALT"/"ILEN")` for custom predicates — matching SKILL.md's Filtering section.
 
 ### [drift] SKILL claims `exprs` "complete set (currently 7)" but two public names are missing
-- **Location:** skills/genoray-api/SKILL.md:42, 328-336; exprs.py:144 (`symbolic_ilen`), exprs.py:29 (`IndexSchema`)
+- **Location:** skills/genoray/SKILL.md:42, 328-336; exprs.py:144 (`symbolic_ilen`), exprs.py:29 (`IndexSchema`)
 - **Severity:** med
 - **Effort:** S
 - **Risk:** low
@@ -34,7 +34,7 @@ The `import genoray` surface is broadly coherent and SKILL.md is impressively cu
 - **Recommendation:** Either (a) underscore-prefix `symbolic_ilen`/`IndexSchema` if they are meant to be internal (they read as index-build internals), or (b) list them in SKILL and update the "7" count. Given `IndexSchema` is already `:exclude-members:`'d in api.md:17, leaning private is the honest signal.
 
 ### [drift] `VCF.get_record_info` is public but absent from SKILL
-- **Location:** _vcf.py:1014 (overloads at 975/985/996); skills/genoray-api/SKILL.md:35
+- **Location:** _vcf.py:1014 (overloads at 975/985/996); skills/genoray/SKILL.md:35
 - **Severity:** med
 - **Effort:** S
 - **Risk:** none
@@ -42,7 +42,7 @@ The `import genoray` surface is broadly coherent and SKILL.md is impressively cu
 - **Recommendation:** Add `get_record_info` to the SKILL VCF "where to look" line (and note its return type), or confirm intent and privatize if it is not meant to be user-facing.
 
 ### [drift] SKILL SparseVar method inventory omits several public methods
-- **Location:** _svar.py:885 (`read_ranges_with_length`), :1457 (`annotate_with_gtf`), :1808 (`cache_afs`); skills/genoray-api/SKILL.md:37
+- **Location:** _svar.py:885 (`read_ranges_with_length`), :1457 (`annotate_with_gtf`), :1808 (`cache_afs`); skills/genoray/SKILL.md:37
 - **Severity:** med
 - **Effort:** S
 - **Risk:** none
@@ -82,7 +82,7 @@ The `import genoray` surface is broadly coherent and SKILL.md is impressively cu
 - **Recommendation:** Pick one model. Least-disruptive: keep both but document both explicitly in SKILL and note the divergence. Ideal: support a `samples=` kwarg everywhere (or `set_samples` everywhere) so the pattern is uniform.
 
 ### [api-hygiene] `Reader` alias excludes the public `SparseVar2`
-- **Location:** __init__.py:42-47, 69; skills/genoray-api/SKILL.md:18
+- **Location:** __init__.py:42-47, 69; skills/genoray/SKILL.md:18
 - **Severity:** low
 - **Effort:** S
 - **Risk:** low
@@ -90,7 +90,7 @@ The `import genoray` surface is broadly coherent and SKILL.md is impressively cu
 - **Recommendation:** Either add `SparseVar2` to the union, or rename/clarify the alias (and SKILL) to state it covers only the `read`/`read_ranges`-array readers, explicitly excluding SVAR2.
 
 ### [api-hygiene] Low-level SVAR2 FFI methods are public without an underscore
-- **Location:** _svar2_batch.py:22 (`overlap_batch`), :71 (`find_ranges`), :108 (`gather_ranges`); skills/genoray-api/SKILL.md:267-280
+- **Location:** _svar2_batch.py:22 (`overlap_batch`), :71 (`find_ranges`), :108 (`gather_ranges`); skills/genoray/SKILL.md:267-280
 - **Severity:** low
 - **Effort:** M
 - **Risk:** med
@@ -106,7 +106,7 @@ The `import genoray` surface is broadly coherent and SKILL.md is impressively cu
 - **Recommendation:** Reword to describe the capability ("PGEN indexes, and VCF indexes when built") without naming the private method.
 
 ### [consistency] `--no-symbolic`/`--no-breakend` mean different things on `write` vs `write svar1`
-- **Location:** _cli/__main__.py:66-67,107 (SVAR2: coupled → `skip_out_of_scope`) vs :132-133,180-185 (svar1: independent filters); skills/genoray-api/SKILL.md:298-306
+- **Location:** _cli/__main__.py:66-67,107 (SVAR2: coupled → `skip_out_of_scope`) vs :132-133,180-185 (svar1: independent filters); skills/genoray/SKILL.md:298-306
 - **Severity:** low
 - **Effort:** M
 - **Risk:** low

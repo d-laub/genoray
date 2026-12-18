@@ -17,7 +17,7 @@
 - **Rust tests must run `--no-default-features`**: `pixi run bash -lc 'cargo test --no-default-features --test <file>'`. Otherwise the pyo3 test binary fails to link (`undefined symbol: _Py_Dealloc`).
 - **`pixi run test-rust <arg>` filters by TEST NAME, not file.** A non-matching arg vacuously passes 0 tests. Always use `--test <file>`.
 - **Conventional Commits** (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`) — enforced by a commitizen hook.
-- **Public API changes MUST update `skills/genoray-api/SKILL.md` in the same PR** (project CLAUDE.md; non-optional).
+- **Public API changes MUST update `skills/genoray/SKILL.md` in the same PR** (project CLAUDE.md; non-optional).
 - **Do not hand-bump the version or `CHANGELOG.md`'s versioned sections.** Accumulate entries under `## Unreleased` only.
 - **Never run long cargo/maturin builds in the background** — run them in the foreground and wait.
 - Python builds against the Rust extension via `pixi run develop` (maturin). After any Rust change, rebuild before running Python tests.
@@ -1273,10 +1273,10 @@ peak for a 0.2 GB output) goes with them. SVAR1's view path is untouched."
 ### Task 10: Documentation
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md`
+- Modify: `skills/genoray/SKILL.md`, `CHANGELOG.md`, `docs/roadmap/data-model.md`
 - Modify: `docs/superpowers/specs/2026-07-13-svar2-write-view-fields-design.md`, `docs/superpowers/plans/2026-07-13-svar2-write-view-fields.md` (mark superseded)
 
-- [ ] **Step 1: `skills/genoray-api/SKILL.md`** — mandatory (project CLAUDE.md). Update `write_view`: `fields` and `reference` now work on **both** routings; `threads` is real; and the **`"auto"` rule with its rationale** (a dense→var_key flip drops non-carrier FORMAT values). Update the backend-choice table — the old "INFO/FORMAT fields: not yet carried (raises)" and "Memory: eager materialization" rows for `reroute=True` are both obsolete.
+- [ ] **Step 1: `skills/genoray/SKILL.md`** — mandatory (project CLAUDE.md). Update `write_view`: `fields` and `reference` now work on **both** routings; `threads` is real; and the **`"auto"` rule with its rationale** (a dense→var_key flip drops non-carrier FORMAT values). Update the backend-choice table — the old "INFO/FORMAT fields: not yet carried (raises)" and "Memory: eager materialization" rows for `reroute=True` are both obsolete.
 
 - [ ] **Step 2: `CHANGELOG.md`** under `## Unreleased` (do not touch versioned sections):
 
@@ -1309,7 +1309,7 @@ peak for a 0.2 GB output) goes with them. SVAR1's view path is untouched."
 - [ ] **Step 5: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md CHANGELOG.md docs/
+git add skills/genoray/SKILL.md CHANGELOG.md docs/
 git commit -m "docs(svar2): document the unified view backend and the auto routing rule"
 ```
 

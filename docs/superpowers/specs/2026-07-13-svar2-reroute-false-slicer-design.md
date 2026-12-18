@@ -153,7 +153,7 @@ overwrite=false)`. Loops contigs, calls the slicer, then writes `meta.json`.
 
 `reroute=False` becomes functional (was `NotImplementedError`); `write_view`
 `fields=`/`reference=` gain behavior on this path. Update
-`skills/genoray-api/SKILL.md`, `CHANGELOG.md` (`## Unreleased`),
+`skills/genoray/SKILL.md`, `CHANGELOG.md` (`## Unreleased`),
 `docs/roadmap/data-model.md` (M9), and the `write_view` docstring + `genoray view
 --no-reroute` CLI help. Document the usage guidance from the reroute note
 (recommended for somatic/rare + memory-constrained; `reroute=True` default).

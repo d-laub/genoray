@@ -20,7 +20,7 @@
 - **`vk_src` packing:** bit 31 = sub-stream tag (0 = snp, 1 = indel), bits 0..=30 = absolute call index. Ceiling 2^31, enforced by a **hard assert** that lives ONLY in the provenance-carrying code path.
 - **Zero-cost rule:** a no-fields gather must produce byte-identical output to today. Provenance is added via monomorphized generics, not runtime branches in the hot loop.
 - Commits follow Conventional Commits (`feat:`, `test:`, `refactor:`, `docs:`).
-- **Public-API rule (CLAUDE.md):** any change reachable from `import genoray` without an underscore MUST update `skills/genoray-api/SKILL.md` in the same PR.
+- **Public-API rule (CLAUDE.md):** any change reachable from `import genoray` without an underscore MUST update `skills/genoray/SKILL.md` in the same PR.
 
 ## File Structure
 
@@ -1996,7 +1996,7 @@ git commit -m "feat(svar2): SparseVar2.decode(fields=...) returns fields on shar
 ## Task 10: Public-API docs + changelog
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`, `CHANGELOG.md`
+- Modify: `skills/genoray/SKILL.md`, `CHANGELOG.md`
 
 This is **mandatory**, not optional — `CLAUDE.md` requires the same PR that changes
 a public name to update the skill doc. New public names: `SparseVar2(fields=…)`,
@@ -2005,7 +2005,7 @@ field entries, and `StoredField`.
 
 - [ ] **Step 1: Update the skill doc**
 
-In `skills/genoray-api/SKILL.md`, in the `SparseVar2` section, add:
+In `skills/genoray/SKILL.md`, in the `SparseVar2` section, add:
 
 ````markdown
 ### Reading INFO/FORMAT fields (SVAR2)
@@ -2067,7 +2067,7 @@ Expected: PASS (the snippets in the doc mirror these tests).
 - [ ] **Step 4: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md CHANGELOG.md
+git add skills/genoray/SKILL.md CHANGELOG.md
 git commit -m "docs(svar2): document the field-read API"
 ```
 

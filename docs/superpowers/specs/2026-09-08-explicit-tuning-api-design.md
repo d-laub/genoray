@@ -52,7 +52,7 @@ indistinguishable from an unset one, and a typo in the variable name is silently
 a no-op.
 
 Only some of these are labelled BENCH-ONLY. `GENORAY_LOG` is documented public
-behaviour in `skills/genoray-api/SKILL.md` and is in production use.
+behaviour in `skills/genoray/SKILL.md` and is in production use.
 
 ## Design
 
@@ -296,7 +296,7 @@ write commands do not each redeclare six parameters and their docstrings.
 5. The level table: every accepted string and integer maps to the expected rank;
    `"warn"` raises; `"critical"` and `"error"` produce the same rank.
 
-**Docs.** `skills/genoray-api/SKILL.md` (mandated by `CLAUDE.md` for any public
+**Docs.** `skills/genoray/SKILL.md` (mandated by `CLAUDE.md` for any public
 name change), `docs/source/svar.md`, and `scripts/bench_svar2/README.md`.
 
 ## Public API impact

@@ -145,7 +145,7 @@ pyo3-link requirement) stay green — behavior-preserving on the happy path.
 
 Builtins-only adds **no new public names**, but "bad sample now raises `ValueError`, not
 `RuntimeError`" is an observable contract change. Add a short **Errors** subsection to
-`skills/genoray-api/SKILL.md` documenting the exception-type contract (per the CLAUDE.md
+`skills/genoray/SKILL.md` documenting the exception-type contract (per the CLAUDE.md
 public-behavior rule). No `docs/source/api.md` autodoc change is required.
 
 ## Invariants (per roadmap)

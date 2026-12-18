@@ -141,7 +141,7 @@ parse time.
 ## Docs / SKILL.md
 
 These are timing and safety changes, not signature / shape / dtype / name
-changes, so no `skills/genoray-api/SKILL.md` update is expected. The
+changes, so no `skills/genoray/SKILL.md` update is expected. The
 implementation verifies this against that file and, if it enumerates
 `write_view`'s error conditions, adds the new self-overwrite `ValueError`.
 `write_view`'s docstring gains a note that `reference` is validated up front.
@@ -154,4 +154,4 @@ implementation verifies this against that file and, if it enumerates
   `view`'s `source`, `regions_file`, `samples_file`.
 - **Modify** `tests/test_svar_write_view.py` — add the four fail-fast tests.
 - **Modify** the CLI test module — add the three parse-time path tests.
-- **Verify** `skills/genoray-api/SKILL.md` — likely no change.
+- **Verify** `skills/genoray/SKILL.md` — likely no change.

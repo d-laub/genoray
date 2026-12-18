@@ -159,7 +159,7 @@ on the SVAR query/scan side.
 
 ## 6. Public API surface & SKILL.md
 
-Public names touched, so `skills/genoray-api/SKILL.md` **must** be updated in the same
+Public names touched, so `skills/genoray/SKILL.md` **must** be updated in the same
 PR (per CLAUDE.md):
 
 - corrected `ILEN` semantics for precise symbolic SVs, and `null` ILEN for un-sizable

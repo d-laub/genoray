@@ -472,7 +472,7 @@ Legend: `[ ]` not started · `[~]` in progress · `[x]` done
   (`tests/test_svar2_schedule_invariance.py`,
   `tests/test_svar2_pgen_schedule_invariance.py`) was extended across
   `Tuning` values to confirm every knob above is scheduling-only. See
-  `skills/genoray-api/SKILL.md` ("Tuning") and `docs/source/svar.md`
+  `skills/genoray/SKILL.md` ("Tuning") and `docs/source/svar.md`
   ("Tuning and logging" / "migrating from environment variables") for the
   full field/CLI-flag mapping.
 

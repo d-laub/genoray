@@ -232,7 +232,7 @@ the re-router and route CLI users straight past the safety rule. It becomes
 `--no-reroute` still force a routing explicitly.
 
 **This rule is only acceptable if it is documented.** It MUST appear, in the same PR,
-in: the `write_view` docstring (the `reroute` parameter), `skills/genoray-api/SKILL.md`,
+in: the `write_view` docstring (the `reroute` parameter), `skills/genoray/SKILL.md`,
 `CHANGELOG.md` (`## Unreleased`), and the `genoray view` CLI help for `reroute`. Each
 mention must state both halves — the resolution rule *and* the non-carrier-FORMAT loss
 it exists to avoid.
@@ -300,7 +300,7 @@ and `"auto"` resolves per the rule above. Update in the same PR:
 
 - `python/genoray/_svar2.py` — `write_view` docstring (`reroute`, `fields`,
   `reference`, `threads` — including the per-contig memory statement from §D2).
-- `skills/genoray-api/SKILL.md` — mandatory per CLAUDE.md (public-name semantics change).
+- `skills/genoray/SKILL.md` — mandatory per CLAUDE.md (public-name semantics change).
 - `CHANGELOG.md` — `## Unreleased`.
 - `docs/roadmap/data-model.md` — M9.
 - `genoray view` CLI help (`--reroute` / `--no-reroute`).

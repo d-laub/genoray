@@ -14,7 +14,7 @@
 - **Rust tests run with:** `pixi run bash -lc 'cargo test --no-default-features --features conversion <filter>'`. The default `extension-module` feature breaks the test binary link (`undefined symbol: _Py_Dealloc`) — always pass `--no-default-features --features conversion`.
 - **Python tests:** `pixi run pytest tests -m "not network"` (525 tests today) must stay green.
 - **Rust test baseline:** 185 tests today must stay green.
-- **No public API change.** Everything here is internal Rust (`src/*.rs`). `skills/genoray-api/SKILL.md` needs **no** update — do not touch it.
+- **No public API change.** Everything here is internal Rust (`src/*.rs`). `skills/genoray/SKILL.md` needs **no** update — do not touch it.
 - **Commits:** Conventional Commits (`feat:`, `perf:`, `refactor:`, `test:`, `docs:`). Branch: `svar-2`.
 - **Big benchmarks run on a dedicated compute node**, never the login node (2 cores under load): `sbatch -p carter-compute -c 32 --mem=128G` holder + `srun --jobid=<id> --overlap ...`.
 - **Ordering logic is frozen.** Do not change `decompose_current_record`'s atomize/left-align/heap logic, `next_atom`, chunk boundaries, or the `PendingAtom` ordering (`Ord`/`PartialOrd`). Only genotype-presence packing and thread budgeting change.

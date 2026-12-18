@@ -17,7 +17,7 @@
 - **`cargo test-rust <arg>` filters by TEST NAME, not file** — a nonmatching arg vacuously passes 0 tests. Use `--test <file>`.
 - **Field 5-tuple layout** (Python→Rust, everywhere): `(name: str, category: "info"|"format", htype: "int"|"float"|"flag", dtype: str|None, default: float|None)`. A per-sample dosage field is `(name, "format", "float", "f16"|"f32", default)`.
 - **Coordinate convention:** 0-based half-open `[start, end)`. Missing genotype `-1`; missing dosage `np.nan`.
-- **Public API rule:** any change to a name reachable from `import genoray` without an underscore — including CLI surface — MUST update `skills/genoray-api/SKILL.md` in the same PR (Task 7).
+- **Public API rule:** any change to a name reachable from `import genoray` without an underscore — including CLI surface — MUST update `skills/genoray/SKILL.md` in the same PR (Task 7).
 - **Package root:** `python/genoray/`. Rust: `src/`. Work in the worktree `/carter/users/dlaub/projects/genoray/.claude/worktrees/svar2-conversion-fields`.
 
 ---
@@ -31,7 +31,7 @@
 - `src/orchestrator.rs` — **modify**: `SourceSpec::Pgen` carries per-shard dosage readers; thread through `process_chromosome`.
 - `src/pgen_reader.rs` — **modify**: `PgenRecordSource` reads dosages in `refill`, emits `FormatVals::Dense` in `next_record`.
 - `python/genoray/_cli/__main__.py` — **modify**: replace `@write.default` auto-detect with `write vcf` / `write pgen` / `write svar1` subcommands; move legacy VCF/PGEN→SVAR1 writer to top-level `write-svar1`.
-- `skills/genoray-api/SKILL.md` — **modify**: document `DosageField`, `from_pgen(dosages=)`, `from_svar1(fields=)`, new CLI surface.
+- `skills/genoray/SKILL.md` — **modify**: document `DosageField`, `from_pgen(dosages=)`, `from_svar1(fields=)`, new CLI surface.
 - Tests: `tests/test_svar2_fields.py` (new, unit), `tests/test_svar2_pgen_dosages.py` (new, e2e), `tests/test_svar2.py` or existing svar1 test (from_svar1 selection), `tests/test_cli.py` (CLI).
 
 ---
@@ -628,11 +628,11 @@ git commit -m "feat(cli): split write into per-source subcommands; rename legacy
 ## Task 6: Update the API skill doc
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 
 - [ ] **Step 1: Update the public-surface + details lines**
 
-Edit `skills/genoray-api/SKILL.md`:
+Edit `skills/genoray/SKILL.md`:
 - Line 20 (`SparseVar2` bullet) and line 39 (`_svar2.py` details): change `from_pgen` — no longer "no `info_fields`/`format_fields`"; now "diploid-only; `dosages=Sequence[DosageField]` stores per-sample dosage tracks (from the hardcall `.pgen` via `source="self"` or a separate `.pgen`) as FORMAT fields". Change `from_svar1` — "`fields=` selects which SVAR1 fields carry (default `None` = all, `[]` = none)".
 - Line 21: add `genoray.DosageField` — frozen dataclass (`name="dosage"`, `source="self"|Path`, `dtype="f32"`, `default=None`) configuring a PGEN dosage FORMAT field for `SparseVar2.from_pgen`.
 - Line 40 (`_svar2_fields.py`): add `DosageField` and `_parse_cli_field_specs`.
@@ -641,13 +641,13 @@ Edit `skills/genoray-api/SKILL.md`:
 
 - [ ] **Step 2: Verify no stale claims**
 
-Run: `grep -n "no dosages\|No dosages\|info_fields=`/`format_fields=`\|write svar1" skills/genoray-api/SKILL.md`
+Run: `grep -n "no dosages\|No dosages\|info_fields=`/`format_fields=`\|write svar1" skills/genoray/SKILL.md`
 Confirm every hit reflects the new reality (PGEN dosages supported; CLI is `write vcf/pgen/svar1` + `write-svar1`).
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(skill): document DosageField, from_pgen(dosages=), from_svar1(fields=), new write CLI"
 ```
 

@@ -232,4 +232,4 @@ precisely.
   `2026-07-31-searchtree-construction-audit-design.md`. (`svar1_query.rs:60` is
   correctly described — it builds one tree per contig batch.)
 - No public Python surface changes — `OverlapIndex` and every constructor are
-  `pub(crate)`. `skills/genoray-api/SKILL.md` needs no update.
+  `pub(crate)`. `skills/genoray/SKILL.md` needs no update.

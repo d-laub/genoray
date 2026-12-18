@@ -147,7 +147,7 @@ not a separate auto-skip mode:
 
 ### 6. Public API docs (required)
 
-Per `CLAUDE.md`, this PR updates `skills/genoray-api/SKILL.md`:
+Per `CLAUDE.md`, this PR updates `skills/genoray/SKILL.md`:
 
 - `annotate_mutations` signature gains `contigs=None`; document the allowlist
   semantics, `ContigNormalizer` matching, the bad-entry warning, and the
@@ -228,7 +228,7 @@ int16 code space, `build_entry_codes`, or the counting kernels.
   add `contigs` param to `annotate_mutations`, compute the in-scope mask, gate
   `is_snv`, thread `contigs` to `classify_variants`, and persist
   `mutcat_contigs` on write-back.
-- **Modify** `skills/genoray-api/SKILL.md` — document `contigs=`,
+- **Modify** `skills/genoray/SKILL.md` — document `contigs=`,
   `NOT_ANNOTATED`, and `mutcat_contigs`.
 - **Modify** `tests/test_svar_mutations.py` (and `tests/test_mutcat.py` as
   needed) — the tests above.

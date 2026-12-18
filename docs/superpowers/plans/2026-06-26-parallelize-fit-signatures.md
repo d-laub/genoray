@@ -12,7 +12,7 @@
 
 - `joblib` is already declared in `pyproject.toml` (`joblib>=1.4.2,<2`) — no new dependency.
 - Conventional Commits for every commit (`feat:`, `docs:`, `test:`, etc.).
-- Public API change: `fit_signatures` and `assign_signatures` gain kwargs → `skills/genoray-api/SKILL.md` MUST be updated in this same work (per `CLAUDE.md`).
+- Public API change: `fit_signatures` and `assign_signatures` gain kwargs → `skills/genoray/SKILL.md` MUST be updated in this same work (per `CLAUDE.md`).
 - New parameters, identical on both functions: `n_jobs: int = -1`, `backend: str = "loky"`.
 - Results MUST be bit-identical between `n_jobs=1` and `n_jobs=-1` (the fit is deterministic).
 - Run tests with `pixi run pytest`.
@@ -276,7 +276,7 @@ git commit -m "feat: forward n_jobs/backend through SparseVar.assign_signatures"
 ### Task 3: Document the new kwargs in SKILL.md
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md` (signature-refit section around lines 415-429, where `fit_signatures`, `assign_signatures`, and `cosmic_signatures` are documented)
+- Modify: `skills/genoray/SKILL.md` (signature-refit section around lines 415-429, where `fit_signatures`, `assign_signatures`, and `cosmic_signatures` are documented)
 
 **Interfaces:**
 - Consumes: the final public signatures from Tasks 1 and 2.
@@ -284,7 +284,7 @@ git commit -m "feat: forward n_jobs/backend through SparseVar.assign_signatures"
 
 - [ ] **Step 1: Locate the documented signatures**
 
-Run: `grep -n "fit_signatures\|assign_signatures" skills/genoray-api/SKILL.md`
+Run: `grep -n "fit_signatures\|assign_signatures" skills/genoray/SKILL.md`
 Expected: lines listing the `assign_signatures(...)` examples (around 420-422) and the `fit_signatures` / `cosmic_signatures` reference block (around 426-429).
 
 - [ ] **Step 2: Update the `fit_signatures` reference line**
@@ -311,13 +311,13 @@ Find the `assign_signatures` reference/signature in the same section and append 
 
 - [ ] **Step 4: Verify both functions now mention the kwargs**
 
-Run: `grep -n "n_jobs" skills/genoray-api/SKILL.md`
+Run: `grep -n "n_jobs" skills/genoray/SKILL.md`
 Expected: at least two matches — one in the `fit_signatures` line, one in the `assign_signatures` line.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs: document n_jobs/backend kwargs on signature refit API"
 ```
 

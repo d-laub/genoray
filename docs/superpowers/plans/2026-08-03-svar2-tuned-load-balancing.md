@@ -18,7 +18,7 @@
 - **Never write scratch to `/tmp`** — it is reaped on this cluster. Use `$CLAUDE_JOB_DIR/tmp`.
 - **Never detach a process** — no `nohup`, `setsid`, `disown`, or trailing `&`. Long/compute-heavy runs go to `sbatch`. Run all cargo/maturin commands in the foreground.
 - **Conventional Commits** (`feat:`, `fix:`, `docs:`, `test:`, `perf:`). **Never edit `CHANGELOG.md`** — commitizen owns it.
-- **Public API changes require updating `skills/genoray-api/SKILL.md` in the same PR.**
+- **Public API changes require updating `skills/genoray/SKILL.md` in the same PR.**
 - **Run all commands from the worktree root**, not the main checkout.
 - Fitted-law constants are copied verbatim from the spec: `RAM_BASE_MB = 932.0`, `RAM_PER_SAMPLE_MB = 0.01115`, `RAM_KAPPA = 1.371`, `MEM_BUDGET_FRACTION = 0.8`, `W_MAX = 16`.
 - `chunk_bytes` formula, verbatim: `chunk_size * ((n_samples * ploidy) / 8 + n_format_fields * n_samples * 4)`.
@@ -36,7 +36,7 @@
 | `tests/_oracle.py` (modify) | `store_digest(path)` helper for the invariance test. |
 | `tests/test_svar2_schedule_invariance.py` (create) | The gate: output digest identical across `(cc, w, order)`. |
 | `tests/test_memory_budget.py` (create) | `detect_memory_budget` tiers. |
-| `skills/genoray-api/SKILL.md` (modify) | Documents `max_mem` / `tune`. |
+| `skills/genoray/SKILL.md` (modify) | Documents `max_mem` / `tune`. |
 
 **Parallelism.** Tasks 1–4 are mutually independent and should be dispatched in parallel via `superpowers:dispatching-parallel-agents` with `superpowers:subagent-driven-development`. Task 5 depends on all of 1–4. Tasks 6 and 7 depend on 5 and are parallel with each other. **Use Sonnet or weaker for implementers**; reserve Opus for review and for fixing a critical implementer failure.
 
@@ -1559,13 +1559,13 @@ spanning the corners the planner can now reach, and across tune on/off."
 **Depends on Task 5. Parallel with Task 6.**
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `scripts/bench_svar2/plans/build_plans.py`
 - Test: `tests/bench/test_build_plans.py`
 
 - [ ] **Step 1: Document the new kwargs**
 
-Add `max_mem` and `tune` to `from_vcf`'s entry in `skills/genoray-api/SKILL.md`.
+Add `max_mem` and `tune` to `from_vcf`'s entry in `skills/genoray/SKILL.md`.
 State plainly that `max_mem=None` means a **detected** budget (cgroup limit ×
 0.8), not unbounded, since that is a behavior change a downstream reader will
 otherwise assume the other way.
@@ -1640,7 +1640,7 @@ Expected: all pass.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md scripts/bench_svar2/plans/build_plans.py tests/bench/test_build_plans.py
+git add skills/genoray/SKILL.md scripts/bench_svar2/plans/build_plans.py tests/bench/test_build_plans.py
 git commit -m "docs(svar2): document max_mem/tune and sweep the concurrency axis
 
 The contig axis only ever compared cc=1 against cc=4. The new planner reaches

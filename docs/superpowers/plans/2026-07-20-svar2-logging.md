@@ -15,7 +15,7 @@
 - **Rust tests**: run `pixi run bash -lc 'cargo test --no-default-features --test <file>'` — the pyo3 test binary otherwise fails to link (`undefined symbol: _Py_Dealloc`), and a bare name filter silently passes 0 tests. Conversion-gated code (`#[cfg(feature = "conversion")]`) can't be unit-tested under `--no-default-features`; put those tests behind `#[cfg(feature = "conversion")]` and exercise them from Python instead.
 - **Extension rebuild**: `pixi run test` does NOT rebuild the Rust `.so`. Run `pixi run bash -lc 'maturin develop --release'` before any Python-level verification of Rust changes (debug `.so` ≈79 MB, release ≈4 MB).
 - **NFS linker**: if `cargo`/`prek` bus-errors on `target/`, `export CARGO_TARGET_DIR=/tmp/genoray-target-$USER` first.
-- **Public API**: `progress` (now functional) and the new `log_level` kwarg on every write entry point, plus the CLI `--progress`/`--log-level` flags, are public — the same PR MUST update `skills/genoray-api/SKILL.md` (Task 14).
+- **Public API**: `progress` (now functional) and the new `log_level` kwarg on every write entry point, plus the CLI `--progress`/`--log-level` flags, are public — the same PR MUST update `skills/genoray/SKILL.md` (Task 14).
 - **Output bytes unchanged**: `.svar` output must remain byte-identical; the existing conversion round-trip tests must still pass.
 - **Conventional Commits**: every commit uses `feat:`/`fix:`/`refactor:`/`docs:`/`test:` etc. Do not edit `CHANGELOG.md` or bump versions by hand.
 - **Log-level vocabulary** (fixed across Rust + Python + CLI): `"off" | "warning" | "info" | "debug"`. Default `"info"`. `progress` default `False`.
@@ -38,7 +38,7 @@
 - **Modify `python/genoray/_cli/__main__.py`** — add `--progress`/`--log-level` to the `write` subcommands.
 - **Modify `Cargo.toml`** — add `tracing`, `tracing-subscriber`.
 - **Modify `pyproject.toml`** — add `rich` as a direct dependency.
-- **Modify `skills/genoray-api/SKILL.md`** — document the new kwargs/flags.
+- **Modify `skills/genoray/SKILL.md`** — document the new kwargs/flags.
 - **Create `tests/test_logging.py`** — Python-level end-to-end tests.
 - **Create `src/logging_tests.rs`** (or `#[cfg(test)] mod tests` in `logging.rs`) — Rust unit tests for the non-gated pieces.
 
@@ -1341,7 +1341,7 @@ git commit -m "feat(cli): --progress/--log-level on write subcommands"
 ## Task 14: Docs — SKILL.md + docstrings
 
 **Files:**
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Verify: docstrings in `python/genoray/_svar2.py` (already updated per-method in Tasks 11–12)
 
 **Interfaces:**
@@ -1350,7 +1350,7 @@ git commit -m "feat(cli): --progress/--log-level on write subcommands"
 
 - [ ] **Step 1: Document the new kwargs/flags**
 
-In `skills/genoray-api/SKILL.md`, in the SparseVar write section, add `progress: bool = False` (now functional) and `log_level: Literal["off","warning","info","debug"] = "info"` to every write entry point’s documented signature, with a one-paragraph description of: bar in terminal/Jupyter, heartbeat lines non-TTY, per-event edge cases at `debug`, and the `GENORAY_LOG` env escape hatch. Add the CLI `--progress/--no-progress` and `--log-level` flags to the CLI section.
+In `skills/genoray/SKILL.md`, in the SparseVar write section, add `progress: bool = False` (now functional) and `log_level: Literal["off","warning","info","debug"] = "info"` to every write entry point’s documented signature, with a one-paragraph description of: bar in terminal/Jupyter, heartbeat lines non-TTY, per-event edge cases at `debug`, and the `GENORAY_LOG` env escape hatch. Add the CLI `--progress/--no-progress` and `--log-level` flags to the CLI section.
 
 - [ ] **Step 2: Verify no stale "no-op" text remains**
 
@@ -1360,7 +1360,7 @@ Expected: no matches referencing `progress`.
 - [ ] **Step 3: Commit**
 
 ```bash
-git add skills/genoray-api/SKILL.md
+git add skills/genoray/SKILL.md
 git commit -m "docs(skill): document progress/log_level on SVAR2 write + CLI"
 ```
 

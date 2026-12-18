@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - Conventional Commits for every commit (`feat:`, `test:`, `docs:`, etc.). Verbatim from project `CLAUDE.md`.
-- Any change to a public name (anything reachable from `import genoray` without an underscore) MUST update `skills/genoray-api/SKILL.md` in the same PR. `from_vcf`/`from_pgen`/the CLI are public — Task 5 covers this.
+- Any change to a public name (anything reachable from `import genoray` without an underscore) MUST update `skills/genoray/SKILL.md` in the same PR. `from_vcf`/`from_pgen`/the CLI are public — Task 5 covers this.
 - Coordinate convention: ranges 0-based half-open `[start, end)`; missing genotype `-1`; `svar.index.POS` is 1-based.
 - OR semantics: collapse is over `genos == 1` (exactly the predicate `dense2sparse` already uses), so the haploid call set equals the union of the per-haplotype call sets by construction. A slot ALT on one haplotype and missing (`-1`) on the other → present; ref+missing → absent; missing+missing → absent (no entry).
 - The collapse is whole-file and unconditional when `haploid=True`. No per-sample/per-region collapse, no phasing detection.
@@ -562,7 +562,7 @@ git commit -m "feat: add --haploid flag to genoray write CLI"
 
 **Files:**
 - Test: `tests/test_svar_haploid.py` (extend)
-- Modify: `skills/genoray-api/SKILL.md`
+- Modify: `skills/genoray/SKILL.md`
 - Modify: `docs/source/svar.md`
 
 **Interfaces:**
@@ -611,7 +611,7 @@ Expected: PASS — the view/read paths are already ploidy-generic. If it FAILS, 
 Run: `pixi run pytest tests/test_svar_haploid.py tests/test_svar.py tests/test_svar_write_view.py -v`
 Expected: all PASS (plink2-guarded tests may SKIP).
 
-- [ ] **Step 4: Update `skills/genoray-api/SKILL.md`**
+- [ ] **Step 4: Update `skills/genoray/SKILL.md`**
 
 Find the cross-cutting conventions line `- Ploidy is always 2.` and replace it with:
 
@@ -637,7 +637,7 @@ Then add the subsection in the same heading style as the existing write/CLI sect
 - [ ] **Step 6: Commit**
 
 ```bash
-git add tests/test_svar_haploid.py skills/genoray-api/SKILL.md docs/source/svar.md
+git add tests/test_svar_haploid.py skills/genoray/SKILL.md docs/source/svar.md
 git commit -m "docs: document SparseVar haploid write option; add ploidy=1 e2e test"
 ```
 

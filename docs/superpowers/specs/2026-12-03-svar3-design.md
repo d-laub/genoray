@@ -91,7 +91,7 @@ Two smaller SVAR2 limits are fixed by the same layout:
   note "genoray private API is cross-repo"). Any SVAR3 reader GVL uses needs
   a paired GVL PR.
 - **Public API.** A new public class means updating
-  `skills/genoray-api/SKILL.md` in the same PR.
+  `skills/genoray/SKILL.md` in the same PR.
 - **Scale.** Must convert and read at biobank width (535k samples is a real
   cohort: #176, #168). Index structures must be sized for 1M haplotypes.
 - **Reuse the conversion front end.** Readers (VCF, VCF list, PGEN),
@@ -540,7 +540,7 @@ mode of `SparseVar2`, because the query semantics now include missingness and
   LUT is mmap'd, never copied per call (a current SVAR2 cost,
   `src/nrvk.rs:171`).
 
-`skills/genoray-api/SKILL.md` documents `SparseVar3`, `missing=`,
+`skills/genoray/SKILL.md` documents `SparseVar3`, `missing=`,
 `call_rate`, and the `missingness` meta value in the same PR.
 
 ## 9. Measurement plan

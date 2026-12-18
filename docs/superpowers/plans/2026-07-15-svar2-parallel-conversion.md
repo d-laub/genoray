@@ -19,7 +19,7 @@
 - **Rust test build:** `cargo test` needs `--no-default-features --features conversion` (else the pyo3 test binary fails to link). Set `DYLD_FALLBACK_LIBRARY_PATH`/`LD_LIBRARY_PATH` to `$PWD/.pixi/envs/default/lib`. See memory `genoray-cargo-test-no-default-features`.
 - **`test-rust` filters by TEST NAME, not file** — use `--test <file>` to target a file (a nonmatching name vacuously passes 0 tests). See memory `genoray-test-rust-name-filter-trap`.
 - **prek hooks:** `.pre-commit-config.yaml` present — hooks must be installed (`pixi run prek-install`) before committing/pushing.
-- **Public API policy:** any change to a name reachable from `import genoray` without underscores → update `skills/genoray-api/SKILL.md` in the same PR.
+- **Public API policy:** any change to a name reachable from `import genoray` without underscores → update `skills/genoray/SKILL.md` in the same PR.
 - **Long builds run FOREGROUND.** Never background a `cargo`/`maturin` build and return early; wait for it. See memory `sdd-implementers-background-long-builds`.
 - **Benchmark environment:** `carter-compute` via `srun --overlap`, never the login node. Datasets and oracle live at `/carter/users/dlaub/svar_bench/` (`chr21.filt.bcf`, `gdc.chr21.filt.bcf`, `storehash.sh`, `oracle.chr21.hash`, `oracle.gdc.hash`). REF=`/carter/shared/data/gdc/resources/GRCh38.d1.vd1.fa`. See memory `svar2-conversion-reader-bound`.
 - **SVAR2 sharded decode hides missingness** — sharding must not attempt to reintroduce `-1`; a `./.` and hom-ref hap are indistinguishable in SVAR2. Do not change this. See memory `svar2-sparse-hides-missingness`.
@@ -953,7 +953,7 @@ git commit -m "docs(svar2): Approach A results + executor-ceiling decision gate"
 ## Task 16: User + roadmap docs and SKILL.md sync
 
 **Files:**
-- Modify: `docs/source/svar.md` (note per-contig sharding for VCF + PGEN; unchanged public API), `docs/roadmap/svar-2.md` (mark the parallelization milestone), `skills/genoray-api/SKILL.md` (only if any public name/kwarg/behavior changed — expected: none beyond existing `threads`).
+- Modify: `docs/source/svar.md` (note per-contig sharding for VCF + PGEN; unchanged public API), `docs/roadmap/svar-2.md` (mark the parallelization milestone), `skills/genoray/SKILL.md` (only if any public name/kwarg/behavior changed — expected: none beyond existing `threads`).
 
 - [ ] **Step 1: Update `docs/source/svar.md`** — document that single-contig VCF and PGEN conversion now shard within a contig, driven by the thread budget; note `from_vcf_list` does not shard (fd cost); note that sharding does not change output or reintroduce missingness (memory `svar2-sparse-hides-missingness`).
 - [ ] **Step 2: Review public surface** — grep for any changed public name; if `from_pgen`/`from_vcf` signatures are unchanged, add a one-line note to `SKILL.md` that conversion is intra-contig parallel; otherwise update the affected entries.
