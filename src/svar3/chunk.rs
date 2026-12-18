@@ -2011,7 +2011,14 @@ pub(crate) mod tests {
 
     #[test]
     fn hap_major_edge_shapes() {
-        for (n_haps, n_snp, n_indel) in [(1, 0, 0), (2, 0, 5), (2, 5, 0), (64, 40, 40)] {
+        for (n_haps, n_snp, n_indel) in [
+            (0, 0, 0),
+            (0, 3, 2),
+            (1, 0, 0),
+            (2, 0, 5),
+            (2, 5, 0),
+            (64, 40, 40),
+        ] {
             assert_hap_major_identical(&gen_chunk(3, n_haps, n_snp, n_indel));
             assert_hap_major_identical(&gen_chunk_with_fields(3, n_haps, n_snp, n_indel));
         }
