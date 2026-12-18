@@ -14,7 +14,7 @@
 //! Hot (mmapped) chunks never touch it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::chunk::ChunkError;
@@ -88,12 +88,37 @@ pub fn sites_decode(zst: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Cache key: (owner id from [`ChunkCache::register`], chunk-index row).
+/// Site-list plain rows use the reserved rows of [`plain_key`].
 type Key = (u32, u64);
+
+/// A site list's rows as plain `(pos, key)`.
+pub type PlainRows = Arc<[(u32, u32)]>;
+
+/// The key of `owner`'s plain rows for the list `list` (callset * 2 + class).
+/// Counts down from `u64::MAX`, far above any chunk-index row.
+pub fn plain_key(owner: u32, list: usize) -> Key {
+    (owner, u64::MAX - list as u64)
+}
+
+#[derive(Debug, Clone)]
+enum Entry {
+    Chunk(Arc<[u8]>),
+    Plain(PlainRows),
+}
+
+impl Entry {
+    fn bytes(&self) -> u64 {
+        match self {
+            Entry::Chunk(d) => d.len() as u64,
+            Entry::Plain(r) => std::mem::size_of_val(&**r) as u64,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Lru {
-    /// key -> (bytes, recency tick).
-    map: HashMap<Key, (Arc<[u8]>, u64)>,
+    /// key -> (entry, recency tick).
+    map: HashMap<Key, (Entry, u64)>,
     /// recency tick -> key, oldest first.
     order: BTreeMap<u64, Key>,
     tick: u64,
@@ -101,7 +126,7 @@ struct Lru {
 }
 
 impl Lru {
-    fn touch(&mut self, key: Key) -> Option<Arc<[u8]>> {
+    fn touch(&mut self, key: Key) -> Option<Entry> {
         let (data, old) = self.map.get_mut(&key)?;
         self.order.remove(old);
         self.tick += 1;
@@ -117,39 +142,49 @@ impl Lru {
                 break;
             };
             if let Some((d, _)) = self.map.remove(&old) {
-                self.bytes -= d.len() as u64;
+                self.bytes -= d.bytes();
             }
         }
     }
+
+    fn insert(&mut self, key: Key, e: Entry, limit: u64) {
+        let len = e.bytes();
+        self.evict_to(limit, len);
+        self.tick += 1;
+        self.order.insert(self.tick, key);
+        self.map.insert(key, (e, self.tick));
+        self.bytes += len;
+    }
 }
 
-/// Byte-bounded LRU cache of decoded chunks, shared by all the contig
-/// readers of one store (each registers an owner id; entries are keyed by
-/// `(owner, chunk-index row)`).
+/// Byte-bounded LRU cache shared by all the contig readers of one store
+/// (each registers an owner id; entries are keyed by `(owner, row)`).
 ///
 /// One budget covers everything the store keeps resident across queries:
 /// decoded cold chunks, and the plain-row expansions of site lists that the
-/// H codec decodes against ([`Self::reserve_plain`], capped at half the
-/// budget; the decoded chunks get the rest).
+/// H codec decodes against. Both are evictable entries of the same LRU, so a
+/// genome-wide pass recycles them. A plain-row list over half the budget is
+/// not cached (the H decoder reads the compact list row by row instead). A
+/// reader that is mid-decode keeps its entries alive past eviction.
 #[derive(Debug)]
 pub struct ChunkCache {
     max_bytes: u64,
-    /// Plain rows only: decoded chunks are never kept.
-    plain_only: bool,
+    /// Largest plain-row list kept.
+    plain_cap: u64,
+    /// Keep decoded chunks (false: plain rows only).
+    keep_chunks: bool,
     inner: Mutex<Lru>,
     next_owner: AtomicU32,
-    /// Bytes reserved by plain-row expansions.
-    plain_bytes: AtomicU64,
 }
 
 impl ChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         ChunkCache {
             max_bytes,
-            plain_only: false,
+            plain_cap: max_bytes / 2,
+            keep_chunks: true,
             inner: Mutex::new(Lru::default()),
             next_owner: AtomicU32::new(0),
-            plain_bytes: AtomicU64::new(0),
         }
     }
 
@@ -157,9 +192,9 @@ impl ChunkCache {
     /// `max_plain` bytes): for one-pass readers (store rewrites).
     pub fn plain_only(max_plain: u64) -> Self {
         ChunkCache {
-            plain_only: true,
-            // `reserve_plain` allows half of `max_bytes`.
-            ..ChunkCache::new(max_plain.saturating_mul(2))
+            plain_cap: max_plain,
+            keep_chunks: false,
+            ..ChunkCache::new(max_plain)
         }
     }
 
@@ -168,74 +203,78 @@ impl ChunkCache {
         self.next_owner.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Bytes the decoded chunks may use: the budget less plain rows.
-    fn limit(&self) -> u64 {
-        if self.plain_only {
-            return 0;
-        }
-        self.max_bytes
-            .saturating_sub(self.plain_bytes.load(Ordering::Relaxed))
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Lru> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Try to charge `bytes` of plain rows to the budget. Granted only while
-    /// all plain rows stay within half the budget; evicts decoded chunks to
-    /// make room. Pair with [`Self::release_plain`].
-    pub fn reserve_plain(&self, bytes: u64) -> bool {
-        let mut g = self.lock();
-        let used = self.plain_bytes.load(Ordering::Relaxed);
-        if used + bytes > self.max_bytes / 2 {
-            return false;
-        }
-        self.plain_bytes.store(used + bytes, Ordering::Relaxed);
-        g.evict_to(self.limit(), 0);
-        true
-    }
-
-    pub fn release_plain(&self, bytes: u64) {
-        let _g = self.lock();
-        let used = self.plain_bytes.load(Ordering::Relaxed);
-        self.plain_bytes
-            .store(used.saturating_sub(bytes), Ordering::Relaxed);
-    }
-
-    /// Bytes currently resident: decoded chunks plus reserved plain rows.
+    /// Bytes currently resident (decoded chunks plus plain rows).
     pub fn resident_bytes(&self) -> u64 {
-        self.lock().bytes + self.plain_bytes.load(Ordering::Relaxed)
+        self.lock().bytes
+    }
+
+    /// Owner ids with resident plain rows, and their total bytes. Test hook.
+    pub fn plain_stats(&self) -> (Vec<u32>, u64) {
+        let g = self.lock();
+        let mut owners = Vec::new();
+        let mut bytes = 0;
+        for (&(o, _), (e, _)) in &g.map {
+            if let Entry::Plain(_) = e {
+                owners.push(o);
+                bytes += e.bytes();
+            }
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        (owners, bytes)
     }
 
     /// The decoded bytes of `key`: cached, or produced by `f` (run outside
     /// the lock, so a slow decode does not block other rows; two threads
     /// racing on a row both decode, harmlessly). An entry larger than the
-    /// available budget is returned but not cached. Evicts least recently
-    /// used entries to stay within it.
+    /// budget (or any entry, for a plain-only cache) is returned but not
+    /// cached. Evicts least recently used entries to stay within the budget.
     pub fn get_or_insert(
         &self,
         key: Key,
         f: impl FnOnce() -> Result<Vec<u8>, ReadError>,
     ) -> Result<Arc<[u8]>, ReadError> {
-        if let Some(hit) = self.lock().touch(key) {
+        if let Some(Entry::Chunk(hit)) = self.lock().touch(key) {
             return Ok(hit);
         }
         let data: Arc<[u8]> = f()?.into();
-        let len = data.len() as u64;
-        let mut g = self.lock();
-        if len > self.limit() {
+        if !self.keep_chunks || data.len() as u64 > self.max_bytes {
             return Ok(data);
         }
-        if let Some(hit) = g.touch(key) {
+        let mut g = self.lock();
+        if let Some(Entry::Chunk(hit)) = g.touch(key) {
             return Ok(hit);
         }
-        g.evict_to(self.limit(), len);
-        g.tick += 1;
-        let t = g.tick;
-        g.order.insert(t, key);
-        g.map.insert(key, (data.clone(), t));
-        g.bytes += len;
+        g.insert(key, Entry::Chunk(data.clone()), self.max_bytes);
         Ok(data)
+    }
+
+    /// The plain rows of the list `key`, cached or built by `f`; `None`
+    /// without calling `f` if `bytes` (the size of the rows) is over the
+    /// plain-row cap.
+    pub fn get_or_insert_plain(
+        &self,
+        key: Key,
+        bytes: u64,
+        f: impl FnOnce() -> Vec<(u32, u32)>,
+    ) -> Option<PlainRows> {
+        if bytes > self.plain_cap {
+            return None;
+        }
+        if let Some(Entry::Plain(hit)) = self.lock().touch(key) {
+            return Some(hit);
+        }
+        let rows: PlainRows = f().into();
+        let mut g = self.lock();
+        if let Some(Entry::Plain(hit)) = g.touch(key) {
+            return Some(hit);
+        }
+        g.insert(key, Entry::Plain(rows.clone()), self.max_bytes);
+        Some(rows)
     }
 }
 
@@ -364,18 +403,45 @@ mod tests {
     }
 
     #[test]
-    fn plain_rows_share_the_budget() {
-        let c = ChunkCache::new(40);
-        for r in 0..4 {
+    fn plain_rows_share_the_budget_and_evict() {
+        let c = ChunkCache::new(80); // plain lists up to 40 bytes
+        let rows = |n: usize| move || vec![(1u32, 2u32); n];
+        let (a, b) = (plain_key(0, 0), plain_key(1, 0));
+        assert!(
+            c.get_or_insert_plain(a, 48, rows(6)).is_none(),
+            "over the cap"
+        );
+        assert_eq!(c.get_or_insert_plain(a, 40, rows(5)).unwrap().len(), 5);
+        c.get_or_insert((0, 0), || row_bytes(1)).unwrap();
+        c.get_or_insert((0, 1), || row_bytes(2)).unwrap();
+        assert_eq!(c.resident_bytes(), 60);
+        // A second list evicts the oldest entries, never exceeding the budget.
+        assert!(c.get_or_insert_plain(b, 40, rows(5)).is_some());
+        assert!(c.resident_bytes() <= 80);
+        assert!(c.plain_stats().0.contains(&1));
+        for r in 2..8 {
             c.get_or_insert((0, r), || row_bytes(r as usize)).unwrap();
         }
-        assert_eq!(c.resident_bytes(), 40);
-        assert!(!c.reserve_plain(21), "plain rows are capped at half");
-        assert!(c.reserve_plain(20)); // evicts down to 20 decoded bytes
-        assert_eq!(c.resident_bytes(), 40);
-        assert!(!c.reserve_plain(1));
-        c.release_plain(20);
-        assert_eq!(c.resident_bytes(), 20);
+        assert!(c.resident_bytes() <= 80);
+    }
+
+    #[test]
+    fn plain_only_keeps_no_chunks() {
+        let c = ChunkCache::plain_only(100);
+        let calls = AtomicUsize::new(0);
+        for _ in 0..2 {
+            c.get_or_insert((0, 0), || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                row_bytes(1)
+            })
+            .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(
+            c.get_or_insert_plain(plain_key(0, 0), 80, || vec![(0, 0); 10])
+                .is_some()
+        );
+        assert_eq!(c.plain_stats(), (vec![0], 80));
     }
 
     #[test]

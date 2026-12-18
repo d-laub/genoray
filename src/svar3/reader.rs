@@ -936,51 +936,9 @@ struct CallsetSites {
     info: Vec<Option<Bytes>>,
     /// Largest `del_len` over the indel list (computed on first use).
     max_del: OnceLock<u32>,
-    /// Each list's rows as plain `(pos, key)`, built on the first cold H
-    /// decode (None if the cache budget does not grant the bytes).
-    plain: [OnceLock<Option<PlainRows>>; 2],
-    /// The store's cache, which the plain rows are charged to.
-    cache: Arc<ChunkCache>,
 }
-
-impl Drop for CallsetSites {
-    fn drop(&mut self) {
-        for p in &self.plain {
-            if let Some(Some(rows)) = p.get() {
-                self.cache
-                    .release_plain(std::mem::size_of_val(&**rows) as u64);
-            }
-        }
-    }
-}
-
-/// A site list's rows as `(pos, key)`.
-type PlainRows = Box<[(u32, u32)]>;
-
-// A list is expanded to plain rows (8 bytes a row, kept for the reader's
-// life) only if the store's [`ChunkCache`] grants the bytes: plain rows
-// share its budget, capped at half of it (~28 MB for GDC chr22).
 
 impl CallsetSites {
-    /// `class`'s list as plain `(pos, key)` rows, or None when it is too long
-    /// (the H decoder then reads the compact list row by row).
-    fn plain(&self, class: Class) -> Option<&[(u32, u32)]> {
-        // Built serially on purpose. Deadlock pattern to avoid: a `OnceLock`
-        // initializer that runs `par_iter` (or anything that needs the rayon
-        // pool) while the pool's other workers block in `get_or_init` on the
-        // same lock: no worker is left to run the nested tasks. Decode
-        // workers call this, so the initializer must not use rayon.
-        self.plain[class as usize]
-            .get_or_init(|| {
-                let l = self.list(class);
-                let bytes = (l.n_rows() * std::mem::size_of::<(u32, u32)>()) as u64;
-                self.cache
-                    .reserve_plain(bytes)
-                    .then(|| l.decode_pairs().into_boxed_slice())
-            })
-            .as_deref()
-    }
-
     #[inline]
     fn list(&self, class: Class) -> SiteList<'_> {
         self.layout[class as usize].view(self.sites[class as usize].get())
@@ -1425,8 +1383,6 @@ impl ContigReader3 {
                 layout,
                 info,
                 max_del: OnceLock::new(),
-                plain: [OnceLock::new(), OnceLock::new()],
-                cache: opts.cache.clone(),
             });
         }
         let site_ids = if callsets.len() > 1 && meta.has_site_ids_map() {
@@ -1645,15 +1601,26 @@ impl ContigReader3 {
         }
     }
 
-    /// [`Self::row_ctx`] for decoding: with the lists as plain rows.
-    pub(crate) fn row_ctx_dec(&self, row: u64) -> HCtx<'_> {
+    /// `class`'s site list of the callset owning `row` as plain `(pos, key)`
+    /// rows, kept in the shared cache (evictable like a chunk), or `None`
+    /// when the list is over the cache's plain-row cap (the H decoder then
+    /// reads the compact list row by row).
+    ///
+    /// Built serially on purpose. Deadlock pattern to avoid: an initializer
+    /// that runs `par_iter` (or anything that needs the rayon pool) while the
+    /// pool's other workers wait on the same entry: no worker is left to run
+    /// the nested tasks. Decode workers call this, so the builder must not
+    /// use rayon.
+    fn plain_rows(&self, row: u64, class: Class) -> Option<cold::PlainRows> {
         let (b, _) = self.row_loc(row);
-        let cs = &self.callsets[self.block_callset[b] as usize];
-        HCtx {
-            snp_rows: cs.plain(Class::Snp),
-            indel_rows: cs.plain(Class::Indel),
-            ..self.row_ctx(row)
-        }
+        let j = self.block_callset[b] as usize;
+        let l = self.callsets[j].list(class);
+        let bytes = (l.n_rows() * std::mem::size_of::<(u32, u32)>()) as u64;
+        self.cache.get_or_insert_plain(
+            cold::plain_key(self.cache_owner, j * 2 + class as usize),
+            bytes,
+            || l.decode_pairs(),
+        )
     }
 
     /// The hot bytes of the chunk at `row` (empty for an empty chunk): the
@@ -1671,7 +1638,18 @@ impl ContigReader3 {
             .get_or_insert((self.cache_owner, row), || {
                 match codec {
                     Codec::Z => z_decode(stored),
-                    Codec::H => h_decode(stored, &self.row_ctx_dec(row)),
+                    Codec::H => {
+                        let (snp, indel) = (
+                            self.plain_rows(row, Class::Snp),
+                            self.plain_rows(row, Class::Indel),
+                        );
+                        let ctx = HCtx {
+                            snp_rows: snp.as_deref(),
+                            indel_rows: indel.as_deref(),
+                            ..self.row_ctx(row)
+                        };
+                        h_decode(stored, &ctx)
+                    }
                     Codec::Hot => unreachable!("hot rows return above"),
                 }
                 .map_err(|e| ReadError::chunk(row, e))

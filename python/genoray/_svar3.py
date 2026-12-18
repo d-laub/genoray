@@ -97,8 +97,10 @@ class SparseVar3:
             hot chunks are memory-mapped and never cached. The budget is
             store-wide: one cache, shared by all contigs of this object. It
             also covers the expanded site lists that cold haplotype chunks
-            decode against (those are capped at half the budget; a list the
-            budget cannot hold is read in compact form, slower but correct).
+            decode against; they are cache entries like chunks, evicted
+            least-recently-used (so a genome-wide pass recycles them), and a
+            list over half the budget is not cached but read in compact
+            form, slower but correct.
             Each concurrent query task also keeps the chunks it is reading
             (up to 64 decoded chunks) alive past eviction, so peak memory can
             exceed the budget by that much per concurrent task. `with_fields`
@@ -217,14 +219,14 @@ class SparseVar3:
         for the whole store). `"mixed"`: some are not, e.g. after `append`
         added a hot callset to a cold store; `compress` it again to make it
         cold (already-cold chunks are copied as they are). A site list of
-        256 MiB or more is never compressed (`compress` leaves it as
+        256 MiB or more (`MAX_HOT`) is never compressed (`compress` leaves it as
         `sites.bin`), so it does not count against `"cold"`.
         """
         lists: list[Path] = []
         any_cold_chunk = False
         # `compress` keeps a list of at least MAX_HOT bytes as `sites.bin`
         # (the decoders refuse larger frames); it is not "hot" data.
-        max_hot = 256 << 20
+        max_hot = _core.SVAR3_MAX_HOT
         for c in self.contigs:
             cdir = self.path / c
             codec = cdir / "chunk_codec.bin"
@@ -1723,8 +1725,8 @@ class SparseVar3:
         return self._rewrite(
             output,
             overwrite,
-            lambda out: _core.svar3_compress(
-                str(self.path), out, names, level, threads
+            lambda out, ow: _core.svar3_compress(
+                str(self.path), out, names, level, threads, ow
             ),
         )
 
@@ -1757,13 +1759,13 @@ class SparseVar3:
         return self._rewrite(
             output,
             overwrite,
-            lambda out: _core.svar3_decompress(str(self.path), out, threads),
+            lambda out, ow: _core.svar3_decompress(str(self.path), out, threads, ow),
         )
 
     def _rewrite(
-        self, output: str | Path, overwrite: bool, run: Callable[[str], None]
+        self, output: str | Path, overwrite: bool, run: Callable[[str, bool], None]
     ) -> Path:
-        """Run a whole-store rewrite `run(output)` into a cleared `output`."""
+        """Run a whole-store rewrite `run(output, overwrite)`."""
         out = Path(output)
         src, dst = self.path.resolve(), out.resolve()
         if dst == src:
@@ -1774,9 +1776,10 @@ class SparseVar3:
                 "(overwriting would delete the source)"
             )
         out = _check_out(out, overwrite)
-        _clear_out(out)
-        # The Rust rewrite removes a partial output it created itself.
-        run(str(out))
+        # The Rust rewrite locks the source first, then deletes an old `out`
+        # (so a locked source costs nothing), and removes a partial output it
+        # created itself.
+        run(str(out), overwrite)
         return out
 
     def write_view(

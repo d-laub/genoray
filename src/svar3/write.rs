@@ -182,32 +182,75 @@ impl StoreLock {
         Self::lock(store, &path, file)
     }
 
-    /// [`Self::acquire`] for a store that is only read (a rewrite's source):
-    /// an existing lock file is opened read-only (`flock` needs no write
-    /// access), so a read-only store can still be locked against writers; a
-    /// store without one is locked as `acquire` does.
-    pub fn acquire_for_read(store: &Path) -> Result<Self, ConversionError> {
+    /// A shared lock on a store that is only read (a rewrite's source): many
+    /// readers hold it at once, a writer (`acquire`) is excluded, and it is
+    /// refused while a writer holds the store. An existing lock file is
+    /// opened read-only (`flock` needs no write access). A store that is
+    /// read-only with no lock file (creating it fails with a permission or
+    /// read-only-filesystem error) cannot be written either, so it is not
+    /// locked: `Ok(None)`.
+    pub fn acquire_for_read(store: &Path) -> Result<Option<Self>, ConversionError> {
         let path = super::layout::lock_file(store);
-        match File::open(&path) {
-            Ok(file) => Self::lock(store, &path, file),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::acquire(store),
-            Err(e) => Err(io_err(format!("open {}", path.display()))(e)),
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                {
+                    Ok(f) => f,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(io_err(format!("open {}", path.display()))(e)),
+                }
+            }
+            Err(e) => return Err(io_err(format!("open {}", path.display()))(e)),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Err(Self::busy(store)),
+            Err(fs::TryLockError::Error(e)) => Err(io_err(format!("lock {}", path.display()))(e)),
+        }
+    }
+
+    fn busy(store: &Path) -> ConversionError {
+        ConversionError::Io {
+            context: format!(
+                "{}: store is being written by another process (an SVAR3 store \
+                 takes a single writer at a time)",
+                store.display()
+            ),
+            source: io::Error::from(io::ErrorKind::WouldBlock),
         }
     }
 
     fn lock(store: &Path, path: &Path, file: File) -> Result<Self, ConversionError> {
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => Err(ConversionError::Io {
-                context: format!(
-                    "{}: store is being written by another process (an SVAR3 store \
-                     takes a single writer at a time)",
-                    store.display()
-                ),
-                source: io::Error::from(io::ErrorKind::WouldBlock),
-            }),
+            Err(fs::TryLockError::WouldBlock) => Err(Self::busy(store)),
             Err(fs::TryLockError::Error(e)) => Err(io_err(format!("lock {}", path.display()))(e)),
         }
+    }
+}
+
+/// Delete the store (or file or symlink) at `path`, under the store's writer
+/// lock so a store being written is never deleted from under its writer.
+pub fn remove_store(path: &Path) -> Result<(), ConversionError> {
+    let ctx = || format!("remove {}", path.display());
+    if path.is_dir() && !path.is_symlink() {
+        let _lock = StoreLock::acquire(path)?;
+        fs::remove_dir_all(path).map_err(io_err(ctx()))
+    } else {
+        fs::remove_file(path).map_err(io_err(ctx()))
     }
 }
 

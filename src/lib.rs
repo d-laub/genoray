@@ -1875,7 +1875,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "VCF_LIST_DENSE_CHANNEL_CAP",
         crate::orchestrator::VCF_LIST_DENSE_CHANNEL_CAP,
     )?;
-    #[cfg(feature = "conversion")]
+    m.add("SVAR3_MAX_HOT", svar3::cold::MAX_HOT)?;
     m.add(
         "VCF_LIST_CONCURRENT_CHROMS",
         crate::orchestrator::VCF_LIST_CONCURRENT_CHROMS,

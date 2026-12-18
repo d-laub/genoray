@@ -441,6 +441,30 @@ def test_chunk_cache_budget_is_store_wide(hot, tmp_path):
     assert SparseVar3(out, chunk_cache=0)._cache._resident_bytes() == 0
 
 
+def test_plain_rows_are_evicted_not_first_come(hot, tmp_path):
+    """Plain site rows are LRU entries: once earlier contigs' rows are
+    evicted, the last contig still gets its own."""
+    out = hot.compress(tmp_path / "c.svar3", codecs=("H",))
+    fields = _fields(hot)
+    probe = SparseVar3(out, chunk_cache="512MiB").with_fields(fields)
+    _snapshot(probe, fields)
+    owners, total = probe._cache._plain_stats()
+    assert len(owners) > 1 and total > 0, "no H chunk needed plain rows"
+    per_contig = total // len(owners)
+    # Room for one contig's lists but not all of them (each list must fit in
+    # half the budget).
+    small = SparseVar3(out, chunk_cache=3 * per_contig).with_fields(fields)
+    contigs = small.contigs
+    for c in contigs:
+        small.decode(c, [(0, 1300)])
+    owners, plain = small._cache._plain_stats()
+    last_owner = len(contigs) - 1
+    assert last_owner in owners
+    assert len(owners) < len(contigs), "earlier contigs' rows were evicted"
+    assert small._cache._resident_bytes() <= 3 * per_contig
+    _assert_same(_snapshot(hot, fields), _snapshot(small, fields))
+
+
 def test_rewrite_refuses_output_containing_source(hot, tmp_path):
     work = tmp_path / "work"
     work.mkdir()
@@ -606,3 +630,43 @@ def test_compress_hardlinked_subset_then_append(vcfs, tmp_path):
     again.verify()
     # The hardlinked store is untouched.
     _assert_same(before, _snapshot(SparseVar3(tmp_path / "link.svar3"), []))
+
+
+def test_concurrent_rewrites_share_the_source_lock(hot, tmp_path):
+    import fcntl
+
+    with (hot.path / ".lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)  # another reader
+        out = hot.compress(tmp_path / "c.svar3")
+        SparseVar3(out).decompress(tmp_path / "d.svar3")
+        assert SparseVar3(out).storage == "cold"
+
+
+def test_overwrite_keeps_old_output_when_source_is_locked(hot, tmp_path):
+    import fcntl
+
+    old = hot.compress(tmp_path / "old.svar3")
+    keep = (old / "meta.json").read_bytes()
+    with (hot.path / ".lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(OSError, match="another process"):
+            hot.compress(old, overwrite=True)
+    assert (old / "meta.json").read_bytes() == keep
+    assert SparseVar3(old).storage == "cold"
+
+
+def test_batch_boundaries_keep_order(hot, tmp_path):
+    from genoray import _core
+
+    want = hot.compress(tmp_path / "ref.svar3", threads=1)
+    # A tiny byte budget makes nearly every chunk its own batch.
+    out = tmp_path / "tiny.svar3"
+    _core.svar3_compress(str(hot.path), str(out), ["Z", "H"], 19, 3, False, 64)
+    for c in hot.contigs:
+        for n in ("chunks.bin", "chunk_offset.bin", "chunk_len.bin", "chunk_codec.bin"):
+            assert _digest(out / c / n) == _digest(want / c / n), (c, n)
+    back = tmp_path / "back.svar3"
+    _core.svar3_decompress(str(out), str(back), 2, False, 1)
+    for c in hot.contigs:
+        for n in HOT_FILES:
+            assert _digest(back / c / n) == _digest(hot.path / c / n), (c, n)

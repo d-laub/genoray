@@ -41,14 +41,14 @@ use super::layout::{self, Paths3};
 use super::meta::{Meta3, sync_dir};
 use super::reader::{ContigReader3, OpenOptions3};
 use super::write::{
-    StoreLock, create_dir, io_err, open_sites, u32s_le, u64s_le, write_sites_bin, write_sites_zst,
-    write_synced,
+    StoreLock, create_dir, io_err, open_sites, remove_store, u32s_le, u64s_le, write_sites_bin,
+    write_sites_zst, write_synced,
 };
 
 /// Stored bytes (from `chunk_len`) per parallel encode batch: bounds the
 /// memory of a batch to about this plus the decoded/encoded forms of its
 /// chunks. A single chunk larger than this forms a batch of its own.
-const BATCH_BYTES: u64 = 64 << 20;
+pub const BATCH_BYTES: u64 = 64 << 20;
 
 /// Bytes of plain site rows a rewrite may keep per contig (the H decoder
 /// reads the compact lists row by row beyond this).
@@ -61,6 +61,28 @@ enum Mode<'a> {
     Decompress,
 }
 
+/// Options of [`compress_store`] / [`decompress_store`].
+#[derive(Debug, Clone, Copy)]
+pub struct RewriteOpts {
+    /// Worker threads (`None`: all CPUs).
+    pub threads: Option<usize>,
+    /// Delete an existing output once the source is locked and readable.
+    pub overwrite: bool,
+    /// Stored bytes per parallel encode batch. Output bytes do not depend on
+    /// it.
+    pub batch_bytes: u64,
+}
+
+impl Default for RewriteOpts {
+    fn default() -> Self {
+        RewriteOpts {
+            threads: None,
+            overwrite: false,
+            batch_bytes: BATCH_BYTES,
+        }
+    }
+}
+
 fn input(m: impl Into<String>) -> ConversionError {
     ConversionError::Input(m.into())
 }
@@ -69,13 +91,15 @@ fn input(m: impl Into<String>) -> ConversionError {
 /// smallest of the hot bytes and its encoding under every codec in `codecs`
 /// (ties to the lower id), site lists become `sites.bin.zst`, and the store
 /// declares `cold_chunks`. `level` is the zstd level. Output bytes do not
-/// depend on `threads` (`None`: all CPUs).
+/// depend on `opts.threads` or `opts.batch_bytes`. With `opts.overwrite`, an
+/// existing `out` is deleted once the source is locked and readable, so a
+/// failed start keeps it.
 pub fn compress_store(
     src: &Path,
     out: &Path,
     codecs: &[Codec],
     level: i32,
-    threads: Option<usize>,
+    opts: RewriteOpts,
 ) -> Result<(), ConversionError> {
     let mut codecs: Vec<Codec> = codecs
         .iter()
@@ -91,37 +115,45 @@ pub fn compress_store(
             codecs: &codecs,
             level,
         },
-        threads,
+        opts,
     )
 }
 
 /// Write a hot copy of the store `src` at `out`: every chunk and site list
 /// decoded, no `chunk_codec.bin`, no `cold_chunks` feature.
-pub fn decompress_store(
-    src: &Path,
-    out: &Path,
-    threads: Option<usize>,
-) -> Result<(), ConversionError> {
-    rewrite_store(src, out, Mode::Decompress, threads)
+pub fn decompress_store(src: &Path, out: &Path, opts: RewriteOpts) -> Result<(), ConversionError> {
+    rewrite_store(src, out, Mode::Decompress, opts)
 }
 
 fn rewrite_store(
     src: &Path,
     out: &Path,
     mode: Mode,
-    threads: Option<usize>,
+    opts: RewriteOpts,
 ) -> Result<(), ConversionError> {
-    // Held for the whole rewrite: a concurrent append would otherwise change
-    // the tree under `copy_tree` and the chunk reads.
+    let RewriteOpts {
+        threads,
+        overwrite,
+        batch_bytes,
+    } = opts;
+    // Held for the whole rewrite, shared with other readers: a concurrent
+    // append would otherwise change the tree under `copy_tree` and the chunk
+    // reads.
     let _src_lock = StoreLock::acquire_for_read(src)?;
     let src_meta =
         Meta3::load(src).map_err(io_err(format!("read {}", layout::meta_json(src).display())))?;
     src_meta
         .check_writable()
         .map_err(io_err(format!("{}", src.display())))?;
+    if overwrite && (out.exists() || out.is_symlink()) {
+        remove_store(out)?;
+    }
+    if let Some(parent) = out.parent() {
+        create_dir(parent)?;
+    }
     let created = !out.exists();
     create_dir(out)?;
-    let res = rewrite_into(&src_meta, src, out, mode, threads);
+    let res = rewrite_into(&src_meta, src, out, mode, threads, batch_bytes);
     if res.is_err() && created {
         // Only what this call created: `out` did not exist before it.
         let _ = fs::remove_dir_all(out);
@@ -135,6 +167,7 @@ fn rewrite_into(
     out: &Path,
     mode: Mode,
     threads: Option<usize>,
+    batch_bytes: u64,
 ) -> Result<(), ConversionError> {
     let _lock = StoreLock::acquire(out)?;
     if layout::meta_json(out).exists() {
@@ -148,7 +181,7 @@ fn rewrite_into(
         .expect("build SVAR3 cold pool");
     let mut meta = src_meta.clone();
     for contig in &src_meta.contigs {
-        let end = rewrite_contig(src, out, src_meta, contig, mode, &pool)?;
+        let end = rewrite_contig(src, out, src_meta, contig, mode, &pool, batch_bytes)?;
         meta.committed
             .get_mut(contig)
             .ok_or_else(|| input(format!("contig {contig:?} has no committed lengths")))?
@@ -279,6 +312,7 @@ fn rewrite_contig(
     contig: &str,
     mode: Mode,
     pool: &rayon::ThreadPool,
+    batch_bytes: u64,
 ) -> Result<u64, ConversionError> {
     let (sp, op) = (Paths3::new(src, contig), Paths3::new(out, contig));
     copy_tree(sp.contig_dir(), op.contig_dir())?;
@@ -318,7 +352,7 @@ fn rewrite_contig(
         .iter()
         .map(|&r| reader.chunk_bytes(r).map_or(0, |b| b.len() as u64))
         .collect();
-    let batches = batch_ranges(&lens_in_order, BATCH_BYTES);
+    let batches = batch_ranges(&lens_in_order, batch_bytes);
     for range in batches {
         let batch = &order[range];
         let encoded: Vec<_> = pool.install(|| {

@@ -26,7 +26,7 @@ use crate::svar3::reader::{
     BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, OpenOptions3, Overlap, ReadError,
     SiteTable, SlabLayout,
 };
-use crate::svar3::write::{StoreLock, WriteParams, append_callset, convert};
+use crate::svar3::write::{WriteParams, append_callset, convert};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
 /// the number of FORMAT fields.
@@ -853,14 +853,7 @@ pub fn run_svar3_svar1_conversion(
 /// never deleted from under it: raises `OSError` if the lock is held.
 #[pyfunction]
 pub fn svar3_remove_store(py: Python, path: String) -> PyResult<()> {
-    let path = Path::new(&path);
-    py.detach(|| {
-        let _lock = StoreLock::acquire(path)?;
-        std::fs::remove_dir_all(path).map_err(|source| crate::error::ConversionError::Io {
-            context: format!("remove {}", path.display()),
-            source,
-        })
-    })?;
+    py.detach(|| crate::svar3::write::remove_store(Path::new(&path)))?;
     Ok(())
 }
 
@@ -893,11 +886,25 @@ pub fn svar3_compose_meta(
     Ok(())
 }
 
+fn rewrite_opts(
+    threads: Option<usize>,
+    overwrite: bool,
+    batch_bytes: Option<u64>,
+) -> crate::svar3::compress::RewriteOpts {
+    let d = crate::svar3::compress::RewriteOpts::default();
+    crate::svar3::compress::RewriteOpts {
+        threads,
+        overwrite,
+        batch_bytes: batch_bytes.unwrap_or(d.batch_bytes),
+    }
+}
+
 /// Write a cold copy of the store `source_dir` at `output_dir`
 /// (`SparseVar3.compress`): `codecs` are codec names (`"Z"`, `"H"`), `level`
 /// the zstd level.
 #[pyfunction]
-#[pyo3(signature = (source_dir, output_dir, codecs, level=19, threads=None))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (source_dir, output_dir, codecs, level=19, threads=None, overwrite=false, batch_bytes=None))]
 pub fn svar3_compress(
     py: Python,
     source_dir: String,
@@ -905,8 +912,11 @@ pub fn svar3_compress(
     codecs: Vec<String>,
     level: i32,
     threads: Option<usize>,
+    overwrite: bool,
+    batch_bytes: Option<u64>,
 ) -> PyResult<()> {
     use crate::svar3::cold::Codec;
+    let opts = rewrite_opts(threads, overwrite, batch_bytes);
     let codecs = codecs
         .iter()
         .map(|c| match c.as_str() {
@@ -924,7 +934,7 @@ pub fn svar3_compress(
                 Path::new(&output_dir),
                 &codecs,
                 level,
-                threads,
+                opts,
             )
         })
     })??;
@@ -934,19 +944,22 @@ pub fn svar3_compress(
 /// Write a hot copy of the store `source_dir` at `output_dir`
 /// (`SparseVar3.decompress`).
 #[pyfunction]
-#[pyo3(signature = (source_dir, output_dir, threads=None))]
+#[pyo3(signature = (source_dir, output_dir, threads=None, overwrite=false, batch_bytes=None))]
 pub fn svar3_decompress(
     py: Python,
     source_dir: String,
     output_dir: String,
     threads: Option<usize>,
+    overwrite: bool,
+    batch_bytes: Option<u64>,
 ) -> PyResult<()> {
+    let opts = rewrite_opts(threads, overwrite, batch_bytes);
     py.detach(|| {
         guard(|| {
             crate::svar3::compress::decompress_store(
                 Path::new(&source_dir),
                 Path::new(&output_dir),
-                threads,
+                opts,
             )
         })
     })??;
@@ -1271,6 +1284,12 @@ impl PyChunkCache3 {
     #[new]
     fn new(max_bytes: u64) -> Self {
         Self(std::sync::Arc::new(super::cold::ChunkCache::new(max_bytes)))
+    }
+
+    /// Owner ids with resident plain site rows, and their bytes. Test hook.
+    #[pyo3(name = "_plain_stats")]
+    fn plain_stats(&self) -> (Vec<u32>, u64) {
+        self.0.plain_stats()
     }
 
     /// Bytes resident now (decoded chunks plus plain site rows). Test hook.

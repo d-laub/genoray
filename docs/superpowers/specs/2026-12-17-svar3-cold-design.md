@@ -237,8 +237,8 @@ The cache size is an explicit constructor argument, `SparseVar3(path, *,
 chunk_cache: int | str = "512MiB")` **[call]**, never an environment
 variable. The budget is store-wide, not per contig. It also covers the
 expanded (plain-row) site lists the H decoder reads: they are charged to the
-same budget, capped at half of it; a list that does not fit is read in compact
-form. `with_fields` builds a new `SparseVar3` with its own cache of the same
+same budget as evictable LRU entries (recycled across contigs by a
+genome-wide pass); a list over half the budget is read in compact form. `with_fields` builds a new `SparseVar3` with its own cache of the same
 budget (not shared with the parent). Each concurrent query task additionally
 pins up to 64 decoded chunks past eviction. Batch reads (`decode`, `dense_slab`, `region_counts` over many
 regions) decode the chunks they need in parallel, one task per chunk.
