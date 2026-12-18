@@ -238,7 +238,16 @@ impl Bytes {
     pub(crate) fn open_sites(bin: &Path, zst: &Path) -> io::Result<Self> {
         let len = match std::fs::metadata(bin) {
             Ok(m) => return Bytes::open(bin, m.len()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::metadata(zst)?.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::metadata(zst) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("neither {} nor {} exists", bin.display(), zst.display()),
+                    ));
+                }
+                Err(e) => return Err(e),
+            },
             Err(e) => return Err(e),
         };
         let z = Bytes::open(zst, len)?;
@@ -1263,7 +1272,25 @@ impl ContigReader3 {
             ));
         }
         let chunk_codec = match std::fs::metadata(p.chunk_codec_bin()) {
-            Ok(m) if m.len() == rows => Some(Bytes::open(&p.chunk_codec_bin(), rows)?),
+            Ok(m) if m.len() == rows => {
+                let codecs = Bytes::open(&p.chunk_codec_bin(), rows)?;
+                let cold = meta.has_cold_chunks();
+                for (r, &c) in codecs.get().iter().enumerate() {
+                    if c != 0 && !cold {
+                        return Err(invalid(format!(
+                            "chunk_codec.bin of {contig} has codec id {c} at row {r} but the \
+                             store does not declare the 'cold_chunks' feature"
+                        )));
+                    }
+                    // The writer stores an empty chunk as hot (0).
+                    if c != 0 && rd_u32(chunk_len.get(), r) == 0 {
+                        return Err(invalid(format!(
+                            "chunk_codec.bin of {contig} has codec id {c} at empty row {r}"
+                        )));
+                    }
+                }
+                Some(codecs)
+            }
             Ok(m) => {
                 return Err(invalid(format!(
                     "chunk_codec.bin of {contig} has {} bytes for {rows} rows",
@@ -1357,8 +1384,16 @@ impl ContigReader3 {
                 let len = std::fs::metadata(&path)?.len();
                 Bytes::open(&path, len)
             };
-            let open_sites =
-                |c| Bytes::open_sites(&p.callset_sites_bin(i, c), &p.callset_sites_zst(i, c));
+            let open_sites = |c| {
+                let zst = p.callset_sites_zst(i, c);
+                if !meta.has_cold_chunks() && zst.exists() {
+                    return Err(invalid(format!(
+                        "{} exists but the store does not declare the 'cold_chunks' feature",
+                        zst.display()
+                    )));
+                }
+                Bytes::open_sites(&p.callset_sites_bin(i, c), &zst)
+            };
             let sites =
                 match open_sites(Class::Snp).and_then(|s| Ok([s, open_sites(Class::Indel)?])) {
                     Ok(s) => s,
@@ -3886,49 +3921,24 @@ mod tests {
         use crate::svar3::cold_h::h_encode;
         use crate::svar3::meta::Missingness;
         use crate::svar3::write::{WriteParams, convert};
-        use rust_htslib::bcf::record::GenotypeAllele;
-        use rust_htslib::bcf::{Format, Header, Writer};
         use std::fs;
         use std::path::PathBuf;
 
         const SAMPLES: [&str; 3] = ["s0", "s1", "s2"];
 
-        type Rec = (i64, &'static [u8], &'static [u8], [i32; 6]);
+        /// (0-based pos, REF, ALT, per-hap allele).
+        type Rec = (i64, &'static [u8], &'static [u8], Vec<i32>);
 
         fn write_bcf(path: &Path) {
-            let mut header = Header::new();
-            header.push_record(b"##contig=<ID=chr1,length=100000>");
-            header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">");
-            for s in SAMPLES {
-                header.push_sample(s.as_bytes());
-            }
             // (0-based pos, REF, ALT, per-hap allele: 1 alt, 0 ref, -1 missing).
             let recs: [Rec; 5] = [
-                (10, b"A", b"C", [1, 0, 0, -1, 0, 0]),
-                (15, b"G", b"T", [0, 0, 0, 0, 1, 1]),
-                (250, b"ACGTA", b"A", [0, 1, 0, 0, -1, -1]),
-                (260, b"C", b"G", [-1, -1, 1, 1, 0, 0]),
-                (530, b"T", b"A", [0, 0, 0, 0, 0, 1]),
+                (10, b"A", b"C", vec![1, 0, 0, -1, 0, 0]),
+                (15, b"G", b"T", vec![0, 0, 0, 0, 1, 1]),
+                (250, b"ACGTA", b"A", vec![0, 1, 0, 0, -1, -1]),
+                (260, b"C", b"G", vec![-1, -1, 1, 1, 0, 0]),
+                (530, b"T", b"A", vec![0, 0, 0, 0, 0, 1]),
             ];
-            {
-                let mut w = Writer::from_path(path, &header, false, Format::Bcf).unwrap();
-                for (pos, r, a, gt) in recs {
-                    let mut rec = w.empty_record();
-                    rec.set_rid(Some(0));
-                    rec.set_pos(pos);
-                    rec.set_alleles(&[r, a]).unwrap();
-                    let g: Vec<GenotypeAllele> = gt
-                        .iter()
-                        .map(|&x| match x {
-                            x if x < 0 => GenotypeAllele::PhasedMissing,
-                            x => GenotypeAllele::Phased(x),
-                        })
-                        .collect();
-                    rec.push_genotypes(&g).unwrap();
-                    w.write(&rec).unwrap();
-                }
-            }
-            crate::index_bcf_csi(path.to_str().unwrap()).unwrap();
+            crate::svar3::write::tests::build_bcf(path, "chr1", &SAMPLES, &recs);
         }
 
         /// A hot store: 3 blocks x 6 tiles (T = 100), two haps per block.
@@ -4107,8 +4117,10 @@ mod tests {
                     fs::write(p.callset_sites_zst(i, c), z).unwrap();
                 }
             }
+            let mut cold_meta = meta.clone();
+            cold_meta.declare_cold_chunks();
             let want = fingerprint(&open_with_cache(&hot, &meta, 1 << 20, true));
-            let r = open_with_cache(&dst, &meta, 1 << 20, true);
+            let r = open_with_cache(&dst, &cold_meta, 1 << 20, true);
             assert_eq!(fingerprint(&r), want);
             let h = open_with_cache(&hot, &meta, 1 << 20, true);
             for i in 0..n_cs {
@@ -4124,6 +4136,132 @@ mod tests {
                 }
             }
             assert_eq!(r.verify_checksums().unwrap(), 7);
+        }
+
+        /// The error opening `store` (which must fail).
+        fn open_err(store: &Path, meta: &Meta3) -> String {
+            let opts = OpenOptions3 {
+                verify_checksums: false,
+                cache: Arc::new(ChunkCache::new(1 << 20)),
+            };
+            ContigReader3::open_with(store, "chr1", meta, opts)
+                .expect_err("open must fail")
+                .to_string()
+        }
+
+        #[test]
+        fn codec_bytes_without_cold_chunks_are_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let z = tmp.path().join("z");
+            let mut zmeta = recode_store(&hot, &meta, &z, |_| Codec::Z);
+            zmeta.remove_cold_chunks();
+            let e = open_err(&z, &zmeta);
+            assert!(e.contains("cold_chunks"), "{e}");
+            // All-zero codec bytes are a hot store and stay readable.
+            let h = tmp.path().join("h");
+            copy_dir(&hot, &h);
+            let p = Paths3::new(&h, "chr1");
+            let rows = fs::read(p.chunk_len_bin()).unwrap().len() / 4;
+            fs::write(p.chunk_codec_bin(), vec![0u8; rows]).unwrap();
+            open_with_cache(&h, &meta, 1 << 20, true);
+        }
+
+        #[test]
+        fn sites_zst_without_cold_chunks_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let dst = tmp.path().join("zs");
+            copy_dir(&hot, &dst);
+            let p = Paths3::new(&dst, "chr1");
+            for c in [Class::Snp, Class::Indel] {
+                let bin = p.callset_sites_bin(0, c);
+                let z = cold::sites_encode(&fs::read(&bin).unwrap(), 3);
+                fs::remove_file(&bin).unwrap();
+                fs::write(p.callset_sites_zst(0, c), z).unwrap();
+            }
+            let e = open_err(&dst, &meta);
+            assert!(
+                e.contains("sites.bin.zst") && e.contains("cold_chunks"),
+                "{e}"
+            );
+        }
+
+        #[test]
+        fn empty_row_with_a_codec_is_refused() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let z = tmp.path().join("z");
+            let zmeta = recode_store(&hot, &meta, &z, |_| Codec::Z);
+            let p = Paths3::new(&z, "chr1");
+            let lens = fs::read(p.chunk_len_bin()).unwrap();
+            let mut codecs = fs::read(p.chunk_codec_bin()).unwrap();
+            // An empty row is hot; give it each non-hot id, 3 (P) included.
+            let empty = (0..codecs.len())
+                .find(|&r| rd_u32(&lens, r) == 0)
+                .expect("the fixture has an empty row");
+            for id in [1u8, 2, 3] {
+                codecs[empty] = id;
+                fs::write(p.chunk_codec_bin(), &codecs).unwrap();
+                let e = open_err(&z, &zmeta);
+                assert!(e.contains("empty row"), "id {id}: {e}");
+            }
+        }
+
+        #[test]
+        fn ploidy_above_255_is_a_clear_error() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, mut meta) = hot_store(tmp.path());
+            meta.ploidy = 256;
+            let e = open_err(&hot, &meta);
+            assert!(e.contains("ploidy above 255"), "{e}");
+        }
+
+        #[test]
+        fn sites_bin_wins_over_a_sibling_zst() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let dst = tmp.path().join("both");
+            copy_dir(&hot, &dst);
+            let p = Paths3::new(&dst, "chr1");
+            for c in [Class::Snp, Class::Indel] {
+                fs::write(p.callset_sites_zst(0, c), b"not a zstd frame").unwrap();
+            }
+            let mut cold_meta = meta.clone();
+            cold_meta.declare_cold_chunks();
+            let want = fingerprint(&open_with_cache(&hot, &meta, 1 << 20, false));
+            let r = open_with_cache(&dst, &cold_meta, 1 << 20, false);
+            assert_eq!(fingerprint(&r), want);
+        }
+
+        #[test]
+        fn corrupt_sites_zst_is_an_error_naming_the_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let dst = tmp.path().join("bad");
+            copy_dir(&hot, &dst);
+            let p = Paths3::new(&dst, "chr1");
+            fs::remove_file(p.callset_sites_bin(0, Class::Snp)).unwrap();
+            fs::write(p.callset_sites_zst(0, Class::Snp), b"not a zstd frame").unwrap();
+            let mut cold_meta = meta.clone();
+            cold_meta.declare_cold_chunks();
+            let e = open_err(&dst, &cold_meta);
+            assert!(e.contains("sites.bin.zst"), "{e}");
+        }
+
+        #[test]
+        fn missing_site_list_names_both_files() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let dst = tmp.path().join("none");
+            copy_dir(&hot, &dst);
+            let p = Paths3::new(&dst, "chr1");
+            fs::remove_file(p.callset_sites_bin(0, Class::Indel)).unwrap();
+            let e = open_err(&dst, &meta);
+            assert!(
+                e.contains("sites.bin") && e.contains("sites.bin.zst"),
+                "{e}"
+            );
         }
 
         /// A `HapOut` reused across readers must drop the views of a reader
