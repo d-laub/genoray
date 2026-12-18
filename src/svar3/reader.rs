@@ -1523,7 +1523,7 @@ impl ContigReader3 {
         let mut out = Vec::new();
         for cs in &self.callsets {
             for c in [Class::Snp, Class::Indel] {
-                out.extend(cs.list(c).decode_all().0);
+                out.extend(cs.list(c).decode_pairs().into_iter().map(|(pos, _)| pos));
             }
         }
         out

@@ -16,8 +16,13 @@ use genoray_core::svar3::reader::{ContigReader3, OpenOptions3, Overlap};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(3).map_or("pass", String::as_str);
+    if !(3..=4).contains(&args.len()) || !matches!(mode, "open" | "pass") {
+        eprintln!("usage: svar3_first_pass <store> <contig> [open|pass]");
+        std::process::exit(2);
+    }
     let (store, contig) = (Path::new(&args[1]), &args[2]);
-    let pass = args.get(3).is_none_or(|m| m == "pass");
+    let pass = mode == "pass";
     let t = Instant::now();
     let meta = Meta3::load(store).expect("meta.json");
     let r = ContigReader3::open_with(store, contig, &meta, OpenOptions3::default())

@@ -454,9 +454,6 @@ fn validate_class(sites: &[SiteIn], n_haps: u32, what: &str) {
 /// [`encode_hap_major`] (one encoder; `reference_encode_chunk` in the tests
 /// pins the bytes).
 pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
-    let n_snp = u32::try_from(c.snp.len()).expect("too many SNP sites");
-    let n_indel = u32::try_from(c.indel.len()).expect("too many indel sites");
-    n_snp.checked_add(n_indel).expect("too many sites");
     validate_class(&c.snp, c.n_haps, "snp");
     validate_class(&c.indel, c.n_haps, "indel");
     assert!(
