@@ -255,8 +255,8 @@ expanded (plain-row) site lists the H decoder reads (8 bytes per site row):
   the list's demand; when the demand reaches `REBUILD_DEMAND` (16) times the
   list's plain bytes, the list is rebuilt, evicting the least recently used
   lists, and its demand restarts at its next eviction. Lists in use regain
-  the share on every pass (multi-epoch reads are not pinned to whatever was
-  resident), lists nobody asks for lose it, and lists that do not fit
+  the share after compact reads worth 16x their size (cache hits add no
+  demand), so multi-epoch reads are not pinned to whatever was resident; lists nobody asks for lose it, and lists that do not fit
   together (several callsets, SNP + indel) rebuild at most once per 16x
   their size of chunks decoded against them, never per chunk: rebuilt bytes
   x 16 <= that demand. The constant was chosen by measurement (cold-tier fix

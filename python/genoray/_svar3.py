@@ -106,8 +106,9 @@ class SparseVar3:
             the budget, chunks read the compact form instead (slower per
             chunk). An evicted list that no longer fits is rebuilt only once
             chunks decoded against its compact form reach 16 times its size
-            (stored bytes), so lists in use come back on every pass while
-            lists that keep evicting each other are not rebuilt per chunk.
+            (stored bytes), so lists in use come back after compact reads
+            worth 16 times their size, while lists that keep evicting each
+            other are not rebuilt per chunk.
             Each concurrent query task also keeps the chunks it is reading
             (up to 64 decoded chunks) alive past eviction, so peak memory can
             exceed the budget by that much per concurrent task. `with_fields`

@@ -1593,8 +1593,8 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
     being built, one build per list at a time; a list too big for that, or
     being built, is read in compact form; an evicted list that no longer
     fits is rebuilt once chunks decoded against its compact form reach 16x
-    its size, so lists in use come back on every pass but are never rebuilt
-    per chunk). `with_fields` builds a new object with its own cache of
+    its size, so lists in use come back after compact reads worth 16x their
+    size but are never rebuilt per chunk). `with_fields` builds a new object with its own cache of
     the same budget. Each concurrent query task also pins the chunks it reads (up to 64 decoded
     chunks) past eviction, so peak memory can exceed the budget by that much
     per task. Hot chunks are memory-mapped and never cached.
