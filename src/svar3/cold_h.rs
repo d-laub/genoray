@@ -551,7 +551,8 @@ fn read_field(col: &[u8], is_float: bool, n_calls: usize) -> Result<Vec<u32>, Ch
         FIELD_DICT => {
             let mut r = Rd::new(body);
             let n_dict = r.u64()?;
-            if n_dict == 0 || n_dict > n_calls as u64 {
+            // Each entry takes >= 1 byte, so `body` bounds the allocation.
+            if n_dict == 0 || n_dict > n_calls as u64 || n_dict > body.len() as u64 {
                 return Err(bad("h: field dictionary size"));
             }
             let mut dict = Vec::with_capacity(n_dict as usize);
@@ -718,8 +719,9 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
     })?;
     let n_calls = car.site.len();
     // A dictionary column can hold a value per call in 0 bits, so bound the
-    // values decoded here as the plain coding's >= 1 byte per value would.
-    if n_calls as u64 * n_fields as u64 > MAX_RAW_TOTAL {
+    // values decoded here (and the call sites) as the plain coding's >= 1
+    // byte per value would.
+    if n_calls as u64 * (n_fields as u64 + 1) > MAX_RAW_TOTAL {
         return Err(bad("h: too many calls x fields"));
     }
     let values: Vec<Vec<u32>> = raw
@@ -1075,6 +1077,43 @@ mod tests {
             ..Raw::default()
         };
         h_decode(&raw.pack(3).unwrap(), &ctx).unwrap();
+    }
+
+    /// A few-KB chunk whose fields are all 1-entry (0-bit) dictionaries
+    /// cannot make the decoder materialise calls x fields values past the
+    /// raw-size cap: 2^22 calls x (64 + 1) is refused (2^22 x 64 is exactly
+    /// the cap, which the old calls x fields bound let through).
+    #[test]
+    fn h_zero_bit_dictionary_is_bounded() {
+        let n_haps = MAX_HAPS;
+        let fx = fixture(base(
+            n_haps,
+            vec![row(5, 1, (0..n_haps).collect(), vec![])],
+            vec![],
+        ));
+        let hot = encode_chunk(&fx.chunk);
+        let sl = SiteListLayout::parse(&fx.snp).unwrap();
+        let il = SiteListLayout::parse(&fx.indel).unwrap();
+        let ctx = |is_float| HCtx {
+            snp: sl.view(&fx.snp),
+            indel: il.view(&fx.indel),
+            snp_rows: None,
+            indel_rows: None,
+            tile_start: TILE,
+            ploidy: 2,
+            format_is_float: is_float,
+        };
+        let mut raw = Raw::parse(&h_encode(&hot, &ctx(&[]), 3).unwrap()).unwrap();
+        let is_float = vec![false; MAX_FIELDS];
+        raw.fields = vec![vec![FIELD_DICT, 1, 0]; is_float.len()];
+        let stored = raw.pack(3).unwrap();
+        assert!(
+            stored.len() < 64 << 10,
+            "hostile chunk is {} B",
+            stored.len()
+        );
+        let e = h_decode(&stored, &ctx(&is_float)).unwrap_err();
+        assert!(format!("{e:?}").contains("too many calls"), "{e:?}");
     }
 
     #[test]
