@@ -2216,3 +2216,221 @@ median of the last three. Script: `tmp/opsbench/drop.py`.
 - **Memory.** Every callset's selected atoms are held at once only with
   `drop_empty_sites` and more than one callset. Otherwise atoms are built one
   callset at a time, as before.
+
+## Cold tier (2026-12-17)
+
+Spec: `docs/superpowers/specs/2026-12-17-svar3-cold-design.md`. Branch
+`feat/svar3-hapdict-cold` at bb4aa9f, release build. "hot" below is the
+current default store (hap dictionary on), converted by this same build;
+"cold" is `SparseVar3.compress(out)` of it (defaults: `codecs=("Z","H")`,
+`level=19`). The host was heavily loaded (load average 120-250), so
+absolute times are noisy; hot and cold runs were interleaved (order
+alternating per iteration) and the ranges are given.
+
+### Gates
+
+| Gate | Result |
+|---|---|
+| 1. parity (`pytest tests/test_svar3_cold.py`) | PASS, 27 passed |
+| 2. whole store <= 0.30x hot (kgp), <= 0.50x (GDC) | **FAIL on kgp22 (0.39)**, PASS on GDC (0.458); GDC with VAF 0.506 is **over** 0.50 |
+| 3. cold bulk read >= 0.5x hot | PASS on the benches' warm-reader medians (0.8-1.6x); **first touch of a fresh reader FAILS on GDC (0.21x) and the no-call store (0.48x)** |
+| 4. trained dictionary >= 5% | not met (best 2.3%), no issue opened |
+
+Gates were not tuned.
+
+### Datasets
+
+| Name | Source | Notes |
+|---|---|---|
+| kgp22 | 1kGP chr22 5 Mb slice (phased), 3,202 samples | 35 chunks |
+| nocall | kgp22 with 2% of alleles set missing (`bcftools +setGT -t r:0.02 -n . -s 1`, 18.9 M alleles) | missingness recorded |
+| synth | biobank-width synthetic, 20,000 haps x 10,000 sites (`gen_synth.py` of the hap-dictionary bench) | |
+| dpgq | kgp22-like with FORMAT DP and GQ (u8) | hap-dictionary bench input |
+| gdc | GDC chr22 via `SparseVar3.from_svar2(regions=("chr22", 0, 60_000_000), fields=[])` | 1,248 chunks; missingness unknown |
+| gdcvaf | same with `fields=["VAF"]` (f32 FORMAT) | |
+
+kgp1 is not on the pod and was skipped.
+
+### Size (gate 2)
+
+`du -b` of the store directories, and `size_report.py STORE --hot HOT`:
+
+| Store | hot bytes | cold bytes | cold/hot | codecs (chunks) | callset files cold |
+|---|---|---|---|---|---|
+| kgp22 | 15,125,269 | 5,890,707 | **0.389** | H 35 | 237,926 |
+| nocall | 61,916,002 | 17,191,534 | 0.278 | H 35 | 237,901 |
+| synth | 16,590,986 | 7,406,175 | 0.446 | H 36, Z 4 | 436 |
+| dpgq | 16,772,040 | 6,178,704 | 0.368 | H 7 | 51,761 |
+| gdc | 35,050,048 | 16,038,366 | **0.458** | H 1,248 | 4,532,801 |
+| gdcvaf | 53,815,044 | 27,242,156 | **0.506** | H 1,248 | 4,532,801 |
+
+By codec, chunks only: kgp22 H 14,828,760 -> 5,600,492 (0.378); gdc H
+29,221,912 -> 10,770,780 (0.369); gdcvaf H 47,986,800 -> 21,974,462 (0.458).
+No chunk of any store chose hot. Z won only 4 chunks of synth (3,800 -> 3,057
+bytes). The whole-store ratio on GDC is dragged up by the callset files
+(4.53 MB, about 28% of the cold store).
+
+The kgp22 miss is a baseline effect. The hot store here already carries the
+hap dictionary (15.1 MB), which the cold H codec re-encodes; the previous
+plain hot layout (`main`, 23,043,263 bytes) would give 5,890,707 /
+23,043,263 = 0.256, which meets 0.30. Against the current default, the cold
+tier saves 61% on kgp22, short of the 0.30x bar by 0.09. Same for synth
+(0.446 vs plain hot 17,262,796 = 0.429).
+
+Compress time: kgp22 2.1 s, nocall 3.1 s, synth 1.6 s, dpgq 3.1 s, gdc 20.2 s,
+gdcvaf 19.5 s (default threads, loaded host).
+
+### Read throughput (gate 3)
+
+`lai_ingest_bench --forms dense_slab` (kgp22, nocall, synth; GDC cannot run
+it: no recorded missingness and no marker set), `usecase_bench lai` and
+`hap-stream` (kgp22, synth; GDC and GDC with VAF against the full GDC SVAR2
+with `--contig chr22`), and `cross` (kgp22, 3 iterations). Each cell is the
+median over 5 interleaved invocations (3 for cross) of the bench's own
+per-invocation median (`--rounds 3`, `--cpus 8`); min-max in brackets. The
+last column is hot time / cold time, i.e. cold throughput relative to hot.
+Because the hot-time spread in this load is large, ratios between 0.8 and
+1.2 are noise.
+
+| dataset | metric | n | hot med s (min-max) | cold med s (min-max) | cold throughput / hot |
+|---|---|---|---|---|---|
+| kgp22 | dense_slab/chunk1024_contiguous | 5 | 0.008258 (0.00822-0.00935) | 0.00816 (0.00585-0.0113) | 1.01 |
+| kgp22 | dense_slab/chunk1024_random | 5 | 0.007541 (0.00732-0.00858) | 0.009297 (0.00755-0.0112) | 0.81 |
+| kgp22 | dense_slab/chunk50_contiguous | 5 | 0.001969 (0.0014-0.00215) | 0.001262 (0.00116-0.00676) | 1.56 |
+| kgp22 | dense_slab/chunk50_random | 5 | 0.002058 (0.00168-0.00286) | 0.002221 (0.00185-0.00385) | 0.93 |
+| kgp22 | dense_slab/panel | 5 | 0.03007 (0.027-0.0306) | 0.03209 (0.0275-0.0362) | 0.94 |
+| kgp22 | hap-stream/one_hap/svar3 | 5 | 0.0008702 (0.000737-0.000956) | 0.0007335 (0.000657-0.00128) | 1.19 |
+| kgp22 | hap-stream/one_hap/svar3_one_call | 5 | 0.0006572 (0.00042-0.00567) | 0.0006833 (0.000546-0.0135) | 0.96 |
+| kgp22 | hap-stream/samples_1/svar3 | 5 | 0.001283 (0.00123-0.0045) | 0.001348 (0.00123-0.00173) | 0.95 |
+| kgp22 | hap-stream/samples_1/svar3_one_call | 5 | 0.0008098 (0.000508-0.00691) | 0.0006912 (0.000654-0.00121) | 1.17 |
+| kgp22 | hap-stream/samples_64/svar3 | 5 | 0.02993 (0.0185-0.0338) | 0.01777 (0.0148-0.0244) | 1.68 |
+| kgp22 | hap-stream/samples_64/svar3_one_call | 5 | 0.01263 (0.0101-0.0174) | 0.01336 (0.00981-0.0232) | 0.95 |
+| kgp22 | hap-stream/samples_8/svar3 | 5 | 0.004467 (0.00304-0.0345) | 0.004882 (0.00396-0.00913) | 0.92 |
+| kgp22 | hap-stream/samples_8/svar3_one_call | 5 | 0.002542 (0.00229-0.00584) | 0.003252 (0.00231-0.0063) | 0.78 |
+| kgp22 | lai/call_rate | 5 | 0.1035 (0.103-0.119) | 0.1069 (0.104-0.129) | 0.97 |
+| kgp22 | lai/frac_0.01/svar3 | 5 | 0.04414 (0.0349-0.0579) | 0.03243 (0.0302-0.0547) | 1.36 |
+| kgp22 | lai/frac_0.01/svar3_variant | 5 | 0.03757 (0.0348-0.0536) | 0.03195 (0.0304-0.0568) | 1.18 |
+| kgp22 | lai/frac_0.1/svar3 | 5 | 0.1276 (0.116-0.14) | 0.1166 (0.109-0.158) | 1.09 |
+| kgp22 | lai/frac_0.1/svar3_variant | 5 | 0.1453 (0.118-0.154) | 0.1151 (0.107-0.145) | 1.26 |
+| kgp22 | lai/frac_1.0/svar3 | 5 | 0.9307 (0.905-1.07) | 0.9052 (0.837-1.01) | 1.03 |
+| kgp22 | lai/frac_1.0/svar3_variant | 5 | 0.9184 (0.905-1.15) | 0.9359 (0.862-1) | 0.98 |
+| nocall | dense_slab/chunk1024_contiguous | 5 | 0.01373 (0.0104-0.0162) | 0.0111 (0.0101-0.015) | 1.24 |
+| nocall | dense_slab/chunk1024_random | 5 | 0.01217 (0.0102-0.0143) | 0.0122 (0.0113-0.0149) | 1.00 |
+| nocall | dense_slab/chunk50_contiguous | 5 | 0.002187 (0.00189-0.00316) | 0.001402 (0.0011-0.00182) | 1.56 |
+| nocall | dense_slab/chunk50_random | 5 | 0.002878 (0.0024-0.00409) | 0.002358 (0.00205-0.00577) | 1.22 |
+| nocall | dense_slab/panel | 5 | 0.05534 (0.0435-0.0587) | 0.05022 (0.0478-0.057) | 1.10 |
+| synth | dense_slab/chunk1024_contiguous | 5 | 0.005581 (0.00503-0.0081) | 0.005126 (0.00363-0.0105) | 1.09 |
+| synth | dense_slab/chunk1024_random | 5 | 0.006064 (0.00485-0.00697) | 0.006086 (0.00559-0.0101) | 1.00 |
+| synth | dense_slab/chunk50_contiguous | 5 | 0.002151 (0.00193-0.00255) | 0.001316 (0.00125-0.00153) | 1.63 |
+| synth | dense_slab/chunk50_random | 5 | 0.001766 (0.00152-0.00248) | 0.001635 (0.00104-0.00237) | 1.08 |
+| synth | dense_slab/panel | 5 | 0.04944 (0.0449-0.0553) | 0.05424 (0.0488-0.0599) | 0.91 |
+| synth | hap-stream/one_hap/svar3 | 5 | 0.0002177 (0.00015-0.000283) | 0.0001674 (0.000161-0.000178) | 1.30 |
+| synth | hap-stream/one_hap/svar3_one_call | 5 | 0.0003048 (0.000255-0.000449) | 0.0002943 (0.000257-0.000367) | 1.04 |
+| synth | hap-stream/samples_1/svar3 | 5 | 0.0004129 (0.000311-0.000446) | 0.0004438 (0.000353-0.000619) | 0.93 |
+| synth | hap-stream/samples_1/svar3_one_call | 5 | 0.0003253 (0.000249-0.000428) | 0.0003797 (0.000302-0.00086) | 0.86 |
+| synth | hap-stream/samples_64/svar3 | 5 | 0.005691 (0.00515-0.0154) | 0.005649 (0.0044-0.00904) | 1.01 |
+| synth | hap-stream/samples_64/svar3_one_call | 5 | 0.005403 (0.00416-0.00977) | 0.004592 (0.00347-0.0104) | 1.18 |
+| synth | hap-stream/samples_8/svar3 | 5 | 0.002296 (0.00102-0.00603) | 0.002449 (0.000959-0.00656) | 0.94 |
+| synth | hap-stream/samples_8/svar3_one_call | 5 | 0.001643 (0.000723-0.00343) | 0.001486 (0.00101-0.00479) | 1.11 |
+| synth | lai/call_rate | 5 | 0.01472 (0.0127-0.0193) | 0.01261 (0.0126-0.0136) | 1.17 |
+| synth | lai/frac_0.01/svar3 | 5 | 0.01434 (0.0135-0.0219) | 0.02052 (0.0126-0.0409) | 0.70 |
+| synth | lai/frac_0.01/svar3_variant | 5 | 0.0144 (0.0135-0.0231) | 0.01394 (0.0121-0.0458) | 1.03 |
+| synth | lai/frac_0.1/svar3 | 5 | 0.07055 (0.0622-0.105) | 0.07156 (0.0619-0.109) | 0.99 |
+| synth | lai/frac_0.1/svar3_variant | 5 | 0.0668 (0.0604-0.087) | 0.06318 (0.0612-0.106) | 1.06 |
+| synth | lai/frac_1.0/svar3 | 5 | 0.5998 (0.554-0.711) | 0.643 (0.577-0.812) | 0.93 |
+| synth | lai/frac_1.0/svar3_variant | 5 | 0.5906 (0.554-0.684) | 0.6027 (0.595-0.753) | 0.98 |
+| gdc | hap-stream/one_hap/svar3 | 5 | 0.001005 (0.00099-0.00142) | 0.001063 (0.001-0.00162) | 0.95 |
+| gdc | hap-stream/one_hap/svar3_one_call | 5 | 0.001024 (0.000794-0.00107) | 0.001152 (0.000806-0.00372) | 0.89 |
+| gdc | hap-stream/samples_1/svar3 | 5 | 0.005271 (0.00435-0.00613) | 0.00546 (0.00476-0.00635) | 0.97 |
+| gdc | hap-stream/samples_1/svar3_one_call | 5 | 0.001109 (0.000926-0.00125) | 0.001201 (0.00106-0.00127) | 0.92 |
+| gdc | hap-stream/samples_64/svar3 | 5 | 0.02238 (0.02-0.0239) | 0.02367 (0.0215-0.0277) | 0.95 |
+| gdc | hap-stream/samples_64/svar3_one_call | 5 | 0.002792 (0.00237-0.00331) | 0.003389 (0.00316-0.00365) | 0.82 |
+| gdc | hap-stream/samples_8/svar3 | 5 | 0.01037 (0.00966-0.0268) | 0.01067 (0.00995-0.0115) | 0.97 |
+| gdc | hap-stream/samples_8/svar3_one_call | 5 | 0.0008539 (0.000714-0.000914) | 0.001635 (0.00153-0.00183) | 0.52 |
+| gdc | lai/frac_0.01/svar3 | 5 | 0.1267 (0.112-0.366) | 0.1498 (0.135-0.188) | 0.85 |
+| gdc | lai/frac_0.01/svar3_variant | 5 | 0.1225 (0.114-0.216) | 0.1468 (0.137-0.218) | 0.83 |
+| gdc | lai/frac_0.1/svar3 | 5 | 0.2588 (0.241-0.686) | 0.298 (0.254-0.453) | 0.87 |
+| gdc | lai/frac_0.1/svar3_variant | 5 | 0.2938 (0.238-0.513) | 0.3284 (0.259-0.386) | 0.89 |
+| gdc | lai/frac_1.0/svar3 | 5 | 0.5139 (0.462-1.15) | 0.4875 (0.435-0.578) | 1.05 |
+| gdc | lai/frac_1.0/svar3_variant | 5 | 0.5422 (0.465-2.28) | 0.4693 (0.434-0.615) | 1.16 |
+| gdcvaf | hap-stream/one_hap/svar3 | 5 | 0.001127 (0.001-0.00146) | 0.001059 (0.00102-0.0011) | 1.06 |
+| gdcvaf | hap-stream/one_hap/svar3_one_call | 5 | 0.001196 (0.000977-0.00911) | 0.001049 (0.000965-0.00183) | 1.14 |
+| gdcvaf | hap-stream/samples_1/svar3 | 5 | 0.005417 (0.00504-0.00855) | 0.006971 (0.00497-0.00953) | 0.78 |
+| gdcvaf | hap-stream/samples_1/svar3_one_call | 5 | 0.001146 (0.000607-0.00359) | 0.001481 (0.00116-0.00188) | 0.77 |
+| gdcvaf | hap-stream/samples_64/svar3 | 5 | 0.02372 (0.0226-0.0295) | 0.02252 (0.0216-0.0636) | 1.05 |
+| gdcvaf | hap-stream/samples_64/svar3_one_call | 5 | 0.002818 (0.00234-0.00353) | 0.003486 (0.00316-0.00365) | 0.81 |
+| gdcvaf | hap-stream/samples_8/svar3 | 5 | 0.01254 (0.0107-0.0182) | 0.01178 (0.0108-0.0124) | 1.06 |
+| gdcvaf | hap-stream/samples_8/svar3_one_call | 5 | 0.0009973 (0.000851-0.00326) | 0.001735 (0.00162-0.00186) | 0.57 |
+| gdcvaf | lai/frac_0.01/svar3 | 5 | 0.1222 (0.109-0.134) | 0.1461 (0.137-0.186) | 0.84 |
+| gdcvaf | lai/frac_0.01/svar3_variant | 5 | 0.1189 (0.109-0.122) | 0.146 (0.14-0.183) | 0.81 |
+| gdcvaf | lai/frac_0.1/svar3 | 5 | 0.2847 (0.23-2.13) | 0.2958 (0.277-0.391) | 0.96 |
+| gdcvaf | lai/frac_0.1/svar3_variant | 5 | 0.2782 (0.25-0.293) | 0.3001 (0.271-0.359) | 0.93 |
+| gdcvaf | lai/frac_1.0/svar3 | 5 | 0.5041 (0.417-0.585) | 0.4765 (0.47-0.514) | 1.06 |
+| gdcvaf | lai/frac_1.0/svar3_variant | 5 | 0.5692 (0.46-0.604) | 0.5042 (0.452-0.624) | 1.13 |
+| kgp22 | cross/1000/svar3 | 3 | 0.122 (0.121-0.127) | 0.1224 (0.117-0.161) | 1.00 |
+| kgp22 | cross/131072/svar3 | 3 | 3.508 (3.5-3.52) | 3.194 (2.98-4.05) | 1.10 |
+| kgp22 | cross/16384/svar3 | 3 | 0.4493 (0.417-0.452) | 0.4484 (0.412-0.502) | 1.00 |
+
+No drop_caches (not permitted in a shared pod); the files stay in the host
+page cache for both stores, so this measures decode and not disk.
+
+These medians are over rounds that reuse one reader, so after the first round
+every chunk is in the per-reader chunk cache (512 MiB default) and the cold
+store runs the same code as hot. The one-time decode cost is the gap. A fresh
+reader, `decode` of the whole contig in 1 Mb windows, all samples, first pass
+(decode on first touch) then a second pass (cache warm), 5 interleaved runs:
+
+| dataset | pass | hot med s (min-max) | cold med s (min-max) | cold/hot time |
+|---|---|---|---|---|
+| kgp22 | fresh reader | 0.5245 (0.4770-1.6748) | 0.8145 (0.7552-0.8773) | 1.55 |
+| kgp22 | second pass (cache warm) | 0.5044 (0.4629-0.5500) | 0.5391 (0.5140-0.6420) | 1.07 |
+| nocall | fresh reader | 0.5546 (0.4846-0.5667) | 1.1480 (1.0929-1.3980) | 2.07 |
+| nocall | second pass | 0.5291 (0.4847-0.5387) | 0.5325 (0.4965-0.5814) | 1.01 |
+| synth | fresh reader | 0.5721 (0.5050-0.6376) | 0.6772 (0.5929-0.7043) | 1.18 |
+| synth | second pass | 0.5094 (0.4863-0.5357) | 0.5403 (0.4883-0.6905) | 1.06 |
+| gdc | fresh reader | 0.1586 (0.1510-0.1648) | 0.7688 (0.6950-0.7750) | **4.85** |
+| gdc | second pass | 0.1587 (0.1455-0.1845) | 0.1650 (0.1534-0.2310) | 1.04 |
+| gdcvaf | fresh reader | 0.1520 (0.1296-1.4684) | 0.7230 (0.6936-0.9348) | **4.76** |
+| gdcvaf | second pass | 0.1519 (0.1335-0.1654) | 0.1503 (0.1429-0.2087) | 0.99 |
+
+So first-touch cold throughput is 0.65x (kgp22), 0.48x (nocall), 0.85x
+(synth), 0.21x (GDC) and 0.21x (GDC with VAF) of hot. On the bench workloads
+gate 3 passes; on a single cold pass over a small-chunk store (GDC, 1,248
+chunks of about 23 KB hot) it fails by a wide margin, and by a hair on the
+no-call store. The decode is a single-threaded zstd plus H rebuild per chunk.
+Whether a read pattern that touches each chunk once (a one-shot whole-contig
+scan) is a "bulk read" for gate 3 is the maintainer's call; the number is
+here either way. The bench-reported cold first-run seconds in
+`lai_ingest_bench` (cold `dense_slab`) were about equal for hot and cold
+(ratios 0.6-1.5), because the marker selection that precedes them already
+touched and cached the chunks; they are not a first-touch measure.
+
+### Trained zstd dictionary (spec 5.5, step 4)
+
+`cold_cost.py HOT --trained-dict COLD`, python `zstandard` 0.25, level 19,
+dictionary sizes 16, 64 and 110 KiB, trained per contig on the Z inputs (every
+hot chunk) and on the raw H columns inside the H chunks (the unit zstd sees).
+Saving counts the dictionary's own bytes; "held-out" trains on even chunks and
+codes odd ones, and the reverse:
+
+| Store | Codec | untrained bytes | best in-sample saving | best held-out saving |
+|---|---|---|---|---|
+| gdc chr22 | Z (1,248 hot chunks) | 25,521,162 | 2.3% (110 KiB) | 2.0% (64 KiB) |
+| gdc chr22 | H (2,496 columns) | 10,747,118 | 0.4% (16 KiB) | -0.2% (loses) |
+| kgp22 | Z (35 chunks) | 10,829,364 | -0.2% (64 KiB) | -0.4% (loses) |
+| kgp22 | H (70 columns) | 5,599,734 | -6.1% (64 KiB) | -6.8% (loses) |
+
+Neither store reaches the 5% bar, and H (the codec every chunk uses) gains
+nothing: its columns are already delta and varint coded, so a dictionary has
+no shared strings to learn. Per spec 5.5 the dictionary is not kept, and no
+follow-up issue was opened. The GDC Z figure is for hot chunks that H beats
+anyway.
+
+### Not done
+
+- kgp1: not on the pod.
+- GDC `lai_ingest_bench`: the store from SVAR2 has no recorded missingness.
+- `cross` and the `usecase_bench` scenarios on the synthetic, nocall, dpgq
+  and GDC stores: `lai` and `hap-stream` ran for kgp22, synth, gdc and
+  gdcvaf; `cross` only for kgp22; dpgq and nocall have no SVAR2 pair.
+- drop_caches (page cache stays warm).

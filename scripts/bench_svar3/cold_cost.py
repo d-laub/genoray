@@ -14,6 +14,15 @@ Two inputs, one report:
 Carrier calls only (the 1kGP panel has no no-calls).
 
     pixi run python scripts/bench_svar3/cold_cost.py kgp.svar3 kgp22_5mb.bcf
+
+`--trained-dict COLD_STORE` instead measures a per-contig trained zstd
+dictionary (cold spec 5.5) on STORE (hot) and COLD_STORE (its `compress`
+output): Z inputs are the hot chunks, H inputs the raw columns inside the H
+chunks. Reports, per contig, untrained vs dictionary level-19 bytes, in-sample
+and 2-fold held-out (train on even chunks, test on odd, and back), with the
+dictionary's own size counted:
+
+    pixi run python scripts/bench_svar3/cold_cost.py hot.svar3 --trained-dict cold.svar3
 """
 
 import argparse
@@ -122,14 +131,103 @@ def load(path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return np.asarray(pos), np.asarray(snp), carriers
 
 
+def _varint(b: bytes, i: int) -> tuple[int, int]:
+    v = sh = 0
+    while True:
+        c = b[i]
+        i += 1
+        v |= (c & 0x7F) << sh
+        if not c & 0x80:
+            return v, i
+        sh += 7
+
+
+def h_columns(stored: bytes) -> list[bytes]:
+    """The raw (pre-zstd) columns of one stored H chunk (cold_h.rs `pack`)."""
+    flags, i = stored[0], 1
+    n = []
+    for _ in range(5):
+        v, i = _varint(stored, i)
+        n.append(v)
+    n_cols = 2 + (flags & 1) + n[4] + 1
+    lens = []
+    for _ in range(n_cols):
+        r, i = _varint(stored, i)
+        c, i = _varint(stored, i)
+        lens.append((r, c))
+    d = zstandard.ZstdDecompressor()
+    cols = []
+    for r, c in lens:
+        cols.append(
+            d.decompress(stored[i : i + c], max_output_size=max(r, 1)) if r else b""
+        )
+        i += c
+    return cols
+
+
+def _dict_sizes(samples: list[bytes], test: list[bytes], size: int, level: int):
+    """(untrained bytes, dictionary-coded bytes) of `test`, dict trained on `samples`."""
+    plain = zstandard.ZstdCompressor(level=level)
+    base = sum(len(plain.compress(b)) for b in test)
+    try:
+        zd = zstandard.train_dictionary(size, samples, level=level)
+    except zstandard.ZstdError as e:
+        return base, None, str(e)
+    c = zstandard.ZstdCompressor(level=level, dict_data=zd)
+    return base, sum(len(c.compress(b)) for b in test), len(zd.as_bytes())
+
+
+def trained_dict_report(hot: Path, cold: Path, level: int = 19) -> None:
+    for cdir in sorted(p for p in cold.iterdir() if p.is_dir()):
+        hdir = hot / cdir.name
+        hbuf = np.memmap(hdir / "chunks.bin", np.uint8, "r")
+        cbuf = np.memmap(cdir / "chunks.bin", np.uint8, "r")
+        hoff = np.fromfile(hdir / "chunk_offset.bin", "<u8")
+        hln = np.fromfile(hdir / "chunk_len.bin", "<u4")
+        coff = np.fromfile(cdir / "chunk_offset.bin", "<u8")
+        cln = np.fromfile(cdir / "chunk_len.bin", "<u4")
+        codec = np.fromfile(cdir / "chunk_codec.bin", np.uint8)
+        z_in = [
+            bytes(hbuf[o : o + n]) for o, n in zip(hoff.tolist(), hln.tolist()) if n
+        ]
+        h_in: list[bytes] = []
+        for o, n, c in zip(coff.tolist(), cln.tolist(), codec.tolist()):
+            if n and c == 2:
+                h_in.extend(x for x in h_columns(bytes(cbuf[o : o + n])) if x)
+        print(f"{cdir.name}: {len(z_in)} hot chunks, {len(h_in)} H columns")
+        for name, data in (("Z", z_in), ("H", h_in)):
+            if len(data) < 8:
+                print(f"  {name}: too few samples")
+                continue
+            for size in (16 << 10, 64 << 10, 112_640):
+                base, ins, dsz = _dict_sizes(data, data, size, level)
+                if ins is None:
+                    print(f"  {name} dict {size >> 10} KiB: train failed ({dsz})")
+                    continue
+                even, odd = data[0::2], data[1::2]
+                b1, h1, _ = _dict_sizes(even, odd, size, level)
+                b2, h2, _ = _dict_sizes(odd, even, size, level)
+                ho = (h1 or b1) + (h2 or b2)
+                print(
+                    f"  {name} dict {size >> 10:3d} KiB: untrained {base:>11,d}"
+                    f"  in-sample {ins:>11,d} (+dict {dsz:,d}) save "
+                    f"{1 - (ins + dsz) / base:6.1%}  held-out {ho:>11,d} vs "
+                    f"{b1 + b2:,d} save {1 - (ho + dsz) / (b1 + b2):6.1%}"
+                )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("store", type=Path)
+    ap.add_argument("--trained-dict", type=Path, metavar="COLD_STORE")
     ap.add_argument("vcf", nargs="?", help="omit to report the store only")
     ap.add_argument("--tile-size", type=int, default=1_000_000)
     ap.add_argument("--block-size", type=int, default=1024)
     a = ap.parse_args()
 
+    if a.trained_dict is not None:
+        trained_dict_report(a.store, a.trained_dict)
+        return
     carrier_raw = store_report(a.store)
     if a.vcf is None:
         return
