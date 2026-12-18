@@ -37,9 +37,7 @@
 //! i32; float values are the staged f32 bits as 4 little-endian bytes (LEB128
 //! would cost 5 bytes for most floats).
 
-use super::chunk::{
-    CallKind, ChunkError, ChunkIn, ChunkView, Class, FormatIn, SiteIn, encode_chunk,
-};
+use super::chunk::{CallKind, ChunkError, ChunkView, Class, HapCalls, SiteIn, encode_hap_major};
 use super::sitelist::SiteList;
 
 /// Per-chunk context H needs from the store: the chunk's callset site lists
@@ -63,6 +61,8 @@ const MAX_SITES: u32 = 1 << 22;
 const MAX_FIELDS: usize = 64;
 /// Bound on `n_sites * (n_fields + 1)`: the per-site vectors `h_decode` builds.
 const MAX_SITE_VECS: u64 = 1 << 24;
+/// Bound on `n_haps * n_fields` (per-hap value lists in the hot encoder).
+const MAX_HAP_FIELDS: u64 = 1 << 23;
 const MAX_RAW_TOTAL: u64 = 1 << 28;
 
 fn bad(what: &'static str) -> ChunkError {
@@ -292,15 +292,20 @@ fn row_site(
     }
     if let Some(p) = plain.filter(|p| p.len() == list.n_rows()) {
         let (pos, key) = p[row];
-        let mut dup = 0;
-        while dup < row && p[row - dup - 1] == (pos, key) {
-            dup += 1;
-        }
+        // Equal rows are adjacent in a sorted list: `dup` is the offset into
+        // the run, found by bisection only when the previous row repeats.
+        let dup = if row > 0 && p[row - 1] == (pos, key) {
+            row.checked_sub(p[..row].partition_point(|x| *x < (pos, key)))
+                .ok_or(bad("h: site list"))?
+        } else {
+            0
+        };
         return Ok((pos, key, dup as u32));
     }
     let (pos, key) = (list.pos_at(row), list.key_at(row));
     let dup = if row > 0 && (list.pos_at(row - 1), list.key_at(row - 1)) == (pos, key) {
-        row - list.row_of(pos, key, 0).ok_or(bad("h: site list"))?
+        row.checked_sub(list.row_of(pos, key, 0).ok_or(bad("h: site list"))?)
+            .ok_or(bad("h: site list"))?
     } else {
         0
     };
@@ -482,6 +487,10 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
     if n_fields != ctx.format_is_float.len() {
         return Err(bad("h: FORMAT fields differ from the store's"));
     }
+    // The encoder keeps a pair of per-hap value lists per field.
+    if raw.n_haps as u64 * n_fields as u64 > MAX_HAP_FIELDS {
+        return Err(bad("h: too many haps x fields"));
+    }
     let ploidy = (ctx.ploidy as u32).max(1);
     if n_fields > 0 && !raw.n_haps.is_multiple_of(ploidy) {
         return Err(bad("h: ploidy does not divide n_haps"));
@@ -524,7 +533,7 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
             })
             .collect()
     };
-    let mut snp = originals(&mut r, &ctx.snp, ctx.snp_rows, raw.n_snp)?;
+    let snp = originals(&mut r, &ctx.snp, ctx.snp_rows, raw.n_snp)?;
     let orig = originals(&mut r, &ctx.indel, ctx.indel_rows, raw.n_orig)?;
     let mut indel: Vec<SiteIn> = (0..raw.n_cont)
         .map(|_| {
@@ -556,33 +565,17 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
         indel[i - n_snp].del_len = del_len;
     }
 
-    // Calls and FORMAT values.
-    let mut values: Vec<Vec<Vec<u32>>> = vec![vec![Vec::new(); n_sites as usize]; n_fields];
+    // Calls and FORMAT values, hap-major, straight into the hot encoder.
+    let mut values: Vec<Vec<u32>> = vec![Vec::new(); n_fields];
     let mut rds: Vec<Rd> = raw.fields.iter().map(|c| Rd::new(c)).collect();
-    // Size each site's carrier list first: pushing into 100k+ growing Vecs
-    // is allocator- and cache-bound.
-    let mut counts = vec![0u32; n_sites as usize];
-    read_calls(&raw.calls, raw.n_haps, n_sites, |_, i| {
-        counts[i as usize] += 1;
-        Ok(())
-    })?;
-    for (s, &c) in snp.iter_mut().chain(indel.iter_mut()).zip(&counts) {
-        s.carriers.reserve_exact(c as usize);
-    }
-    for v in &mut values {
-        for (site, &c) in v.iter_mut().zip(&counts) {
-            site.reserve_exact(c as usize);
-        }
-    }
+    let (mut car, mut mis) = (HapCalls::default(), HapCalls::default());
     read_calls(&raw.calls, raw.n_haps, n_sites, |h, i| {
-        let s = if (i as usize) < n_snp {
-            &mut snp[i as usize]
-        } else {
-            &mut indel[i as usize - n_snp]
-        };
-        s.carriers.push(h);
+        while car.start.len() <= h as usize {
+            car.start.push(car.site.len() as u32);
+        }
+        car.site.push(i);
         for (f, rd) in rds.iter_mut().enumerate() {
-            values[f][i as usize].push(if ctx.format_is_float[f] {
+            values[f].push(if ctx.format_is_float[f] {
                 rd.f32_bits()?
             } else {
                 unzigzag(rd.u32()?) as u32
@@ -593,44 +586,34 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
     rds.iter().try_for_each(Rd::done)?;
     if let Some(m) = &raw.missing {
         read_calls(m, raw.n_haps, n_sites, |h, i| {
-            let s = if (i as usize) < n_snp {
-                &mut snp[i as usize]
-            } else {
-                &mut indel[i as usize - n_snp]
-            };
-            s.missing.push(h);
+            while mis.start.len() <= h as usize {
+                mis.start.push(mis.site.len() as u32);
+            }
+            mis.site.push(i);
             Ok(())
         })?;
     }
-    for s in snp.iter().chain(&indel) {
-        if s.carriers
-            .iter()
-            .any(|h| s.missing.binary_search(h).is_ok())
-        {
-            return Err(bad("h: carrier and missing call coincide"));
+    for hc in [&mut car, &mut mis] {
+        while hc.start.len() <= raw.n_haps as usize {
+            hc.start.push(hc.site.len() as u32);
         }
     }
     if snp.iter().any(|s| s.del_len != 0) {
         return Err(bad("h: SNP del_len"));
     }
-
-    Ok(encode_chunk(&ChunkIn {
-        n_haps: raw.n_haps,
-        ploidy,
-        snp,
-        indel,
-        format: ctx
-            .format_is_float
-            .iter()
-            .zip(values)
-            .map(|(&is_float, values)| FormatIn { is_float, values })
-            .collect(),
-    }))
+    let fields: Vec<(bool, &[u32])> = ctx
+        .format_is_float
+        .iter()
+        .zip(&values)
+        .map(|(&is_float, v)| (is_float, v.as_slice()))
+        .collect();
+    encode_hap_major(&snp, &indel, raw.n_haps, ploidy, &car, &mis, &fields)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::chunk::tests::{gen_chunk, gen_chunk_with_fields};
+    use super::super::chunk::{ChunkIn, FormatIn, encode_chunk};
     use super::super::sitelist::{self, SiteListLayout};
     use super::*;
     use proptest::prelude::*;
@@ -714,8 +697,10 @@ mod tests {
         }
     }
 
-    /// Run `f` with a ctx over the fixture's lists.
-    fn with_ctx<R>(fx: &Fixture, f: impl FnOnce(&HCtx) -> R) -> R {
+    /// Run `f` with a ctx over the fixture's lists: first reading the compact
+    /// lists, then (the path the reader takes) from plain rows; returns the
+    /// second run's result.
+    fn with_ctx<R>(fx: &Fixture, f: impl Fn(&HCtx) -> R) -> R {
         let is_float: Vec<bool> = fx
             .chunk
             .format
@@ -724,15 +709,44 @@ mod tests {
             .collect();
         let sl = SiteListLayout::parse(&fx.snp).unwrap();
         let il = SiteListLayout::parse(&fx.indel).unwrap();
-        f(&HCtx {
-            snp_rows: None,
-            indel_rows: None,
-            snp: sl.view(&fx.snp),
-            indel: il.view(&fx.indel),
+        let (sv, iv) = (sl.view(&fx.snp), il.view(&fx.indel));
+        let ctx = |snp_rows, indel_rows| HCtx {
+            snp_rows,
+            indel_rows,
+            snp: sv,
+            indel: iv,
             tile_start: TILE,
             ploidy: fx.chunk.ploidy as u8,
             format_is_float: &is_float,
-        })
+        };
+        let pairs = |l: &SiteList| -> Vec<(u32, u32)> {
+            let (p, k) = l.decode_all();
+            p.into_iter().zip(k).collect()
+        };
+        let (sp, ip) = (pairs(&sv), pairs(&iv));
+        f(&ctx(None, None));
+        f(&ctx(Some(&sp), Some(&ip)))
+    }
+
+    #[test]
+    fn plain_and_compact_rows_agree_on_duplicates() {
+        let pos = [5, 5, 5, 5, 9, 9, 12];
+        let key = [1, 1, 1, 2, 3, 3, 3];
+        let b = sitelist::encode(&pos, &key);
+        let l = SiteListLayout::parse(&b).unwrap();
+        let v = l.view(&b);
+        let (p, k) = v.decode_all();
+        let plain: Vec<(u32, u32)> = p.into_iter().zip(k).collect();
+        for row in 0..pos.len() as u32 {
+            assert_eq!(
+                row_site(&v, Some(&plain), row).unwrap(),
+                row_site(&v, None, row).unwrap()
+            );
+        }
+        assert!(row_site(&v, Some(&plain), 7).is_err());
+        // An unsorted list errs or answers; it never underflows or hangs.
+        let bad_plain = vec![(5, 1), (3, 1), (5, 1), (5, 1)];
+        let _ = row_site(&v, Some(&bad_plain), 3);
     }
 
     fn roundtrip(c: ChunkIn) {
