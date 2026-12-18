@@ -569,6 +569,11 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
     for (s, &c) in snp.iter_mut().chain(indel.iter_mut()).zip(&counts) {
         s.carriers.reserve_exact(c as usize);
     }
+    for v in &mut values {
+        for (site, &c) in v.iter_mut().zip(&counts) {
+            site.reserve_exact(c as usize);
+        }
+    }
     read_calls(&raw.calls, raw.n_haps, n_sites, |h, i| {
         let s = if (i as usize) < n_snp {
             &mut snp[i as usize]
