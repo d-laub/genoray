@@ -288,7 +288,9 @@ fn rewrite_contig(
     let jobs: Vec<(usize, Class)> = (0..meta.callsets.len())
         .flat_map(|j| [(j, Class::Snp), (j, Class::Indel)])
         .collect();
-    let lists: Vec<Result<Vec<u8>, ConversionError>> = pool.install(|| {
+    /// A site list's bytes and whether they are `sites.bin.zst`.
+    type List = (Vec<u8>, bool);
+    let lists: Vec<Result<List, ConversionError>> = pool.install(|| {
         jobs.par_iter()
             .map(|&(j, class)| {
                 let cold_only = !sp.callset_sites_bin(j, class).exists();
@@ -296,21 +298,30 @@ fn rewrite_contig(
                     // Already `sites.bin.zst`: copied as is.
                     Mode::Compress { .. } if cold_only => {
                         let p = sp.callset_sites_zst(j, class);
-                        fs::read(&p).map_err(io_err(format!("read {}", p.display())))
+                        fs::read(&p)
+                            .map(|b| (b, true))
+                            .map_err(io_err(format!("read {}", p.display())))
                     }
                     Mode::Compress { level, .. } => {
-                        Ok(sites_encode(open_sites(&sp, j, class)?.get(), level))
+                        let sites = open_sites(&sp, j, class)?;
+                        // A list over the decoder's bound stays `sites.bin`.
+                        Ok(if sites.get().len() as u64 >= MAX_HOT {
+                            (sites.get().to_vec(), false)
+                        } else {
+                            (sites_encode(sites.get(), level), true)
+                        })
                     }
-                    Mode::Decompress => Ok(open_sites(&sp, j, class)?.get().to_vec()),
+                    Mode::Decompress => Ok((open_sites(&sp, j, class)?.get().to_vec(), false)),
                 }
             })
             .collect()
     });
     for (&(j, class), bytes) in jobs.iter().zip(lists) {
-        let bytes = bytes?;
-        match mode {
-            Mode::Compress { .. } => write_sites_zst(&op, j, class, &bytes)?,
-            Mode::Decompress => write_sites_bin(&op, j, class, &bytes)?,
+        let (bytes, zst) = bytes?;
+        if zst {
+            write_sites_zst(&op, j, class, &bytes)?;
+        } else {
+            write_sites_bin(&op, j, class, &bytes)?;
         }
         // The new entry and the removed sibling live in the class dir.
         let dir = op.callset_class_dir(j, class);

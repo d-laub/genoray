@@ -142,9 +142,10 @@ pub fn encode(pos: &[u32], key: &[u32]) -> Vec<u8> {
     dict.sort_unstable();
     dict.dedup();
     let n_blocks = pos.len().div_ceil(ROWS_PER_BLOCK);
-    // Blocks are independent and word-aligned, so encode them in parallel
-    // (a cold store rebuilds both site lists on every reader open) and
-    // concatenate: each block's `word_off` is the words before it.
+    // Blocks are independent and word-aligned, so encode them in parallel (a
+    // site list is millions of rows on a biobank contig; `compress` and the
+    // writers build it once) and concatenate: each block's `word_off` is the
+    // words before it.
     let blocks: Vec<(Vec<u8>, Vec<u64>)> = pos
         .par_chunks(ROWS_PER_BLOCK)
         .zip(key.par_chunks(ROWS_PER_BLOCK))
@@ -509,6 +510,24 @@ impl<'a> SiteList<'a> {
     /// [`Self::row_of_in`] over the whole list.
     pub fn row_of(&self, pos: u32, key: u32, dup: u32) -> Option<usize> {
         self.row_of_in(0..self.n_rows(), pos, key, dup)
+    }
+
+    /// Every row's `(pos, key)`, in order, as pairs (one pass, no columns).
+    pub fn decode_pairs(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(self.n_rows());
+        for blk in 0..self.l.n_blocks as usize {
+            let h = self.head(blk);
+            for j in 0..self.block_rows(blk) {
+                let idx = self.idx_in(&h, j);
+                let key = if idx < self.l.n_dict {
+                    rd_u32(self.b, self.l.dict + 4 * idx as usize)
+                } else {
+                    0
+                };
+                out.push((self.pos_in(&h, j), key));
+            }
+        }
+        out
     }
 
     /// Every row's `(pos, key)`, in order.

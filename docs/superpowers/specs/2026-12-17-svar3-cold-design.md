@@ -186,7 +186,8 @@ The callset site lists (`callsets/*/{snp,indel}/sites.bin`), long alleles and
 `meta.json` are small on 1kGP and 5.83 MB on GDC. On a cold store, each site
 list is stored as one zstd frame of the compact `sites.bin` bytes in
 `sites.bin.zst` **[call]**, and readers decompress it into memory on open (no
-rebuild; it is no larger than zstd'd delta columns). The
+rebuild; it is no larger than zstd'd delta columns). A list of 256 MiB or
+more (the decoder's `MAX_HOT` bound) stays `sites.bin`. The
 other files stay as they are.
 
 ### 5.5 Trained zstd dictionaries

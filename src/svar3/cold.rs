@@ -218,6 +218,17 @@ mod tests {
         // Hostile frames fail instead of allocating.
         assert!(sites_decode(&[]).is_err());
         assert!(sites_decode(&[1, 255, 255, 255, 255, 1, 2]).is_err());
+        // Round-0 framing (a mode byte, then a frame) is refused.
+        let frame = sites_encode(&sitelist::encode(&[1, 2], &[3, 4]), 3);
+        for mode in [0u8, 1] {
+            let old: Vec<u8> = std::iter::once(mode).chain(frame.iter().copied()).collect();
+            assert!(sites_decode(&old).is_err());
+        }
+        // A frame declaring more than MAX_HOT is refused before allocating.
+        // Magic, single-segment descriptor with an 8-byte content size, size.
+        let mut big = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+        big.extend_from_slice(&(MAX_HOT + 1).to_le_bytes());
+        assert!(sites_decode(&big).is_err());
     }
 
     fn row_bytes(n: usize) -> Result<Vec<u8>, ReadError> {

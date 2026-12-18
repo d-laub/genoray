@@ -944,20 +944,25 @@ struct CallsetSites {
 /// A site list's rows as `(pos, key)`.
 type PlainRows = Box<[(u32, u32)]>;
 
-/// Lists longer than this are not expanded to plain rows (8 bytes a row).
+/// Lists longer than this are not expanded to plain rows. Each expanded list
+/// costs 8 bytes a row per callset for the reader's life, outside the chunk
+/// cache budget (at most 512 MiB a list; ~28 MB for GDC chr22).
 const PLAIN_ROWS_MAX: usize = 1 << 26;
 
 impl CallsetSites {
     /// `class`'s list as plain `(pos, key)` rows, or None when it is too long
+    ///
+    /// Built serially on purpose. Deadlock pattern to avoid: a `OnceLock`
+    /// initializer that runs `par_iter` (or anything that needs the rayon
+    /// pool) while the pool's other workers block in `get_or_init` on the
+    /// same lock: no worker is left to run the nested tasks. Decode workers
+    /// call this, so the initializer must not use rayon.
     /// (the H decoder then reads the compact list row by row).
     fn plain(&self, class: Class) -> Option<&[(u32, u32)]> {
         self.plain[class as usize]
             .get_or_init(|| {
                 let l = self.list(class);
-                (l.n_rows() <= PLAIN_ROWS_MAX).then(|| {
-                    let (p, k) = l.decode_all();
-                    p.into_iter().zip(k).collect()
-                })
+                (l.n_rows() <= PLAIN_ROWS_MAX).then(|| l.decode_pairs().into_boxed_slice())
             })
             .as_deref()
     }

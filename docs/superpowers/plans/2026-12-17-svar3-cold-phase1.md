@@ -130,7 +130,7 @@ The two plans touch the same files (`meta.rs`, `chunk.rs`, `reader.rs`), so:
 
 **Interfaces:**
 - Produces:
-  - `pub fn sites_encode(sites_bin: &[u8], level: i32) -> Vec<u8>`: columns (position deltas, keys), zstd'd.
+  - `pub fn sites_encode(sites_bin: &[u8], level: i32) -> Vec<u8>`: one zstd frame of `sites.bin` (round 2 replaced the delta columns; lists of `MAX_HOT` (256 MiB) or more stay `sites.bin`).
   - `pub fn sites_decode(zst: &[u8]) -> Result<Vec<u8>, String>`: the exact `sites.bin` bytes.
 
 - [ ] **Step 1: Write the failing tests:**

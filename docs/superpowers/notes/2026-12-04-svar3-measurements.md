@@ -2554,3 +2554,64 @@ next lever and should be worth about a third of the remaining decode time.
 The plain row array is built behind a `OnceLock` by one thread; building it
 with rayon inside the `OnceLock` deadlocks (all pool workers wait on the lock),
 so it stays serial.
+
+### Fix round 3 (2026-12-18)
+
+H decode now emits the hot chunk straight from the per-hap calls
+(`encode_hap_major`): no per-site carrier lists, no validation of sorted call
+lists (the hap-major form guarantees it; carrier/missing overlap is still
+checked), per-site counts feed the site table, and FORMAT values (already
+hap-major) split into sparse and dense columns by a filter. Output is
+byte-identical to `encode_chunk`; every cold chunk is checked against the
+hot CRC on read, `compress` re-decodes each H chunk and keeps it only if it
+round-trips, and decompressing every cold test store gives a `chunks.bin`
+byte-identical to the hot one (gdc, gdcvaf, nocall, kgp22, synth). No shape
+falls back to `encode_chunk`.
+
+Fresh-reader first pass, cold/hot time (7 interleaved runs, medians). The
+host was at load 160-280, so two full runs are shown; trust the ratio, and the
+min-to-min single-thread figure:
+
+| store | round 2 | round 3 run A | round 3 run B | throughput (A..B) |
+|---|---|---|---|---|
+| gdc | 2.35 | 1.98 | 2.29 | 0.50x .. 0.44x |
+| gdcvaf | 2.37 | 2.22 | 2.28 | 0.45x .. 0.44x |
+| nocall | 2.2 | 1.36 | 1.51 | 0.74x .. 0.66x (PASS) |
+| kgp22 | 1.3 | 1.16 | 1.34 | no regression |
+| synth | 1.15 | 1.10 | 1.01 | no regression |
+
+Single thread, min-to-min whole-contig decode (cold/hot): gdc 1.575/0.978 =
+1.61, gdcvaf 1.689/0.883 = 1.9, nocall 3.95/3.05 = 1.3 (round 1: nocall 5.75
+cold vs 3.2-3.7 hot).
+
+Nocall's round-2 "regression" (1.87 to 2.2) was noise: round-1 spread was
+1.2 to 1.8 and the plain-row array for a kgp-sized list is a few hundred KB,
+so it cannot cost anything measurable. Nocall's cost was the call path
+(carrier/missing overlap check, per-site Vecs), which the hap-major emit
+removes.
+
+GDC and GDC+VAF are at or just above the 2.0x bar (GDC 1.98 to 2.29, GDC+VAF
+2.22 to 2.28). What is left is zstd inflate of the five H columns and varint
+decode, which the hot path (an mmap) does not pay; going lower needs a
+different H layout, not more decode tuning.
+
+Review fixes folded in (rounds 1-2 review):
+- Presize amplification: values are flat per field now (no per-site vectors),
+  and `n_haps * n_fields` is capped at 2^23 (a one-line bound, not unit-tested).
+- `dup` scan quadratic: bisection (`partition_point`) with `checked_sub`;
+  test `plain_and_compact_rows_agree_on_duplicates`.
+- Unpinned `encode_chunk` bytes: the pre-round-2 encoder is kept in the tests
+  as `reference_encode_chunk`, and a proptest asserts `encode_chunk`, the
+  reference and `encode_hap_major` agree byte for byte. The cold_h tests now
+  run through both the compact and the plain-row branch.
+- `sites.bin.zst` bound: `compress` keeps a list of 256 MiB or more as
+  `sites.bin` (spec 5.4 states the bound). Not unit-tested (needs a 256 MiB
+  list); the branch is a size compare.
+- Minors: `row - row_of` uses `checked_sub`; sparse prefix sums use
+  `checked_add`; the sitelist parallel-encode comment is corrected; plain rows
+  decode straight to pairs and their cost (8 B/row/list/callset outside the
+  chunk cache) is documented; the plan text and the zstd-frame tests (round-0
+  framing refused, a frame over `MAX_HOT` refused) are updated.
+- The serial plain-row build documents the `OnceLock` + rayon deadlock
+  pattern; the only other `OnceLock` initializers (`max_del`, `hap_validated`)
+  use no rayon.
