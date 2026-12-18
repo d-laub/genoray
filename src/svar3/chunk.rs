@@ -483,9 +483,10 @@ pub fn choose_coding(c: &ChunkIn) -> HapCoding {
     let mut best = (legacy, HapCoding::Legacy);
     for log2_s in DICT_LOG2_S {
         let cost = dict_cost_bits(&sites, c.n_haps, log2_s);
-        // `encode_dict` stores the data section's bit length (`data.n_bits`)
-        // as a u32, and the total bounds it.
-        if cost < best.0 && dict_wins(cost, legacy) && cost <= u32::MAX as u64 {
+        // `try_encode_dict` refuses dictionary data over `MAX_HOT` bytes
+        // (the cold decode cap); the total bounds the data, so a chunk
+        // routed here always encodes.
+        if cost < best.0 && dict_wins(cost, legacy) && cost <= 8 * super::cold::MAX_HOT {
             best = (cost, HapCoding::Dict { log2_s });
         }
     }
