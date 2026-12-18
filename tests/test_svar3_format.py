@@ -52,8 +52,9 @@ def test_new_store_declares_minor_and_checksum(store: Path):
     meta = json.loads((store / "meta.json").read_text())
     assert meta["format_version"] == 3
     assert meta["format_minor"] >= 1
+    # Tiny chunks are cheaper as hap dictionaries, so `hap_dict` is required.
     assert meta["features"] == {
-        "required": [],
+        "required": ["hap_dict"],
         "optional": ["chunk_checksum", "site_ids_map", "phasing"],
     }
     for c in meta["contigs"]:
@@ -77,6 +78,24 @@ def test_unknown_optional_feature_is_readable(store: Path):
     sv = SparseVar3(store)
     assert _decode_all(sv, "chr1") == want
     assert sv.verify() == {c: _n_chunks(store, c) for c in sv.contigs}
+
+
+def test_hap_dict_required_feature_is_known(store: Path):
+    _edit_meta(store, lambda m: m["features"]["required"].append("hap_dict"))
+    SparseVar3(store)
+
+
+def test_concat_derives_hap_dict_from_chunks(tmp_path: Path, store: Path):
+    """The flag follows the chunk content, not a source's store-level claim
+    (the union over real dictionary chunks is in test_svar3_hapdict.py)."""
+    a, b = SparseVar3(store).split_by_contig(tmp_path / "parts")
+    _edit_meta(a, lambda m: m["features"]["required"].append("hap_dict"))
+    out = tmp_path / "cat.svar3"
+    SparseVar3.concat(out, [a, b])
+    meta = json.loads((out / "meta.json").read_text())
+    # `b` is stripped of the claim, yet both parts hold dictionary chunks.
+    assert meta["features"]["required"] == ["hap_dict"]
+    assert meta["format_minor"] >= 5
 
 
 def test_unknown_required_feature_is_refused(store: Path):
@@ -153,8 +172,13 @@ def test_minor_zero_store_appends_without_checksums(tmp_path: Path, store: Path)
     with pytest.warns(SparseVar3AppendWarning):
         sv.append(_write(tmp_path, "b", B))
     meta = json.loads((store / "meta.json").read_text())
-    assert meta.get("format_minor", 0) == 0
-    assert meta["features"] == {"required": [], "optional": ["site_ids_map", "phasing"]}
+    # The store's (and the append's) chunks are hap dictionaries, which need
+    # minor 5; checksums stay absent.
+    assert meta["format_minor"] == 5
+    assert meta["features"] == {
+        "required": ["hap_dict"],
+        "optional": ["site_ids_map", "phasing"],
+    }
     for c in meta["contigs"]:
         assert "chunk_crc32.bin" not in meta["committed"][c]
         assert not (store / c / "chunk_crc32.bin").exists()

@@ -241,6 +241,7 @@ def _contig_report(cdir: Path, tile_size: int) -> dict:
             "n_chunks",
             "n_empty_chunks",
             "n_cold_chunks",
+            "n_dict_chunks",
             "header_bytes",
             "hap_index_bytes",
             "site_table_bytes",
@@ -279,6 +280,10 @@ def _contig_report(cdir: Path, tile_size: int) -> dict:
             r["subidx_bytes"] += int(sec[SEC_SUB, 1])
             r["fields_bytes"] += int(sec[SEC_FIELDS, 1])
             n = n_snp + n_indel
+            if int(h[1]) >> 16 & 1:  # hap-dict chunk: h[8:10] is (c, m), no flags
+                r["n_dict_chunks"] += 1
+                r["n_sites"] += n
+                continue
             n_dense = (int(h[8]), int(h[9]))
             n_kinds = sum(d > 0 for d in n_dense)
             r["flag_bytes"] += n_kinds * ((n + 63) // 64) * 8

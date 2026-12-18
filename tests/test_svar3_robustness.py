@@ -138,14 +138,24 @@ def _set_entry(b: bytearray, off: int, k: int, h: int, value: int) -> None:
 
 
 def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
-    """Set block-local `hap`'s end entry (entry `hap + 1`) of a `hap_index`
-    column of chunk `row` past the column's total, so `hap` and `hap + 1`
-    are corrupt. The first sparse column (`sc_start`, then `sm_start`) whose
-    width can hold a value above its total is used."""
+    """Corrupt block-local `hap` of chunk `row` so reading it fails while the
+    chunk still validates.
+
+    Legacy chunk: set `hap`'s end entry (entry `hap + 1`) of a `hap_index`
+    column past the column's total, so `hap` and `hap + 1` are corrupt (the
+    first sparse column whose width can hold a value above its total).
+
+    Hap-dictionary chunk: set `hap`'s pattern id in every window's id column
+    to one above the window's pattern count (where the column is wide enough).
+    """
     d = store / contig
     off = int(np.fromfile(d / "chunk_offset.bin", dtype="<u8")[row])
     assert int(np.fromfile(d / "chunk_len.bin", dtype="<u4")[row]) > 0
     b = bytearray((d / "chunks.bin").read_bytes())
+    if int.from_bytes(b[off + 4 : off + 8], "little") >> 16 & 1:
+        _corrupt_dict_hap(b, off, hap)
+        (d / "chunks.bin").write_bytes(bytes(b))
+        return
     _, tot, width, _ = _hap_index(b, off)
     for k in range(2):
         if tot[k] + 1 < 1 << width[k]:
@@ -153,6 +163,48 @@ def _corrupt_hap_run(store: Path, contig: str, row: int, hap: int) -> None:
             (d / "chunks.bin").write_bytes(bytes(b))
             return
     raise AssertionError("chunk has no corruptible hap_index column")
+
+
+def _corrupt_dict_hap(b: bytearray, off: int, hap: int) -> None:
+    """Window-major dictionary chunk at `off` (hap-dictionary spec §5): the
+    `hap_index` slot (header byte 56) is a u32 byte-offset table of the
+    windows' blocks in the `hap_runs` slot (header byte 64); the header words
+    at 32 and 36 hold `(log2_s - 3) << 28` and the data length. A non-empty
+    block is `w_ix:6 | w_k:6 | U:w_k | id column (n_haps x w_k) | ...`,
+    LSB-first. Set `hap`'s id to `U + 1` wherever that fits `w_k` bits."""
+    u32 = lambda at: int.from_bytes(b[at : at + 4], "little")  # noqa: E731
+    n_haps = u32(off + 8)
+    n_sites = u32(off + 12) + u32(off + 16)
+    log2_s = 3 + (u32(off + 32) >> 28)
+    n_win = -(-n_sites // (1 << log2_s))
+    tab, runs, data = off + u32(off + 56), off + u32(off + 64), u32(off + 36)
+    starts = [u32(tab + 4 * k) for k in range(n_win)] + [data]
+
+    def bits(base: int, at: int, width: int) -> int:
+        v = int.from_bytes(
+            b[base + at // 8 : base + (at + width + 7) // 8 + 1], "little"
+        )
+        return v >> (at % 8) & ((1 << width) - 1)
+
+    done = 0
+    for k in range(n_win):
+        if starts[k] == starts[k + 1]:
+            continue
+        blk = 8 * starts[k]
+        w_k = bits(runs, blk + 6, 6)
+        u = bits(runs, blk + 12, w_k)
+        if u + 1 >= 1 << w_k:
+            continue
+        at = blk + 12 + w_k + hap * w_k
+        for j in range(w_k):
+            i = at + j
+            if (u + 1) >> j & 1:
+                b[runs + i // 8] |= 1 << (i % 8)
+            else:
+                b[runs + i // 8] &= ~(1 << (i % 8)) & 0xFF
+        done += 1
+    assert done, "chunk has no corruptible dictionary window"
+    assert hap < n_haps
 
 
 def test_corrupt_hap_run_is_lazy(tmp_path: Path):

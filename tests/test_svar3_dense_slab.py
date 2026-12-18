@@ -241,16 +241,17 @@ def test_corrupt_store_raises_oserror(tmp_path: Path, vcf: Path):
 
 
 def test_corrupt_hap_run_is_lazy(tmp_path: Path, vcf: Path):
-    """Only selected haps' runs are read: corrupting block 0's hap 1 (and so
-    its neighbour) fails slabs over those haps, not over other blocks."""
+    """Only selected haps' runs are read: corrupting block 0's hap 1 (and, in
+    a legacy chunk, its neighbour) fails slabs over that hap, not over other
+    blocks."""
     out = tmp_path / "s.svar3"
     SparseVar3.from_vcf(out, vcf, tile_size=TILE, block_size=4)
     sv = SparseVar3(out)
     want = sv.dense_slab("chr1", POS, haplotypes=[4, 5], layout="hap")
-    _corrupt_hap_run(out, "chr1", row=0, hap=1)  # haps 1 and 2 of block 0
+    _corrupt_hap_run(out, "chr1", row=0, hap=1)
     sv = SparseVar3(out)
     with pytest.raises(OSError, match=r"store is corrupt: SVAR3 chunk row \d+"):
-        sv.dense_slab("chr1", POS, haplotypes=[2])
+        sv.dense_slab("chr1", POS, haplotypes=[1])
     got = sv.dense_slab("chr1", POS, haplotypes=[4, 5], layout="hap")
     np.testing.assert_array_equal(got, want)
     np.testing.assert_array_equal(got, WANT[[4, 5]])

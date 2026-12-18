@@ -18,6 +18,16 @@ Computes, from the bytes on disk, which 4 KB pages of `chunks.bin` one
   is the head's total).
 - `hap_run`: the hap's whole run (a bit range of the `hap_runs` bitstream).
 
+A hap-dictionary chunk (required flag bit 0; hap-dictionary spec §5.2-§5.4,
+window-major layout) reuses the `hap_index` / `hap_run` sections:
+
+- `hap_index`: the offset-table entries `k` and `k + 1` (a block's start and
+  end) of each window the region touches (per class, `a >> log2_s ..= (z - 1)
+  >> log2_s` over the chunk's global site index).
+- `hap_run`: per touched window its block: the head, the hap's id in the id
+  column, the last pattern-index entry (the patterns' total) and, for a
+  non-empty id `p`, index entries `p - 1`, `p` and the pattern's own bits.
+
 `as_built` is their union: what a decode reads after the chunk was
 validated once. `cold` adds what the first (fully validating) parse of a
 chunk reads on top: the whole `site_subidx` section (the rank checks
@@ -131,7 +141,10 @@ class Store:
         n_snp, n_indel, max_del = int(h[3]), int(h[4]), int(h[5])
         sec = h[10:20].reshape(5, 2).astype(np.int64) + np.array([off, 0])
         recs = _site_recs(self.buf, int(sec[SEC_ST, 0]), n_snp, n_indel)
-        n_dense = (int(h[8]), int(h[9]))
+        is_dict = bool(int(h[1]) >> 16 & 1)
+        # A dictionary chunk keeps its scalars in these two header words.
+        head = (int(h[8]), int(h[9]))
+        n_dense = (0, 0) if is_dict else head
         # Per class: (first column, [rank columns of present kinds]).
         sub, firsts, at = [], [], int(sec[SEC_SUB, 0])
         for _ in range(2):
@@ -148,6 +161,8 @@ class Store:
         c = {
             "off": off,
             "n_haps": int(h[2]),
+            "dict": is_dict,
+            "dict_head": head,
             "n": n,
             "max_del": max_del,
             "n_dense": n_dense,
@@ -182,6 +197,7 @@ class Store:
             hi_off = min(qe - t * self.T, self.T)
             header = [(c["off"], c["off"] + HEADER_LEN)]
             site, flags, rows = [], [], 0
+            spans: list[tuple[int, int]] = []  # global site-index runs [g0, g1)
             sb_lo, sb_hi = None, None
             base = 0
             for k in range(2):
@@ -192,6 +208,8 @@ class Store:
                     a = 0  # continuation rows (pos_off 0) are always candidates
                 z = int(np.searchsorted(pos, hi_off, "left"))
                 rows += z - a
+                if z > a:
+                    spans.append((base + a, base + z))
                 site.append((r["start"] - CLASS_HEAD, r["start"]))
                 site.append(_bits(r["start"], a, z, r["stride"]))
                 _, cw, _, cont_at, _ = r["cont"]
@@ -224,31 +242,19 @@ class Store:
                 for _, width, n_e, words_at, _ in ranks:
                     sub.append((words_at - 16, words_at))
                     sub.append(_bits(words_at, sb_lo, min(sb_hi + 2, n_e), width))
-            # hap_index: the head, record lh and (unless lh is the last hap)
-            # record lh + 1, adjacent.
-            at = int(c["sec"][SEC_HI, 0])
-            tot, width, stride = _hap_index_head(self.buf, at)
-            first, end = [], []
-            for k in range(2):
-                first.append(_entry(self.buf, at, width, stride, k, lh))
-                end.append(
-                    tot[k]
-                    if lh + 1 == c["n_haps"]
-                    else _entry(self.buf, at, width, stride, k, lh + 1)
-                )
-            count = [e - f for f, e in zip(first, end, strict=True)]
-            n_rec = min(lh + 2, c["n_haps"])
-            hap_off = [(at, at + 16), _bits(at + 16, lh, n_rec, stride)]
-            nd = c["n_dense"]
-            b0 = sum(first) * c["b_idx"] + lh * (nd[0] + nd[1])
-            b1 = b0 + sum(count) * c["b_idx"] + nd[0] + nd[1]
-            hr = int(c["sec"][SEC_HR, 0])
-            assert 0 <= b0 <= b1 <= int(c["sec"][SEC_HR, 1]) * 8, "hap_index misread"
-            run = [(hr + b0 // 8, hr + (b1 + 7) // 8)]
+            if c["dict"]:
+                hap_off, run = self._dict_ranges(c, lh, spans)
+            else:
+                hap_off, run = self._legacy_ranges(c, lh)
             built = _pages(header + site + sub + hap_off + run)
             # First parse: the whole site_subidx section (rank checks).
             sub_at, sub_len = int(c["sec"][SEC_SUB, 0]), int(c["sec"][SEC_SUB, 1])
-            cold = built | _pages([(sub_at, sub_at + sub_len)])
+            first_parse = [(sub_at, sub_at + sub_len)]
+            if c["dict"]:
+                # The first parse also checks the whole offset table.
+                hi_at = int(c["sec"][SEC_HI, 0])
+                first_parse.append((hi_at, hi_at + int(c["sec"][SEC_HI, 1])))
+            cold = built | _pages(first_parse)
             out.append(
                 {
                     "tile": t,
@@ -261,9 +267,96 @@ class Store:
                     "hap_index_pages": len(_pages(hap_off)),
                     "hap_run_pages": len(_pages(run)),
                     "chunk_pages": -(-int(self.lens[int(self.row0[b]) + t]) // PAGE),
+                    "dict": c["dict"],
                 }
             )
         return out
+
+    def _legacy_ranges(
+        self, c: dict, lh: int
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """`hap_index` and `hap_run` byte ranges of a legacy chunk's read."""
+        # hap_index: the head, record lh and (unless lh is the last hap)
+        # record lh + 1, adjacent.
+        at = int(c["sec"][SEC_HI, 0])
+        tot, width, stride = _hap_index_head(self.buf, at)
+        first, end = [], []
+        for k in range(2):
+            first.append(_entry(self.buf, at, width, stride, k, lh))
+            end.append(
+                tot[k]
+                if lh + 1 == c["n_haps"]
+                else _entry(self.buf, at, width, stride, k, lh + 1)
+            )
+        count = [e - f for f, e in zip(first, end, strict=True)]
+        n_rec = min(lh + 2, c["n_haps"])
+        hap_off = [(at, at + 16), _bits(at + 16, lh, n_rec, stride)]
+        nd = c["n_dense"]
+        b0 = sum(first) * c["b_idx"] + lh * (nd[0] + nd[1])
+        b1 = b0 + sum(count) * c["b_idx"] + nd[0] + nd[1]
+        hr = int(c["sec"][SEC_HR, 0])
+        assert 0 <= b0 <= b1 <= int(c["sec"][SEC_HR, 1]) * 8, "hap_index misread"
+        run = [(hr + b0 // 8, hr + (b1 + 7) // 8)]
+        return hap_off, run
+
+    def _dict_ranges(
+        self, c: dict, lh: int, spans: list[tuple[int, int]]
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Byte ranges a window-major dictionary chunk's read touches in the
+        offset table (`hap_index` slot) and the window blocks (`hap_runs`
+        slot): per touched window the table entries `k` and `k + 1` (the
+        block's start and end), the block head, the hap's id, the last
+        pattern-index entry (the patterns' total), the pattern's index
+        entries and the pattern's own bits."""
+        at = int(c["sec"][SEC_HI, 0])
+        hr = int(c["sec"][SEC_HR, 0])
+        hc, data_bytes = c["dict_head"]
+        log2_s = 3 + (hc >> 28)
+        n_win = -(-c["n"] // (1 << log2_s))
+        tab = np.frombuffer(self.buf, "<u4", n_win, at)
+        wins = sorted(
+            {
+                k
+                for g0, g1 in spans
+                for k in range(g0 >> log2_s, ((g1 - 1) >> log2_s) + 1)
+            }
+        )
+
+        def field(bit: int, width: int) -> int:
+            raw = int.from_bytes(
+                bytes(self.buf[hr + bit // 8 : hr + (bit + width + 7) // 8 + 1]),
+                "little",
+            )
+            return (raw >> (bit % 8)) & ((1 << width) - 1)
+
+        idx: list[tuple[int, int]] = []
+        run: list[tuple[int, int]] = []
+        for k in wins:
+            start = int(tab[k])
+            end = int(tab[k + 1]) if k + 1 < n_win else data_bytes
+            idx.append((at + 4 * k, at + 4 * min(k + 2, n_win)))
+            if start == end:
+                continue
+            blk = 8 * start
+            w_ix, w_k = field(blk, 6), field(blk + 6, 6)
+            u = field(blk + 12, w_k)
+            ids_at = blk + 12 + w_k
+            ix_at = ids_at + int(c["n_haps"]) * w_k
+            pats_at = ix_at + u * w_ix
+            run.append((hr + start, hr + (blk + 12 + w_k + 7) // 8))
+            run.append((hr + (pats_at - w_ix) // 8, hr + (pats_at + 7) // 8))
+            p = field(ids_at + lh * w_k, w_k)
+            run.append(
+                (hr + (ids_at + lh * w_k) // 8, hr + (ids_at + (lh + 1) * w_k + 7) // 8)
+            )
+            if p == 0:
+                continue
+            p0 = field(ix_at + (p - 2) * w_ix, w_ix) if p > 1 else 0
+            p1 = field(ix_at + (p - 1) * w_ix, w_ix)
+            lo_e = ix_at + (max(p - 2, 0)) * w_ix
+            run.append((hr + lo_e // 8, hr + (ix_at + (p - 1) * w_ix + w_ix + 7) // 8))
+            run.append((hr + (pats_at + p0) // 8, hr + (pats_at + p1 + 7) // 8))
+        return idx, run
 
 
 def run(
@@ -293,6 +386,7 @@ def run(
         "region_len": region_len,
         "n_queries": n,
         "n_tiles": len(tiles),
+        "n_dict_tiles": sum(bool(t["dict"]) for t in tiles),
         **{f"{k}_mean": float(np.mean([t[k] for t in tiles])) for k in keys},
         **{f"{k}_max": int(np.max([t[k] for t in tiles])) for k in keys},
     }
