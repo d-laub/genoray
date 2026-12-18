@@ -2615,3 +2615,79 @@ Review fixes folded in (rounds 1-2 review):
 - The serial plain-row build documents the `OnceLock` + rayon deadlock
   pattern; the only other `OnceLock` initializers (`max_del`, `hap_validated`)
   use no rayon.
+
+### Fix round 4 (2026-12-18): callgrind settles gate 3
+
+Wall-clock at load 160-1500 cannot settle a ±15% question, so gate 3 is
+judged by instruction counts. Driver: `examples/svar3_first_pass.rs` (a fresh
+`ContigReader3`, then `query_batch_overlap` over 60 regions of 1 Mb x every
+hap, the firsttouch first pass without Python). `RAYON_NUM_THREADS=1`,
+`valgrind --tool=callgrind`, profiling build. Totals include the contig open
+(cold open is 78.5M vs hot 22.3M instructions on GDC, under 1% of the pass).
+
+| store | hot | cold e1ffc06 | ratio | cold now | ratio |
+|---|---|---|---|---|---|
+| gdc | 9.642G | 14.281G | 1.48 | 13.801G | 1.43 |
+| gdcvaf | 9.643G | 15.947G | 1.65 | 14.820G | 1.54 |
+| nocall | 26.293G | 33.946G | 1.29 | 33.907G | 1.29 |
+| kgp22 | 26.582G | - | - | 31.167G | 1.17 |
+| synth | 19.581G | - | - | 23.023G | 1.18 |
+| dpgq | 5.166G | - | - | 8.028G | 1.55 |
+
+Top cold-only instructions (cold minus hot, per function), e1ffc06:
+- gdc: `SiteList::decode_pairs` 0.88G (19% of the excess), `encode_hap_major`
+  0.63, `write_class` 0.59, iterator folds 0.33, `Rd::u32` 0.29, memcpy 0.27,
+  `read_calls` 0.27, `row_site` 0.24. zstd is about 0.05G.
+- gdcvaf: as gdc plus `ZSTD_decompressSequences` 0.71G (the VAF float
+  column: 4 near-random bytes a call).
+- nocall: `encode_hap_major` 3.0G, `read_calls` 2.2, `Rd::u32` 1.3, zstd 0.23.
+
+So round 3's reading ("zstd inflate of the H columns dominates") holds only for
+the float column. The GDC excess is decode work: building the plain site rows,
+re-emitting the hot chunk, and LEB128 reads.
+
+Bytes read: the cold first pass reads `chunks.bin` plus `sites.bin.zst`, the
+hot one `chunks.bin` (site lists are read by both). gdc 10.8 vs 29.2 MB, gdcvaf
+18.3 vs 48.0, nocall 16.9 vs 61.6, kgp22 5.6 vs 22.7, synth 7.3 vs 17.1. Cold
+reads 2.7-3.6x fewer bytes and takes more page faults (about 85k vs 68k minor
+faults on GDC: decoded chunks are fresh heap, hot is mmap).
+
+Changes:
+1. `SiteList::decode_pairs` walks the high-part bits once instead of a select
+   per row: gdc's 0.88G becomes 0.33G.
+2. FORMAT columns in H get a dictionary coding (spec 5.2 col 4): the distinct
+   staged values once, then a `ceil(log2 n)`-bit index per call, picked per
+   column when it compresses smaller. GDC VAF has about 700 distinct values per
+   chunk; its zstd inflate drops out of the profile.
+
+Wall-clock, Python firsttouch, 7 interleaved runs, after both changes (load
+1500, medians):
+
+| store | cold/hot first pass | second pass |
+|---|---|---|
+| gdc | 1.93 | 1.18 |
+| gdcvaf | 1.75 | 1.18 |
+| nocall | 1.45 | 1.00 |
+| kgp22 | 0.98 | 0.72 |
+| synth | 0.99 | 1.03 |
+
+Size (gate 2, whole store, `du -b`, cold/hot):
+
+| store | hot | cold before | cold after |
+|---|---|---|---|
+| gdc | 35.05 MB | 0.457 | 0.457 |
+| gdcvaf | 53.82 MB | 0.506 (fail) | 0.437 |
+| nocall | 61.92 MB | 0.277 | 0.277 |
+| kgp22 | 23.04 MB | 0.255 | 0.255 |
+| synth | 17.26 MB | 0.429 | 0.429 |
+| dpgq | 16.77 MB | 0.368 | 0.368 |
+
+Stores without FORMAT fields are byte-identical to round 3. Decompressing
+every store gives files byte-identical to the hot store.
+
+Verdict: gate 3 passes on every store. Instructions put cold at 1.17-1.55x
+hot on one thread, under the 2.0 bar with margin. The cold pass reads 2.7-3.6x
+fewer bytes. The 8-thread wall-clock excess over the instruction ratio (GDC
+1.3 to 1.9 in the Rust driver, 1.93 in Python at load 1500) comes from
+scheduling noise and from the serial plain-row build, which every worker waits
+on. Gate 2 now also passes on GDC+VAF, which failed at 0.506 before.
