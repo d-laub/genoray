@@ -1,3 +1,55 @@
+## 6.4.0 (2026-12-18)
+
+### Feat
+
+- **svar3**: add the hot haplotype dictionary chunk coding
+- **svar3**: compress and decompress stores to the cold tier
+- **svar3**: zstd callset site lists for cold stores
+- **svar3**: per-chunk codec container and zstd cold chunks
+- **svar3**: H cold codec
+
+### Fix
+
+- **svar3**: keep masks within the cache budget and evict them in batches
+- **svar3**: charge hap-dictionary pattern masks to the store-wide chunk_cache
+- **svar3**: key HapOut view cache by a unique reader id, not the reader address
+- **svar3**: refuse malformed cold-tier inputs and harden the H decoder
+- **svar3**: route to the hap dictionary only within the cold decode cap
+- **svar3**: cap dictionary re-encode output at MAX_HOT and fix the header doc
+- **svar3**: bound dictionary H re-encode work and keep legacy Python coverage
+- **svar3**: admit plain-list rebuilds by demand
+- **svar3**: collapse .. below a missing directory in the rewrite guard
+- **svar3**: refuse overlapping source and output in the Rust rewrite
+- **svar3**: dedupe plain-row builds and stop plain-list thrash
+- **svar3**: restore conversion gates so the core-only build compiles
+- **svar3**: evictable plain site rows, shared source lock, safer overwrite
+- **svar3**: keep PyContigReader3's cache argument optional
+- **svar3**: harden compress/decompress and storage; add cold-tier tests
+- **svar3**: one store-wide chunk cache budget, including plain site rows
+- **svar3**: bound H decode by calls x (fields + 1) and dictionary size by body
+- **svar3**: reject per-hap unsorted sites in encode_hap_major
+- **svar3**: keep oversize site lists as sites.bin; cold review fixes
+- **svar3**: derive cold_chunks from kept contigs; durable, CRC-checked compress
+- **svar3**: make cold Chunk sound and bound the Z decode size
+- **svar3**: bound H decode allocations on untrusted input
+
+### Refactor
+
+- **svar3**: review nits in encode_chunk, site_positions, first-pass driver
+- **svar3**: encode_chunk transposes and calls encode_hap_major
+
+### Perf
+
+- **svar3**: writer skips hap-major re-validation in encode_chunk
+- **svar3**: dictionary coding for cold H FORMAT columns
+- **svar3**: decode site lists by walking high bits sequentially
+- **svar3**: emit hot chunk bytes hap-major from H calls
+- **svar3**: presize FORMAT value vectors in cold H decode
+- **svar3**: flat per-hap sparse lists in encode_chunk
+- **svar3**: sites.bin.zst is one zstd frame of sites.bin
+- **svar3**: plain site rows for cold H decode
+- **svar3**: faster cold H chunk decode and site-list rebuild
+
 ## 6.3.0 (2026-12-15)
 
 ### Feat
