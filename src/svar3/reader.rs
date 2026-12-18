@@ -168,6 +168,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::marker::PhantomData;
 use std::ops::{Deref, Range};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -583,13 +584,16 @@ struct IdCursors<'a> {
     olast: u32,
 }
 
+/// Source of [`ContigReader3::reader_id`]; ids start at 1 (0 is "none").
+static NEXT_READER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Small per-task cache of parsed chunks, so the haps of one block read in
 /// one task share a parse (and its FORMAT column index). Across tasks and
 /// calls, [`ContigReader3`]'s `validated` flags make a re-parse O(1).
 #[derive(Debug, Default)]
 struct ViewCache<'a> {
-    /// Address of the reader the cached views belong to.
-    owner: usize,
+    /// `reader_id` of the reader the cached views belong to (0: none yet).
+    owner: u64,
     views: Vec<ViewEntry<'a>>,
 }
 
@@ -618,6 +622,10 @@ pub struct HapOut<'a> {
     call_ids: Vec<u32>,
     missing_ids: Vec<u32>,
     views: ViewCache<'a>,
+    /// Makes `'a` invariant: the cached views borrow one reader's maps, so
+    /// a `HapOut` must not be coerced to a shorter lifetime and then reused
+    /// with another reader.
+    _invariant: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
 /// Flat CSR call buffers over a batch's cells; layout in the module doc.
@@ -1081,6 +1089,9 @@ pub struct ContigReader3 {
     cache: Arc<ChunkCache>,
     /// This reader's owner id in `cache`.
     cache_owner: u32,
+    /// Process-unique, never reused (unlike the reader's address): keys
+    /// [`HapOut`]'s cached views to the reader whose maps they borrow.
+    reader_id: u64,
     ploidy: u8,
     /// Per FORMAT field: stored as float (what codec H needs).
     format_is_float: Vec<bool>,
@@ -1430,6 +1441,7 @@ impl ContigReader3 {
             chunk_len,
             chunk_codec,
             cache_owner: opts.cache.register(),
+            reader_id: NEXT_READER_ID.fetch_add(1, Ordering::Relaxed),
             cache: opts.cache.clone(),
             ploidy: u8::try_from(meta.ploidy).map_err(|_| invalid("ploidy above 255"))?,
             format_is_float: meta
@@ -2054,9 +2066,8 @@ impl ContigReader3 {
             v.clear();
         }
         let want_fmt = sel.iter().any(|s| s.fmt.is_some());
-        let owner = self as *const Self as usize;
-        if out.views.owner != owner {
-            out.views.owner = owner;
+        if out.views.owner != self.reader_id {
+            out.views.owner = self.reader_id;
             out.views.views.clear();
         }
         let (b, local) = self.locate(hap);
@@ -4143,6 +4154,43 @@ mod tests {
                 }
             }
             assert_eq!(r.verify_checksums().unwrap(), 7);
+        }
+
+        /// A `HapOut` reused across readers must drop the views of a reader
+        /// that is gone, even when the new reader sits at the old address
+        /// (views were once keyed by address). The lifetime is erased by
+        /// hand: `HapOut` is invariant, so safe code cannot do this.
+        #[test]
+        fn hap_out_views_do_not_outlive_their_reader() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let other = tmp.path().join("other");
+            copy_dir(&hot, &other);
+            let open = |p: &Path| Box::new(open_with_cache(p, &meta, 1 << 20, false));
+            let mut out: HapOut<'static> = HapOut::default();
+            let a = open(&hot);
+            let a_id = a.reader_id;
+            // SAFETY: only to build the stale state; `a`'s views are never read.
+            let ra: &'static ContigReader3 = unsafe { &*(&*a as *const ContigReader3) };
+            ra.query_hap(0, 0, 600, false, &mut out).unwrap();
+            assert!(!out.views.views.is_empty());
+            assert_eq!(out.views.owner, a_id);
+            let a_addr = &*a as *const ContigReader3;
+            drop(a);
+            let b = open(&other);
+            // Usually true (same-size allocation just freed); not required.
+            eprintln!("same address: {}", std::ptr::eq(a_addr, &*b));
+            assert_ne!(b.reader_id, a_id);
+            let rb: &'static ContigReader3 = unsafe { &*(&*b as *const ContigReader3) };
+            rb.query_hap(0, 0, 600, false, &mut out).unwrap();
+            assert_eq!(out.views.owner, b.reader_id);
+            for (row, view, ..) in &out.views.views {
+                let want = b.chunk(*row).unwrap().unwrap();
+                assert_eq!(view.bytes_ptr(), want.view().bytes_ptr(), "row {row}");
+            }
+            let mut fresh = HapOut::default();
+            b.query_hap(0, 0, 600, false, &mut fresh).unwrap();
+            assert_eq!(out.calls, fresh.calls);
         }
 
         #[test]
