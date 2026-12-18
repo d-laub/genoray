@@ -6,10 +6,9 @@
 //! (carrier set, missing set) is a *pattern*; the empty pattern is id 0 and not
 //! stored, other distinct patterns get ids `1..=U_k` by first appearance.
 //!
-//! Layout deviation from the spec text: the 4 zero bytes at directory offset 12
-//! hold `data_bits` (exact bit length of the data section before padding).
-//! The last pattern of the last window may end in a sparse missing list whose
-//! count is implied by the pattern's end, so the end must be exact.
+//! The directory's head (`log2_s`, `row_bits`, `data_bits`) lives in the SV3C
+//! header's `n_dense_c` / `n_dense_m` words (free in a dictionary chunk), so the
+//! `hap_index` pages hold only window entries and id rows; see [`DictHead`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +25,9 @@ pub const DICT_LOG2_S: [u8; 4] = [5, 6, 7, 8];
 
 const MIN_LOG2_S: u8 = 5;
 const MAX_LOG2_S: u8 = 9;
-const DIR_HEADER: usize = 16;
+/// The directory has no head of its own: `log2_s`, `row_bits` and
+/// `data_bits` live in the chunk header (see [`DictHead`]).
+const DIR_HEADER: usize = 0;
 const DIR_ENTRY: usize = 16;
 
 #[inline]
@@ -208,9 +209,33 @@ pub fn dict_cost_bits(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> u64 {
         + data_bits.div_ceil(64) * 64
 }
 
-/// Encode the dictionary: `(directory section, data section)`, each padded to
-/// 8 bytes. The directory section includes the pattern-id rows.
-pub fn encode_dict(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> (Vec<u8>, Vec<u8>) {
+/// The dictionary's scalars, stored in the chunk header's `n_dense_c` and
+/// `n_dense_m` words (both 0 in a dictionary chunk otherwise): `c` is
+/// `row_bits | (log2_s - 5) << 28`, `m` is `data_bits`, the exact bit length
+/// of the data section before padding (it bounds the last pattern of the last
+/// window, whose sparse missing count is implied by its end).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictHead {
+    pub c: u32,
+    pub m: u32,
+}
+
+const ROW_BITS_MASK: u32 = (1 << 28) - 1;
+
+impl DictHead {
+    fn new(log2_s: u8, row_bits: u32, data_bits: u32) -> Self {
+        assert!(row_bits <= ROW_BITS_MASK, "id row too wide");
+        Self {
+            c: row_bits | ((log2_s - MIN_LOG2_S) as u32) << 28,
+            m: data_bits,
+        }
+    }
+}
+
+/// Encode the dictionary: `(head, directory section, data section)`, the
+/// sections padded to 8 bytes. The directory section is the window entries
+/// then the pattern-id rows.
+pub fn encode_dict(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> (DictHead, Vec<u8>, Vec<u8>) {
     assert!((MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s));
     let n_win = sites.len().div_ceil(1usize << log2_s);
     let mut entries = Vec::with_capacity(n_win * DIR_ENTRY);
@@ -256,18 +281,14 @@ pub fn encode_dict(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> (Vec<u8>, Vec<
         }
     }
     let mut dir = Vec::with_capacity(dir_bytes(n_win));
-    dir.push(log2_s);
-    dir.extend_from_slice(&[0; 3]);
-    dir.extend_from_slice(&(n_win as u32).to_le_bytes());
-    dir.extend_from_slice(&row_bits.to_le_bytes());
-    dir.extend_from_slice(&u32::try_from(data.n_bits).unwrap().to_le_bytes());
     dir.extend_from_slice(&entries);
     dir.resize(dir_bytes(n_win), 0);
     for w in &rows.words {
         dir.extend_from_slice(&w.to_le_bytes());
     }
     let data_bytes = data.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    (dir, data_bytes)
+    let head = DictHead::new(log2_s, row_bits, u32::try_from(data.n_bits).unwrap());
+    (head, dir, data_bytes)
 }
 
 // --------------------------------------------------------------------- reader
@@ -288,7 +309,7 @@ pub struct DictView<'a> {
 }
 
 /// A located pattern: bit positions of each part in the data section.
-struct Located {
+pub struct Located {
     n_k: u32,
     c_dense: bool,
     c_pos: usize,
@@ -296,33 +317,63 @@ struct Located {
     c_n: u32,
     m_dense: bool,
     m_pos: usize,
-    /// Sparse missing count (unused when dense).
+    /// Sparse missing count (unused when dense); `u32::MAX` until
+    /// [`DictView::locate_trusted`] callers need it ([`Located::has`] fills it).
     m_n: u32,
+    win: u32,
+    pid: u32,
+}
+
+impl Located {
+    /// Whether the pattern has a `kind` call at window-local site `local`:
+    /// a bit test for a dense part, a binary search for a sparse one.
+    #[inline]
+    pub fn has(&mut self, d: &DictView<'_>, kind: CallKind, local: u32) -> bool {
+        let b = bw(self.n_k);
+        let (dense, pos, n) = match kind {
+            CallKind::Carrier => (self.c_dense, self.c_pos, self.c_n),
+            CallKind::Missing => {
+                if !self.m_dense && self.m_n == u32::MAX {
+                    // The missing list runs to the pattern's end.
+                    let end = d.pattern_end(self.win, self.pid);
+                    self.m_n = (end.saturating_sub(self.m_pos) / b) as u32;
+                }
+                (self.m_dense, self.m_pos, self.m_n)
+            }
+        };
+        if dense {
+            return local < self.n_k && bits_at(d.data, pos + local as usize, 1) == 1;
+        }
+        let (mut lo, mut hi) = (0usize, n as usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match (bits_at(d.data, pos + mid * b, b) as u32).cmp(&local) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        false
+    }
 }
 
 impl<'a> DictView<'a> {
     /// Validate the directory against `n_sites` / `n_haps` and the section
     /// lengths.
     pub fn parse(
+        head: DictHead,
         dir: &'a [u8],
         data: &'a [u8],
         n_sites: u32,
         n_haps: u32,
     ) -> Result<Self, ChunkError> {
         let err = ChunkError::Corrupt("hap_index");
-        if dir.len() < DIR_HEADER {
-            return Err(err);
+        let log2_s = MIN_LOG2_S + (head.c >> 28) as u8;
+        if !(MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s) {
+            return Err(ChunkError::Corrupt("header"));
         }
-        let log2_s = dir[0];
-        if !(MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s) || dir[1..4] != [0; 3] {
-            return Err(err);
-        }
-        let n_win = rd_u32(dir, 4);
-        let row_bits = rd_u32(dir, 8);
-        let data_bits = rd_u32(dir, 12);
-        if n_win as usize != (n_sites as usize).div_ceil(1usize << log2_s) {
-            return Err(err);
-        }
+        let (row_bits, data_bits) = (head.c & ROW_BITS_MASK, head.m);
+        let n_win = (n_sites as usize).div_ceil(1usize << log2_s) as u32;
         let rows_at = dir_bytes(n_win as usize);
         let row_words = (row_bits as u64 * n_haps as u64).div_ceil(64);
         if dir.len() as u64 != rows_at as u64 + row_words * 8 {
@@ -437,6 +488,64 @@ impl<'a> DictView<'a> {
         bits_at(&self.dir[self.rows_at..], bit, w_k) as u32
     }
 
+    /// Distinct non-empty patterns `U_k` of window `win`.
+    #[inline]
+    pub fn n_patterns(&self, win: u32) -> u32 {
+        rd_u32(self.entry(win), 8)
+    }
+
+    /// Pattern `pid` of `win` located for [`Located::has`], `None` for the
+    /// empty pattern or one that fails to locate (only for a run validated
+    /// in full: a malformed pattern reads as empty).
+    #[inline]
+    pub fn locate_trusted(&self, win: u32, pid: u32) -> Option<Located> {
+        let e = self.entry(win);
+        let (d, u, w_ix) = (rd_u32(e, 0) as usize, rd_u32(e, 8), e[13] as usize);
+        if pid == 0 || pid > u {
+            return None;
+        }
+        let n_k = self.n_k(win);
+        let base = d + u as usize * w_ix;
+        let start = base + bits_at(self.data, d + (pid - 1) as usize * w_ix, w_ix) as usize;
+        let modes = bits_at(self.data, start, 2);
+        let (c_dense, m_dense) = (modes & 1 == 1, modes & 2 == 2);
+        let mut pos = start + 2;
+        let (c_pos, c_n);
+        if c_dense {
+            (c_pos, c_n) = (pos, 0);
+            pos += n_k as usize;
+        } else {
+            let cw = bw(n_k + 1);
+            c_n = bits_at(self.data, pos, cw) as u32;
+            c_pos = pos + cw;
+            pos = c_pos + c_n as usize * bw(n_k);
+        }
+        Some(Located {
+            n_k,
+            c_dense,
+            c_pos,
+            c_n,
+            m_dense,
+            m_pos: pos,
+            m_n: if m_dense { 0 } else { u32::MAX },
+            win,
+            pid,
+        })
+    }
+
+    /// Bit offset where pattern `pid` of `win` ends (trusted).
+    fn pattern_end(&self, win: u32, pid: u32) -> usize {
+        let e = self.entry(win);
+        let (d, u, w_ix) = (rd_u32(e, 0) as usize, rd_u32(e, 8), e[13] as usize);
+        if pid < u {
+            d + u as usize * w_ix + bits_at(self.data, d + pid as usize * w_ix, w_ix) as usize
+        } else if win + 1 < self.n_win {
+            rd_u32(self.entry(win + 1), 0) as usize
+        } else {
+            self.data_bits as usize
+        }
+    }
+
     fn locate(&self, win: u32, pid: u32) -> Result<Located, ChunkError> {
         let err = ChunkError::Corrupt("hap_runs");
         let e = self.entry(win);
@@ -495,6 +604,8 @@ impl<'a> DictView<'a> {
             m_dense,
             m_pos,
             m_n,
+            win,
+            pid,
         })
     }
 
@@ -563,101 +674,6 @@ impl<'a> DictView<'a> {
             i += take;
         }
         Ok(total)
-    }
-}
-
-/// A per-call memo of decoded (window, pattern, kind) membership masks
-/// (hap-dictionary spec §5.4): a probe of site `idx` for haplotype `h` decodes
-/// the pattern of `h` in `idx`'s window once, as a bitmask over the window's
-/// local sites, and every other probe of that (window, pattern, kind), by `h`
-/// or by any haplotype with the same id, is a bit test. Only for runs already
-/// validated in full (a malformed pattern reads as empty here).
-///
-/// Create one per chunk and call (the tables are chunk-local, sized from the
-/// first dictionary probed); call [`Self::next_hap`] between haplotypes.
-#[derive(Default)]
-pub struct DictMemo {
-    /// Prefix sums of the windows' pattern counts (`n_win + 1` entries): the
-    /// table index of (window, id) is `base[window] + id - 1`.
-    base: Vec<u32>,
-    /// Per window: bit offset of its id in a row, and the id width.
-    row_off: Vec<u32>,
-    w_k: Vec<u8>,
-    /// Per kind, per (window, id): mask index + 1, 0 = not decoded yet.
-    slots: [Vec<u32>; 2],
-    masks: Vec<[u64; 8]>,
-    /// Per kind: (window, mask index + 1 or 0 for the empty pattern) of the
-    /// current haplotype's last probe.
-    cur: [Option<(u32, u32)>; 2],
-}
-
-impl DictMemo {
-    /// Forget the current haplotype's window (the shared masks stay).
-    #[inline]
-    pub fn next_hap(&mut self) {
-        self.cur = [None; 2];
-    }
-
-    fn init(&mut self, d: &DictView<'_>) {
-        let mut acc = 0u32;
-        self.base.reserve(d.n_win as usize + 1);
-        for w in 0..d.n_win {
-            self.base.push(acc);
-            let e = d.entry(w);
-            self.row_off.push(rd_u32(e, 4));
-            self.w_k.push(e[12]);
-            acc += rd_u32(e, 8);
-        }
-        self.base.push(acc);
-        self.slots = [vec![0; acc as usize], vec![0; acc as usize]];
-    }
-
-    /// Whether haplotype `hap` has a `kind` call at site `idx`.
-    #[inline]
-    pub fn has(&mut self, d: &DictView<'_>, hap: u32, kind: CallKind, idx: u32) -> bool {
-        if idx >= d.n_sites {
-            return false;
-        }
-        let k = kind as usize;
-        let s = d.log2_s;
-        let (win, local) = (idx >> s, (idx & ((1 << s) - 1)) as usize);
-        let slot = match self.cur[k] {
-            Some((w, slot)) if w == win => slot,
-            _ => {
-                let slot = self.slot(d, hap, kind, win);
-                self.cur[k] = Some((win, slot));
-                slot
-            }
-        };
-        slot != 0 && self.masks[slot as usize - 1][local >> 6] >> (local & 63) & 1 == 1
-    }
-
-    /// Mask index + 1 of `hap`'s pattern in `win` for `kind`, 0 if empty.
-    fn slot(&mut self, d: &DictView<'_>, hap: u32, kind: CallKind, win: u32) -> u32 {
-        if self.base.is_empty() {
-            self.init(d);
-        }
-        let bit = hap as usize * d.row_bits as usize + self.row_off[win as usize] as usize;
-        let pid = bits_at(&d.dir[d.rows_at..], bit, self.w_k[win as usize] as usize) as u32;
-        if pid == 0 {
-            return 0;
-        }
-        let at = (self.base[win as usize] + pid - 1) as usize;
-        // An id past `U_k` (corrupt, or a probe without a prior check) reads
-        // as empty.
-        if at >= self.base[win as usize + 1] as usize {
-            return 0;
-        }
-        let k = kind as usize;
-        if self.slots[k][at] != 0 {
-            return self.slots[k][at];
-        }
-        let mut m = [0u64; 8];
-        // Validated in full before: an error leaves a partial mask.
-        let _ = d.for_each_local(win, pid, kind, |i| m[(i >> 6) as usize] |= 1 << (i & 63));
-        self.masks.push(m);
-        self.slots[k][at] = self.masks.len() as u32;
-        self.masks.len() as u32
     }
 }
 
@@ -741,10 +757,10 @@ mod tests {
         let owned = founder_sites(300, n_haps);
         let sites: Vec<&SiteIn> = owned.iter().collect();
         for log2_s in DICT_LOG2_S {
-            let (dir, data) = encode_dict(&sites, n_haps, log2_s);
+            let (head, dir, data) = encode_dict(&sites, n_haps, log2_s);
             assert_eq!(dir.len() % 8, 0);
             assert_eq!(data.len() % 8, 0);
-            let v = DictView::parse(&dir, &data, 300, n_haps).unwrap();
+            let v = DictView::parse(head, &dir, &data, 300, n_haps).unwrap();
             assert_eq!(v.log2_s(), log2_s);
             let got = decode_all(&v, 300, n_haps);
             for (j, s) in owned.iter().enumerate() {
@@ -765,26 +781,32 @@ mod tests {
     }
 
     #[test]
-    fn memo_matches_decode() {
+    fn located_has_matches_decode() {
         let n_haps = 64;
         let owned = founder_sites(300, n_haps);
         let sites: Vec<&SiteIn> = owned.iter().collect();
         for log2_s in DICT_LOG2_S {
-            let (dir, data) = encode_dict(&sites, n_haps, log2_s);
-            let v = DictView::parse(&dir, &data, 300, n_haps).unwrap();
+            let (head, dir, data) = encode_dict(&sites, n_haps, log2_s);
+            let v = DictView::parse(head, &dir, &data, 300, n_haps).unwrap();
             let want = decode_all(&v, 300, n_haps);
-            let mut memo = DictMemo::default();
             for h in 0..n_haps {
-                memo.next_hap();
-                // ascending probes, then past the end
-                for j in 0..=300u32 {
-                    let (c, m) = (
-                        memo.has(&v, h, CallKind::Carrier, j),
-                        memo.has(&v, h, CallKind::Missing, j),
-                    );
-                    let w = want[h as usize].clone();
-                    assert_eq!(c, j < 300 && w.0[j as usize], "c {log2_s} {h} {j}");
-                    assert_eq!(m, j < 300 && w.1[j as usize], "m {log2_s} {h} {j}");
+                for win in 0..v.n_win() {
+                    let mut loc = v.locate_trusted(win, v.pattern_id(h, win));
+                    for local in 0..1u32 << log2_s {
+                        let g = (win << log2_s) + local;
+                        if g >= 300 {
+                            break;
+                        }
+                        let w = &want[h as usize];
+                        let (c, m) = loc.as_mut().map_or((false, false), |l| {
+                            (
+                                l.has(&v, CallKind::Carrier, local),
+                                l.has(&v, CallKind::Missing, local),
+                            )
+                        });
+                        assert_eq!(c, w.0[g as usize], "c {log2_s} {h} {g}");
+                        assert_eq!(m, w.1[g as usize], "m {log2_s} {h} {g}");
+                    }
                 }
             }
         }
@@ -799,8 +821,8 @@ mod tests {
             site(vec![0, 2, 4], vec![]),
         ];
         let sites: Vec<&SiteIn> = owned.iter().collect();
-        let (dir, data) = encode_dict(&sites, 5, 5);
-        let v = DictView::parse(&dir, &data, 3, 5).unwrap();
+        let (head, dir, data) = encode_dict(&sites, 5, 5);
+        let v = DictView::parse(head, &dir, &data, 3, 5).unwrap();
         let ids: Vec<u32> = (0..5).map(|h| v.pattern_id(h, 0)).collect();
         assert_eq!(ids, [1, 2, 1, 0, 3]);
     }
@@ -810,7 +832,7 @@ mod tests {
         let owned = founder_sites(300, 64);
         let sites: Vec<&SiteIn> = owned.iter().collect();
         for log2_s in DICT_LOG2_S {
-            let (dir, data) = encode_dict(&sites, 64, log2_s);
+            let (_head, dir, data) = encode_dict(&sites, 64, log2_s);
             assert_eq!(
                 dict_cost_bits(&sites, 64, log2_s),
                 8 * (dir.len() + data.len()) as u64,
@@ -823,12 +845,12 @@ mod tests {
     fn encode_window_with_no_patterns() {
         let owned = [site(vec![], vec![]), site(vec![], vec![])];
         let sites: Vec<&SiteIn> = owned.iter().collect();
-        let (dir, data) = encode_dict(&sites, 6, 5);
+        let (head, dir, data) = encode_dict(&sites, 6, 5);
         assert!(data.is_empty());
-        assert_eq!(rd_u32(&dir, 8), 0, "row_bits");
+        assert_eq!(head.c, 0, "row_bits");
         assert_eq!(rd_u32(&dir, DIR_HEADER + 8), 0, "U_k");
         assert_eq!(dir[DIR_HEADER + 12], 0, "w_k");
-        let v = DictView::parse(&dir, &data, 2, 6).unwrap();
+        let v = DictView::parse(head, &dir, &data, 2, 6).unwrap();
         assert!((0..6).all(|h| v.pattern_id(h, 0) == 0));
     }
 
@@ -843,8 +865,8 @@ mod tests {
             .map(|j| site(if j < 2 { vec![0] } else { vec![] }, vec![]))
             .collect();
         let sites: Vec<&SiteIn> = owned.iter().collect();
-        let (dir, data) = encode_dict(&sites, 1, 5);
-        let v = DictView::parse(&dir, &data, 12, 1).unwrap();
+        let (head, dir, data) = encode_dict(&sites, 1, 5);
+        let v = DictView::parse(head, &dir, &data, 12, 1).unwrap();
         let l = v.locate(0, 1).unwrap();
         assert!(!l.c_dense, "tie must be sparse");
         assert_eq!(l.c_n, 2);
@@ -853,8 +875,8 @@ mod tests {
             .map(|j| site(if j < 3 { vec![0] } else { vec![] }, vec![]))
             .collect();
         let sites: Vec<&SiteIn> = owned.iter().collect();
-        let (dir, data) = encode_dict(&sites, 1, 5);
-        let v = DictView::parse(&dir, &data, 12, 1).unwrap();
+        let (head, dir, data) = encode_dict(&sites, 1, 5);
+        let v = DictView::parse(head, &dir, &data, 12, 1).unwrap();
         assert!(v.locate(0, 1).unwrap().c_dense);
     }
 }

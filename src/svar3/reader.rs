@@ -180,7 +180,7 @@ use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::cold::{self, ChunkCache, Codec, z_decode};
 use super::cold_h::{HCtx, h_decode};
-use super::hapdict::DictMemo;
+use super::hapdict::DictView;
 use super::layout::Paths3;
 use super::meta::Meta3;
 use super::site_ids::SiteIdLayout;
@@ -3175,6 +3175,39 @@ struct SlabSite {
     m_slot: Option<u32>,
 }
 
+/// A dictionary chunk's probed sites grouped by window, for the window-outer
+/// slab fill: each (hap, window) reads its pattern id once.
+struct SlabWindows {
+    groups: Vec<SlabWindow>,
+}
+
+struct SlabWindow {
+    win: u32,
+    /// The window's sites, as a range of the `SlabSite` list.
+    sites: Range<usize>,
+    /// `idx & local_mask` is a site's window-local index.
+    local_mask: u32,
+}
+
+impl SlabWindows {
+    fn new(d: &DictView<'_>, sites: &[SlabSite]) -> Self {
+        let s = d.log2_s();
+        let mut groups: Vec<SlabWindow> = Vec::new();
+        for (i, site) in sites.iter().enumerate() {
+            let win = site.idx >> s;
+            match groups.last_mut() {
+                Some(g) if g.win == win => g.sites.end = i + 1,
+                _ => groups.push(SlabWindow {
+                    win,
+                    sites: i..i + 1,
+                    local_mask: (1 << s) - 1,
+                }),
+            }
+        }
+        Self { groups }
+    }
+}
+
 /// The output buffer, shared by tasks that write disjoint cells.
 #[derive(Clone, Copy)]
 struct SlabOut {
@@ -3408,11 +3441,85 @@ impl ContigReader3 {
                 .map(|_| AtomicU64::new(0))
                 .collect()
         });
+        // A dictionary chunk: window-outer, so each hap's pattern id is read
+        // once per window (not once per site) and the window's calls are the
+        // set bits of the decoded mask, ANDed with the sites that are probed.
+        let dict_groups = view.dict_view().map(|d| SlabWindows::new(d, &sites));
         let run_haps = |part: &[(u32, u32)]| -> Result<(), ReadError> {
-            // Decoded (window, pattern) masks shared by this part's haps.
-            let mut dict_memo = DictMemo::default();
+            if let (Some(d), Some(groups)) = (view.dict_view(), &dict_groups) {
+                let valid = self.pat_validated[row as usize]
+                    .get_or_init(|| (0..d.valid_words()).map(|_| AtomicU64::new(0)).collect());
+                for &(_, local) in part {
+                    if local >= n_local {
+                        return Err(ReadError::Corrupt(format!(
+                            "SVAR3 chunk row {row} has {n_local} haps, block {b} needs {}",
+                            local + 1
+                        )));
+                    }
+                    let (w, bit) = ((local / 64) as usize, 1u64 << (local % 64));
+                    if memo[w].load(Ordering::Relaxed) & bit == 0 {
+                        d.check_hap(local, valid)
+                            .map_err(|e| ReadError::chunk(row, e))?;
+                        memo[w].fetch_or(bit, Ordering::Relaxed);
+                    }
+                }
+                // Per window: each distinct pattern's probe results (a bitmask
+                // over the window's probed sites, per kind) are computed once
+                // and shared by every hap of the part that has the pattern.
+                let (mut slot, mut res): (Vec<u32>, Vec<u64>) = (Vec::new(), Vec::new());
+                for g in &groups.groups {
+                    let probes = &sites[g.sites.clone()];
+                    let nw = probes.len().div_ceil(64);
+                    slot.clear();
+                    slot.resize(d.n_patterns(g.win) as usize, 0);
+                    res.clear();
+                    for &(col, local) in part {
+                        let pid = d.pattern_id(local, g.win);
+                        if pid == 0 {
+                            continue;
+                        }
+                        let Some(e) = slot.get_mut(pid as usize - 1) else {
+                            continue;
+                        };
+                        if *e == 0 {
+                            let at = res.len();
+                            res.resize(at + 2 * nw, 0);
+                            if let Some(mut loc) = d.locate_trusted(g.win, pid) {
+                                for (j, s) in probes.iter().enumerate() {
+                                    let rel = s.idx & g.local_mask;
+                                    let bit = 1u64 << (j & 63);
+                                    if s.c_lo < s.c_hi && loc.has(d, CallKind::Carrier, rel) {
+                                        res[at + (j >> 6)] |= bit;
+                                    }
+                                    if s.m_lo < s.m_hi && loc.has(d, CallKind::Missing, rel) {
+                                        res[at + nw + (j >> 6)] |= bit;
+                                    }
+                                }
+                            }
+                            *e = at as u32 + 1;
+                        }
+                        let at = *e as usize - 1;
+                        for (w, &x) in res[at..at + nw].iter().enumerate() {
+                            let mut x = x;
+                            while x != 0 {
+                                let s = &probes[w * 64 + x.trailing_zeros() as usize];
+                                out.put(col as usize, s.c_lo, s.c_hi, s.c_code);
+                                x &= x - 1;
+                            }
+                        }
+                        for (w, &x) in res[at + nw..at + 2 * nw].iter().enumerate() {
+                            let mut x = x;
+                            while x != 0 {
+                                let s = &probes[w * 64 + x.trailing_zeros() as usize];
+                                out.put(col as usize, s.m_lo, s.m_hi, SLAB_MISSING);
+                                x &= x - 1;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             for &(col, local) in part {
-                dict_memo.next_hap();
                 if local >= n_local {
                     return Err(ReadError::Corrupt(format!(
                         "SVAR3 chunk row {row} has {n_local} haps, block {b} needs {}",
@@ -3444,25 +3551,23 @@ impl ContigReader3 {
                 let mut cur = [0u32; 2];
                 for s in &sites {
                     if s.c_lo < s.c_hi
-                        && view.run_has_trusted_memo(
+                        && view.run_has_trusted(
                             &run,
                             CallKind::Carrier,
                             s.idx,
                             s.c_slot,
                             &mut cur[0],
-                            &mut dict_memo,
                         )
                     {
                         out.put(col as usize, s.c_lo, s.c_hi, s.c_code);
                     }
                     if s.m_lo < s.m_hi
-                        && view.run_has_trusted_memo(
+                        && view.run_has_trusted(
                             &run,
                             CallKind::Missing,
                             s.idx,
                             s.m_slot,
                             &mut cur[1],
-                            &mut dict_memo,
                         )
                     {
                         out.put(col as usize, s.m_lo, s.m_hi, SLAB_MISSING);

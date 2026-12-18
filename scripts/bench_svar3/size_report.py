@@ -243,7 +243,10 @@ def _contig_report(cdir: Path, tile_size: int) -> dict:
             r["subidx_bytes"] += int(sec[SEC_SUB, 1])
             r["fields_bytes"] += int(sec[SEC_FIELDS, 1])
             n = n_snp + n_indel
-            n_dense = (int(h[8]), int(h[9]))
+            # A hap-dictionary chunk (flag bit 0) has no dense sites; its
+            # n_dense words hold the dictionary's scalars instead.
+            is_dict = bool(int(h[1]) >> 16 & 1)
+            n_dense = (0, 0) if is_dict else (int(h[8]), int(h[9]))
             n_kinds = sum(d > 0 for d in n_dense)
             r["flag_bytes"] += n_kinds * ((n + 63) // 64) * 8
             r["n_sites"] += n

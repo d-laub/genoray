@@ -27,8 +27,8 @@
 //! | 24  | u32     | `cont_reach`: max tile-relative end (exclusive) of any    |
 //! |     |         | continuation (indel) row, `cont_start + 1 + del_len`, or 0|
 //! | 28  | u32     | `n_subblocks`: sub-index entries (`SUBBLOCK_BP` bp each)  |
-//! | 32  | u32     | `n_dense_c`: carrier-dense sites                          |
-//! | 36  | u32     | `n_dense_m`: missing-dense sites                          |
+//! | 32  | u32     | `n_dense_c`: carrier-dense sites (`HAP_DICT`: `row_bits \| (log2_s - 5) << 28`) |
+//! | 36  | u32     | `n_dense_m`: missing-dense sites (`HAP_DICT`: `data_bits`) |
 //! | 40  | u32×2   | `site_subidx` offset, length                              |
 //! | 48  | u32×2   | `site_table` offset, length                               |
 //! | 56  | u32×2   | `hap_index` offset, length                                |
@@ -247,7 +247,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use super::hapdict::{DICT_LOG2_S, DictMemo, DictView, FLAG_HAP_DICT, dict_cost_bits, encode_dict};
+use super::hapdict::{DICT_LOG2_S, DictHead, DictView, FLAG_HAP_DICT, dict_cost_bits, encode_dict};
 use super::pack::{BitWriter, PackedView, pack_for, write_packed};
 use super::route::{route_dense, site_index_width};
 use super::site_table::{
@@ -554,7 +554,7 @@ pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
     if let HapCoding::Dict { log2_s } = coding {
         assert!(DICT_LOG2_S.contains(&log2_s), "unsupported window size");
         let all: Vec<&SiteIn> = sites().collect();
-        let (dir, data) = encode_dict(&all, c.n_haps, log2_s);
+        let (head, dir, data) = encode_dict(&all, c.n_haps, log2_s);
         let mut buf = vec![0u8; HEADER_LEN];
         let mut sec = [(0usize, 0usize); 5];
         let n_sb = n_subblocks(&c.snp, &c.indel);
@@ -571,7 +571,7 @@ pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
         section(SEC_HI, &|b| b.extend_from_slice(&dir));
         section(SEC_HR, &|b| b.extend_from_slice(&data));
         section(SEC_FIELDS, &|_| {});
-        return finish_chunk(c, buf, sec, FLAG_HAP_DICT, n_sb, [0, 0]);
+        return finish_chunk(c, buf, sec, FLAG_HAP_DICT, n_sb, [head.c, head.m]);
     }
 
     // Route every (site, kind) and build the dense flag bitsets.
@@ -1136,11 +1136,13 @@ impl<'a> ChunkView<'a> {
             .ok_or(ChunkError::Corrupt("header"))?;
         let b_idx = site_index_width(n) as u8;
         let is_dict = flags & FLAG_HAP_DICT != 0;
-        // A dictionary chunk has no dense-routed sites and no FORMAT fields.
-        if is_dict && (n_dc != 0 || n_dm != 0 || sections[SEC_FIELDS].1 != 0) {
+        // A dictionary chunk has no FORMAT fields.
+        if is_dict && sections[SEC_FIELDS].1 != 0 {
             return Err(ChunkError::Corrupt("header"));
         }
-        let n_dense = [n_dc, n_dm];
+        // In a dictionary chunk the two words hold the dictionary's scalars.
+        let head = DictHead { c: n_dc, m: n_dm };
+        let n_dense = if is_dict { [0, 0] } else { [n_dc, n_dm] };
         let st = SiteTable::parse(
             bytes,
             range(SEC_ST),
@@ -1153,7 +1155,13 @@ impl<'a> ChunkView<'a> {
         )?;
 
         if is_dict {
-            let dict = DictView::parse(&bytes[range(SEC_HI)], &bytes[range(SEC_HR)], n, n_haps)?;
+            let dict = DictView::parse(
+                head,
+                &bytes[range(SEC_HI)],
+                &bytes[range(SEC_HR)],
+                n,
+                n_haps,
+            )?;
             return Ok(ChunkView {
                 bytes,
                 sections,
@@ -1671,25 +1679,6 @@ impl<'a> ChunkView<'a> {
             *cursor = (*cursor).max(win + 1);
         }
         Ok(found)
-    }
-
-    /// [`Self::run_has_trusted`] with a per-call [`DictMemo`] for dictionary
-    /// runs (the memo is unused for legacy runs). Call `memo.next_hap()`
-    /// before the first probe of each run.
-    #[inline]
-    pub fn run_has_trusted_memo(
-        &self,
-        run: &HapRun<'a>,
-        kind: CallKind,
-        idx: u32,
-        slot: Option<u32>,
-        cursor: &mut u32,
-        memo: &mut DictMemo,
-    ) -> bool {
-        match &run.body {
-            RunBody::Dict(d) => memo.has(d, run.hap, kind, idx),
-            RunBody::Legacy { .. } => self.run_has_trusted(run, kind, idx, slot, cursor),
-        }
     }
 
     /// [`Self::run_has`] for a run whose `kind` sparse list was already
@@ -3600,11 +3589,8 @@ pub(crate) mod tests {
                 r.unwrap();
             }
         }
-        let (u, w_ix) = (
-            rd_u32(&good, dir + 16 + 8) as usize,
-            good[dir + 16 + 13] as usize,
-        );
-        assert_eq!((u, rd_u32(&good, dir + 16)), (2, 0));
+        let (u, w_ix) = (rd_u32(&good, dir + 8) as usize, good[dir + 13] as usize);
+        assert_eq!((u, rd_u32(&good, dir)), (2, 0));
         assert!(w_ix > 0);
         // Pattern 1 starts right after the pattern index: flags (2 bits),
         // carrier count, then its sparse local indices.
@@ -3637,7 +3623,7 @@ pub(crate) mod tests {
         };
         // Pattern id U + 1 (hap 0 only: its row is bits 0..2).
         let mut bad = good.clone();
-        put_bits(&mut bad, dir * 8 + 32 * 8, 2, 3);
+        put_bits(&mut bad, dir * 8 + 16 * 8, 2, 3);
         check(bad, &[0], &[1, 2, 3]);
         // The last local index equal to n_k (still ascending).
         let mut bad = good.clone();
@@ -3654,7 +3640,7 @@ pub(crate) mod tests {
         // only the window bound can reject the pattern.
         let p1_bits = 2 + cw + 4 * b;
         let past = p1_bits + 3 * b;
-        let window_bits = rd_u32(&good, dir + 12) as usize - u * w_ix;
+        let window_bits = rd_u32(&good, 36) as usize - u * w_ix;
         assert!(past > window_bits && past < 1 << w_ix, "layout guess");
         assert!(
             p1 + past <= (data + data_len) * 8,

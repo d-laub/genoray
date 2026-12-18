@@ -198,8 +198,18 @@ per window.
 A dictionary chunk sets **required flag bit 0, `HAP_DICT`**, in the SV3C
 header (`chunk.rs`, parent §6.1). Codec version stays 1. With the bit set:
 
-- `n_dense_c = n_dense_m = 0`. `site_subidx` holds only the `first` columns
-  and no dense flags or rank columns (dense routing is per pattern now).
+- `site_subidx` holds only the `first` columns and no dense flags or rank
+  columns (dense routing is per pattern now), so a dictionary chunk has no
+  dense sites and the header words `n_dense_c` (offset 32) and `n_dense_m`
+  (offset 36) are free. They hold the **dictionary head**, which keeps it out
+  of the directory's pages:
+  - `n_dense_c = row_bits | (log2_s - 5) << 28`, where `row_bits` is the bits
+    of one haplotype's pattern-id row, `R = sum(w_k)` (below 2^28), and
+    `log2_s` (5 to 9) gives the window size `S = 1 << log2_s`.
+  - `n_dense_m = data_bits`: the exact length of the dictionary data in bits,
+    before padding. It bounds the last pattern of the last window, whose
+    sparse missing count is implied by its end.
+  - `n_win = ceil(n / S)` is derived from the site count.
 - The `hap_index` slot (offset 56) holds the **dictionary directory**.
 - The `hap_runs` slot (offset 64) holds the **dictionary data**.
 - `fields` is empty (section 5.6).
@@ -210,11 +220,6 @@ header (`chunk.rs`, parent §6.1). Codec version stays 1. With the bit set:
 
 | bytes | content |
 |---|---|
-| 1 | `log2_s` u8: window size `S = 1 << log2_s`, 5 to 9 |
-| 3 | zero |
-| 4 | `n_win` u32 = `ceil(n / S)` |
-| 4 | `row_bits` u32: bits of one haplotype's pattern-id row, `R = sum(w_k)` |
-| 4 | `data_bits` u32: exact length of the dictionary data in bits, before padding. It bounds the last pattern of the last window, whose sparse missing count is implied by its end. |
 | 16 × `n_win` | per window: `data_off` u32 (bit offset of the window's data in the dictionary data), `row_off` u32 (bit offset of the window's id inside a row, `W_k = sum(w_j, j < k)`), `U_k` u32 (distinct non-empty patterns, at most `B`; `block_size` has no upper bound), `w_k` u8 (id width, `ceil(log2(U_k + 1))`, 0 when `U_k = 0`), `w_ix` u8 (pattern-index width), 2 zero bytes |
 | pad | to 8 bytes |
 | words | **pattern-id rows**: `n_haps` rows of `R` bits, hap-major, LSB-first u64 words, no padding between rows. Hap `h`'s id in window `k` is the `w_k` bits at `h * R + W_k`. |

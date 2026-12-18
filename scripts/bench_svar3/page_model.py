@@ -141,7 +141,10 @@ class Store:
         n_snp, n_indel, max_del = int(h[3]), int(h[4]), int(h[5])
         sec = h[10:20].reshape(5, 2).astype(np.int64) + np.array([off, 0])
         recs = _site_recs(self.buf, int(sec[SEC_ST, 0]), n_snp, n_indel)
-        n_dense = (int(h[8]), int(h[9]))
+        is_dict = bool(int(h[1]) >> 16 & 1)
+        # A dictionary chunk keeps its scalars in these two header words.
+        head = (int(h[8]), int(h[9]))
+        n_dense = (0, 0) if is_dict else head
         # Per class: (first column, [rank columns of present kinds]).
         sub, firsts, at = [], [], int(sec[SEC_SUB, 0])
         for _ in range(2):
@@ -158,7 +161,8 @@ class Store:
         c = {
             "off": off,
             "n_haps": int(h[2]),
-            "dict": bool(int(h[1]) >> 16 & 1),
+            "dict": is_dict,
+            "dict_head": head,
             "n": n,
             "max_del": max_del,
             "n_dense": n_dense,
@@ -297,16 +301,17 @@ class Store:
         (`hap_index` slot) and the dictionary data (`hap_runs` slot)."""
         at = int(c["sec"][SEC_HI, 0])
         hr = int(c["sec"][SEC_HR, 0])
-        n_win, row_bits, data_bits = (
-            int(x) for x in np.frombuffer(self.buf, np.uint32, 3, at + 4)
-        )
-        ent = np.frombuffer(self.buf, np.uint8, 16 * n_win, at + 16).reshape(n_win, 16)
+        # Head: header words n_dense_c = row_bits | (log2_s - 5) << 28 and
+        # n_dense_m = data_bits.
+        hc, data_bits = c["dict_head"]
+        row_bits, log2_s = hc & ((1 << 28) - 1), 5 + (hc >> 28)
+        n_win = -(-c["n"] // (1 << log2_s))
+        ent = np.frombuffer(self.buf, np.uint8, 16 * n_win, at).reshape(n_win, 16)
         data_off = ent[:, 0:4].copy().view("<u4").ravel()
         row_off = ent[:, 4:8].copy().view("<u4").ravel()
         n_pat = ent[:, 8:12].copy().view("<u4").ravel()
         w_k, w_ix = ent[:, 12], ent[:, 13]
-        log2_s = int(self.buf[at])
-        rows_at = at + (16 + 16 * n_win + 7) // 8 * 8
+        rows_at = at + (16 * n_win + 7) // 8 * 8
         wins = sorted(
             {
                 k
@@ -322,8 +327,7 @@ class Store:
             )
             return (raw >> (bit % 8)) & ((1 << width) - 1)
 
-        idx = [(at, at + 16)]
-        idx += [(at + 16 + 16 * k, at + 32 + 16 * k) for k in wins]
+        idx = [(at + 16 * k, at + 16 + 16 * k) for k in wins]
         idx.append(_bits(rows_at, lh * row_bits, (lh + 1) * row_bits, 1))
         run: list[tuple[int, int]] = []
         for k in wins:

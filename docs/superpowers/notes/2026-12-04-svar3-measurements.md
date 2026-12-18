@@ -2226,9 +2226,12 @@ against `main` (b35357c), same inputs converted by each build
 The host was shared and busy (load average 140-190), so timings are noisy;
 where a number moved between identical runs it says so.
 
-**Gate verdicts.** Size passes. Pages (goal 3) **FAIL**. Random read
-throughput (goal 4) is at the edge on kgp22 and **FAILS** on the
-biobank-width synthetic and, hard, on `dense_slab`. Conversion passes.
+**Gate verdicts (after fix round 1, see the last subsection).** Size passes.
+Pages (goal 3) **FAIL** (+1.17 modelled, +1.88 measured on kgp22). Random read
+throughput passes (kgp22 0.93, synthetic 1.03; it failed at 0.82 before).
+`dense_slab` still **FAILS** (0.53 to 1.04 of `main`, was 0.43 to 0.67).
+Conversion passes. The tables above the fix-round subsection are the
+first-round measurements (directory head inside the `hap_index` slot).
 
 ### Data
 
@@ -2273,7 +2276,7 @@ no-calls"), so that check is **not done**.
 ### Pages (`page_model.py`, extended for the dictionary sections)
 
 `page_model.py` now reads the dictionary chunks: `hap_index` is the
-directory head, the 16-byte entries of the windows the region touches, and
+directory head (first round), the 16-byte entries of the windows the region touches, and
 the hap's id row; `hap_run` is, per touched window with a non-empty id, the
 two pattern-index entries and the pattern's bits. Pages per occupied tile
 (mean of 512 random (region, hap) pairs; `cold` equals `as_built` here):
@@ -2330,9 +2333,8 @@ haps had not finished after several minutes.
 Throughput on `lai` and `dense_slab` failed, so three reader changes were
 made (`src/svar3/hapdict.rs`, `chunk.rs`, `reader.rs`):
 
-- `DictMemo`: a per-call table of decoded (window, pattern, kind) masks, used
-  by `slab_tile`; a probe is one id read, one table lookup and a bit test
-  instead of a window scan.
+- `DictMemo`: a per-call table of decoded (window, pattern, kind) masks
+  (first round; replaced in fix round 1, below).
 - `DictView::check_hap`: validates a hap's patterns once per chunk row and
   pattern (shared bitset) instead of per hap.
 - `for_each_local` on a dense part reads 64 bits at a time (it did one
@@ -2380,6 +2382,76 @@ default threads:
 | kgp22 | 2.42 / 2.38 s (0.98) | 14.1 / 14.7 (1.04) | 1,012 / 1,005 (0.99) | PASS |
 | synthetic | 1.42 / 1.68 s (1.18) | 7.9 / 8.7 (1.10) | 388 / 379 (0.98) | PASS (wall close) |
 | GDC chr22 (one run) | 34.6 / 28.8 s | 686 / 551 | 787 / 843 | PASS |
+
+### Fix round 1 (2026-12-18)
+
+Controller rulings: make `dense_slab` window-outer, and move the dictionary
+head out of the `hap_index` slot (the format is unreleased). Same inputs,
+`main` rebuilt in a separate worktree, host load average about 200.
+
+**Layout.** The head (`log2_s`, `row_bits`, `data_bits`) now lives in the
+SV3C header words `n_dense_c` (`row_bits | (log2_s - 5) << 28`) and
+`n_dense_m` (`data_bits`), which a dictionary chunk leaves free (it has no
+dense sites). `n_win` is derived from the site count. The `hap_index` slot is
+window entries then id rows. The payload ratio is unchanged (kgp22 0.616,
+synthetic 0.960).
+
+**Reader.** `slab_tile` on a dictionary chunk loops over windows, then haps:
+one id read per (hap, window); per window and part, each distinct pattern's
+probe results (a bitmask over the window's probed sites) are computed once
+(`DictView::locate_trusted`, `Located::has`: bit test for a dense part, binary
+search for a sparse one) and shared by every hap with that id. `DictMemo` is
+removed.
+
+**Pages** (`page_model.py`, mean of 512 pairs; measured = `read_bench`,
+median of 8 interleaved runs):
+
+| Store, 1 kb | main | first round | fix round | gate (<= +1) |
+|---|---|---|---|---|
+| kgp22 model | 6.72 | 8.27 (+1.55) | 7.89 (+1.17) | **FAIL** |
+| kgp22 measured | 6.50 | 8.34 (+1.84) | 8.38 (+1.88) | **FAIL** |
+| synthetic model | 3.03 | 3.46 (+0.43) | 3.43 (+0.40) | pass |
+| synthetic measured | 4.69 | 6.44 (+1.75) | 6.50 (+1.81) | **FAIL** |
+
+By section on kgp22 at 1 kb (`main` to fix round): header 1.05 to 1.00,
+site_subidx 1.52 to 1.08, site_table 3.78 to 3.86, `hap_index` 1.23 to 2.33,
+`hap_run` 1.12 to 1.62. The head move saved 0.55 `hap_index` pages in the
+model and nothing in the measurement. What is left: the touched window
+entries and the id row sit in different pages of `hap_index` (the entries
+span 7 KB), and each touched window reads its pattern-index entries and its
+pattern. Closing the gap needs a layout change beyond the head (for example
+id rows interleaved with their window entries); not done, per the rulings.
+
+**Random read** (`read_bench`, 1 kb, `--cpus 4`, 8 interleaved rounds):
+
+| Store | main qps median (min-max) | branch qps median (min-max) | ratio | gate (>= 0.9) |
+|---|---|---|---|---|
+| kgp22 | 324k (225k-334k) | 303k (286k-325k) | 0.93 (paired median 0.945) | PASS |
+| synthetic | 314k (246k-339k) | 323k (300k-350k) | 1.03 (paired median 1.02) | PASS |
+
+**`dense_slab`** (`lai_ingest_bench`, 15 rounds, `--cpus 8`; median over 5
+interleaved process runs per side; `main` over branch):
+
+| Shape | kgp22 | synthetic |
+|---|---|---|
+| 50 haps contiguous | 0.72 | 0.53 |
+| 50 haps random | 1.04 | 0.94 |
+| 1024 haps contiguous | 0.80 | 0.78 |
+| 1024 haps random | 0.71 | 0.69 |
+| panel | 0.73 | 0.62 |
+
+Paired ratios swing widely on the loaded host (for example 0.26 to 1.35 for
+synthetic 50 random), so single cells are noisy; the panel and 1024-hap rows
+are the stable ones. **FAIL** on 8 of 10 shapes. Intermediate versions: the
+window-outer fill with a decoded mask per (window, pattern) was no faster
+than the first memo (0.49 to 0.67), because it decodes every pattern in full
+when a window holds about 3 probed sites; probing only the probed sites with a
+shared result per pattern reached 0.7 to 0.9 on kgp22 and about 0.6 on the
+synthetic store. The remaining cost is per (hap, window) with a distinct
+pattern: locating the pattern (index entry, mode bits, count) costs about as
+much as three dense-row bit tests of `main`. Patterns shared by few haps leave
+nothing to amortise. A format-preserving fix is not apparent; a format fix
+would keep a dense carrier row for common sites in the dictionary chunk.
 
 ### Not done
 
