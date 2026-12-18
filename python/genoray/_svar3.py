@@ -95,11 +95,17 @@ class SparseVar3:
             whole store at once.
         chunk_cache: Memory budget (bytes, or a string such as `"512MiB"`)
             of the cache of decoded chunks of a cold store (see `compress`);
-            hot chunks are memory-mapped and never cached. Each concurrent
-            query task also keeps the chunks it is reading (up to 64 decoded
-            chunks) alive past eviction, so peak memory can exceed the budget
-            by that much per concurrent task. `0` caches nothing. Raises
-            `ValueError` if it is negative or cannot be parsed.
+            hot chunks are memory-mapped and never cached. The budget is
+            store-wide: one cache, shared by all contigs of this object. It
+            also covers the expanded site lists that cold haplotype chunks
+            decode against (those are capped at half the budget; a list the
+            budget cannot hold is read in compact form, slower but correct).
+            Each concurrent query task also keeps the chunks it is reading
+            (up to 64 decoded chunks) alive past eviction, so peak memory can
+            exceed the budget by that much per concurrent task. `with_fields`
+            builds a new object with its own cache of the same budget (it does
+            not share the parent's). `0` caches nothing. Raises `ValueError`
+            if it is negative or cannot be parsed.
 
     Raises:
         OSError: if `meta.json` is not a readable SVAR3 store: another
@@ -126,6 +132,8 @@ class SparseVar3:
         self._chunk_cache = parse_memory(chunk_cache)
         if self._chunk_cache < 0:
             raise ValueError(f"chunk_cache must be >= 0, got {chunk_cache!r}")
+        # One cache for every contig reader: the budget is store-wide.
+        self._cache = _core.PyChunkCache3(self._chunk_cache)
         meta_path = self.path / "meta.json"
         if not meta_path.is_file():
             raise FileNotFoundError(f"{self.path} is not an SVAR3 store (no meta.json)")
@@ -287,7 +295,7 @@ class SparseVar3:
         r = self._readers.get(resolved)
         if r is None:
             r = self._readers[resolved] = _core.PyContigReader3(
-                str(self.path), resolved, self._verify_checksums, self._chunk_cache
+                str(self.path), resolved, self._cache, self._verify_checksums
             )
         return r
 

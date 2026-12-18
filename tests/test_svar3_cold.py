@@ -104,7 +104,8 @@ def _cells(rag, fields: list[str]) -> list[list[tuple]]:
 
 def _snapshot(sv: SparseVar3, fields: list[str]) -> dict:
     """Every read path, on every contig."""
-    sv = sv.with_fields(fields)
+    if [f.key for f in sv._fields] != fields:
+        sv = sv.with_fields(fields)
     reg = [(0, 400), (390, 1300)]
     snap: dict = {}
     for c in sv.contigs:
@@ -415,3 +416,26 @@ def test_decompress_checks_decoded_crc(vcfs, tmp_path):
     with pytest.raises(Exception, match=r"chr1.*row \d+"):
         SparseVar3(cold).decompress(tmp_path / "d.svar3")
     assert not (tmp_path / "d.svar3").exists()
+
+
+def test_chunk_cache_budget_is_store_wide(hot, tmp_path):
+    """A genome-wide read keeps decoded bytes (chunks + plain site rows) within
+    one budget shared by all contigs, and still reads exactly like hot."""
+    out = hot.compress(tmp_path / "c.svar3")
+    fields = _fields(hot)
+    want = _snapshot(hot, fields)
+    big = SparseVar3(out, chunk_cache="512MiB").with_fields(fields)
+    _snapshot(big, fields)
+    full = big._cache._resident_bytes()
+    assert full > 0
+    budget = full // 3
+    assert budget > 0
+    small = SparseVar3(out, chunk_cache=budget).with_fields(fields)
+    _assert_same(want, _snapshot(small, fields))
+    assert 0 < small._cache._resident_bytes() <= budget
+    # Every contig reader shares the one cache.
+    assert len(small.contigs) > 1
+    assert len(small._readers) == len(small.contigs)
+    # with_fields builds its own cache of the same budget.
+    assert small.with_fields([])._cache is not small._cache
+    assert SparseVar3(out, chunk_cache=0)._cache._resident_bytes() == 0

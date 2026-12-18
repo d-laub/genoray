@@ -937,17 +937,29 @@ struct CallsetSites {
     /// Largest `del_len` over the indel list (computed on first use).
     max_del: OnceLock<u32>,
     /// Each list's rows as plain `(pos, key)`, built on the first cold H
-    /// decode (None above [`PLAIN_ROWS_MAX`] rows).
+    /// decode (None if the cache budget does not grant the bytes).
     plain: [OnceLock<Option<PlainRows>>; 2],
+    /// The store's cache, which the plain rows are charged to.
+    cache: Arc<ChunkCache>,
+}
+
+impl Drop for CallsetSites {
+    fn drop(&mut self) {
+        for p in &self.plain {
+            if let Some(Some(rows)) = p.get() {
+                self.cache
+                    .release_plain(std::mem::size_of_val(&**rows) as u64);
+            }
+        }
+    }
 }
 
 /// A site list's rows as `(pos, key)`.
 type PlainRows = Box<[(u32, u32)]>;
 
-/// Lists longer than this are not expanded to plain rows. Each expanded list
-/// costs 8 bytes a row per callset for the reader's life, outside the chunk
-/// cache budget (at most 512 MiB a list; ~28 MB for GDC chr22).
-const PLAIN_ROWS_MAX: usize = 1 << 26;
+// A list is expanded to plain rows (8 bytes a row, kept for the reader's
+// life) only if the store's [`ChunkCache`] grants the bytes: plain rows
+// share its budget, capped at half of it (~28 MB for GDC chr22).
 
 impl CallsetSites {
     /// `class`'s list as plain `(pos, key)` rows, or None when it is too long
@@ -961,7 +973,10 @@ impl CallsetSites {
         self.plain[class as usize]
             .get_or_init(|| {
                 let l = self.list(class);
-                (l.n_rows() <= PLAIN_ROWS_MAX).then(|| l.decode_pairs().into_boxed_slice())
+                let bytes = (l.n_rows() * std::mem::size_of::<(u32, u32)>()) as u64;
+                self.cache
+                    .reserve_plain(bytes)
+                    .then(|| l.decode_pairs().into_boxed_slice())
             })
             .as_deref()
     }
@@ -1005,25 +1020,26 @@ impl CallsetSites {
 }
 
 /// Options of [`ContigReader3::open_with`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct OpenOptions3 {
     /// Check each chunk's CRC-32 the first time it is read (module doc,
     /// "Checksums"). Needs a store with the `chunk_checksum` feature.
     pub verify_checksums: bool,
-    /// Byte budget of the decoded-chunk cache for cold chunks
-    /// ([`ChunkCache`]); hot chunks are mmapped and never cached. The budget
-    /// bounds the shared cache only: each concurrent query task also keeps
-    /// the chunks it is reading (up to [`VIEW_CACHE_CAP`] = 64 decoded chunks)
-    /// alive past eviction, so peak memory can exceed it by that much per
-    /// concurrent task.
-    pub chunk_cache_bytes: u64,
+    /// Decoded-chunk cache for cold chunks ([`ChunkCache`]); hot chunks are
+    /// mmapped and never cached. Pass one `Arc` to every contig reader of a
+    /// store so its budget is store-wide. The budget bounds the shared
+    /// cache only: each concurrent query task also keeps the chunks it is
+    /// reading (up to [`VIEW_CACHE_CAP`] = 64 decoded chunks) alive past
+    /// eviction, so peak memory can exceed it by that much per concurrent
+    /// task.
+    pub cache: Arc<ChunkCache>,
 }
 
 impl Default for OpenOptions3 {
     fn default() -> Self {
         OpenOptions3 {
             verify_checksums: false,
-            chunk_cache_bytes: 512 << 20,
+            cache: Arc::new(ChunkCache::new(512 << 20)),
         }
     }
 }
@@ -1103,7 +1119,9 @@ pub struct ContigReader3 {
     /// means every chunk is hot.
     chunk_codec: Option<Bytes>,
     /// Decoded cold chunks.
-    cache: ChunkCache,
+    cache: Arc<ChunkCache>,
+    /// This reader's owner id in `cache`.
+    cache_owner: u32,
     ploidy: u8,
     /// Per FORMAT field: stored as float (what codec H needs).
     format_is_float: Vec<bool>,
@@ -1408,6 +1426,7 @@ impl ContigReader3 {
                 info,
                 max_del: OnceLock::new(),
                 plain: [OnceLock::new(), OnceLock::new()],
+                cache: opts.cache.clone(),
             });
         }
         let site_ids = if callsets.len() > 1 && meta.has_site_ids_map() {
@@ -1443,7 +1462,8 @@ impl ContigReader3 {
             chunk_offset,
             chunk_len,
             chunk_codec,
-            cache: ChunkCache::new(opts.chunk_cache_bytes),
+            cache_owner: opts.cache.register(),
+            cache: opts.cache.clone(),
             ploidy: u8::try_from(meta.ploidy).map_err(|_| invalid("ploidy above 255"))?,
             format_is_float: meta
                 .fields
@@ -1648,7 +1668,7 @@ impl ContigReader3 {
             return Ok(ChunkBytes::Mapped(stored));
         }
         self.cache
-            .get_or_insert(row, || {
+            .get_or_insert((self.cache_owner, row), || {
                 match codec {
                     Codec::Z => z_decode(stored),
                     Codec::H => h_decode(stored, &self.row_ctx_dec(row)),
@@ -3791,7 +3811,7 @@ mod tests {
         fn open_with_cache(store: &Path, meta: &Meta3, cache: u64, verify: bool) -> ContigReader3 {
             let opts = OpenOptions3 {
                 verify_checksums: verify,
-                chunk_cache_bytes: cache,
+                cache: Arc::new(ChunkCache::new(cache)),
             };
             ContigReader3::open_with(store, "chr1", meta, opts).unwrap()
         }

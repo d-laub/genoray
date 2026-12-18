@@ -229,13 +229,18 @@ Measure during phase 1 and keep only if it saves at least 5% **[call]**.
 
 1. Resolve chunks as today.
 2. Codec 0: read the mapped bytes as today. Otherwise decode the chunk into a
-   per-reader cache of decoded chunks, keyed by (contig, chunk), bounded in
-   bytes.
+   cache of decoded chunks, one per `SparseVar3` and shared by all its
+   contig readers (keyed by (contig reader, chunk row)), bounded in bytes.
 3. Run today's reader on the decoded bytes.
 
 The cache size is an explicit constructor argument, `SparseVar3(path, *,
 chunk_cache: int | str = "512MiB")` **[call]**, never an environment
-variable. Batch reads (`decode`, `dense_slab`, `region_counts` over many
+variable. The budget is store-wide, not per contig. It also covers the
+expanded (plain-row) site lists the H decoder reads: they are charged to the
+same budget, capped at half of it; a list that does not fit is read in compact
+form. `with_fields` builds a new `SparseVar3` with its own cache of the same
+budget (not shared with the parent). Each concurrent query task additionally
+pins up to 64 decoded chunks past eviction. Batch reads (`decode`, `dense_slab`, `region_counts` over many
 regions) decode the chunks they need in parallel, one task per chunk.
 
 ## 8. Compressed-domain kernels (phase 3)

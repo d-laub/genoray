@@ -28,7 +28,9 @@ use rayon::prelude::*;
 use crate::error::ConversionError;
 
 use super::chunk::Class;
-use super::cold::{Codec, MAX_HOT, sites_encode, z_encode};
+use std::sync::Arc;
+
+use super::cold::{ChunkCache, Codec, MAX_HOT, sites_encode, z_encode};
 use super::cold_h::h_encode;
 use super::layout::{self, Paths3};
 use super::meta::{Meta3, sync_dir};
@@ -233,7 +235,7 @@ fn rewrite_contig(
         // Chunks are read once: nothing to cache.
         OpenOptions3 {
             verify_checksums: false,
-            chunk_cache_bytes: 0,
+            cache: Arc::new(ChunkCache::new(0)),
         },
     )
     .map_err(io_err(format!("open contig {contig:?}")))?;

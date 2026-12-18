@@ -1261,20 +1261,39 @@ impl PyContigReader3 {
     }
 }
 
+/// A decoded-chunk cache with a byte budget, shared by the contig readers
+/// of one `SparseVar3`.
+#[pyclass(module = "genoray._core")]
+pub struct PyChunkCache3(std::sync::Arc<super::cold::ChunkCache>);
+
+#[pymethods]
+impl PyChunkCache3 {
+    #[new]
+    fn new(max_bytes: u64) -> Self {
+        Self(std::sync::Arc::new(super::cold::ChunkCache::new(max_bytes)))
+    }
+
+    /// Bytes resident now (decoded chunks plus plain site rows). Test hook.
+    #[pyo3(name = "_resident_bytes")]
+    fn resident_bytes(&self) -> u64 {
+        self.0.resident_bytes()
+    }
+}
+
 #[pymethods]
 impl PyContigReader3 {
     /// `verify_checksums`: check each chunk's CRC-32 on first read
     /// ([`OpenOptions3`]); `ValueError` on a store without checksums.
-    /// `chunk_cache_bytes`: budget of the decoded-chunk cache of cold stores
-    /// (`OpenOptions3::chunk_cache_bytes`; per-query view caches can pin up
-    /// to 64 decoded chunks per concurrent task beyond it).
+    /// `cache`: the store-wide decoded-chunk cache of cold stores
+    /// (`OpenOptions3::cache`; per-query view caches can pin up to 64
+    /// decoded chunks per concurrent task beyond its budget).
     #[new]
-    #[pyo3(signature = (store, contig, verify_checksums=false, chunk_cache_bytes=536870912))]
+    #[pyo3(signature = (store, contig, cache, verify_checksums=false))]
     fn new(
         store: String,
         contig: String,
+        cache: PyRef<'_, PyChunkCache3>,
         verify_checksums: bool,
-        chunk_cache_bytes: u64,
     ) -> PyResult<Self> {
         let store = Path::new(&store);
         // Guarded as a backstop: `Meta3::load` / `ContigReader3::open` return
@@ -1286,7 +1305,7 @@ impl PyContigReader3 {
             .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
         let opts = OpenOptions3 {
             verify_checksums,
-            chunk_cache_bytes,
+            cache: cache.0.clone(),
         };
         let inner = guard(|| ContigReader3::open_with(store, &contig, &meta, opts))?.map_err(
             |e| match e.kind() {

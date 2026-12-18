@@ -566,7 +566,7 @@ fn chunk_checksums() {
     let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
     assert!(plain.has_chunk_checksums());
     assert_eq!(plain.verify_checksums().unwrap(), n_chunks);
-    let warm = ContigReader3::open_with(&store, CHROM, &meta, verify).unwrap();
+    let warm = ContigReader3::open_with(&store, CHROM, &meta, verify.clone()).unwrap();
     let want = warm.site_counts(0, 100).unwrap();
 
     // Flip one bit of the first record of the first non-empty chunk's site
@@ -582,7 +582,7 @@ fn chunk_checksums() {
     let cold = ContigReader3::open(&store, CHROM, &meta).unwrap();
     assert!(cold.site_counts(0, 100).is_ok());
     // On: the first read of the chunk fails, naming where.
-    let cold = ContigReader3::open_with(&store, CHROM, &meta, verify).unwrap();
+    let cold = ContigReader3::open_with(&store, CHROM, &meta, verify.clone()).unwrap();
     let err = cold.site_counts(0, 100).unwrap_err();
     let msg = err.to_string();
     assert!(matches!(err, ReadError::Corrupt(_)), "{msg}");
@@ -607,7 +607,7 @@ fn chunk_checksums() {
         r.verify_checksums().unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
-    let err = ContigReader3::open_with(&store, CHROM, &old, verify).unwrap_err();
+    let err = ContigReader3::open_with(&store, CHROM, &old, verify.clone()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     // The feature without its committed column is meta/file disagreement.
     let mut bad = meta.clone();
@@ -638,7 +638,7 @@ fn chunk_checksum_catches_zeroed_len() {
     let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
     assert!(plain.site_counts(0, 100).is_ok());
     // On: the empty row's stored CRC is not 0.
-    let r = ContigReader3::open_with(&store, CHROM, &meta, verify).unwrap();
+    let r = ContigReader3::open_with(&store, CHROM, &meta, verify.clone()).unwrap();
     let err = r.site_counts(0, 100).unwrap_err();
     let msg = err.to_string();
     assert!(matches!(err, ReadError::Corrupt(_)), "{msg}");
