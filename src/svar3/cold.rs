@@ -254,19 +254,24 @@ impl MaskLru {
         Some(v.clone())
     }
 
-    /// Remove the least recently used entry.
-    fn pop_oldest(&mut self) -> bool {
-        let Some(key) = self
-            .map
-            .iter()
-            .min_by_key(|(_, (_, t))| *t)
-            .map(|(k, _)| *k)
-        else {
-            return false;
-        };
-        let (v, _) = self.map.remove(&key).expect("key just found");
-        self.bytes -= v.weigh();
-        true
+    /// Evict the least recently used entries until `incoming` more bytes fit
+    /// within `room`. One sort per call, and at least an eighth of the
+    /// entries go, so a churning cache pays O(log n) per insert amortized,
+    /// not a scan.
+    fn make_room(&mut self, room: u64, incoming: u64) {
+        if self.bytes + incoming <= room {
+            return;
+        }
+        let mut by_age: Vec<(u64, MaskKey)> = self.map.iter().map(|(k, (_, t))| (*t, *k)).collect();
+        by_age.sort_unstable();
+        let min_drop = by_age.len().div_ceil(8);
+        for (i, (_, key)) in by_age.into_iter().enumerate() {
+            if i >= min_drop && self.bytes + incoming <= room {
+                break;
+            }
+            let (v, _) = self.map.remove(&key).expect("key just listed");
+            self.bytes -= v.weigh();
+        }
     }
 
     fn insert(&mut self, key: MaskKey, v: PatMasks) {
@@ -319,9 +324,11 @@ impl State {
 /// - Plain rows (resident plus builds in flight) and hap-dictionary pattern
 ///   masks together never exceed `B / 2`, the plain share, so chunks always
 ///   keep at least the other half, and a chunk insert never evicts plain
-///   rows or masks. Plain lists evict each other least recently used.
+///   rows or masks. A mask insert evicts the oldest chunks if the chunks,
+///   plain rows and masks together would pass `B`. Plain lists evict each
+///   other least recently used.
 ///   Masks (one entry per dictionary window, keyed `(owner, row, window)`)
-///   evict each other least recently used, are never cached past what the
+///   evict each other least recently used (in batches), are never cached past what the
 ///   plain rows leave of the share (they never evict plain rows), and are
 ///   evicted first when a plain list needs the room: a mask is a cache over
 ///   validated pattern data, so a miss just decodes again. Chunks use the
@@ -476,7 +483,8 @@ impl ChunkCache {
     /// the lock; two tasks racing on a window both decode, harmlessly), or
     /// `None`, without calling `f`, when they cannot be held: `bytes` does
     /// not fit in the plain share beside the plain rows. Evicts least
-    /// recently used masks to make room, never plain rows or chunks.
+    /// recently used masks to make room, and then the oldest chunks if the
+    /// total passes the budget; never plain rows.
     pub fn get_or_insert_masks(
         &self,
         key: MaskKey,
@@ -503,8 +511,11 @@ impl ChunkCache {
         if bytes > room {
             return Ok(Some(m)); // plain rows grew meanwhile: use, not keep
         }
-        while g.masks.bytes + bytes > room && g.masks.pop_oldest() {}
+        g.masks.make_room(room, bytes);
         g.masks.insert(key, m.clone());
+        // Chunks may fill the whole budget while masks are small: give back
+        // what the masks now hold.
+        while g.chunks.bytes + g.held() > self.max_bytes && g.chunks.pop_oldest().is_some() {}
         Ok(Some(m))
     }
 
@@ -550,7 +561,10 @@ impl ChunkCache {
                 g.evicted.remove(&key);
             }
             // Masks give way to the list first.
-            while g.held() + bytes > self.plain_cap && g.masks.pop_oldest() {}
+            if g.held() + bytes > self.plain_cap {
+                let keep = self.plain_cap.saturating_sub(g.plain_used() + bytes);
+                g.masks.make_room(keep, 0);
+            }
             // Room among the plain rows, evicting resident lists.
             while g.plain_used() + bytes > self.plain_cap {
                 let old = g
@@ -874,6 +888,56 @@ mod tests {
             c.get_or_insert((0, r), || row_bytes(r as usize)).unwrap();
         }
         assert!(c.resident_bytes() <= 400);
+    }
+
+    #[test]
+    fn masks_evict_chunks_to_stay_within_the_budget() {
+        let c = ChunkCache::new(100);
+        for r in 0..10 {
+            c.get_or_insert((0, r), || row_bytes(r as usize)).unwrap();
+        }
+        assert_eq!(c.resident_bytes(), 100);
+        // 18 words = 18 * 8 + 32 = 176 > the share (50): not cached.
+        assert!(
+            c.get_or_insert_masks((0, 0, 0), 144, mask(18))
+                .unwrap()
+                .is_none()
+        );
+        // 1 word = 8 + 32 = 40 fits the share: chunks give way.
+        assert!(
+            c.get_or_insert_masks((0, 0, 1), 8, mask(1))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(c.mask_bytes(), 40);
+        assert!(c.resident_bytes() <= 100, "{}", c.resident_bytes());
+        // Chunks keep at least their half.
+        assert!(c.resident_bytes() - c.mask_bytes() >= 50);
+    }
+
+    #[test]
+    fn mask_churn_stays_bounded_and_correct() {
+        let c = ChunkCache::new(40_000); // mask share 20_000
+        let n = 5000u32;
+        for w in 0..n {
+            let m = c
+                .get_or_insert_masks((0, 0, w), 8, || Ok(vec![w as u64].into_boxed_slice()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(m[0], w as u64);
+            assert!(c.mask_bytes() <= 20_000);
+        }
+        // Recent windows are resident; whatever is resident is intact.
+        assert_eq!(c.peek_masks((0, 0, n - 1)).unwrap()[0], (n - 1) as u64);
+        let mut held = 0;
+        for w in 0..n {
+            if let Some(m) = c.peek_masks((0, 0, w)) {
+                assert_eq!(m[0], w as u64);
+                held += 1;
+            }
+        }
+        assert_eq!(c.mask_bytes(), held * 40);
+        assert!(held > 400, "{held}");
     }
 
     #[test]
