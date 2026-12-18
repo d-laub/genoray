@@ -184,8 +184,9 @@ over the best of {Z, H} on kgp22 or kgp1 **[call]**. The model puts it at about
 
 The callset site lists (`callsets/*/{snp,indel}/sites.bin`), long alleles and
 `meta.json` are small on 1kGP and 5.83 MB on GDC. On a cold store, each site
-list is stored as zstd'd columns (position deltas, keys) in
-`sites.bin.zst` **[call]**, and readers decode it into memory on open. The
+list is stored as one zstd frame of the compact `sites.bin` bytes in
+`sites.bin.zst` **[call]**, and readers decompress it into memory on open (no
+rebuild; it is no larger than zstd'd delta columns). The
 other files stay as they are.
 
 ### 5.5 Trained zstd dictionaries

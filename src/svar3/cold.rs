@@ -14,12 +14,10 @@
 //! Hot (mmapped) chunks never touch it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use super::chunk::ChunkError;
 use super::reader::ReadError;
-use super::sitelist::{self, SiteListLayout};
 
 /// How a chunk's stored bytes are coded (`chunk_codec.bin`).
 #[repr(u8)]
@@ -73,70 +71,19 @@ pub fn z_decode(stored: &[u8]) -> Result<Vec<u8>, ChunkError> {
     Ok(out)
 }
 
-/// Compress a callset `sites.bin` (cold design §5.4). Byte 0 is the mode:
-/// `1` stores `n_rows: u32` and one zstd frame of the position deltas then the
-/// keys (both `u32` LE columns); `0` is plain zstd of the bytes, used when
-/// the input is not a canonical site list (so the roundtrip is always exact).
+/// Compress a callset `sites.bin` (cold design §5.4): one zstd frame of the
+/// bytes, so opening a cold store is a decompression and no rebuild. (The
+/// compact list's blocks compress as well as delta columns do, see the
+/// measurements note.)
 pub fn sites_encode(sites_bin: &[u8], level: i32) -> Vec<u8> {
-    let columns = SiteListLayout::parse(sites_bin).ok().and_then(|l| {
-        let (pos, key) = l.view(sites_bin).decode_all();
-        (sitelist::encode(&pos, &key) == sites_bin).then_some((pos, key))
-    });
-    let Some((pos, key)) = columns else {
-        let mut out = vec![0];
-        out.extend(z_encode(sites_bin, level));
-        return out;
-    };
-    let mut raw = Vec::with_capacity(8 * pos.len());
-    let mut prev = 0u32;
-    for &p in &pos {
-        raw.extend_from_slice(&p.wrapping_sub(prev).to_le_bytes());
-        prev = p;
-    }
-    for &k in &key {
-        raw.extend_from_slice(&k.to_le_bytes());
-    }
-    let mut out = vec![1];
-    out.extend_from_slice(&(pos.len() as u32).to_le_bytes());
-    out.extend(z_encode(&raw, level));
-    out
+    z_encode(sites_bin, level)
 }
 
-/// Inverse of [`sites_encode`]: the exact `sites.bin` bytes. The output size
-/// is bounded by the header (mode 1: exactly `8 * n_rows`), so a corrupt
-/// frame cannot make this allocate more.
+/// Inverse of [`sites_encode`]: the exact `sites.bin` bytes. The frame must
+/// declare its content size, bounded by `MAX_HOT`, so a corrupt frame cannot
+/// make this allocate more.
 pub fn sites_decode(zst: &[u8]) -> Result<Vec<u8>, String> {
-    let bad = |m: &str| format!("sites.bin.zst: {m}");
-    match zst.split_first() {
-        Some((0, rest)) => z_decode(rest).map_err(|e| bad(&e.to_string())),
-        Some((1, rest)) if rest.len() >= 4 => {
-            let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            let want = 8 * n;
-            if want as u64 >= MAX_HOT {
-                return Err(bad("row count too large"));
-            }
-            let mut raw = Vec::new();
-            zstd::Decoder::new(&rest[4..])
-                .and_then(|d| d.take(want as u64 + 1).read_to_end(&mut raw))
-                .map_err(|_| bad("bad zstd frame"))?;
-            if raw.len() != want {
-                return Err(bad("column size disagrees with its header"));
-            }
-            let (d, k) = raw.split_at(4 * n);
-            let u = |c: &[u8]| u32::from_le_bytes(c.try_into().unwrap());
-            let mut prev = 0u32;
-            let pos: Vec<u32> = d
-                .chunks_exact(4)
-                .map(|c| {
-                    prev = prev.wrapping_add(u(c));
-                    prev
-                })
-                .collect();
-            let key: Vec<u32> = k.chunks_exact(4).map(u).collect();
-            Ok(sitelist::encode(&pos, &key))
-        }
-        _ => Err(bad("unknown mode or truncated header")),
-    }
+    z_decode(zst).map_err(|e| format!("sites.bin.zst: {e}"))
 }
 
 #[derive(Debug, Default)]
@@ -217,6 +164,7 @@ impl ChunkCache {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sitelist;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -266,14 +214,10 @@ mod tests {
             let b = sitelist::encode(&pos, &key);
             prop_assert_eq!(sites_decode(&sites_encode(&b, 3)).unwrap(), b);
         });
-        // Non-site-list input falls back to plain zstd.
         assert_eq!(sites_decode(&sites_encode(b"junk", 3)).unwrap(), b"junk");
         // Hostile frames fail instead of allocating.
         assert!(sites_decode(&[]).is_err());
         assert!(sites_decode(&[1, 255, 255, 255, 255, 1, 2]).is_err());
-        let mut lie = sites_encode(&sitelist::encode(&[1, 2], &[3, 4]), 3);
-        lie[1] = 9;
-        assert!(sites_decode(&lie).is_err());
     }
 
     fn row_bytes(n: usize) -> Result<Vec<u8>, ReadError> {
