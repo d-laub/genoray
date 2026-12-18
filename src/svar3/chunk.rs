@@ -599,9 +599,8 @@ impl HapCalls {
 /// are the calls, and `values[f]` is field `f`'s staged value per carrier call
 /// in `car.site` order. [`encode_chunk`] validates and transposes into this.
 /// Checked here (Err, never a panic): CSR shape (`start` monotone, ending at
-/// `site.len()`), sites below the site count, field lengths, and
-/// carrier/missing overlap. Each hap's `site` ascending is the caller's
-/// contract (debug-asserted); breaking it yields a wrong chunk, not a panic.
+/// `site.len()`), each hap's sites strictly ascending and below the site
+/// count, field lengths, and carrier/missing overlap.
 pub(crate) fn encode_hap_major(
     snp: &[SiteIn],
     indel: &[SiteIn],
@@ -643,10 +642,14 @@ pub(crate) fn encode_hap_major(
         {
             return Err(bad("hap-major calls: bad CSR starts"));
         }
-        debug_assert!(
-            (0..nh).all(|h| hc.of(h).windows(2).all(|w| w[0] < w[1])),
-            "hap-major calls: sites must ascend per hap"
-        );
+        if (0..nh).any(|h| {
+            let l = hc.of(h);
+            l.windows(2).any(|w| w[0] >= w[1]) || l.last().is_some_and(|&i| i as usize >= n)
+        }) {
+            return Err(bad(
+                "hap-major calls: sites must ascend per hap, below the site count",
+            ));
+        }
     }
     if fields.iter().any(|&(_, v)| v.len() != car.site.len()) {
         return Err(bad("hap-major calls: field length != carrier calls"));
@@ -656,9 +659,7 @@ pub(crate) fn encode_hap_major(
     let mut counts = vec![[0u32; 2]; n];
     for (k, hc) in [car, mis].into_iter().enumerate() {
         for &i in &hc.site {
-            counts
-                .get_mut(i as usize)
-                .ok_or(bad("hap-major calls: site out of range"))?[k] += 1;
+            counts[i as usize][k] += 1;
         }
     }
     let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
@@ -2093,6 +2094,16 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+        let h = (0..4)
+            .find(|&h| car.of(h).len() >= 2)
+            .expect("generator gave no hap with 2 carriers");
+        let mut s = car.site.clone();
+        s.swap(car.start[h] as usize, car.start[h] as usize + 1); // descending
+        let unsorted = HapCalls {
+            start: car.start.clone(),
+            site: s,
+        };
+        assert!(enc(&unsorted, &fields).is_err());
         let short: Vec<(bool, &[u32])> = fields.iter().map(|&(f, v)| (f, &v[1..])).collect();
         assert!(enc(&car, &short).is_err());
     }
