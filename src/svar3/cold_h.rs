@@ -30,12 +30,17 @@
 //! future hot coding: the encoder writes them as 0 and the decoder returns a
 //! corruption error if any is set), then LEB128 `n_haps`,
 //! `n_snp`, `n_orig` (non-continuation indel rows), `n_cont`, `n_fields`,
-//! then the stored byte length of each column, then the columns back to back.
-//! Columns, in order: sites, calls, missing (iff flagged), one per FORMAT
-//! field, extras. Each is zstd of a LEB128 stream; length 0 means an empty
-//! column (no zstd frame). Int FORMAT values are zigzag LEB128 of the staged
-//! i32; float values are the staged f32 bits as 4 little-endian bytes (LEB128
-//! would cost 5 bytes for most floats).
+//! then each column's raw and stored byte lengths, then the columns back to
+//! back. Columns, in order: sites, calls, missing (iff flagged), one per
+//! FORMAT field, extras. Each is zstd of its raw bytes; length 0 means an
+//! empty column (no zstd frame). Sites, calls, missing and extras are LEB128
+//! streams. A field column (empty iff the chunk has no carrier calls) holds
+//! one staged value per carrier call, in calls-column order, in one of two
+//! codings, whichever compresses smaller ([`field_column`]): plain (int as
+//! zigzag LEB128, float as its 4 little-endian bytes) or a dictionary of the
+//! distinct values plus a fixed-width index per call. A dictionary wins where
+//! few values repeat (GDC's VAF: about 700 distinct per chunk), and it
+//! decodes without inflating 4 bytes a call.
 
 use super::chunk::{CallKind, ChunkError, ChunkView, Class, HapCalls, SiteIn, encode_hap_major};
 use super::sitelist::SiteList;
@@ -61,9 +66,14 @@ const MAX_SITES: u32 = 1 << 22;
 const MAX_FIELDS: usize = 64;
 /// Bound on `n_sites * (n_fields + 1)`: the per-site vectors `h_decode` builds.
 const MAX_SITE_VECS: u64 = 1 << 24;
-/// Bound on `n_haps * n_fields` (per-hap value lists in the hot encoder).
-const MAX_HAP_FIELDS: u64 = 1 << 23;
 const MAX_RAW_TOTAL: u64 = 1 << 28;
+/// Cap on a field column's raw bytes: `FIELD_CAP_PER_CALL` per possible call
+/// (a dictionary entry of up to 5 bytes plus a 4-byte index) and a head.
+const FIELD_CAP_PER_CALL: u64 = 9;
+const FIELD_CAP_HEAD: u64 = 6;
+/// Field column codings (first raw byte of a non-empty field column).
+const FIELD_PLAIN: u8 = 0;
+const FIELD_DICT: u8 = 1;
 
 fn bad(what: &'static str) -> ChunkError {
     ChunkError::Corrupt(what)
@@ -111,15 +121,6 @@ impl<'a> Rd<'a> {
 
     fn u32(&mut self) -> Result<u32, ChunkError> {
         u32::try_from(self.u64()?).map_err(|_| bad("h: value exceeds u32"))
-    }
-
-    fn f32_bits(&mut self) -> Result<u32, ChunkError> {
-        let s = self
-            .b
-            .get(self.at..self.at + 4)
-            .ok_or(bad("h: truncated column"))?;
-        self.at += 4;
-        Ok(u32::from_le_bytes(s.try_into().unwrap()))
     }
 
     fn done(&self) -> Result<(), ChunkError> {
@@ -237,7 +238,7 @@ impl Raw {
         let caps: Vec<u64> = [5 * n_sites, 5 * (calls + raw.n_haps as u64)]
             .into_iter()
             .chain((flags == 1).then_some(5 * (calls + raw.n_haps as u64)))
-            .chain((0..n_fields).map(|_| 5 * calls))
+            .chain((0..n_fields).map(|_| FIELD_CAP_PER_CALL * calls + FIELD_CAP_HEAD))
             .chain([10 * n_sites])
             .collect();
         let mut total = 0u64;
@@ -396,7 +397,7 @@ pub fn h_encode(hot: &[u8], ctx: &HCtx, level: i32) -> Result<Vec<u8>, ChunkErro
     {
         return Err(bad("h: FORMAT fields differ from the store's"));
     }
-    raw.fields = vec![Vec::new(); n_fields];
+    let mut vals: Vec<Vec<u32>> = vec![Vec::new(); n_fields];
     let mut missing = Vec::new();
     let mut any_missing = false;
     for h in 0..raw.n_haps {
@@ -414,14 +415,9 @@ pub fn h_encode(hot: &[u8], ctx: &HCtx, level: i32) -> Result<Vec<u8>, ChunkErro
             put(&mut raw.calls, (i - prev) as u64);
             prev = i;
             if let Some(c) = &cols {
-                for (f, col) in raw.fields.iter_mut().enumerate() {
+                for (f, col) in vals.iter_mut().enumerate() {
                     let x = c.value(f as u32, h, loc).ok_or(bad("h: FORMAT value"))?;
-                    let bits = staged(ctx.format_is_float[f], x);
-                    if ctx.format_is_float[f] {
-                        col.extend_from_slice(&bits.to_le_bytes());
-                    } else {
-                        put(col, zigzag(bits as i32) as u64);
-                    }
+                    col.push(staged(ctx.format_is_float[f], x));
                 }
             }
         }
@@ -438,6 +434,11 @@ pub fn h_encode(hot: &[u8], ctx: &HCtx, level: i32) -> Result<Vec<u8>, ChunkErro
         missing.extend_from_slice(&body);
     }
     raw.missing = any_missing.then_some(missing);
+    raw.fields = vals
+        .iter()
+        .zip(ctx.format_is_float)
+        .map(|(v, &is_float)| field_column(v, is_float, level))
+        .collect::<Result<_, _>>()?;
 
     let stored = raw.pack(level)?;
     // H is only valid for chunks it rebuilds exactly; callers fall back to
@@ -445,6 +446,150 @@ pub fn h_encode(hot: &[u8], ctx: &HCtx, level: i32) -> Result<Vec<u8>, ChunkErro
     match h_decode(&stored, ctx) {
         Ok(back) if back == hot => Ok(stored),
         _ => Err(bad("h: not a bijection")),
+    }
+}
+
+/// Bit width of indices below `n` (0 for `n <= 1`).
+fn index_width(n: usize) -> u32 {
+    usize::BITS - n.saturating_sub(1).leading_zeros()
+}
+
+/// A field's raw column: empty when there are no calls, else a coding byte
+/// and the values (one staged u32 per call, in call order), in whichever
+/// coding compresses smaller (ties: plain).
+///
+/// - Plain (0): floats as 4 little-endian bytes, ints as zigzag LEB128.
+/// - Dictionary (1): LEB128 `n_dict`, the distinct staged values ascending
+///   as LEB128 deltas (first absolute), then each call's index into them,
+///   `index_width(n_dict)` bits, LSB-first, zero-padded to a byte.
+fn field_column(vals: &[u32], is_float: bool, level: i32) -> Result<Vec<u8>, ChunkError> {
+    if vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (plain, coded) = (plain_field(vals, is_float), dict_field(vals));
+    Ok(if zip(&coded, level)?.len() < zip(&plain, level)?.len() {
+        coded
+    } else {
+        plain
+    })
+}
+
+/// The plain coding of [`field_column`].
+fn plain_field(vals: &[u32], is_float: bool) -> Vec<u8> {
+    let mut plain = vec![FIELD_PLAIN];
+    for &v in vals {
+        if is_float {
+            plain.extend_from_slice(&v.to_le_bytes());
+        } else {
+            put(&mut plain, zigzag(v as i32) as u64);
+        }
+    }
+    plain
+}
+
+/// The dictionary coding of [`field_column`].
+fn dict_field(vals: &[u32]) -> Vec<u8> {
+    let mut dict: Vec<u32> = vals.to_vec();
+    dict.sort_unstable();
+    dict.dedup();
+    let mut coded = vec![FIELD_DICT];
+    put(&mut coded, dict.len() as u64);
+    let mut prev = 0u32;
+    for &v in &dict {
+        put(&mut coded, (v - prev) as u64);
+        prev = v;
+    }
+    let w = index_width(dict.len());
+    let mut acc = 0u64;
+    let mut n_acc = 0u32;
+    for v in vals {
+        let i = dict.binary_search(v).expect("value is in its dictionary") as u64;
+        acc |= i << n_acc;
+        n_acc += w;
+        while n_acc >= 8 {
+            coded.push(acc as u8);
+            acc >>= 8;
+            n_acc -= 8;
+        }
+    }
+    if n_acc > 0 {
+        coded.push(acc as u8);
+    }
+    coded
+}
+
+/// Inverse of [`field_column`] for `n_calls` calls.
+fn read_field(col: &[u8], is_float: bool, n_calls: usize) -> Result<Vec<u32>, ChunkError> {
+    let Some((&coding, body)) = col.split_first() else {
+        return if n_calls == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(bad("h: field column empty"))
+        };
+    };
+    if n_calls == 0 {
+        return Err(bad("h: field column without calls"));
+    }
+    match coding {
+        FIELD_PLAIN if is_float => {
+            if body.len() != 4 * n_calls {
+                return Err(bad("h: field column length"));
+            }
+            Ok(body
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect())
+        }
+        FIELD_PLAIN => {
+            let mut r = Rd::new(body);
+            let v = (0..n_calls)
+                .map(|_| Ok(unzigzag(r.u32()?) as u32))
+                .collect::<Result<_, ChunkError>>()?;
+            r.done()?;
+            Ok(v)
+        }
+        FIELD_DICT => {
+            let mut r = Rd::new(body);
+            let n_dict = r.u64()?;
+            if n_dict == 0 || n_dict > n_calls as u64 {
+                return Err(bad("h: field dictionary size"));
+            }
+            let mut dict = Vec::with_capacity(n_dict as usize);
+            let mut at = 0u32;
+            for j in 0..n_dict {
+                let d = r.u32()?;
+                if j > 0 && d == 0 {
+                    return Err(bad("h: field dictionary order"));
+                }
+                at = at.checked_add(d).ok_or(bad("h: field dictionary value"))?;
+                dict.push(at);
+            }
+            let w = index_width(dict.len());
+            let packed = &body[r.at..];
+            if packed.len() as u64 != (n_calls as u64 * w as u64).div_ceil(8) {
+                return Err(bad("h: field index length"));
+            }
+            let mask = (1u64 << w) - 1;
+            let mut out = Vec::with_capacity(n_calls);
+            let (mut acc, mut n_acc, mut next) = (0u64, 0u32, 0usize);
+            for _ in 0..n_calls {
+                while n_acc < w {
+                    acc |= (packed[next] as u64) << n_acc;
+                    next += 1;
+                    n_acc += 8;
+                }
+                let i = (acc & mask) as usize;
+                acc >>= w;
+                n_acc -= w;
+                out.push(*dict.get(i).ok_or(bad("h: field index past dictionary"))?);
+            }
+            // The last byte's padding bits are zero.
+            if acc != 0 {
+                return Err(bad("h: field index padding"));
+            }
+            Ok(out)
+        }
+        _ => Err(bad("h: unknown field coding")),
     }
 }
 
@@ -486,10 +631,6 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
     let n_fields = raw.fields.len();
     if n_fields != ctx.format_is_float.len() {
         return Err(bad("h: FORMAT fields differ from the store's"));
-    }
-    // The encoder keeps a pair of per-hap value lists per field.
-    if raw.n_haps as u64 * n_fields as u64 > MAX_HAP_FIELDS {
-        return Err(bad("h: too many haps x fields"));
     }
     let ploidy = (ctx.ploidy as u32).max(1);
     if n_fields > 0 && !raw.n_haps.is_multiple_of(ploidy) {
@@ -565,25 +706,28 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
         indel[i - n_snp].del_len = del_len;
     }
 
-    // Calls and FORMAT values, hap-major, straight into the hot encoder.
-    let mut values: Vec<Vec<u32>> = vec![Vec::new(); n_fields];
-    let mut rds: Vec<Rd> = raw.fields.iter().map(|c| Rd::new(c)).collect();
+    // Calls, hap-major, then each field's values in call order; all go
+    // straight into the hot encoder.
     let (mut car, mut mis) = (HapCalls::default(), HapCalls::default());
     read_calls(&raw.calls, raw.n_haps, n_sites, |h, i| {
         while car.start.len() <= h as usize {
             car.start.push(car.site.len() as u32);
         }
         car.site.push(i);
-        for (f, rd) in rds.iter_mut().enumerate() {
-            values[f].push(if ctx.format_is_float[f] {
-                rd.f32_bits()?
-            } else {
-                unzigzag(rd.u32()?) as u32
-            });
-        }
         Ok(())
     })?;
-    rds.iter().try_for_each(Rd::done)?;
+    let n_calls = car.site.len();
+    // A dictionary column can hold a value per call in 0 bits, so bound the
+    // values decoded here as the plain coding's >= 1 byte per value would.
+    if n_calls as u64 * n_fields as u64 > MAX_RAW_TOTAL {
+        return Err(bad("h: too many calls x fields"));
+    }
+    let values: Vec<Vec<u32>> = raw
+        .fields
+        .iter()
+        .zip(ctx.format_is_float)
+        .map(|(c, &is_float)| read_field(c, is_float, n_calls))
+        .collect::<Result<_, _>>()?;
     if let Some(m) = &raw.missing {
         read_calls(m, raw.n_haps, n_sites, |h, i| {
             while mis.start.len() <= h as usize {
@@ -792,13 +936,145 @@ mod tests {
             n_snp in 0usize..30,
             n_indel in 0usize..30,
             fields in any::<bool>(),
+            few_values in any::<bool>(),
         ) {
-            roundtrip(if fields {
+            let mut c = if fields {
                 gen_chunk_with_fields(seed, n_haps, n_snp, n_indel)
             } else {
                 gen_chunk(seed, n_haps, n_snp, n_indel)
-            });
+            };
+            // Few distinct values, so the dictionary coding wins.
+            if few_values {
+                for f in &mut c.format {
+                    for v in f.values.iter_mut().flatten() {
+                        *v %= 3;
+                    }
+                }
+            }
+            roundtrip(c);
         }
+
+        #[test]
+        fn field_codings_roundtrip(
+            vals in proptest::collection::vec(any::<u32>(), 1..300),
+            alphabet in 1u32..70,
+            wide in any::<bool>(),
+            is_float in any::<bool>(),
+        ) {
+            // Small alphabets (index widths 0..7) or full-range values (up to 32).
+            let vals: Vec<u32> = if wide {
+                vals
+            } else {
+                vals.iter().map(|v| v % alphabet).collect()
+            };
+            for col in [plain_field(&vals, is_float), dict_field(&vals)] {
+                prop_assert_eq!(read_field(&col, is_float, vals.len()).unwrap(), vals.clone());
+            }
+            // The plain coding pins the call count (a dictionary's padding
+            // need not; h_decode takes the count from the calls column).
+            prop_assert!(read_field(&plain_field(&vals, is_float), is_float, vals.len() + 1).is_err());
+            prop_assert_eq!(
+                read_field(&field_column(&vals, is_float, 3).unwrap(), is_float, vals.len()).unwrap(),
+                vals
+            );
+        }
+    }
+
+    #[test]
+    fn field_dictionary_wins_on_repeated_values() {
+        let vals: Vec<u32> = (0..4000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 29).wrapping_mul(0x3c00_1234))
+            .collect();
+        assert_eq!(field_column(&vals, true, 3).unwrap()[0], FIELD_DICT);
+        // Distinct random values: the dictionary costs more than it saves.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let vals: Vec<u32> = (0..4000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u32
+            })
+            .collect();
+        assert_eq!(field_column(&vals, true, 3).unwrap()[0], FIELD_PLAIN);
+        assert!(field_column(&[], false, 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn h_dictionary_field_roundtrip() {
+        let mut c = gen_chunk_with_fields(7, 40, 30, 30);
+        for v in c
+            .format
+            .iter_mut()
+            .flat_map(|f| f.values.iter_mut().flatten())
+        {
+            *v %= 3;
+        }
+        let fx = fixture(c);
+        let hot = encode_chunk(&fx.chunk);
+        with_ctx(&fx, |ctx| {
+            let stored = h_encode(&hot, ctx, 3).unwrap();
+            let raw = Raw::parse(&stored).unwrap();
+            assert!(raw.fields.iter().all(|f| f[0] == FIELD_DICT));
+            assert_eq!(h_decode(&stored, ctx).unwrap(), hot);
+        });
+    }
+
+    #[test]
+    fn field_corrupt_is_error() {
+        let err = |col: &[u8], n: usize| {
+            assert!(
+                matches!(read_field(col, false, n), Err(ChunkError::Corrupt(_))),
+                "{col:?} with {n} calls"
+            )
+        };
+        // Dictionary [10, 11, 12] (width 2), indices 0, 2, 1.
+        let dict3 = |idx: u8| vec![FIELD_DICT, 3, 10, 1, 1, idx];
+        assert_eq!(dict_field(&[10, 12, 11]), dict3(0b01_10_00));
+        assert_eq!(
+            read_field(&dict3(0b01_10_00), false, 3).unwrap(),
+            vec![10, 12, 11]
+        );
+        err(&dict3(0b01_10_11), 3); // index 3 past the dictionary
+        err(&dict3(0b1_01_10_00), 3); // padding bit set
+        err(&[FIELD_DICT, 3, 10, 1, 1], 3); // indices missing
+        err(&[FIELD_DICT, 3, 10, 1, 1, 0, 0], 3); // trailing byte
+        err(&[FIELD_DICT, 0], 2); // empty dictionary
+        err(&[FIELD_DICT, 3, 10, 1, 1, 0], 2); // dictionary larger than the calls
+        err(&[FIELD_DICT, 2, 10, 0, 0], 2); // repeated dictionary value
+        err(&[FIELD_DICT, 2, 0xff, 0xff, 0xff, 0xff, 0x0f, 1, 0], 2); // value overflow
+        err(&[2, 0], 1); // unknown coding
+        err(&[], 1); // no column for a call
+        err(&[FIELD_PLAIN, 0], 0); // a column without calls
+        err(&[FIELD_PLAIN, 0, 0, 0], 1); // float length is checked below
+        assert!(read_field(&[FIELD_PLAIN, 0, 0, 0], true, 1).is_err());
+        assert!(read_field(&[FIELD_PLAIN, 0, 0, 0, 0], true, 1).is_ok());
+    }
+
+    /// Biobank-scale block: 2^20 haps with 9 FORMAT fields decodes (no cap
+    /// on haps x fields; review round 3, minor 1).
+    #[test]
+    fn h_many_haps_times_fields() {
+        let fx = fixture(base(2, vec![], vec![]));
+        let is_float = vec![false; 9];
+        let sl = SiteListLayout::parse(&fx.snp).unwrap();
+        let il = SiteListLayout::parse(&fx.indel).unwrap();
+        let ctx = HCtx {
+            snp: sl.view(&fx.snp),
+            indel: il.view(&fx.indel),
+            snp_rows: None,
+            indel_rows: None,
+            tile_start: TILE,
+            ploidy: 2,
+            format_is_float: &is_float,
+        };
+        let raw = Raw {
+            n_haps: 1 << 20,
+            calls: vec![0; 1 << 20],
+            fields: vec![Vec::new(); 9],
+            ..Raw::default()
+        };
+        h_decode(&raw.pack(3).unwrap(), &ctx).unwrap();
     }
 
     #[test]

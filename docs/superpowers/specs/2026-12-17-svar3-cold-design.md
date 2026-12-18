@@ -152,7 +152,16 @@ Per chunk, columns, each zstd'd separately (column order fixed):
    none (one flag bit).
 4. **Fields**: per FORMAT field, one staged value per carrier call in column
    2's order (the hot `fields` section also stores values for carrier calls
-   only, parent §5.7), zstd'd.
+   only, parent §5.7), zstd'd. A leading byte names the coding, and the
+   writer keeps whichever compresses smaller (ties: plain): **plain** (0;
+   int as zigzag LEB128, float as its 4 little-endian bytes) or
+   **dictionary** (1; LEB128 count of distinct values, the distinct staged
+   values ascending as LEB128 deltas, then each call's index into them in
+   `ceil(log2(count))` bits, LSB-first, zero-padded to a byte). GDC's VAF has
+   about 700 distinct values per chunk: the dictionary cuts its column from
+   11.2 to 7.5 MB on chr22 and decodes without inflating 4 bytes a call
+   (fix round 4). The decoder bounds calls × fields by the raw-size cap, since
+   a one-value dictionary codes a call in 0 bits.
 
 Everything else in the hot chunk (`pos_off`, `key`, `del_len`, `dup`,
 counts, sub-index, `max_del`, `cont_reach`, routing) is derived from the
