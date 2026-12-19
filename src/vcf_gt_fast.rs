@@ -98,10 +98,10 @@ fn load_u64(p: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(p[off..off + 8].try_into().unwrap())
 }
 
-const REF_WORD: u32 = u32::from_le_bytes(*b"0|0\t");
-const REF_WORD2: u64 = (REF_WORD as u64) | ((REF_WORD as u64) << 32);
+const REF_WORD_PHASED: u32 = u32::from_le_bytes(*b"0|0\t");
+const REF_WORD_UNPHASED: u32 = u32::from_le_bytes(*b"0/0\t");
 
-/// Validate one non-`0|0\t` text sample word and record it as an event.
+/// Validate one non-reference-word text sample word and record it as an event.
 /// `false` = not a plain single-digit diploid call.
 #[inline]
 fn push_text(evs: &mut Vec<Ev>, j: usize, w: u32) -> bool {
@@ -123,8 +123,31 @@ fn push_text(evs: &mut Vec<Ev>, j: usize, w: u32) -> bool {
     }
 }
 
+/// The spelling of hom-ref (`0|0\t` vs `0/0\t`) that dominates the first
+/// samples of the record; only a speed heuristic, never affects the result.
+fn pick_ref_word(region: &[u8], n: usize) -> u32 {
+    let head = (n - 1).min(16);
+    let unphased = (0..head)
+        .filter(|&j| load_u32(region, 4 * j) == REF_WORD_UNPHASED)
+        .count();
+    let phased = (0..head)
+        .filter(|&j| load_u32(region, 4 * j) == REF_WORD_PHASED)
+        .count();
+    if unphased > phased {
+        REF_WORD_UNPHASED
+    } else {
+        REF_WORD_PHASED
+    }
+}
+
 /// Scan `n` diploid GT sample columns of a text VCF line (`region` is the
-/// bytes after `FORMAT\t`, with no trailing newline) for non-`0|0` samples.
+/// bytes after `FORMAT\t`, with no trailing newline) for samples that are not
+/// hom-ref.
+///
+/// The fast-skipped "reference word" is whichever of `0/0\t` / `0|0\t`
+/// dominates the first samples ([`pick_ref_word`]), so unphased files keep the SWAR skip. Samples spelled the
+/// other way are merely decoded as (harmless, all-ref) events, so a record
+/// mixing both spellings is still decoded exactly.
 ///
 /// Every sample must be exactly `a<sep>b` with single-character alleles; since
 /// every checked 4-byte window then ends in a tab and the total length is
@@ -135,17 +158,19 @@ pub fn scan_text(region: &[u8], n: usize, evs: &mut Vec<Ev>) -> bool {
         return false;
     }
     let full = n - 1;
+    let ref_word = pick_ref_word(region, n);
+    let ref_word2 = (ref_word as u64) | ((ref_word as u64) << 32);
     let mut j = 0usize;
     while j + 16 <= full {
         let p = &region[4 * j..4 * j + 64];
         let mut acc = 0u64;
         for k in 0..8 {
-            acc |= load_u64(p, 8 * k) ^ REF_WORD2;
+            acc |= load_u64(p, 8 * k) ^ ref_word2;
         }
         if acc != 0 {
             for k in 0..16 {
                 let w = load_u32(p, 4 * k);
-                if w != REF_WORD && !push_text(evs, j + k, w) {
+                if w != ref_word && !push_text(evs, j + k, w) {
                     return false;
                 }
             }
@@ -154,7 +179,7 @@ pub fn scan_text(region: &[u8], n: usize, evs: &mut Vec<Ev>) -> bool {
     }
     while j < full {
         let w = load_u32(region, 4 * j);
-        if w != REF_WORD && !push_text(evs, j, w) {
+        if w != ref_word && !push_text(evs, j, w) {
             return false;
         }
         j += 1;
@@ -162,7 +187,7 @@ pub fn scan_text(region: &[u8], n: usize, evs: &mut Vec<Ev>) -> bool {
     // The last sample has no trailing tab; supply it.
     let last = &region[4 * full..];
     let w = u32::from_le_bytes([last[0], last[1], last[2], b'\t']);
-    w == REF_WORD || push_text(evs, full, w)
+    w == ref_word || push_text(evs, full, w)
 }
 
 #[inline]
@@ -758,6 +783,33 @@ mod tests {
                 unphased: true
             }
         );
+    }
+
+    #[test]
+    fn unphased_ref_rows_stay_sparse() {
+        // 128 columns of 0/0 with one het: the SWAR skip must treat 0/0 as ref.
+        let mut s = vec!["0/0"; 128];
+        s[70] = "0/1";
+        let region = text(&s);
+        let mut evs = Vec::new();
+        assert!(scan_text(&region, 128, &mut evs));
+        assert_eq!(evs.len(), 1);
+        // Mixed spellings: the other spelling is an (all-ref) event, decoded exactly.
+        let mut m = vec!["0/0"; 40];
+        m[3] = "0|0";
+        m[20] = "1|1";
+        m[39] = "0|0";
+        let region = text(&m);
+        assert!(scan_text(&region, 40, &mut evs));
+        let map = SampleMap::new(&(0..40).collect::<Vec<_>>(), 40).unwrap();
+        let c = events_to_calls(&evs, &map, &mut PhaseFlags::default(), &mut Vec::new());
+        assert_eq!(c.iter_non_ref().collect::<Vec<_>>(), vec![(40, 1), (41, 1)]);
+        let mut p = vec!["0|0"; 40];
+        p[0] = "0/0";
+        p[7] = "0/1";
+        assert!(scan_text(&text(&p), 40, &mut evs));
+        let c = events_to_calls(&evs, &map, &mut PhaseFlags::default(), &mut Vec::new());
+        assert_eq!(c.iter_non_ref().collect::<Vec<_>>(), vec![(15, 1)]);
     }
 
     #[test]

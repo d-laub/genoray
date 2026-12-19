@@ -226,11 +226,14 @@ impl HapSet {
 
     /// The set of strictly ascending `ids` over `n_haps` haps, in the
     /// smaller representation (as [`Self::from_bits`]).
-    pub fn from_sorted(ids: Vec<u32>, n_haps: u32) -> Self {
+    pub fn from_sorted(mut ids: Vec<u32>, n_haps: u32) -> Self {
         debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
         debug_assert!(ids.last().is_none_or(|&h| h < n_haps));
         let n_words = (n_haps as usize).div_ceil(64);
         if 4 * ids.len() <= n_words * 8 {
+            // `approx_bytes` counts `len`; collected lists may carry up to 2x
+            // spare capacity.
+            ids.shrink_to_fit();
             return HapSet::List(ids);
         }
         let mut words = vec![0u64; n_words];

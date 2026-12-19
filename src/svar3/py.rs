@@ -186,8 +186,14 @@ fn plan_chunk_and_workers(
         backlog,
         units: None,
     };
-    let chunk_size = requested_chunk
-        .unwrap_or_else(|| crate::budget::derive_chunk_size(&inp, per_variant_bytes, max_chunk));
+    let chunk_size = requested_chunk.unwrap_or_else(|| {
+        crate::budget::derive_chunk_size(
+            &inp,
+            per_variant_bytes,
+            max_chunk,
+            byte_units && max_contig_records.is_some(),
+        )
+    });
     let resident = max_contig_records.map_or(chunk_size, |m| chunk_size.min(m));
     inp.chunk_bytes = per_variant_bytes * resident as u64;
     // Byte-balanced shard units (and a backlog sized to them) need the
@@ -2003,6 +2009,38 @@ impl PyContigReader3 {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Biobank shape with byte-sized units: the chunk is derived with the
+    /// unit-sized backlog charged, so the derived reader count survives the
+    /// final `memory_fits` and an explicit request for it is honoured.
+    #[test]
+    fn byte_units_derived_chunk_agrees_with_final_fit() {
+        let pvb = per_variant_bytes(1_000_000, 2, 0);
+        let plan = |workers: Option<usize>| {
+            let requested = crate::tuning::TuningIn {
+                reader_workers: workers,
+                ..Default::default()
+            };
+            plan_chunk_and_workers(
+                119,
+                1,
+                1_000_000,
+                pvb,
+                Some(1_000_000_000_000),
+                &requested,
+                None,
+                25_000,
+                Some(15_000_000),
+                crate::budget::RamLaw::VCF,
+                crate::budget::BacklogGate::Enforced,
+                true,
+            )
+        };
+        let (_, _, derived) = plan(None).expect("default plan fits");
+        assert_eq!(derived.reader_workers, 88);
+        let (_, _, explicit) = plan(Some(88)).expect("explicit w=88 is honoured");
+        assert_eq!(explicit.reader_workers, 88);
+    }
 
     thread_local! {
         static PRINTED: Cell<u32> = const { Cell::new(0) };
