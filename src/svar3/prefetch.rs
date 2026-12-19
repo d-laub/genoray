@@ -50,16 +50,16 @@ fn io_pool() -> &'static rayon::ThreadPool {
 
 /// Whether every page of `[s, e)` of `map` is in the page cache.
 fn resident(map: &Mmap, s: u64, e: u64) -> bool {
-    let s = s & !(PAGE - 1);
-    let n = (e - s).div_ceil(PAGE) as usize;
+    let s = s & !(page() - 1);
+    let n = (e - s).div_ceil(page()) as usize;
     let mut v = vec![0u8; n];
-    // SAFETY: `[s, s + n * PAGE)` lies in the mapping (`e` is a chunk end,
+    // SAFETY: `[s, s + n * page())` lies in the mapping (`e` is a chunk end,
     // within the committed file) and `v` has one byte per page.
     let r = unsafe {
         libc::mincore(
             map.as_ptr().add(s as usize) as *mut _,
-            n * PAGE as usize,
-            v.as_mut_ptr(),
+            n * page() as usize,
+            v.as_mut_ptr().cast(),
         )
     };
     r == 0 && v.iter().all(|b| b & 1 == 1)
@@ -122,7 +122,16 @@ pub(crate) const BATCH_BUDGET: u64 = 1 << 30;
 /// Tiles a stream prefetches ahead of the one it is decoding.
 pub(crate) const STREAM_LOOKAHEAD: u64 = 2;
 
-const PAGE: u64 = 4096;
+/// The OS page size: `mincore`/`madvise` need page-aligned addresses, and it
+/// is 16 KiB on Apple silicon, so it cannot be a 4 KiB constant.
+fn page() -> u64 {
+    static PAGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // SAFETY: `sysconf` has no preconditions.
+    *PAGE.get_or_init(|| match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        n if n > 0 => n as u64,
+        _ => 4096,
+    })
+}
 
 /// Sort `spans` (`[start, end)` byte ranges) and merge those closer than
 /// `gap` bytes; returns them in file order.
@@ -142,7 +151,7 @@ pub(crate) fn coalesce(mut spans: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> 
 fn willneed(map: &Mmap, spans: &[(u64, u64)], mut budget: u64) -> io::Result<()> {
     for &(s, e) in spans {
         // madvise wants a page-aligned start.
-        let s = s & !(PAGE - 1);
+        let s = s & !(page() - 1);
         let e = e.min(map.len() as u64);
         if e <= s {
             continue;
@@ -171,7 +180,7 @@ impl ContigReader3 {
             return;
         }
         if let Some(m) = &self.chunks.map {
-            let spans = coalesce(spans, PAGE);
+            let spans = coalesce(spans, page());
             let _ = willneed(m, &spans, BATCH_BUDGET);
         }
     }
