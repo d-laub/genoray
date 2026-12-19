@@ -1887,6 +1887,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::py_query::PyContigReader>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyContigReader3>()?;
+    m.add_class::<svar3::py::PyMeta3>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyChunkCache3>()?;
     m.add_class::<crate::py_query_ranges::PyRangesQuery>()?;

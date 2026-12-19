@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1318,6 +1319,56 @@ impl PyChunkCache3 {
     }
 }
 
+/// A store's parsed `meta.json`, shared by every contig reader opened from
+/// it (one parse per `SparseVar3`, not one per contig). Sample names are
+/// held apart from the shared `Meta3` (which has them emptied), so the
+/// Python layer can read the rest of the metadata as small JSON and fetch
+/// the names only when it needs them.
+#[pyclass]
+pub struct PyMeta3 {
+    meta: Arc<Meta3>,
+    samples: Vec<String>,
+}
+
+#[pymethods]
+impl PyMeta3 {
+    /// Parse and check `store/meta.json` (format major, required features);
+    /// `OSError` naming the problem.
+    #[staticmethod]
+    fn load(store: String) -> PyResult<Self> {
+        let mut meta = guard(|| Meta3::load(Path::new(&store)))?
+            .map_err(|e| PyIOError::new_err(format!("cannot read meta.json of {store}: {e}")))?;
+        let samples = std::mem::take(&mut meta.samples);
+        Ok(Self {
+            meta: Arc::new(meta),
+            samples,
+        })
+    }
+
+    /// The metadata as JSON, with `samples` emptied (see `n_samples` and
+    /// `samples`).
+    fn json(&self) -> PyResult<String> {
+        serde_json::to_string(&*self.meta).map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    #[getter]
+    fn n_samples(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Sample names in store order.
+    fn samples(&self) -> Vec<String> {
+        self.samples.clone()
+    }
+
+    /// `Meta3::load` calls so far in this process. Test hook.
+    #[staticmethod]
+    #[pyo3(name = "_load_count")]
+    fn load_count() -> usize {
+        super::meta::load_count()
+    }
+}
+
 #[pymethods]
 impl PyContigReader3 {
     /// `verify_checksums`: check each chunk's CRC-32 on first read
@@ -1327,12 +1378,13 @@ impl PyContigReader3 {
     /// decoded chunks per concurrent task beyond its budget); omitted: a
     /// private default-budget cache (one reader used alone).
     #[new]
-    #[pyo3(signature = (store, contig, cache=None, verify_checksums=false))]
+    #[pyo3(signature = (store, contig, cache=None, verify_checksums=false, meta=None))]
     fn new(
         store: String,
         contig: String,
         cache: Option<PyRef<'_, PyChunkCache3>>,
         verify_checksums: bool,
+        meta: Option<PyRef<'_, PyMeta3>>,
     ) -> PyResult<Self> {
         let store = Path::new(&store);
         // Guarded as a backstop: `Meta3::load` / `ContigReader3::open` return
@@ -1340,8 +1392,13 @@ impl PyContigReader3 {
         // index raises `OSError` through the `map_err`s below); the guard
         // only catches a missed check so it cannot panic across the FFI
         // boundary.
-        let meta = guard(|| Meta3::load(store))?
-            .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
+        let meta = match meta {
+            Some(m) => Arc::clone(&m.meta),
+            None => Arc::new(
+                guard(|| Meta3::load(store))?
+                    .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?,
+            ),
+        };
         let opts = OpenOptions3 {
             verify_checksums,
             cache: cache.map_or_else(|| OpenOptions3::default().cache, |c| c.0.clone()),
