@@ -120,6 +120,9 @@ pub mod svar2_view;
 pub mod tuning;
 pub mod types;
 #[cfg(feature = "conversion")]
+#[doc(hidden)]
+pub mod vcf_gt_fast;
+#[cfg(feature = "conversion")]
 pub mod vcf_list_reader;
 #[cfg(feature = "conversion")]
 pub mod vcf_reader;
@@ -1833,6 +1836,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(run_pgen_conversion_pipeline, m)?)?;
     #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(vcf_gt_fast::_debug_force_htslib_gt, m)?)?;
+    #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(run_slice_view, m)?)?;
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(svar2_variant_stats, m)?)?;
@@ -1887,6 +1892,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::py_query::PyContigReader>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyContigReader3>()?;
+    m.add_class::<svar3::py::PyMeta3>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyChunkCache3>()?;
     m.add_class::<crate::py_query_ranges::PyRangesQuery>()?;

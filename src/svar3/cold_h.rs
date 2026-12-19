@@ -50,14 +50,35 @@ use super::cold::MAX_HOT;
 use super::hapdict::{MAX_LOG2_S, MIN_LOG2_S};
 use super::sitelist::SiteList;
 
+/// Rows `base..base + rows.len()` of a site list as plain `(pos, key)`:
+/// the part of a list the decoder may read without touching the compact
+/// form. A row outside the window is read from the compact list.
+#[derive(Debug, Clone, Copy)]
+pub struct PlainWindow<'a> {
+    pub base: usize,
+    pub rows: &'a [(u32, u32)],
+}
+
+impl<'a> PlainWindow<'a> {
+    /// A whole list.
+    pub fn whole(rows: &'a [(u32, u32)]) -> Self {
+        PlainWindow { base: 0, rows }
+    }
+
+    /// Row `row`, if in the window.
+    fn get(&self, row: usize) -> Option<(u32, u32)> {
+        self.rows.get(row.checked_sub(self.base)?).copied()
+    }
+}
+
 /// Per-chunk context H needs from the store: the chunk's callset site lists
 /// and what the caller knows about the chunk.
 pub struct HCtx<'a> {
     pub snp: SiteList<'a>,
     pub indel: SiteList<'a>,
     /// The lists as plain rows when the decoder may use them.
-    pub snp_rows: Option<&'a [(u32, u32)]>,
-    pub indel_rows: Option<&'a [(u32, u32)]>,
+    pub snp_rows: Option<PlainWindow<'a>>,
+    pub indel_rows: Option<PlainWindow<'a>>,
     pub tile_start: u32,
     pub ploidy: u8,
     pub format_is_float: &'a [bool],
@@ -325,24 +346,25 @@ impl Raw {
 
 /// `(pos, key, dup)` of site-list row `row`. Duplicate (pos, key) rows are
 /// adjacent, so `dup` is 0 unless the previous row repeats this one; only then
-/// is the run's start searched for. `plain` (the list as `(pos, key)` rows)
-/// saves the compact list's several cache lines per row, which dominate chunk
-/// decode.
+/// is the run's start searched for. `plain` (a window of the list as
+/// `(pos, key)` rows) saves the compact list's several cache lines per row,
+/// which dominate chunk decode; a row outside it is read compact. A window
+/// starts at a position boundary, so a run never straddles its start.
 fn row_site(
     list: &SiteList,
-    plain: Option<&[(u32, u32)]>,
+    plain: Option<PlainWindow>,
     row: u32,
 ) -> Result<(u32, u32, u32), ChunkError> {
     let row = row as usize;
     if row >= list.n_rows() {
         return Err(bad("h: row past site list"));
     }
-    if let Some(p) = plain.filter(|p| p.len() == list.n_rows()) {
-        let (pos, key) = p[row];
+    if let Some((w, (pos, key))) = plain.and_then(|w| Some((w, w.get(row)?))) {
         // Equal rows are adjacent in a sorted list: `dup` is the offset into
         // the run, found by bisection only when the previous row repeats.
-        let dup = if row > 0 && p[row - 1] == (pos, key) {
-            row.checked_sub(p[..row].partition_point(|x| *x < (pos, key)))
+        let at = row - w.base;
+        let dup = if at > 0 && w.rows[at - 1] == (pos, key) {
+            at.checked_sub(w.rows[..at].partition_point(|x| *x < (pos, key)))
                 .ok_or(bad("h: site list"))?
         } else {
             0
@@ -709,7 +731,7 @@ pub fn h_decode(stored: &[u8], ctx: &HCtx) -> Result<Vec<u8>, ChunkError> {
     let mut r = Rd::new(&raw.sites);
     let originals = |r: &mut Rd,
                      list: &SiteList,
-                     plain: Option<&[(u32, u32)]>,
+                     plain: Option<PlainWindow>,
                      n: u32|
      -> Result<Vec<SiteIn>, ChunkError> {
         let mut row = 0u32;
@@ -920,7 +942,10 @@ mod tests {
         };
         let (sp, ip) = (sv.decode_pairs(), iv.decode_pairs());
         f(&ctx(None, None));
-        f(&ctx(Some(&sp), Some(&ip)))
+        f(&ctx(
+            Some(PlainWindow::whole(&sp)),
+            Some(PlainWindow::whole(&ip)),
+        ))
     }
 
     #[test]
@@ -934,17 +959,34 @@ mod tests {
         let plain: Vec<(u32, u32)> = p.into_iter().zip(k).collect();
         for row in 0..pos.len() as u32 {
             assert_eq!(
-                row_site(&v, Some(&plain), row).unwrap(),
+                row_site(&v, Some(PlainWindow::whole(&plain)), row).unwrap(),
                 row_site(&v, None, row).unwrap()
             );
         }
-        assert!(row_site(&v, Some(&plain), 7).is_err());
+        assert!(row_site(&v, Some(PlainWindow::whole(&plain)), 7).is_err());
+        // Every position-aligned window answers like the compact list, rows
+        // outside it included (they fall back).
+        for lo in (0..=pos.len()).filter(|&i| i == 0 || i == pos.len() || pos[i - 1] != pos[i]) {
+            for hi in lo..=pos.len() {
+                let w = PlainWindow {
+                    base: lo,
+                    rows: &plain[lo..hi],
+                };
+                for row in 0..pos.len() as u32 {
+                    assert_eq!(
+                        row_site(&v, Some(w), row).unwrap(),
+                        row_site(&v, None, row).unwrap(),
+                        "window {lo}..{hi} row {row}"
+                    );
+                }
+            }
+        }
         // An unsorted plain list (as long as the compact one, so it is used)
         // errs or answers; it never underflows or hangs.
         let bad_plain = vec![(5, 1), (3, 1), (5, 1), (5, 1), (9, 3), (1, 1), (1, 1)];
         assert_eq!(bad_plain.len(), v.n_rows());
         for row in 0..bad_plain.len() as u32 {
-            let _ = row_site(&v, Some(&bad_plain), row);
+            let _ = row_site(&v, Some(PlainWindow::whole(&bad_plain)), row);
         }
     }
 

@@ -467,6 +467,26 @@ def test_plain_rows_are_evicted_not_first_come(hot, tmp_path):
     _assert_same(_snapshot(hot, fields), _snapshot(small, fields))
 
 
+def test_plain_windows_build_for_lists_over_the_plain_share(hot, tmp_path):
+    """A site list larger than the whole plain share still gets plain rows,
+    tile window by tile window, within the budget; reads match hot."""
+    out = hot.compress(tmp_path / "c.svar3", codecs=("H",))
+    fields = _fields(hot)
+    probe = SparseVar3(out, chunk_cache="512MiB").with_fields(fields)
+    want = _snapshot(hot, fields)
+    _assert_same(want, _snapshot(probe, fields))
+    owners, total, builds = probe._cache._plain_stats()
+    per_contig = total // len(owners)
+    # The plain share (half the budget) is below one contig's list, but holds
+    # a window or several.
+    budget = per_contig
+    small = SparseVar3(out, chunk_cache=budget).with_fields(fields)
+    _assert_same(want, _snapshot(small, fields))
+    _, plain, built = small._cache._plain_stats()
+    assert built > 0 and 0 < plain <= budget // 2, (built, plain, budget)
+    assert small._cache._resident_bytes() <= budget
+
+
 def _two_callset_cold(vcfs, tmp_path) -> tuple[SparseVar3, Path]:
     hot = _write(tmp_path / "h.svar3", vcfs["gt"])
     with pytest.warns(SparseVar3AppendWarning):
@@ -475,12 +495,13 @@ def _two_callset_cold(vcfs, tmp_path) -> tuple[SparseVar3, Path]:
 
 
 def _plain_total(out: Path) -> tuple[int, int]:
-    """(bytes, count) of every plain site list of the store."""
+    """(bytes, builds) of every plain-row window of the store (one per tile,
+    callset and class; empty windows are never built)."""
     probe = SparseVar3(out, chunk_cache="512MiB")
     for c in probe.contigs:
         probe.decode(c, [(0, 1300)])
     _, total, n_lists = probe._cache._plain_stats()
-    assert n_lists == 2 * 2 * len(probe.contigs), "every list was built once"
+    assert n_lists >= 2 * len(probe.contigs), "every window was built once"
     return total, n_lists
 
 

@@ -106,6 +106,12 @@ required-features = ["conversion"]
 name = "bench_dense2sparse"
 required-features = ["conversion"]
 
+# Reader CPU per record, fast GT route vs htslib (see vcf_gt_fast.rs); prints a
+# digest of the packed output so the two routes can be compared byte for byte.
+[[bin]]
+name = "bench_vcf_decode"
+required-features = ["conversion"]
+
 # The SVAR3 read core is query-only, but its tests build stores with the writer.
 [[test]]
 name = "test_svar3_query"

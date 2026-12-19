@@ -18,6 +18,12 @@ pub struct WorkUnit {
     pub ordinal: usize,
 }
 
+/// Floor on a work unit's owned span (bp): `100 * L_MAX`. Each unit re-decodes
+/// `L_MAX` bp of fetch padding on both sides, so a unit at least 100 `L_MAX`
+/// long keeps that padding at or below 2% of its decode, however small a
+/// chunk size (and so a span derived from it) the planner picks.
+pub const MIN_UNIT_SPAN_BP: u32 = 100 * crate::normalize::L_MAX;
+
 /// How many `chunk_size`-record chunks one work unit should cover.
 ///
 /// This is the knob that trades indexed-fetch padding against reorder-frontier
