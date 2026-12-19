@@ -187,8 +187,17 @@ use super::meta::Meta3;
 use super::site_ids::SiteIdLayout;
 use super::site_table::SbCursor;
 use super::sitelist::{RowCursor, SiteList, SiteListLayout};
+
+#[path = "prefetch.rs"]
+mod prefetch;
 use crate::field::{FieldCategory, StorageDtype};
 use crate::field_finalize::{ResolvedField, encode};
+pub use prefetch::IoMode;
+pub(crate) use prefetch::STREAM_LOOKAHEAD;
+
+/// Stored bytes of the chunks one [`ContigReader3::verify_checksums`] batch checks
+/// while the next batch is prefetched.
+const VERIFY_BATCH_BYTES: u64 = 256 << 20;
 
 /// Chunk views parsed by one [`HapOut`] are kept up to this many at a time
 /// (consecutive cells usually share region and block, so the same chunks).
@@ -1009,6 +1018,9 @@ pub struct OpenOptions3 {
     /// eviction, so peak memory can exceed it by that much per concurrent
     /// task.
     pub cache: Arc<ChunkCache>,
+    /// How `chunks.bin` pages are pulled in ([`IoMode`]; default
+    /// [`IoMode::Prefetch`]).
+    pub io: IoMode,
 }
 
 impl Default for OpenOptions3 {
@@ -1016,6 +1028,7 @@ impl Default for OpenOptions3 {
         OpenOptions3 {
             verify_checksums: false,
             cache: Arc::new(ChunkCache::new(512 << 20)),
+            io: IoMode::default(),
         }
     }
 }
@@ -1091,6 +1104,10 @@ pub struct ContigReader3 {
     chunks: Bytes,
     chunk_offset: Bytes,
     chunk_len: Bytes,
+    /// Readahead policy for `chunks.bin` ([`IoMode`]).
+    io: IoMode,
+    /// Rows recently found resident in the page cache (prefetch).
+    warm: prefetch::WarmRows,
     /// `chunk_codec.bin` (one codec id per row), if the store has it; absent
     /// means every chunk is hot.
     chunk_codec: Option<Bytes>,
@@ -1465,7 +1482,9 @@ impl ContigReader3 {
         let site_ids_undeclared = callsets.len() > 1
             && !meta.has_site_ids_map()
             && p.site_ids_bin(callsets.len()).exists();
-        Ok(ContigReader3 {
+        let reader = ContigReader3 {
+            io: opts.io,
+            warm: prefetch::WarmRows::default(),
             site_ids,
             site_ids_undeclared,
             contig: contig.to_string(),
@@ -1503,7 +1522,12 @@ impl ContigReader3 {
             pat_warm: (0..rows)
                 .map(|_| std::sync::atomic::AtomicBool::new(false))
                 .collect(),
-        })
+        };
+        if reader.prefetching() {
+            // Advice is best effort (like every other prefetch hint).
+            let _ = reader.advise_chunks_random(true);
+        }
+        Ok(reader)
     }
 
     /// Whether the store has `ilen_prefix.bin` (written with
@@ -1786,17 +1810,32 @@ impl ContigReader3 {
         };
         let crc = crc.get();
         let rows = self.n_rows();
-        let bad = (0..rows as usize)
-            .into_par_iter()
-            .with_min_len(64)
-            .filter_map(|row| {
-                let row = row as u64;
-                self.hot_chunk(row)
-                    .and_then(|b| self.check_crc(crc, row, &b))
-                    .err()
-                    .map(|e| (row, e))
-            })
-            .min_by_key(|(row, _)| *row);
+        // File order, one batch ahead: the scan is sequential over the file.
+        let batches = self.row_batches(VERIFY_BATCH_BYTES);
+        // Every batch is scanned so the lowest bad row is the one reported.
+        let mut bad: Option<(u64, ReadError)> = None;
+        for (i, batch) in batches.iter().enumerate() {
+            if i == 0 {
+                self.prefetch_rows(batch);
+            }
+            if let Some(next) = batches.get(i + 1) {
+                self.prefetch_rows(next);
+            }
+            let found = batch
+                .par_iter()
+                .with_min_len(64)
+                .filter_map(|&row| {
+                    self.hot_chunk(row)
+                        .and_then(|b| self.check_crc(crc, row, &b))
+                        .err()
+                        .map(|e| (row, e))
+                })
+                .min_by_key(|(row, _)| *row);
+            bad = match (bad, found) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            };
+        }
         if let Some((_, e)) = bad {
             return Err(invalid(e.to_string()));
         }
@@ -2054,6 +2093,7 @@ impl ContigReader3 {
         cells: &[(u32, u32)],
         regions: &[(u32, u32)],
     ) -> Result<Vec<i32>, ReadError> {
+        self.prefetch_batch(cells, regions);
         let per_task = cells
             .len()
             .div_ceil(rayon::current_num_threads() * 4)
@@ -2389,6 +2429,10 @@ impl ContigReader3 {
         let qe_scan = (qe as u64).max(qs as u64 + 1);
         let t_size = self.tile_size as u64;
         let overlaps = |pos: u64, del_len: u32| site_in(overlap, pos, del_len, qs, qe);
+        self.prefetch_tiles(
+            0..self.block_ntiles.len(),
+            qs as u64 / t_size..(qe_scan - 1) / t_size + 1,
+        );
         for (b, &nt) in self.block_ntiles.iter().enumerate() {
             let t_lo = qs as u64 / t_size;
             if t_lo >= nt as u64 {
@@ -2516,6 +2560,7 @@ impl ContigReader3 {
         };
         let sel = self.selection(fields);
         let sizes: Vec<usize> = sel.iter().map(|s| s.itemsize).collect();
+        self.prefetch_batch(cells, regions);
         let per_task = cells
             .len()
             .div_ceil(rayon::current_num_threads() * 4)
@@ -3107,6 +3152,7 @@ impl ContigReader3 {
             ids: true,
         };
         let n = cells.len();
+        self.prefetch_batch(cells, regions);
         let order: Vec<u32> = if q.sort_cells {
             let t_size = self.tile_size;
             // chunks.bin file order: chunk rows are block-major (`row =
@@ -3446,6 +3492,13 @@ impl ContigReader3 {
                     .take_while(|tile| tile.0 < nt)
                     .map(|&tile| (b, tile)),
             );
+        }
+        if self.prefetching() {
+            let rows: Vec<u64> = tasks
+                .iter()
+                .map(|&(b, (t, _, _))| self.block_row_start[b] + t as u64)
+                .collect();
+            self.prefetch_rows(&rows);
         }
         let slab = SlabOut {
             ptr: out.as_mut_ptr(),
@@ -4041,6 +4094,7 @@ mod tests {
             let opts = OpenOptions3 {
                 verify_checksums: verify,
                 cache: Arc::new(ChunkCache::new(cache)),
+                ..OpenOptions3::default()
             };
             ContigReader3::open_with(store, "chr1", meta, opts).unwrap()
         }
@@ -4105,6 +4159,62 @@ mod tests {
             }
         }
 
+        /// Prefetch only changes what is resident: both [`IoMode`]s, with the
+        /// whole plan forced on warm pages, read the same batch on hot,
+        /// cold (Z, H, mixed) rows, sparse or whole-block.
+        #[test]
+        fn io_modes_read_equal() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let open = |store: &Path, meta: &Meta3, io| {
+                let opts = OpenOptions3 {
+                    io,
+                    ..OpenOptions3::default()
+                };
+                ContigReader3::open_with(store, "chr1", meta, opts).unwrap()
+            };
+            let mut stores = vec![("hot".to_string(), hot.clone(), meta.clone())];
+            for (name, pick) in [
+                ("z", (|_| Codec::Z) as fn(u64) -> Codec),
+                ("h", |_| Codec::H),
+                ("mixed", |row| {
+                    [Codec::Hot, Codec::Z, Codec::H][row as usize % 3]
+                }),
+            ] {
+                let dst = tmp.path().join(name);
+                let m = recode_store(&hot, &meta, &dst, pick);
+                stores.push((name.to_string(), dst, m));
+            }
+            for (name, store, m) in &stores {
+                let plain = open(store, m, IoMode::Mmap);
+                let pf = open(store, m, IoMode::Prefetch);
+                let n = plain.n_haps();
+                let regions = [(0u32, 50u32), (40, 400), (0, 1000), (120, 121)];
+                // Sparse (every 3rd hap) and whole-block (all haps) cells.
+                for step in [3usize, 1] {
+                    let cells: Vec<(u32, u32)> = (0..regions.len() as u32)
+                        .flat_map(|r| (0..n).step_by(step).map(move |h| (r, h)))
+                        .collect();
+                    pf.prefetch_batch_with(&cells, &regions, false);
+                    pf.prefetch_batch(&cells, &regions);
+                    let want = plain.query_batch(&cells, &regions, true).unwrap();
+                    let got = pf.query_batch(&cells, &regions, true).unwrap();
+                    assert_eq!(got, want, "{name} step {step}");
+                    assert_eq!(
+                        pf.region_ilen_batch(&cells, &regions).unwrap(),
+                        plain.region_ilen_batch(&cells, &regions).unwrap(),
+                        "{name} ilen"
+                    );
+                }
+                assert_eq!(pf.verify_checksums().unwrap(), 7, "{name}");
+                assert_eq!(
+                    pf.site_counts(0, 1000).unwrap(),
+                    plain.site_counts(0, 1000).unwrap(),
+                    "{name}"
+                );
+            }
+        }
+
         #[test]
         fn reader_opens_zst_site_lists() {
             let tmp = tempfile::tempdir().unwrap();
@@ -4147,6 +4257,7 @@ mod tests {
             let opts = OpenOptions3 {
                 verify_checksums: false,
                 cache: Arc::new(ChunkCache::new(1 << 20)),
+                ..OpenOptions3::default()
             };
             ContigReader3::open_with(store, "chr1", meta, opts)
                 .expect_err("open must fail")

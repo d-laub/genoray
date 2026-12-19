@@ -23,8 +23,8 @@ use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
 use crate::svar3::reader::{
-    BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, OpenOptions3, Overlap, ReadError,
-    SiteTable, SlabLayout,
+    BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, IoMode, OpenOptions3, Overlap,
+    ReadError, SiteTable, SlabLayout,
 };
 use crate::svar3::write::{WriteParams, append_callset, convert};
 
@@ -1326,14 +1326,26 @@ impl PyContigReader3 {
     /// (`OpenOptions3::cache`; per-query view caches can pin up to 64
     /// decoded chunks per concurrent task beyond its budget); omitted: a
     /// private default-budget cache (one reader used alone).
+    /// `io`: `"prefetch"` (default; `MADV_RANDOM` plus explicit WILLNEED of
+    /// the spans a batch or stream reads) or `"mmap"` (kernel readahead).
     #[new]
-    #[pyo3(signature = (store, contig, cache=None, verify_checksums=false))]
+    #[pyo3(signature = (store, contig, cache=None, verify_checksums=false, io="prefetch"))]
     fn new(
         store: String,
         contig: String,
         cache: Option<PyRef<'_, PyChunkCache3>>,
         verify_checksums: bool,
+        io: &str,
     ) -> PyResult<Self> {
+        let io = match io {
+            "prefetch" => IoMode::Prefetch,
+            "mmap" => IoMode::Mmap,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "io must be \"prefetch\" or \"mmap\", got {other:?}"
+                )));
+            }
+        };
         let store = Path::new(&store);
         // Guarded as a backstop: `Meta3::load` / `ContigReader3::open` return
         // `io::Error` for the corruption they detect (a bad meta.json or
@@ -1345,6 +1357,7 @@ impl PyContigReader3 {
         let opts = OpenOptions3 {
             verify_checksums,
             cache: cache.map_or_else(|| OpenOptions3::default().cache, |c| c.0.clone()),
+            io,
         };
         let inner = guard(|| ContigReader3::open_with(store, &contig, &meta, opts))?.map_err(
             |e| match e.kind() {

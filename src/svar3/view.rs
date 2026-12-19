@@ -71,7 +71,7 @@ use crate::nrvk::LongAlleleTableWriter;
 use super::chunk::{CallKind, CallLoc, Class};
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
-use super::reader::{ContigReader3, Overlap};
+use super::reader::{ContigReader3, Overlap, STREAM_LOOKAHEAD};
 use super::site_table::SbCursor;
 use super::sitelist;
 use super::tile::{HapSet, SiteFormat, Tile, Tiler};
@@ -917,7 +917,21 @@ fn view_contig(
             want_missing: recorded,
         };
         let n_fmt = fmt_cols.len();
-        for (t, span) in tile_spans(atoms, tile_size) {
+        let spans = tile_spans(atoms, tile_size);
+        let plan_blocks = || vc.plan.iter().map(|&(b, _)| b);
+        for (i, (t, span)) in spans.iter().cloned().enumerate() {
+            // Two tiles ahead of the one being decoded (the first step also
+            // asks for the tile itself).
+            let ahead = |k: usize| spans.get(k).map(|s| s.0 as u64);
+            if i == 0 {
+                for k in 0..=STREAM_LOOKAHEAD as usize {
+                    if let Some(t) = ahead(k) {
+                        reader.prefetch_tiles(plan_blocks(), t..t + 1);
+                    }
+                }
+            } else if let Some(t) = ahead(i + STREAM_LOOKAHEAD as usize) {
+                reader.prefetch_tiles(plan_blocks(), t..t + 1);
+            }
             let tile_ids = if ids.is_empty() {
                 &[][..]
             } else {
