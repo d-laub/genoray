@@ -23,8 +23,14 @@ CALLS = ["0|0"] * 12 + [
 
 
 def _make_vcf(
-    path: Path, rng: np.random.Generator, haploid_row: bool, dp: bool = False
+    path: Path,
+    rng: np.random.Generator,
+    haploid_row: bool,
+    dp: bool = False,
+    phasing: str = "phased",
 ) -> Path:
+    """`phasing`: "phased" (`0|0` ref), "unphased" (all `/`), or "mixed" (ref
+    spelled `0|0` or `0/0` at random, calls keep both separators)."""
     samples = [f"s{i}" for i in range(N_SAMPLES)]
     lines = [
         "##fileformat=VCFv4.2",
@@ -51,6 +57,10 @@ def _make_vcf(
                 if rng.random() < weight
                 else "0|0"
             )
+            if phasing == "unphased":
+                c = c.replace("|", "/")
+            elif phasing == "mixed" and c == "0|0" and rng.random() < 0.5:
+                c = "0/0"
             if len(alts) == 1 and "2" in c:
                 c = "1|1"
             row.append(f"{c}:{int(rng.integers(1, 90))}" if dp else c)
@@ -82,7 +92,17 @@ def corpora(tmp_path_factory) -> dict[str, Path]:
         ["bcftools", "view", "-Ob", "-o", str(dp_bcf), str(dp_vcf)], check=True
     )
     subprocess.run(["bcftools", "index", "-f", str(dp_bcf)], check=True)
-    return {"vcf": vcf, "mixed": mixed, "bcf": bcf, "dp_vcf": dp_vcf, "dp_bcf": dp_bcf}
+    unphased = _make_vcf(d / "unphased.vcf.gz", rng, False, phasing="unphased")
+    mixed_phase = _make_vcf(d / "mixedphase.vcf.gz", rng, False, phasing="mixed")
+    return {
+        "vcf": vcf,
+        "mixed": mixed,
+        "bcf": bcf,
+        "dp_vcf": dp_vcf,
+        "dp_bcf": dp_bcf,
+        "unphased": unphased,
+        "mixedphase": mixed_phase,
+    }
 
 
 def _tree_hashes(root: Path) -> dict[str, str]:
@@ -134,7 +154,9 @@ SUBSETS = {
 
 
 @pytest.mark.parametrize("kind", ["svar3", "svar3_missing_chunks", "svar2"])
-@pytest.mark.parametrize("corpus", ["vcf", "mixed", "bcf", "dp_vcf", "dp_bcf"])
+@pytest.mark.parametrize(
+    "corpus", ["vcf", "mixed", "bcf", "dp_vcf", "dp_bcf", "unphased", "mixedphase"]
+)
 @pytest.mark.parametrize("subset", list(SUBSETS))
 def test_fast_gt_decode_is_byte_identical(tmp_path, corpora, kind, corpus, subset):
     samples = SUBSETS[subset]

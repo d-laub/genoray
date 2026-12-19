@@ -1279,12 +1279,13 @@ impl ChunkAssembler {
         // uniformity here rather than downstream.
         let all_some = by_carrier_flags.iter().all(|&c| c);
         let all_none = by_carrier_flags.iter().all(|&c| !c);
-        // Exception: a `Presence::Sparse` chunk of a source that emits both
-        // (the text/BCF fast GT decode falls back to dense rows for busy
-        // records) may mix them. Presence is per-atom there and no FORMAT
-        // field is requested, so nothing routes on the flag.
+        // Exception: a chunk of a source that emits both (the text/BCF fast GT
+        // decode falls back to dense rows for busy records; it feeds both
+        // `Presence::Sparse` and `Presence::Grid`) may mix them when no FORMAT
+        // field is requested, so nothing routes on the flag. A mixed Grid chunk
+        // takes `carriers = None` below, i.e. the grid scan.
         debug_assert!(
-            all_some || all_none || (sparse && self.format_fields.is_empty()),
+            all_some || all_none || self.format_fields.is_empty(),
             "a chunk must not mix carrier-bearing and dense-source atoms"
         );
         // `carriers` exists only under `Presence::Grid`; sparse chunks carry
@@ -2327,7 +2328,13 @@ mod tests {
             })
             .collect();
         let want = atom_sets(&drain(dense, 3, Presence::Grid, 4, None));
-        assert_eq!(atom_sets(&drain(mixed, 3, Presence::Sparse, 4, None)), want);
+        assert_eq!(
+            atom_sets(&drain(mixed.clone(), 3, Presence::Sparse, 4, None)),
+            want
+        );
+        // SVAR2 consumes the same fast decode under `Presence::Grid`; a mixed
+        // chunk must not trip the uniformity debug_assert there either.
+        assert_eq!(atom_sets(&drain(mixed, 3, Presence::Grid, 4, None)), want);
     }
 
     #[test]
