@@ -1,3 +1,24 @@
+## 6.5.1 (2026-12-19)
+
+### Fix
+
+- **build**: gate conversion-only items so the query core builds without features
+- **svar3**: derive chunk size against the byte-sized backlog
+- **svar3**: drop O(haps x tiles) prefetch memo; WILLNEED whole cold rows; non_exhaustive OpenOptions3
+- **svar3**: allow mixed Calls::Sparse/Dense records in a sparse-presence chunk
+
+### Perf
+
+- **vcf**: SWAR-skip unphased 0/0 ref words; allow mixed Grid chunks; shrink HapSet lists
+- **svar3**: sparse presence sets built on reader threads, no per-chunk bit grid
+- **convert**: byte-balanced work units and byte-sized reorder backlog
+- **svar3**: prefetch cold chunk pages for batch queries and tile streams
+- **svar3**: re-derive REBUILD_DEMAND for windowed plain rows; cold read bench
+- **svar3**: tile-windowed plain site rows for the cold tier
+- **svar**: fast GT decode for text VCF and BCF reader
+- **svar3**: expose Tuning/chunk_size on writers; derive chunk from core-bound readers
+- **svar3**: parse meta.json once per store, bitset per-row reader state
+
 ## 6.5.0 (2026-12-18)
 
 ### Feat
