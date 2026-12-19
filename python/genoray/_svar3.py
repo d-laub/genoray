@@ -94,6 +94,11 @@ class SparseVar3:
             reads cost the same as on a store without checksums. Raises
             `ValueError` on a store without checksums. `verify()` checks a
             whole store at once.
+        io: How `chunks.bin` pages are pulled in. `"prefetch"` (default) maps
+            the chunk file `MADV_RANDOM` and asks the kernel for the spans a
+            batch query or tile stream will read (`MADV_WILLNEED`) before
+            reading them: much faster on cold network storage, same results.
+            `"mmap"` leaves it to the kernel's default readahead.
         chunk_cache: Memory budget (bytes, or a string such as `"512MiB"`)
             of the cache of decoded chunks of a cold store (see `compress`);
             hot chunks are memory-mapped and never cached (only dictionary
@@ -142,8 +147,12 @@ class SparseVar3:
         fields: Sequence[str] | None = None,
         verify_checksums: bool = False,
         chunk_cache: int | str = "512MiB",
+        io: Literal["prefetch", "mmap"] = "prefetch",
     ):
         self.path = Path(path)
+        if io not in ("prefetch", "mmap"):
+            raise ValueError(f"io must be 'prefetch' or 'mmap', got {io!r}")
+        self._io: Literal["prefetch", "mmap"] = io
         self._chunk_cache = parse_memory(chunk_cache)
         if self._chunk_cache < 0:
             raise ValueError(f"chunk_cache must be >= 0, got {chunk_cache!r}")
@@ -190,6 +199,7 @@ class SparseVar3:
             fields=fields,
             verify_checksums=self._verify_checksums,
             chunk_cache=self._chunk_cache,
+            io=self._io,
         )
 
     @property
@@ -329,6 +339,7 @@ class SparseVar3:
                 self._cache,
                 self._verify_checksums,
                 self._rmeta,
+                io=self._io,
             )
         return r
 
@@ -1615,6 +1626,7 @@ class SparseVar3:
             fields=[f.key for f in self._fields],
             verify_checksums=self._verify_checksums,
             chunk_cache=self._chunk_cache,
+            io=self._io,
         )
         return n
 
