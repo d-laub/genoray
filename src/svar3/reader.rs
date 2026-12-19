@@ -193,6 +193,7 @@ mod prefetch;
 use crate::field::{FieldCategory, StorageDtype};
 use crate::field_finalize::{ResolvedField, encode};
 pub use prefetch::IoMode;
+#[cfg(feature = "conversion")]
 pub(crate) use prefetch::STREAM_LOOKAHEAD;
 
 /// Stored bytes of the chunks one [`ContigReader3::verify_checksums`] batch checks

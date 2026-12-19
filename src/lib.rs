@@ -121,6 +121,7 @@ pub mod tuning;
 pub mod types;
 #[cfg(feature = "conversion")]
 pub mod vcf_byte_split;
+#[cfg(feature = "conversion")]
 #[doc(hidden)]
 pub mod vcf_gt_fast;
 #[cfg(feature = "conversion")]
@@ -1902,6 +1903,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::py_query::PyContigReader>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyContigReader3>()?;
+    #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyMeta3>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyChunkCache3>()?;
