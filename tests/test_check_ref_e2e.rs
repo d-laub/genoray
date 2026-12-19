@@ -74,6 +74,7 @@ fn convert(
             overshard: 4,
             contig_records: None,
             pending_budget_bytes: u64::MAX,
+            unit_records: 0,
             regions: Vec::new(),
             overlap: genoray_core::svar2_view::OverlapMode::Pos,
         },
@@ -230,6 +231,7 @@ fn sharded_ref_excluded_counted_once_in_contig_done() {
             overshard: 4,
             contig_records: None,
             pending_budget_bytes: u64::MAX,
+            unit_records: 0,
             // Non-empty, whole-contig range: required to enable sub-contig
             // sharding (see comment above).
             regions: vec![(0, 1000)],
@@ -364,6 +366,7 @@ fn sharded_permuted_sample_subset_matches_unsharded_bytes() {
                 overshard: 4,
                 contig_records: None,
                 pending_budget_bytes: u64::MAX,
+                unit_records: 0,
                 regions,
                 overlap: genoray_core::svar2_view::OverlapMode::Pos,
             },

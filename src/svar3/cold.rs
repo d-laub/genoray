@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::chunk::ChunkError;
 use super::reader::ReadError;
@@ -44,10 +44,17 @@ impl TryFrom<u8> for Codec {
     }
 }
 
-/// Compact-read demand (stored chunk bytes decoded against an evicted list)
-/// that admits rebuilding the list, as a multiple of the list's plain bytes.
-/// Chosen by measurement (cold-tier fix report, "Escalated fix, round 2").
-pub const REBUILD_DEMAND: u64 = 16;
+/// Compact-read demand (stored chunk bytes decoded against an evicted
+/// window) that admits rebuilding it, as a multiple of the window's plain
+/// bytes. Measured on GDC chr1 (1 Mb tiles, ~0.9 MB windows, 8 threads, CPU
+/// seconds, `scripts/bench_svar3/cold_read_bench.py`): building costs ~2 ns
+/// per plain byte and a compact-read chunk costs ~22 ns more per stored byte
+/// than a plain one, so a rebuild breaks even after ~0.1x demand; rebuilding
+/// at once (0) costs +47% CPU on cyclic and random scans that outrun the
+/// share, while 1 matches reading compact there and beats 16 by ~25% when
+/// the working set moves (16 waits ~680 chunk reads, ~250 ms of compact
+/// penalty, to save a ~2 ms build).
+pub const REBUILD_DEMAND: u64 = 1;
 
 /// A decoded (hot) chunk is never larger than this; same order as H's bound
 /// (`cold_h::MAX_RAW_TOTAL`). The writer's real chunks are KB to a few MB.
@@ -127,10 +134,12 @@ const MASK_OVERHEAD: u64 = 32;
 /// A site list's rows as plain `(pos, key)`.
 pub type PlainRows = Arc<[(u32, u32)]>;
 
-/// The key of `owner`'s plain rows for the list `list` (callset * 2 + class).
-/// Counts down from `u64::MAX`, far above any chunk-index row.
-pub fn plain_key(owner: u32, list: usize) -> Key {
-    (owner, u64::MAX - list as u64)
+/// Cache key of a plain-row window: (owner, list = callset * 2 + class, tile).
+pub type PlainKey = (u32, u32, u64);
+
+/// The key of `owner`'s plain rows for tile `tile` of the list `list`.
+pub fn plain_key(owner: u32, list: usize, tile: u64) -> PlainKey {
+    (owner, list as u32, tile)
 }
 
 impl Weigh for PatMasks {
@@ -158,16 +167,16 @@ impl Weigh for PlainRows {
 
 /// A recency-ordered map with a byte count; eviction policy is the caller's.
 #[derive(Debug)]
-struct Lru<V> {
+struct Lru<K, V> {
     /// key -> (value, recency tick).
-    map: HashMap<Key, (V, u64)>,
+    map: HashMap<K, (V, u64)>,
     /// recency tick -> key, oldest first.
-    order: BTreeMap<u64, Key>,
+    order: BTreeMap<u64, K>,
     tick: u64,
     bytes: u64,
 }
 
-impl<V> Default for Lru<V> {
+impl<K, V> Default for Lru<K, V> {
     fn default() -> Self {
         Lru {
             map: HashMap::new(),
@@ -178,8 +187,8 @@ impl<V> Default for Lru<V> {
     }
 }
 
-impl<V: Weigh + Clone> Lru<V> {
-    fn touch(&mut self, key: Key) -> Option<V> {
+impl<K: std::hash::Hash + Eq + Copy, V: Weigh + Clone> Lru<K, V> {
+    fn touch(&mut self, key: K) -> Option<V> {
         let (v, old) = self.map.get_mut(&key)?;
         self.order.remove(old);
         self.tick += 1;
@@ -189,7 +198,7 @@ impl<V: Weigh + Clone> Lru<V> {
     }
 
     /// Remove the least recently used entry.
-    fn pop_oldest(&mut self) -> Option<Key> {
+    fn pop_oldest(&mut self) -> Option<K> {
         let (_, key) = self.order.pop_first()?;
         if let Some((v, _)) = self.map.remove(&key) {
             self.bytes -= v.weigh();
@@ -197,7 +206,7 @@ impl<V: Weigh + Clone> Lru<V> {
         Some(key)
     }
 
-    fn insert(&mut self, key: Key, v: V) {
+    fn insert(&mut self, key: K, v: V) {
         self.tick += 1;
         self.order.insert(self.tick, key);
         self.bytes += v.weigh();
@@ -285,15 +294,15 @@ impl MaskLru {
 
 #[derive(Debug, Default)]
 struct State {
-    chunks: Lru<Arc<[u8]>>,
-    plain: Lru<PlainRows>,
+    chunks: Lru<Key, Arc<[u8]>>,
+    plain: Lru<PlainKey, PlainRows>,
     masks: MaskLru,
     /// Plain lists being built now, and their total bytes (reserved).
-    building: HashSet<Key>,
+    building: HashSet<PlainKey>,
     building_bytes: u64,
     /// Evicted plain lists -> demand (stored chunk bytes) served from the
     /// compact list since their eviction.
-    evicted: HashMap<Key, u64>,
+    evicted: HashMap<PlainKey, u64>,
     /// Test hooks: plain-list builds started; bytes of rebuilds admitted by
     /// demand; demand counted toward evicted lists' rebuilds.
     builds: u64,
@@ -319,7 +328,11 @@ impl State {
 ///
 /// One budget `B` covers everything the store keeps resident across
 /// queries: decoded cold chunks, and the plain-row expansions of site lists
-/// that the H codec decodes against (cold design §7).
+/// that the H codec decodes against (cold design §7). Plain rows are kept
+/// per tile window (a tile's rows plus the lookback that deletions reach
+/// back through, keyed `(owner, list, tile)`), not per contig list, so a
+/// contig list of any size (a biobank chromosome is ~1 GB of plain rows)
+/// still gets plain rows tile by tile.
 ///
 /// - Plain rows (resident plus builds in flight) and hap-dictionary pattern
 ///   masks together never exceed `B / 2`, the plain share, so chunks always
@@ -336,12 +349,14 @@ impl State {
 /// - A mask is decoded outside the lock; that transient buffer (one
 ///   window's masks, per decoding task) is not counted, unlike a plain
 ///   list build, which is reserved.
-/// - A list is built by one task at a time, outside the cache lock, with its
-///   bytes reserved against the plain share before it starts: transient
-///   build memory is inside the budget. Another task wanting the same list
-///   meanwhile does not wait: it decodes against the compact list.
-/// - The H decoder reads the compact list row by row instead of building it
-///   when the list is over the plain share, or when builds in flight hold
+/// - A window is built by one task at a time, outside the cache lock, with
+///   its bytes reserved against the plain share before it starts: transient
+///   build memory is inside the budget. Another task wanting the same window
+///   meanwhile waits for it (a build is milliseconds and every block of the
+///   tile wants the same rows). A builder never needs the rayon pool, so
+///   waiting on it cannot deadlock.
+/// - The H decoder reads the compact list row by row instead of building a
+///   window when it is over the plain share, or when builds in flight hold
 ///   the share.
 /// - Rebuilds are admitted by demand. A list never built before is built on
 ///   first use. An evicted list that fits without evicting another is
@@ -364,13 +379,15 @@ pub struct ChunkCache {
     /// Keep decoded chunks (false: plain rows only).
     keep_chunks: bool,
     inner: Mutex<State>,
+    /// Signalled when a plain build ends (resident, failed or unwound).
+    built: Condvar,
     next_owner: AtomicU32,
 }
 
 /// Releases a build reservation, also on unwind.
 struct Building<'a> {
     cache: &'a ChunkCache,
-    key: Key,
+    key: PlainKey,
     bytes: u64,
 }
 
@@ -379,6 +396,8 @@ impl Drop for Building<'_> {
         let mut g = self.cache.lock();
         g.building.remove(&self.key);
         g.building_bytes -= self.bytes;
+        drop(g);
+        self.cache.built.notify_all();
     }
 }
 
@@ -389,6 +408,7 @@ impl ChunkCache {
             plain_cap: max_bytes / 2,
             keep_chunks: true,
             inner: Mutex::new(State::default()),
+            built: Condvar::new(),
             next_owner: AtomicU32::new(0),
         }
     }
@@ -427,7 +447,7 @@ impl ChunkCache {
     /// of plain-list builds so far. Test hook.
     pub fn plain_stats(&self) -> (Vec<u32>, u64, u64) {
         let g = self.lock();
-        let mut owners: Vec<u32> = g.plain.map.keys().map(|&(o, _)| o).collect();
+        let mut owners: Vec<u32> = g.plain.map.keys().map(|&(o, _, _)| o).collect();
         owners.sort_unstable();
         owners.dedup();
         (owners, g.plain.bytes, g.builds)
@@ -528,7 +548,7 @@ impl ChunkCache {
     /// stored size of the chunk the caller is decoding.
     pub fn get_or_insert_plain(
         &self,
-        key: Key,
+        key: PlainKey,
         bytes: u64,
         demand: u64,
         f: impl FnOnce() -> Vec<(u32, u32)>,
@@ -538,11 +558,16 @@ impl ChunkCache {
         }
         let guard = {
             let mut g = self.lock();
-            if let Some(hit) = g.plain.touch(key) {
-                return Some(hit);
-            }
-            if g.building.contains(&key) {
-                return None;
+            loop {
+                if let Some(hit) = g.plain.touch(key) {
+                    return Some(hit);
+                }
+                if !g.building.contains(&key) {
+                    break;
+                }
+                // Another task is building this window (milliseconds):
+                // wait for it, every decoder of the tile wants the same rows.
+                g = self.built.wait(g).unwrap_or_else(|e| e.into_inner());
             }
             if g.building_bytes + bytes > self.plain_cap {
                 return None; // in-flight builds hold the share
@@ -593,6 +618,8 @@ impl ChunkCache {
         g.building_bytes -= bytes;
         std::mem::forget(guard);
         g.plain.insert(key, rows.clone());
+        drop(g);
+        self.built.notify_all();
         Some(rows)
     }
 }
@@ -725,7 +752,7 @@ mod tests {
     fn plain_rows_share_the_budget_and_evict() {
         let c = ChunkCache::new(80); // plain share 40 bytes
         let rows = |n: usize| move || vec![(1u32, 2u32); n];
-        let (a, b) = (plain_key(0, 0), plain_key(1, 0));
+        let (a, b) = (plain_key(0, 0, 0), plain_key(1, 0, 0));
         assert!(
             c.get_or_insert_plain(a, 48, 1, rows(6)).is_none(),
             "over the share"
@@ -747,7 +774,7 @@ mod tests {
     fn evicted_list_is_rebuilt_on_demand() {
         let c = ChunkCache::new(80); // plain share 40
         let rows = |n: usize| move || vec![(0u32, 0u32); n];
-        let k = |i: usize| plain_key(0, i);
+        let k = |i: usize| plain_key(0, i, 0);
         let need = REBUILD_DEMAND * 24;
         // Every list built once, then a and b alternate: they do not fit
         // together.
@@ -784,28 +811,118 @@ mod tests {
     }
 
     #[test]
-    fn one_build_per_list_at_a_time() {
+    fn concurrent_askers_wait_for_one_build() {
         let c = ChunkCache::new(1000);
-        let k = plain_key(0, 0);
-        let inner = c.get_or_insert_plain(k, 8, 1, || {
-            // Another task asks for the list mid-build: compact fallback.
-            assert!(c.get_or_insert_plain(k, 8, 1, || unreachable!()).is_none());
+        let k = plain_key(0, 0, 0);
+        let calls = AtomicUsize::new(0);
+        let (go, started) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|sc| {
+            let builder = sc.spawn(|| {
+                c.get_or_insert_plain(k, 8, 1, || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    started.wait();
+                    go.wait();
+                    vec![(7, 7)]
+                })
+            });
+            started.wait();
             // Builds in flight count against the plain share (500).
             assert!(
-                c.get_or_insert_plain(plain_key(0, 1), 496, 1, || unreachable!())
+                c.get_or_insert_plain(plain_key(0, 1, 0), 496, 1, || unreachable!())
                     .is_none()
             );
-            vec![(0, 0)]
+            // The same window is waited for, not built twice nor read compact.
+            let waiter = sc.spawn(|| c.get_or_insert_plain(k, 8, 1, || unreachable!()));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            go.wait();
+            assert_eq!(&*builder.join().unwrap().unwrap(), &[(7, 7)]);
+            assert_eq!(&*waiter.join().unwrap().unwrap(), &[(7, 7)]);
         });
-        assert!(inner.is_some());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(c.plain_stats().2, 1);
-        assert!(c.get_or_insert_plain(k, 8, 1, || unreachable!()).is_some());
+    }
+
+    #[test]
+    fn windows_of_one_list_are_separate_entries() {
+        let c = ChunkCache::new(1000);
+        for tile in 0..3 {
+            let k = plain_key(0, 0, tile);
+            assert_eq!(
+                &*c.get_or_insert_plain(k, 8, 1, || vec![(tile as u32, 0)])
+                    .unwrap(),
+                &[(tile as u32, 0)]
+            );
+        }
+        assert_eq!(c.plain_stats(), (vec![0], 24, 3));
+        assert!(c.resident_bytes() <= 1000);
+    }
+
+    /// Mixed churn of chunks, plain windows and masks never takes the cache
+    /// past its budget; entries a task still holds (the per-task pin of up
+    /// to 64 decoded chunks, outside the budget) stay valid after eviction.
+    #[test]
+    fn churn_stays_within_budget_with_pinned_entries() {
+        let budget = 4000u64;
+        let c = ChunkCache::new(budget);
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut pinned: Vec<(Arc<[u8]>, u8)> = Vec::new();
+        for i in 0..5000u64 {
+            match next() % 3 {
+                0 => {
+                    let row = next() % 50;
+                    let n = 1 + (next() % 300) as usize;
+                    let d = c
+                        .get_or_insert((0, row), || Ok(vec![row as u8; n]))
+                        .unwrap();
+                    assert!(d.iter().all(|&b| b == row as u8));
+                    if pinned.len() < 64 {
+                        pinned.push((d, row as u8));
+                    }
+                }
+                1 => {
+                    let tile = next() % 20;
+                    let n = 1 + (next() % 80) as usize;
+                    let r =
+                        c.get_or_insert_plain(plain_key(0, 0, tile), n as u64 * 8, 1 << 20, || {
+                            vec![(tile as u32, 0); n]
+                        });
+                    if let Some(r) = r {
+                        assert!(r.iter().all(|&(p, _)| p == tile as u32));
+                    }
+                }
+                _ => {
+                    let w = (next() % 30) as u32;
+                    let n = 1 + (next() % 40) as usize;
+                    let m = c
+                        .get_or_insert_masks((0, 0, w), n * 8, || Ok(vec![w as u64; n].into()))
+                        .unwrap();
+                    if let Some(m) = m {
+                        assert!(m.iter().all(|&v| v == w as u64));
+                    }
+                }
+            }
+            assert!(
+                c.resident_bytes() <= budget,
+                "step {i}: {}",
+                c.resident_bytes()
+            );
+        }
+        // Evicted-but-pinned chunks are intact.
+        assert!(pinned.iter().all(|(d, v)| d.iter().all(|b| b == v)));
+        let pin_bytes: usize = pinned.iter().map(|(d, _)| d.len()).sum();
+        assert!(pin_bytes as u64 <= 64 * 300);
     }
 
     #[test]
     fn panicking_build_releases_its_reservation() {
         let c = ChunkCache::new(100);
-        let k = plain_key(0, 0);
+        let k = plain_key(0, 0, 0);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             c.get_or_insert_plain(k, 40, 1, || panic!("boom"))
         }));
@@ -829,11 +946,11 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(
-            c.get_or_insert_plain(plain_key(0, 0), 80, 1, || vec![(0, 0); 10])
+            c.get_or_insert_plain(plain_key(0, 0, 0), 80, 1, || vec![(0, 0); 10])
                 .is_none()
         );
         assert!(
-            c.get_or_insert_plain(plain_key(0, 0), 48, 1, || vec![(0, 0); 6])
+            c.get_or_insert_plain(plain_key(0, 0, 0), 48, 1, || vec![(0, 0); 6])
                 .is_some()
         );
         assert_eq!(c.plain_stats(), (vec![0], 48, 1));
@@ -871,7 +988,7 @@ mod tests {
         );
         // A plain list evicts masks first and keeps the total within budget.
         assert!(
-            c.get_or_insert_plain(plain_key(0, 0), 160, 1, || vec![(0, 0); 20])
+            c.get_or_insert_plain(plain_key(0, 0, 0), 160, 1, || vec![(0, 0); 20])
                 .is_some()
         );
         assert_eq!(c.mask_bytes(), 0);

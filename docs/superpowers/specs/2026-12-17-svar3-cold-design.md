@@ -246,25 +246,34 @@ expanded (plain-row) site lists the H decoder reads (8 bytes per site row):
   chunks; a miss recomputes them, so there is no demand tracking.
   Plain lists evict each other least recently used (a genome-wide pass
   recycles them across contigs).
-- A list is built by one task at a time, outside the cache lock (and without
+- Plain rows are kept per **tile window**, not per contig list: the rows of
+  `[tile_start - lookback, tile_end)` of one callset and class, keyed
+  `(owner, list, tile)`. `lookback` is the longest deletion (at most one
+  tile), the furthest back a continuation row can start; a row outside the
+  window (a longer deletion) is read from the compact list, so a window never
+  changes the decoded bytes. A window is ~0.9 MB on a 1 Mb tile of GDC chr1
+  (~3 MB at 1M samples), built in ~2 ms, so a contig list of any size (a
+  biobank chromosome is ~1 GB of plain rows) still gets plain rows.
+- A window is built by one task at a time, outside the cache lock (and without
   rayon, see the reader's deadlock note), its bytes reserved against the
-  plain share first. A task that wants a list being built decodes against
-  the compact list rather than wait. So the transient build memory is inside
+  plain share first. A task that wants a window being built waits for it (a
+  build is milliseconds, and every block of the tile wants the same rows; the
+  builder never needs the rayon pool). So the transient build memory is inside
   the budget: chunks + plain rows + builds in flight <= the budget.
-- The H decoder reads the compact list instead of building one when the list
-  is over the plain share or when in-flight builds hold the share.
-- Rebuilds are admitted by demand. A list is built on first use. An evicted
-  list that fits beside the resident ones is rebuilt at once. Otherwise each
-  chunk decoded against its compact form adds the chunk's stored bytes to
-  the list's demand; when the demand reaches `REBUILD_DEMAND` (16) times the
-  list's plain bytes, the list is rebuilt, evicting the least recently used
-  lists, and its demand restarts at its next eviction. Lists in use regain
-  the share after compact reads worth 16x their size (cache hits add no
-  demand), so multi-epoch reads are not pinned to whatever was resident; lists nobody asks for lose it, and lists that do not fit
-  together (several callsets, SNP + indel) rebuild at most once per 16x
-  their size of chunks decoded against them, never per chunk: rebuilt bytes
-  x 16 <= that demand. The constant was chosen by measurement (cold-tier fix
-  report, "Escalated fix, round 2").
+- The H decoder reads the compact list instead of building a window when the
+  window is over the plain share or when in-flight builds hold the share.
+- Rebuilds are admitted by demand. A window is built on first use. An evicted
+  window that fits beside the resident ones is rebuilt at once. Otherwise
+  each chunk decoded against its compact form adds the chunk's stored bytes
+  to the window's demand; when the demand reaches `REBUILD_DEMAND` (1) times
+  the window's plain bytes, it is rebuilt, evicting the least recently used
+  windows, and its demand restarts at its next eviction. Without admission a
+  scan that outruns the share rebuilds a window per chunk (+47% CPU on GDC
+  chr1, block-major and random scans, 8 threads); with 1 it reads like
+  compact there, and a moving working set regains plain rows after ~54 chunk
+  reads (16 waited ~680, 25% more CPU). Break-even from the measured costs
+  (build ~2 ns per plain byte, compact penalty ~22 ns per stored byte) is
+  ~0.1x. Rebuilt bytes x 1 <= demand.
 
 `with_fields` builds a new `SparseVar3` with its own cache of the same
 budget (not shared with the parent). Each concurrent query task additionally

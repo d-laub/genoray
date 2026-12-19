@@ -40,124 +40,9 @@ use crate::nrvk::LongAlleleTableWriter;
 use crate::record_source::{FormatVals, resolve_format};
 use crate::rvk::{VarKey, classify_variant};
 use crate::svar3::chunk::Class;
-use crate::types::{BitGrid3, DenseChunk, StagedColumn};
+use crate::types::{DenseChunk, StagedColumn};
 
-/// A set of haplotype ids over the callset's haplotypes
-/// (`hap = sample * ploidy + p`, the `DenseChunk` column order), held as
-/// whichever representation is smaller (decision 7): `List` costs `4 * count`
-/// bytes, `Bits` costs `ceil(n_haps / 64) * 8`. Ties go to `List`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HapSet {
-    /// Strictly ascending hap ids.
-    List(Vec<u32>),
-    /// LSB-first bitset over `n_haps` haps; bits past `n_haps` are zero.
-    Bits(Vec<u64>),
-}
-
-/// Read `len` (1..=64) bits starting at bit `start` of `words`, LSB-first.
-#[inline]
-fn read_bits(words: &[u64], start: usize, len: usize) -> u64 {
-    debug_assert!((1..=64).contains(&len));
-    let w = start >> 6;
-    let b = start & 63;
-    let mut x = words[w] >> b;
-    if b != 0 && b + len > 64 {
-        x |= words[w + 1] << (64 - b);
-    }
-    if len == 64 {
-        x
-    } else {
-        x & ((1u64 << len) - 1)
-    }
-}
-
-impl HapSet {
-    /// The set of haps whose bit is set in variant `v`'s `(S, P)` plane.
-    pub fn from_bits(row: &BitGrid3, v: usize) -> Self {
-        let (_, s, p) = row.shape;
-        let n = s * p;
-        let start = v * n;
-        let n_words = n.div_ceil(64);
-        let mut words = Vec::with_capacity(n_words);
-        let mut count = 0usize;
-        for i in 0..n_words {
-            let len = (n - i * 64).min(64);
-            let w = read_bits(&row.words, start + i * 64, len);
-            count += w.count_ones() as usize;
-            words.push(w);
-        }
-        if 4 * count <= n_words * 8 {
-            let mut ids = Vec::with_capacity(count);
-            for (i, &w) in words.iter().enumerate() {
-                let mut x = w;
-                while x != 0 {
-                    ids.push((i * 64) as u32 + x.trailing_zeros());
-                    x &= x - 1;
-                }
-            }
-            HapSet::List(ids)
-        } else {
-            HapSet::Bits(words)
-        }
-    }
-
-    /// The ids in `[lo, hi)`, ascending, rebased so `lo` becomes 0.
-    pub fn slice(&self, lo: u32, hi: u32) -> Vec<u32> {
-        if hi <= lo {
-            return Vec::new();
-        }
-        match self {
-            HapSet::List(ids) => {
-                let a = ids.partition_point(|&h| h < lo);
-                let b = ids.partition_point(|&h| h < hi);
-                ids[a..b].iter().map(|&h| h - lo).collect()
-            }
-            HapSet::Bits(words) => {
-                let mut out = Vec::new();
-                let first = (lo >> 6) as usize;
-                let end = words.len().min(((hi - 1) >> 6) as usize + 1);
-                for (wi, &w) in words.iter().enumerate().take(end).skip(first) {
-                    let base = (wi as u32) << 6;
-                    let mut x = w;
-                    if base < lo {
-                        x &= u64::MAX << (lo - base);
-                    }
-                    if hi - base < 64 {
-                        x &= (1u64 << (hi - base)) - 1;
-                    }
-                    while x != 0 {
-                        out.push(base + x.trailing_zeros() - lo);
-                        x &= x - 1;
-                    }
-                }
-                out
-            }
-        }
-    }
-
-    /// The set of strictly ascending `ids` over `n_haps` haps, in the
-    /// smaller representation (as [`Self::from_bits`]).
-    pub fn from_sorted(ids: Vec<u32>, n_haps: u32) -> Self {
-        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
-        debug_assert!(ids.last().is_none_or(|&h| h < n_haps));
-        let n_words = (n_haps as usize).div_ceil(64);
-        if 4 * ids.len() <= n_words * 8 {
-            return HapSet::List(ids);
-        }
-        let mut words = vec![0u64; n_words];
-        for h in ids {
-            words[(h >> 6) as usize] |= 1 << (h & 63);
-        }
-        HapSet::Bits(words)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        match self {
-            HapSet::List(ids) => ids.is_empty(),
-            HapSet::Bits(words) => words.iter().all(|&w| w == 0),
-        }
-    }
-}
+pub use crate::types::HapSet;
 
 /// One row of a tile: an original site, or a continuation row of a deletion
 /// that started in an earlier tile.
@@ -358,12 +243,28 @@ impl Tiler {
     /// `chunk.missing` must have the same shape as `chunk.genos` (asserted).
     /// Positions must be non-decreasing across the whole stream (asserted).
     pub fn push(&mut self, chunk: &DenseChunk) -> Vec<Tile> {
-        let (nv, s, p) = chunk.genos.shape;
-        if !self.missing_unknown {
-            assert_eq!(
-                chunk.missing.shape, chunk.genos.shape,
-                "Tiler needs DenseChunk::missing: run the assembler with track_missing=true"
-            );
+        let (_, s, p) = chunk.genos.shape;
+        let nv = chunk.pos.len();
+        match &chunk.sparse {
+            Some(sp) => {
+                assert_eq!(sp.carriers.len(), nv, "sparse carriers != variants");
+                if !self.missing_unknown {
+                    assert_eq!(
+                        sp.missing.len(),
+                        nv,
+                        "Tiler needs DenseChunk::missing: run the assembler with track_missing=true"
+                    );
+                }
+            }
+            None => {
+                assert_eq!(chunk.genos.shape.0, nv, "genos rows != variants");
+                if !self.missing_unknown {
+                    assert_eq!(
+                        chunk.missing.shape, chunk.genos.shape,
+                        "Tiler needs DenseChunk::missing: run the assembler with track_missing=true"
+                    );
+                }
+            }
         }
         assert_eq!(
             (s * p) as u64,
@@ -412,15 +313,29 @@ impl Tiler {
                 None => self.cur = Some(k),
             }
 
-            let carriers = HapSet::from_bits(&chunk.genos, v);
+            // Sparse chunks hand their sets over as-is (no grid scan); grid
+            // chunks cut them from the rows. Both yield identical sets.
+            let (carriers, missing) = match &chunk.sparse {
+                Some(sp) => (
+                    Arc::clone(&sp.carriers[v]),
+                    if self.missing_unknown {
+                        Arc::new(HapSet::List(Vec::new()))
+                    } else {
+                        Arc::clone(&sp.missing[v])
+                    },
+                ),
+                None => (
+                    Arc::new(HapSet::from_bits(&chunk.genos, v)),
+                    Arc::new(if self.missing_unknown {
+                        HapSet::List(Vec::new())
+                    } else {
+                        HapSet::from_bits(&chunk.missing, v)
+                    }),
+                ),
+            };
             if carriers.is_empty() {
                 continue;
             }
-            let missing = if self.missing_unknown {
-                HapSet::List(Vec::new())
-            } else {
-                HapSet::from_bits(&chunk.missing, v)
-            };
             let alt = &chunk.alt[chunk.alt_offsets[v] as usize..chunk.alt_offsets[v + 1] as usize];
             let known = (chunk.ilens[v] > 0 && alt.len() > svar2_codec::MAX_INLINE_ALT_LEN)
                 .then(|| self.lut_known.get(&pos))
@@ -503,8 +418,8 @@ impl Tiler {
                 del_len,
                 ilen,
                 cont_start: None,
-                carriers: Arc::new(carriers),
-                missing: Arc::new(missing),
+                carriers,
+                missing,
                 info,
                 format: Arc::new(format),
                 dup: 0,
@@ -696,6 +611,7 @@ impl Tiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::BitGrid3;
 
     /// Row of `s`'s original in its class's callset list: the first row
     /// with its (pos, key), plus its `dup` ordinal.
@@ -747,6 +663,7 @@ mod tests {
             alt_offsets,
             genos,
             missing,
+            sparse: None,
             info_staged: Vec::new(),
             format_staged: Vec::new(),
             carriers: None,

@@ -120,6 +120,10 @@ pub mod svar2_view;
 pub mod tuning;
 pub mod types;
 #[cfg(feature = "conversion")]
+pub mod vcf_byte_split;
+#[doc(hidden)]
+pub mod vcf_gt_fast;
+#[cfg(feature = "conversion")]
 pub mod vcf_list_reader;
 #[cfg(feature = "conversion")]
 pub mod vcf_reader;
@@ -298,7 +302,7 @@ fn run_conversion_pipeline(
 
             let requested = tuning.unwrap_or_default();
 
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
+            let plan_inputs = crate::budget::PlanInputs {
                 usable_cores: available_cores.saturating_sub(1).max(1),
                 n_contigs: chroms.len(),
                 n_samples: samples.len(),
@@ -310,7 +314,13 @@ fn run_conversion_pipeline(
                 // The sharded VCF path hands `shard_exec::run` a real
                 // `pending_budget_bytes`, so the plan must afford that ceiling.
                 backlog: crate::budget::BacklogGate::Enforced,
-            });
+                units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
+                    per_variant_bytes,
+                    chunk_size,
+                    max_contig_records,
+                }),
+            };
+            let sharded = crate::budget::plan_sharded(plan_inputs);
             let sharded = match sharded {
                 Ok(p) => p,
                 Err(e) => return vec![Err(crate::error::ConversionError::from(e))],
@@ -342,7 +352,8 @@ fn run_conversion_pipeline(
             // the planner default.
             let partial = requested.resolve(concurrent_chroms, reader_workers);
             let overshard = partial.overshard();
-            let pending_budget_bytes = crate::budget::pending_budget_bytes(chunk_bytes);
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
             // `plan_unit_count` is monotonic in the record count, so the
             // largest contig's plan upper-bounds every other contig's --
             // a single representative number for a log line that (unlike
@@ -445,6 +456,7 @@ fn run_conversion_pipeline(
                                     None
                                 },
                                 pending_budget_bytes,
+                                unit_records,
                                 regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
                                 overlap: overlap_mode,
                             },
@@ -680,6 +692,7 @@ fn run_pgen_conversion_pipeline(
                 // afford -- and with `reader_workers = 1` there is one
                 // producer per contig, so nothing to reorder either (#173).
                 backlog: crate::budget::BacklogGate::Disabled,
+                units: None,
             });
             let sharded = match sharded {
                 Ok(p) => p,
@@ -1833,6 +1846,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(run_pgen_conversion_pipeline, m)?)?;
     #[cfg(feature = "conversion")]
+    m.add_function(wrap_pyfunction!(vcf_gt_fast::_debug_force_htslib_gt, m)?)?;
+    #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(run_slice_view, m)?)?;
     #[cfg(feature = "conversion")]
     m.add_function(wrap_pyfunction!(svar2_variant_stats, m)?)?;
@@ -1887,6 +1902,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::py_query::PyContigReader>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyContigReader3>()?;
+    m.add_class::<svar3::py::PyMeta3>()?;
     #[cfg(feature = "conversion")]
     m.add_class::<svar3::py::PyChunkCache3>()?;
     m.add_class::<crate::py_query_ranges::PyRangesQuery>()?;

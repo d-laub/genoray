@@ -1688,6 +1688,81 @@ impl<'a> ChunkView<'a> {
         self.st.row_at(idx, cur)
     }
 
+    /// Chunk-relative byte ranges a read of `hap` over `[qs_off, qe_off)`
+    /// (tile offsets, as [`Self::candidate_range`]) touches before it knows
+    /// the exact sites, pushed to `out`: the sub-index, the class heads and
+    /// the records of the sub-blocks the region covers, and `hap`'s
+    /// `hap_index` entries (a dictionary chunk: its offset table and the
+    /// blocks of the windows covering those sites). Reads only sections
+    /// that a parse already touched plus the dictionary table. For prefetch
+    /// planning; see [`Self::run_span`] for the hap's run.
+    pub fn prefetch_spans(&self, hap: u32, qs_off: u32, qe_off: u32, out: &mut Vec<Range<usize>>) {
+        let base = self.bytes.as_ptr() as usize;
+        let sec = |i: usize| {
+            self.sections[i].0 as usize..(self.sections[i].0 + self.sections[i].1) as usize
+        };
+        out.push(sec(SEC_SUB));
+        let mut sites: Option<(u32, u32)> = None;
+        let mut recs = Vec::new();
+        for c in [Class::Snp, Class::Indel] {
+            let lo_off = match c {
+                Class::Snp => qs_off,
+                Class::Indel if qs_off < self.cont_reach => 0,
+                Class::Indel => qs_off.saturating_sub(self.max_del),
+            };
+            let r = self.st.coarse_range(c, lo_off, qe_off);
+            self.st.record_spans(c, r.clone(), &mut recs);
+            if !r.is_empty() {
+                sites =
+                    Some(sites.map_or((r.start, r.end), |(a, z)| (a.min(r.start), z.max(r.end))));
+            }
+        }
+        out.extend(recs.into_iter().map(|r| r.start - base..r.end - base));
+        if let Some(d) = &self.dict {
+            let hi = sec(SEC_HI);
+            out.push(hi);
+            if let Some((lo, hi_end)) = sites {
+                let (a, b) = (lo >> d.log2_s(), (hi_end - 1) >> d.log2_s());
+                if let Some(w) = d.win_span(a, b) {
+                    let o = sec(SEC_HR).start;
+                    out.push(o + w.start..o + w.end);
+                }
+            }
+        } else {
+            // Head (totals, widths) and `hap`'s record and the next one.
+            let o = sec(SEC_HI).start;
+            let st = self.hap_idx.stride;
+            out.push(o..o + 16);
+            out.push(
+                o + 16 + hap as usize * st / 8..o + 16 + ((hap as usize + 2) * st).div_ceil(8) + 8,
+            );
+        }
+    }
+
+    /// Chunk-relative byte range of `hap`'s run in `hap_runs` (legacy
+    /// chunks; `None` for a dictionary chunk or a bad index entry). Reads
+    /// `hap`'s `hap_index` record.
+    pub fn run_span(&self, hap: u32) -> Option<Range<usize>> {
+        if self.dict.is_some() || hap >= self.n_haps {
+            return None;
+        }
+        let (mut first, mut n_sparse) = ([0u32; 2], [0u32; 2]);
+        for k in [SC, SM] {
+            let (s0, s1) = self.hap_idx.span(k, hap);
+            if s1 < s0 {
+                return None;
+            }
+            (first[k], n_sparse[k]) = (s0, s1 - s0);
+        }
+        let (b, [dc, dm]) = (self.b_idx as u128, self.n_dense.map(|d| d as u128));
+        let start = (first[0] as u128 + first[1] as u128) * b + hap as u128 * (dc + dm);
+        let end = start + (n_sparse[0] as u128 + n_sparse[1] as u128) * b + dc + dm;
+        let o = self.sections[SEC_HR].0 as u128;
+        let len = self.sections[SEC_HR].1 as u128;
+        let (a, z) = (o + start / 8, (o + end.div_ceil(8)).min(o + len));
+        Some(a as usize..z as usize)
+    }
+
     /// The dictionary of a hap-dictionary chunk, `None` for a legacy chunk.
     pub fn dict_view(&self) -> Option<&DictView<'a>> {
         self.dict.as_ref()
@@ -4483,6 +4558,60 @@ pub(crate) mod tests {
                 8 * (sec(SEC_HI) + sec(SEC_HR) + dense_part),
                 "seed {seed}"
             );
+        }
+    }
+
+    /// Every byte a region read of `hap` needs before it knows its exact
+    /// sites (the records of its candidate rows, the dictionary blocks of
+    /// the windows holding them) lies in [`ChunkView::prefetch_spans`]; the
+    /// spans stay inside the chunk and `run_span` is the run's extent.
+    #[test]
+    fn prefetch_spans_cover_what_a_read_touches() {
+        for seed in 0..24u64 {
+            let mut c = gen_chunk(seed, 8 + seed as u32 * 5, 60, 30);
+            c.format.clear();
+            let coding = if seed % 2 == 0 {
+                HapCoding::Legacy
+            } else {
+                HapCoding::Dict { log2_s: 6 }
+            };
+            let b = encode_chunk_with(&c, coding);
+            let v = ChunkView::parse(&b).unwrap();
+            let base = b.as_ptr() as usize;
+            let mut rng = Rng(seed ^ 0xabc);
+            for _ in 0..20 {
+                let hap = rng.below(c.n_haps as u64) as u32;
+                let qs = rng.below(40_000) as u32;
+                let qe = qs + 1 + rng.below(30_000) as u32;
+                let mut spans = Vec::new();
+                v.prefetch_spans(hap, qs, qe, &mut spans);
+                spans.extend(v.run_span(hap));
+                let mut covered = vec![false; b.len()];
+                for r in &spans {
+                    assert!(r.start <= r.end && r.end <= b.len(), "span {r:?} in bounds");
+                    covered[r.clone()].fill(true);
+                }
+                for class in [Class::Snp, Class::Indel] {
+                    let exact = v.candidate_range(class, qs, qe);
+                    for i in exact.clone() {
+                        let r = v.st.record_addrs(class, i);
+                        assert!(
+                            covered[r.start - base..r.end - base].iter().all(|&x| x),
+                            "seed {seed} class {class:?} record {i}"
+                        );
+                    }
+                    if let (Some(d), false) = (v.dict_view(), exact.is_empty()) {
+                        let s = d.log2_s();
+                        let w = d.win_span(exact.start >> s, (exact.end - 1) >> s).unwrap();
+                        let o = v.sections[SEC_HR].0 as usize;
+                        assert!(
+                            covered[o + w.start..o + w.end].iter().all(|&x| x),
+                            "seed {seed} window blocks"
+                        );
+                    }
+                }
+                assert_eq!(v.run_span(hap).is_some(), v.dict_view().is_none());
+            }
         }
     }
 }

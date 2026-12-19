@@ -231,7 +231,9 @@ impl Frontier {
             // block. Record it before waiting so a spurious wakeup that
             // re-parks counts again -- each `wait` call is a real park.
             self.gauge.record_park();
+            let parked_at = std::time::Instant::now();
             st = self.cv.wait(st).unwrap();
+            self.gauge.record_parked(parked_at.elapsed());
         }
     }
 
@@ -429,6 +431,7 @@ where
     drop(tx_work);
 
     let (tx_res, rx_res) = bounded::<Msg>(workers * 2);
+    let run_start = std::time::Instant::now();
 
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -466,6 +469,7 @@ where
                         cancel: Arc::clone(&cancel),
                         frontier: Arc::clone(&frontier),
                     };
+                    let mut busy = std::time::Duration::ZERO;
                     while !cancel.load(Ordering::Relaxed) {
                         let unit = match rx_work.recv() {
                             Ok(u) => u,
@@ -527,6 +531,7 @@ where
                         // Per-unit wall time. Shard skew is what distinguishes
                         // "too few readers" from "readers unevenly loaded", and
                         // it cannot be inferred from aggregate CPU.
+                        busy += unit_start.elapsed();
                         tracing::trace!(
                             target: "genoray::monitor",
                             unit_ordinal = unit.ordinal,
@@ -545,6 +550,15 @@ where
                             return;
                         }
                     }
+                    // Queue drained: how long this worker sat idle before the
+                    // run ended is the straggler tail (#249).
+                    tracing::debug!(
+                        target: "genoray::monitor",
+                        worker = i,
+                        busy_s = busy.as_secs_f64(),
+                        drained_at_s = run_start.elapsed().as_secs_f64(),
+                        "shard worker drained"
+                    );
                 })
                 .expect("spawn shard worker");
             handles.push((name, handle));
@@ -649,6 +663,15 @@ where
             }
         }
 
+        tracing::debug!(
+            target: "genoray::monitor",
+            parks = pending_gauge.parks.load(Ordering::Relaxed),
+            parked_s = pending_gauge.parked_ns.load(Ordering::Relaxed) as f64 / 1e9,
+            pending_len_hw = pending_gauge.len_highwater.load(Ordering::Relaxed),
+            pending_bytes_hw = pending_gauge.bytes_highwater.load(Ordering::Relaxed),
+            elapsed_s = run_start.elapsed().as_secs_f64(),
+            "shard run done"
+        );
         first_err.map(Err).unwrap_or(Ok(ShardTotals {
             dropped_out_of_scope: total_dropped,
             ref_excluded: total_ref_excluded,
@@ -691,6 +714,7 @@ mod tests {
             alt_offsets: vec![0, 1],
             genos,
             missing: BitGrid3::zeros(0, 0, 0),
+            sparse: None,
             info_staged: Vec::new(),
             format_staged: Vec::new(),
             carriers: None,

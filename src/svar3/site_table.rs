@@ -778,6 +778,53 @@ impl<'a> SiteTable<'a> {
         sb
     }
 
+    /// The sites of class `c` in the sub-blocks holding offsets of
+    /// `[lo_off, hi_off)`: a superset of [`Self::first_ge`]`(lo_off)..
+    /// first_ge(hi_off)` read from the sub-index alone (no record is
+    /// touched). For prefetch planning.
+    pub fn coarse_range(&self, c: Class, lo_off: u32, hi_off: u32) -> Range<u32> {
+        let cr = self.class_range(c);
+        let sb_lo = lo_off >> SUBBLOCK_SHIFT;
+        if hi_off <= lo_off || sb_lo >= self.n_sb {
+            return cr.start..cr.start;
+        }
+        let sb_hi = ((hi_off - 1) >> SUBBLOCK_SHIFT).min(self.n_sb - 1);
+        let s = &self.sub[c as usize];
+        let lo = s.first.get(sb_lo).clamp(cr.start, cr.end);
+        let hi = s.first.get(sb_hi + 1).clamp(lo, cr.end);
+        lo..hi
+    }
+
+    /// Byte ranges (as addresses) holding class `c`'s head and the records of
+    /// the class-global sites `r` (plus the continuation column when `r`
+    /// reaches it), pushed to `out`. For prefetch planning.
+    pub fn record_spans(&self, c: Class, r: Range<u32>, out: &mut Vec<Range<usize>>) {
+        let recs = &self.recs[c as usize];
+        let base = recs.words.as_ptr() as usize;
+        out.push(base - CLASS_HEAD..base);
+        let cs = self.class_range(c).start;
+        if r.is_empty() {
+            return;
+        }
+        let (a, b) = (r.start - cs, r.end - cs);
+        let (bit_a, bit_b) = (a as usize * recs.stride, b as usize * recs.stride);
+        out.push(base + bit_a / 8..base + bit_b.div_ceil(8));
+        if a < recs.n_cont {
+            let cb = recs.cont.as_ptr() as usize;
+            out.push(cb..cb + recs.cont.len());
+        }
+    }
+
+    /// Address range of the bytes holding class-global record `i` of class
+    /// `c` (test hook for prefetch coverage).
+    #[cfg(test)]
+    pub fn record_addrs(&self, c: Class, i: u32) -> Range<usize> {
+        let recs = &self.recs[c as usize];
+        let base = recs.words.as_ptr() as usize;
+        let bit = (i - self.class_range(c).start) as usize * recs.stride;
+        base + bit / 8..base + (bit + recs.stride).div_ceil(8)
+    }
+
     /// First global site index of class `c` with `pos_off >= p`.
     pub fn first_ge(&self, c: Class, p: u32) -> u32 {
         self.first_ge_cur(c, p, &mut SbCursor::default())

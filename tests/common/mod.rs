@@ -183,6 +183,7 @@ pub fn build_contig(
             overshard: 4,
             contig_records: None,
             pending_budget_bytes: u64::MAX,
+            unit_records: 0,
             regions: Vec::new(),
             overlap: genoray_core::svar2_view::OverlapMode::Pos,
         },
@@ -426,6 +427,7 @@ fn svar3_job(
         overshard: 1,
         contig_records: None,
         pending_budget_bytes: 1 << 30,
+        unit_records: 0,
         regions: Vec::new(),
         overlap: genoray_core::svar2_view::OverlapMode::Pos,
     };

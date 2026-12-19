@@ -248,6 +248,11 @@ pub struct PendingGauge {
     /// no-op gate would still let a backlog accumulate. This counter is the
     /// only signal that the parking branch itself ran.
     pub parks: AtomicUsize,
+    /// Total nanoseconds non-head workers spent blocked in `admit`, summed
+    /// across workers -- the idle core-time the backlog gate costs (#249).
+    /// `parks` counts wakeups (every publish wakes every waiter), so it
+    /// overstates; this is the actual stall.
+    pub parked_ns: AtomicU64,
 }
 
 impl PendingGauge {
@@ -264,6 +269,14 @@ impl PendingGauge {
     /// happens-before obligation to any other state, same as `observe`.
     pub fn record_park(&self) {
         self.parks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add the wall time one `Condvar::wait` in `admit` actually blocked.
+    pub fn record_parked(&self, d: std::time::Duration) {
+        self.parked_ns.fetch_add(
+            d.as_nanos().min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
     }
 }
 

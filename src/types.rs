@@ -100,6 +100,157 @@ impl BitGrid3 {
     }
 }
 
+/// A set of haplotype ids over the callset's haplotypes
+/// (`hap = sample * ploidy + p`, the `DenseChunk` column order), held as
+/// whichever representation is smaller (decision 7): `List` costs `4 * count`
+/// bytes, `Bits` costs `ceil(n_haps / 64) * 8`. Ties go to `List`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HapSet {
+    /// Strictly ascending hap ids.
+    List(Vec<u32>),
+    /// LSB-first bitset over `n_haps` haps; bits past `n_haps` are zero.
+    Bits(Vec<u64>),
+}
+
+/// Read `len` (1..=64) bits starting at bit `start` of `words`, LSB-first.
+#[inline]
+fn read_bits(words: &[u64], start: usize, len: usize) -> u64 {
+    debug_assert!((1..=64).contains(&len));
+    let w = start >> 6;
+    let b = start & 63;
+    let mut x = words[w] >> b;
+    if b != 0 && b + len > 64 {
+        x |= words[w + 1] << (64 - b);
+    }
+    if len == 64 {
+        x
+    } else {
+        x & ((1u64 << len) - 1)
+    }
+}
+
+impl HapSet {
+    /// The set of haps whose bit is set in variant `v`'s `(S, P)` plane.
+    pub fn from_bits(row: &BitGrid3, v: usize) -> Self {
+        let (_, s, p) = row.shape;
+        let n = s * p;
+        let start = v * n;
+        let n_words = n.div_ceil(64);
+        let mut words = Vec::with_capacity(n_words);
+        let mut count = 0usize;
+        for i in 0..n_words {
+            let len = (n - i * 64).min(64);
+            let w = read_bits(&row.words, start + i * 64, len);
+            count += w.count_ones() as usize;
+            words.push(w);
+        }
+        if 4 * count <= n_words * 8 {
+            let mut ids = Vec::with_capacity(count);
+            for (i, &w) in words.iter().enumerate() {
+                let mut x = w;
+                while x != 0 {
+                    ids.push((i * 64) as u32 + x.trailing_zeros());
+                    x &= x - 1;
+                }
+            }
+            HapSet::List(ids)
+        } else {
+            HapSet::Bits(words)
+        }
+    }
+
+    /// The set whose members are the set bits of `words` (LSB-first, bits at
+    /// or past `n_haps` zero), in the smaller representation -- the same rule
+    /// and result as [`Self::from_bits`] and [`Self::from_sorted`].
+    pub fn from_words(words: &[u64], n_haps: usize) -> Self {
+        let n_words = n_haps.div_ceil(64);
+        debug_assert_eq!(words.len(), n_words);
+        let count: usize = words.iter().map(|w| w.count_ones() as usize).sum();
+        if 4 * count <= n_words * 8 {
+            let mut ids = Vec::with_capacity(count);
+            for (i, &w) in words.iter().enumerate() {
+                let mut x = w;
+                while x != 0 {
+                    ids.push((i * 64) as u32 + x.trailing_zeros());
+                    x &= x - 1;
+                }
+            }
+            HapSet::List(ids)
+        } else {
+            HapSet::Bits(words.to_vec())
+        }
+    }
+
+    /// Heap bytes held, plus the enum itself.
+    pub fn approx_bytes(&self) -> u64 {
+        let heap = match self {
+            HapSet::List(ids) => ids.len() * 4,
+            HapSet::Bits(words) => words.len() * 8,
+        };
+        (heap + std::mem::size_of::<Self>()) as u64
+    }
+
+    /// The ids in `[lo, hi)`, ascending, rebased so `lo` becomes 0.
+    pub fn slice(&self, lo: u32, hi: u32) -> Vec<u32> {
+        if hi <= lo {
+            return Vec::new();
+        }
+        match self {
+            HapSet::List(ids) => {
+                let a = ids.partition_point(|&h| h < lo);
+                let b = ids.partition_point(|&h| h < hi);
+                ids[a..b].iter().map(|&h| h - lo).collect()
+            }
+            HapSet::Bits(words) => {
+                let mut out = Vec::new();
+                let first = (lo >> 6) as usize;
+                let end = words.len().min(((hi - 1) >> 6) as usize + 1);
+                for (wi, &w) in words.iter().enumerate().take(end).skip(first) {
+                    let base = (wi as u32) << 6;
+                    let mut x = w;
+                    if base < lo {
+                        x &= u64::MAX << (lo - base);
+                    }
+                    if hi - base < 64 {
+                        x &= (1u64 << (hi - base)) - 1;
+                    }
+                    while x != 0 {
+                        out.push(base + x.trailing_zeros() - lo);
+                        x &= x - 1;
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// The set of strictly ascending `ids` over `n_haps` haps, in the
+    /// smaller representation (as [`Self::from_bits`]).
+    pub fn from_sorted(mut ids: Vec<u32>, n_haps: u32) -> Self {
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(ids.last().is_none_or(|&h| h < n_haps));
+        let n_words = (n_haps as usize).div_ceil(64);
+        if 4 * ids.len() <= n_words * 8 {
+            // `approx_bytes` counts `len`; collected lists may carry up to 2x
+            // spare capacity.
+            ids.shrink_to_fit();
+            return HapSet::List(ids);
+        }
+        let mut words = vec![0u64; n_words];
+        for h in ids {
+            words[(h >> 6) as usize] |= 1 << (h & 63);
+        }
+        HapSet::Bits(words)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            HapSet::List(ids) => ids.is_empty(),
+            HapSet::Bits(words) => words.iter().all(|&w| w == 0),
+        }
+    }
+}
+
 // A single staged INFO/FORMAT field column, monomorphic per column so the hot
 // reader path never boxes/dyn-dispatches per value. `Int` also carries Flag
 // columns (staged as 0/1). Values are always produced from `f64` (the common
@@ -143,6 +294,58 @@ impl StagedColumn {
     }
 }
 
+/// How a `DenseChunk` carries per-atom genotype presence. SVAR2 conversion
+/// uses `Grid`; the SVAR3 writer uses `Sparse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Presence {
+    /// Bit-packed `(V, S, P)` grids in `DenseChunk::genos` / `missing`.
+    #[default]
+    Grid,
+    /// Per-atom [`HapSet`]s in `DenseChunk::sparse`; `genos` / `missing` hold
+    /// no bits (their `(S, P)` shape is kept), so no `O(V * S * P)` allocation
+    /// is made and the consumer never scans empty words.
+    Sparse,
+}
+
+/// Per-atom presence sets of a `Presence::Sparse` chunk, one entry per variant
+/// in chunk order. Each set is in the smaller of its two representations
+/// (identical to what `HapSet::from_bits` would cut from the equivalent grid).
+#[derive(Clone, Debug)]
+pub struct SparsePresence {
+    /// Haps carrying the atom's own ALT.
+    pub carriers: Vec<Arc<HapSet>>,
+    /// Haps with a no-call (shared by every atom of one record). Empty when
+    /// the assembler does not track missingness, else `carriers.len()` long.
+    pub missing: Vec<Arc<HapSet>>,
+}
+
+/// Fixed bytes one `Arc<HapSet>` costs beyond its list/bitset payload: the
+/// `Arc` pointer in the owning `Vec` (8), the `Arc` counts plus allocator
+/// slack (32), and the `HapSet` enum itself (32). Kept in one place so
+/// `approx_bytes` and the SVAR3 RAM law (`per_variant_bytes`) agree.
+pub const HAPSET_FIXED_BYTES: u64 = 8 + 32 + std::mem::size_of::<HapSet>() as u64;
+
+/// Heap bytes of `sets`, counting a run of one shared allocation (atoms of a
+/// record share their missing set) once.
+pub fn arcs_approx_bytes(sets: &[Arc<HapSet>]) -> u64 {
+    let mut prev: *const HapSet = std::ptr::null();
+    let mut total = 0u64;
+    for s in sets {
+        total += std::mem::size_of::<Arc<HapSet>>() as u64;
+        if !std::ptr::eq(prev, Arc::as_ptr(s)) {
+            total += s.approx_bytes() + 32;
+            prev = Arc::as_ptr(s);
+        }
+    }
+    total
+}
+
+impl SparsePresence {
+    pub fn approx_bytes(&self) -> u64 {
+        arcs_approx_bytes(&self.carriers) + arcs_approx_bytes(&self.missing)
+    }
+}
+
 // Defines DenseChunk and SparseChunk structs. All other files import from here.
 
 // The struct produced by the VCF Reader and consumed by the Compute Thread (variant key)
@@ -166,6 +369,11 @@ pub struct DenseChunk {
     // `genos`. `BitGrid3::zeros(0, 0, 0)` unless the assembler tracks missingness
     // (SVAR3 only). Every atom of a multi-allelic record shares the same row.
     pub missing: BitGrid3,
+
+    /// `Some` iff the chunk was assembled under `Presence::Sparse`: then
+    /// `genos`/`missing` are empty grids of shape `(0, S, P)` and this holds
+    /// the presence. `pos.len()` is the variant count.
+    pub sparse: Option<SparsePresence>,
 
     // Staged INFO/FORMAT field columns, one per requested `FieldSpec`, in the
     // same relative order as they appear (filtered by category) in the
@@ -254,7 +462,8 @@ impl DenseChunk {
             .chain(self.format_staged.iter())
             .map(|c| c.approx_bytes())
             .sum();
-        meta + self.genos.approx_bytes() + self.missing.approx_bytes() + staged
+        let sparse = self.sparse.as_ref().map_or(0, |s| s.approx_bytes());
+        meta + self.genos.approx_bytes() + self.missing.approx_bytes() + sparse + staged
     }
 }
 
@@ -374,6 +583,7 @@ mod tests {
             alt_offsets: vec![0; n_variants + 1],
             genos: BitGrid3::zeros(n_variants, 100, 2),
             missing,
+            sparse: None,
             info_staged: Vec::new(),
             format_staged: Vec::new(),
             carriers: None,
