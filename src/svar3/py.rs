@@ -143,11 +143,60 @@ fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
         .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT)
 }
 
+/// Pick the dense chunk size (variants) and plan `(cc, w)` against it.
+///
+/// An explicit `requested_chunk` is used as given (the planner then honours or
+/// refuses it); otherwise the chunk is DERIVED as the largest that makes the
+/// core-bound reader count affordable ([`crate::budget::derive_chunk_size`]),
+/// capped at `max_chunk`. `max_contig_records` (exact counts only) narrows the
+/// resident chunk the RAM law is charged for.
+#[allow(clippy::too_many_arguments)]
+fn plan_chunk_and_workers(
+    usable_cores: usize,
+    n_contigs: usize,
+    n_samples: usize,
+    per_variant_bytes: u64,
+    max_mem_bytes: Option<u64>,
+    requested: &crate::tuning::TuningIn,
+    requested_chunk: Option<usize>,
+    max_chunk: usize,
+    max_contig_records: Option<usize>,
+    ram: crate::budget::RamLaw,
+    backlog: crate::budget::BacklogGate,
+) -> Result<(usize, u64, crate::budget::ShardedPlan), crate::budget::PlanError> {
+    let mut inp = crate::budget::PlanInputs {
+        usable_cores,
+        n_contigs,
+        n_samples,
+        chunk_bytes: 0,
+        max_mem_bytes,
+        concurrent_chroms: requested.concurrent_chroms,
+        reader_workers: requested.reader_workers,
+        ram,
+        backlog,
+    };
+    let chunk_size = requested_chunk
+        .unwrap_or_else(|| crate::budget::derive_chunk_size(&inp, per_variant_bytes, max_chunk));
+    let resident = max_contig_records.map_or(chunk_size, |m| chunk_size.min(m));
+    inp.chunk_bytes = per_variant_bytes * resident as u64;
+    let plan = crate::budget::plan_sharded(inp)?;
+    Ok((chunk_size, inp.chunk_bytes, plan))
+}
+
+/// `"requested"` / `"planned"` provenance tag for the config log line.
+fn src_tag<T>(requested: Option<T>) -> &'static str {
+    if requested.is_some() {
+        "requested"
+    } else {
+        "planned"
+    }
+}
+
 /// Convert a bgzipped VCF/BCF into a new SVAR3 store at `output_dir` and
 /// commit its `meta.json`. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
+#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
 pub fn run_svar3_conversion(
     py: Python,
     vcf_path: String,
@@ -166,6 +215,8 @@ pub fn run_svar3_conversion(
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
     ilen_prefix: bool,
+    tuning: Option<crate::tuning::TuningIn>,
+    chunk_size_request: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -205,26 +256,25 @@ pub fn run_svar3_conversion(
             let per_variant_bytes = per_variant_bytes(samples.len(), ploidy, n_format);
             let costs = crate::contig_cost::estimate_contig_costs(&vcf_path, &chroms);
             let max_contig_records = if costs.exact_counts {
-                costs.values.values().copied().max()
+                costs.values.values().copied().max().map(|m| m as usize)
             } else {
                 None
             };
-            let resident_chunk_size =
-                max_contig_records.map_or(chunk_size, |m| chunk_size.min(m as usize));
-            let chunk_bytes = per_variant_bytes * resident_chunk_size as u64;
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
+            let requested = tuning.unwrap_or_default();
+            let (chunk_size, chunk_bytes, sharded) = plan_chunk_and_workers(
                 usable_cores,
-                n_contigs: chroms.len(),
-                n_samples: samples.len(),
-                chunk_bytes,
+                chroms.len(),
+                samples.len(),
+                per_variant_bytes,
                 max_mem_bytes,
-                concurrent_chroms: None,
-                reader_workers: None,
-                ram: crate::budget::RamLaw::VCF,
-                backlog: crate::budget::BacklogGate::Enforced,
-            })?;
-            let tuning = crate::tuning::TuningIn::default()
-                .resolve(sharded.concurrent_chroms, sharded.reader_workers);
+                &requested,
+                chunk_size_request,
+                chunk_size,
+                max_contig_records,
+                crate::budget::RamLaw::VCF,
+                crate::budget::BacklogGate::Enforced,
+            )?;
+            let tuning = requested.resolve(sharded.concurrent_chroms, sharded.reader_workers);
             let overshard = tuning.overshard();
             let processing_threads = crate::budget::processing_threads_for(
                 usable_cores,
@@ -232,11 +282,17 @@ pub fn run_svar3_conversion(
                 sharded.reader_workers,
             );
             let resolved = tuning.with_merge_threads(processing_threads);
+            let processing_threads = resolved.merge_threads;
             let htslib_threads = crate::budget::fallback_htslib_threads(sharded.reader_workers);
             let pending_budget_bytes = crate::budget::pending_budget_bytes(chunk_bytes);
             tracing::info!(
                 concurrent_chroms = sharded.concurrent_chroms,
+                concurrent_chroms_src = src_tag(requested.concurrent_chroms),
                 reader_workers = sharded.reader_workers,
+                reader_workers_src = src_tag(requested.reader_workers),
+                chunk_size,
+                chunk_size_src = src_tag(chunk_size_request),
+                overshard,
                 processing_threads,
                 tile_size,
                 block_size,
@@ -299,7 +355,7 @@ pub fn run_svar3_conversion(
 /// Contigs run one at a time. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
+#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
 pub fn run_svar3_vcf_list_conversion(
     py: Python,
     vcf_paths: Vec<String>,
@@ -319,6 +375,8 @@ pub fn run_svar3_vcf_list_conversion(
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
     ilen_prefix: bool,
+    tuning: Option<crate::tuning::TuningIn>,
+    chunk_size_request: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -361,6 +419,7 @@ pub fn run_svar3_vcf_list_conversion(
         ilen_prefix,
     )?;
     let ranges_by_chrom = group_ranges(region_ranges);
+    let chunk_size = chunk_size_request.unwrap_or(chunk_size);
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
 
@@ -370,9 +429,11 @@ pub fn run_svar3_vcf_list_conversion(
             let concurrent = crate::orchestrator::VCF_LIST_CONCURRENT_CHROMS;
             let processing_threads =
                 crate::budget::plan_thread_budget(available_cores, concurrent).processing_threads;
-            let resolved = crate::tuning::TuningIn::default()
+            let resolved = tuning
+                .unwrap_or_default()
                 .resolve(concurrent, 1)
                 .with_merge_threads(processing_threads);
+            let processing_threads = resolved.merge_threads;
             tracing::info!(
                 n_files = vcf_paths.len(),
                 processing_threads,
@@ -434,7 +495,7 @@ pub fn run_svar3_vcf_list_conversion(
 /// subset. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -457,6 +518,8 @@ pub fn run_svar3_pgen_conversion(
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
     ilen_prefix: bool,
+    tuning: Option<crate::tuning::TuningIn>,
+    chunk_size_request: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -530,22 +593,26 @@ pub fn run_svar3_pgen_conversion(
             let (_, usable_cores) = cores(max_threads);
             // A contig's `.pvar` index range is its exact record count.
             let max_records = contig_ranges.iter().map(|&(lo, hi)| hi - lo).max();
-            let resident_chunk_size = max_records.map_or(chunk_size, |m| chunk_size.min(m));
-            let chunk_bytes =
-                per_variant_bytes(samples.len(), ploidy, n_format) * resident_chunk_size as u64;
             // As SVAR2's PGEN pipeline: one pgenlib reader per contig, no
-            // reorder backlog (one producer per contig).
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
-                usable_cores,
-                n_contigs: chroms.len(),
-                n_samples: samples.len(),
-                chunk_bytes,
-                max_mem_bytes,
-                concurrent_chroms: None,
+            // reorder backlog (one producer per contig). `reader_workers` is
+            // pinned to 1 and is not a `Tuning` knob here.
+            let requested = crate::tuning::TuningIn {
                 reader_workers: Some(1),
-                ram: crate::budget::RamLaw::PGEN,
-                backlog: crate::budget::BacklogGate::Disabled,
-            })?;
+                ..tuning.unwrap_or_default()
+            };
+            let (chunk_size, _, sharded) = plan_chunk_and_workers(
+                usable_cores,
+                chroms.len(),
+                samples.len(),
+                per_variant_bytes(samples.len(), ploidy, n_format),
+                max_mem_bytes,
+                &requested,
+                chunk_size_request,
+                chunk_size,
+                max_records,
+                crate::budget::RamLaw::PGEN,
+                crate::budget::BacklogGate::Disabled,
+            )?;
             let concurrent = sharded
                 .concurrent_chroms
                 .clamp(1, crate::budget::PGEN_MAX_CONCURRENT);
@@ -554,11 +621,16 @@ pub fn run_svar3_pgen_conversion(
                 concurrent,
                 sharded.reader_workers,
             );
-            let resolved = crate::tuning::TuningIn::default()
+            let resolved = tuning
+                .unwrap_or_default()
                 .resolve(concurrent, sharded.reader_workers)
                 .with_merge_threads(processing_threads);
+            let processing_threads = resolved.merge_threads;
             tracing::info!(
                 concurrent_chroms = concurrent,
+                concurrent_chroms_src = src_tag(requested.concurrent_chroms),
+                chunk_size,
+                chunk_size_src = src_tag(chunk_size_request),
                 processing_threads,
                 tile_size,
                 block_size,

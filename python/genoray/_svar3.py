@@ -25,6 +25,7 @@ from genoray import _core
 from genoray._errors import MissingnessUnknownError, SparseVar3AppendWarning
 from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
 from genoray._svar2_ops import Mode, _copy_contig_dir
+from genoray._tuning import Tuning, resolve_tuning
 from genoray._svar2 import (
     _DENSE_CHUNK_TARGET_BYTES,
     _VCF_LIST_CONCURRENT_JOBS,
@@ -922,6 +923,8 @@ class SparseVar3:
         max_mem: int | str | None = None,
         info_fields: Sequence[str | InfoField] | None = None,
         format_fields: Sequence[str | FormatField] | None = None,
+        tuning: Tuning | None = None,
+        chunk_size: int | None = None,
     ) -> int:
         """Convert a bgzipped VCF (`.vcf.gz`/`.vcf.bgz`) or BCF to an SVAR3 store.
 
@@ -969,6 +972,17 @@ class SparseVar3:
                 `SparseVar2.from_vcf` (scalar Integer/Float; a bare name or a
                 `FormatField`). Stored per carrier call; no-calls carry none.
                 Auto dtypes are narrowed from the values actually stored.
+            tuning: Explicit scheduling knobs (see `Tuning`), resolved as in
+                `SparseVar2.from_vcf`: `None` is `Tuning()`, every knob
+                planner-derived. A value you set is honoured or refused with
+                an `InsufficientMemory` error against `max_mem` -- never
+                silently shrunk -- and the `svar3 pipeline config` log line
+                reports each value as `requested` or `planned`. All six `Tuning` fields apply.
+            chunk_size: Variants per dense chunk. `None` (default) derives the
+                largest chunk at which the core-bound `reader_workers` is
+                affordable under `max_mem` (clamped to 256..25,000 variants);
+                an explicit value is used as given. Output is byte-identical
+                for every value.
         """
         _check_layout(ploidy, tile_size, block_size, ilen_prefix, check_ref)
         out = _check_out(out, overwrite)
@@ -982,6 +996,8 @@ class SparseVar3:
             check_ref=check_ref,
             skip_out_of_scope=skip_out_of_scope,
             max_mem=max_mem,
+            tuning=tuning,
+            chunk_size=chunk_size,
             info_fields=info_fields,
             format_fields=format_fields,
         )
@@ -1020,6 +1036,8 @@ class SparseVar3:
         max_mem: int | str | None = None,
         info_fields: Sequence[str | InfoField] | None = None,
         format_fields: Sequence[str | FormatField] | None = None,
+        tuning: Tuning | None = None,
+        chunk_size: int | None = None,
     ) -> int:
         """Merge many single-sample VCF/BCFs into one SVAR3 store (one callset).
 
@@ -1073,6 +1091,17 @@ class SparseVar3:
                 per callset site.
             format_fields: FORMAT fields to store; each sample keeps its own
                 file's value, per carrier call.
+            tuning: Explicit scheduling knobs (see `Tuning`), resolved as in
+                `SparseVar2.from_vcf`: `None` is `Tuning()`, every knob
+                planner-derived. A value you set is honoured or refused with
+                an `InsufficientMemory` error against `max_mem` -- never
+                silently shrunk -- and the `svar3 pipeline config` log line
+                reports each value as `requested` or `planned`. Only `dense_cap`, `merge_threads` and `sample_interval` apply.
+            chunk_size: Variants per dense chunk. `None` (default) derives the
+                largest chunk at which the core-bound `reader_workers` is
+                affordable under `max_mem` (clamped to 256..25,000 variants);
+                an explicit value is used as given. Output is byte-identical
+                for every value.
         """
         _check_layout(ploidy, tile_size, block_size, ilen_prefix, check_ref)
         out = _check_out(out, overwrite)
@@ -1085,6 +1114,8 @@ class SparseVar3:
             check_ref=check_ref,
             skip_out_of_scope=skip_out_of_scope,
             max_mem=max_mem,
+            tuning=tuning,
+            chunk_size=chunk_size,
             info_fields=info_fields,
             format_fields=format_fields,
         )
@@ -1120,6 +1151,8 @@ class SparseVar3:
         progress: bool = False,
         log_level: str | int = "info",
         max_mem: int | str | None = None,
+        tuning: Tuning | None = None,
+        chunk_size: int | None = None,
     ) -> int:
         """Convert a PLINK2 PGEN (with its `.pvar`/`.pvar.zst` and `.psam`) to SVAR3.
 
@@ -1164,6 +1197,17 @@ class SparseVar3:
             max_mem: Whole-process byte budget for the concurrency planner
                 (PGEN's RAM law, as `SparseVar2.from_pgen`). `None` detects
                 one, or plans by core count only if detection fails.
+            tuning: Explicit scheduling knobs (see `Tuning`), resolved as in
+                `SparseVar2.from_vcf`: `None` is `Tuning()`, every knob
+                planner-derived. A value you set is honoured or refused with
+                an `InsufficientMemory` error against `max_mem` -- never
+                silently shrunk -- and the `svar3 pipeline config` log line
+                reports each value as `requested` or `planned`. `concurrent_chroms`, `dense_cap`, `merge_threads` and `sample_interval` apply.
+            chunk_size: Variants per dense chunk. `None` (default) derives the
+                largest chunk at which the core-bound `reader_workers` is
+                affordable under `max_mem` (clamped to 256..25,000 variants);
+                an explicit value is used as given. Output is byte-identical
+                for every value.
         """
         _check_layout(2, tile_size, block_size, ilen_prefix, check_ref)
         out = _check_out(out, overwrite)
@@ -1178,6 +1222,8 @@ class SparseVar3:
             check_ref=check_ref,
             skip_out_of_scope=skip_out_of_scope,
             max_mem=max_mem,
+            tuning=tuning,
+            chunk_size=chunk_size,
         )
         _clear_out(out)
         return job.run(
@@ -1493,7 +1539,8 @@ class SparseVar3:
             reference: FASTA, as in `from_*`.
             source_type: `"vcf"` (`from_vcf`), `"vcf_list"` (`from_vcf_list`)
                 or `"pgen"` (`from_pgen`).
-            **kwargs: That writer's keyword arguments except `tile_size`,
+            **kwargs: That writer's keyword arguments (including `tuning` and
+                `chunk_size`) except `tile_size`,
                 `block_size`, `ploidy`, `ilen_prefix` and `overwrite` (taken
                 from the store). A store with the `ilen_prefix` sidecar gets
                 rows for the new samples; one without stays without.
@@ -2261,6 +2308,16 @@ def _vcf_ploidy(path: Path) -> int | None:
         v.close()
 
 
+def _check_chunk_size(chunk_size: int | None) -> None:
+    """Reject a non-positive explicit `chunk_size` (`None` lets the planner derive it)."""
+    if chunk_size is None:
+        return
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int | np.integer):
+        raise TypeError(f"chunk_size must be None or an int; got {chunk_size!r}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be None or >= 1; got {chunk_size!r}")
+
+
 def _vcf_job(
     source: str | Path,
     reference: str | Path | None = None,
@@ -2274,8 +2331,12 @@ def _vcf_job(
     max_mem: int | str | None = None,
     info_fields: Sequence[str | InfoField] | None = None,
     format_fields: Sequence[str | FormatField] | None = None,
+    tuning: Tuning | None = None,
+    chunk_size: int | None = None,
 ) -> _Job:
     """`from_vcf`'s input checks and its writer call."""
+    tuning = resolve_tuning(tuning, "vcf")
+    _check_chunk_size(chunk_size)
     from cyvcf2 import VCF as _CyVCF
 
     from genoray._sample_select import _normalize_samples
@@ -2343,6 +2404,8 @@ def _vcf_job(
                 receiver=rx,
                 append=append,
                 ilen_prefix=bool(ilen_prefix),
+                tuning=tuning,
+                chunk_size_request=chunk_size,
             )
 
     return _Job(selected_samples, flds, contigs, lambda: _vcf_ploidy(source), run)
@@ -2360,8 +2423,12 @@ def _vcf_list_job(
     max_mem: int | str | None = None,
     info_fields: Sequence[str | InfoField] | None = None,
     format_fields: Sequence[str | FormatField] | None = None,
+    tuning: Tuning | None = None,
+    chunk_size: int | None = None,
 ) -> _Job:
     """`from_vcf_list`'s input checks and its writer call."""
+    tuning = resolve_tuning(tuning, "vcf_list")
+    _check_chunk_size(chunk_size)
     _validate_check_ref(check_ref)
     paths = _resolve_vcf_sources(sources)
     _check_fd_budget(len(paths))
@@ -2412,7 +2479,7 @@ def _vcf_list_job(
                 // (_VCF_LIST_CONCURRENT_JOBS * _VCF_LIST_IN_FLIGHT_CHUNKS_PER_JOB),
             )
         )
-        chunk_size = _auto_chunk_size(
+        auto_chunk = _auto_chunk_size(
             len(samples), 2 * ploidy, n_format_fields=len(format_), max_mem=target
         )
         from ._logging import write_reporting
@@ -2429,7 +2496,7 @@ def _vcf_list_job(
                     regions_overlap="pos",
                 ),
                 plan=PlanSettings(
-                    chunk_size=chunk_size,
+                    chunk_size=auto_chunk,
                     max_threads=threads,
                     long_allele_capacity=_LONG_ALLELE_CAPACITY,
                 ),
@@ -2444,6 +2511,8 @@ def _vcf_list_job(
                 receiver=rx,
                 append=append,
                 ilen_prefix=bool(ilen_prefix),
+                tuning=tuning,
+                chunk_size_request=chunk_size,
             )
 
     return _Job(samples, flds, contigs, lambda: _vcf_ploidy(paths[0]), run)
@@ -2461,8 +2530,12 @@ def _pgen_job(
     check_ref: Literal["e", "x"] = "e",
     skip_out_of_scope: bool = False,
     max_mem: int | str | None = None,
+    tuning: Tuning | None = None,
+    chunk_size: int | None = None,
 ) -> _Job:
     """`from_pgen`'s input checks and its writer call (PGEN is diploid)."""
+    tuning = resolve_tuning(tuning, "pgen")
+    _check_chunk_size(chunk_size)
     from genoray._pgen import _read_psam
 
     _validate_check_ref(check_ref)
@@ -2495,7 +2568,7 @@ def _pgen_job(
         ranges = [covering[c] for c in contigs]
         if not contigs:
             raise ValueError(f"No variants found in requested regions for {source}.")
-    chunk_size = _auto_chunk_size(
+    auto_chunk = _auto_chunk_size(
         len(selected), 2 * 2, n_format_fields=len(dosage_specs)
     )
     readers, dosage_readers = _open_pgen_readers(
@@ -2535,7 +2608,7 @@ def _pgen_job(
                     regions_overlap="pos",
                 ),
                 plan=PlanSettings(
-                    chunk_size=chunk_size,
+                    chunk_size=auto_chunk,
                     max_threads=threads,
                     long_allele_capacity=_LONG_ALLELE_CAPACITY,
                     max_mem_bytes=max_mem_bytes,
@@ -2554,6 +2627,8 @@ def _pgen_job(
                 receiver=rx,
                 append=append,
                 ilen_prefix=bool(ilen_prefix),
+                tuning=tuning,
+                chunk_size_request=chunk_size,
             )
 
     return _Job(selected, list(dosage_tuples), contigs, lambda: 2, run)

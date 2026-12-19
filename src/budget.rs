@@ -784,6 +784,73 @@ fn memory_fits(inp: &PlanInputs, cc: usize, w: usize) -> Result<(), PlanError> {
     Ok(())
 }
 
+/// Smallest dense chunk (variants) [`derive_chunk_size`] will pick. Below this
+/// the per-chunk fixed costs (atom sort, channel hops) stop amortising; a
+/// budget that cannot afford even this many variants per reader is refused by
+/// [`plan_sharded`] rather than shrunk further.
+pub const MIN_DERIVED_CHUNK: usize = 256;
+
+/// The `(cc, w)` the core budget alone would give, mirroring [`plan_sharded`]'s
+/// ordering with memory ignored: the shape [`derive_chunk_size`] sizes the
+/// chunk FOR, so that it is the cores, not a chunk fixed in advance, that
+/// decide the reader count.
+fn core_bound_shape(inp: &PlanInputs) -> (usize, usize) {
+    let n_contigs = inp.n_contigs.max(1);
+    let pool = reader_pool_cores(inp.usable_cores);
+    match (inp.concurrent_chroms, inp.reader_workers) {
+        (Some(cc), Some(w)) => (cc.max(1), w.max(1)),
+        (Some(cc), None) => {
+            let cc = cc.max(1);
+            (cc, (pool / cc).saturating_sub(1).max(1))
+        }
+        (None, Some(w)) => {
+            let w = w.max(1);
+            ((pool / (1 + w)).max(1).min(n_contigs), w)
+        }
+        (None, None) => {
+            let cc = ((pool / (1 + W_TARGET)).max(1)).min(n_contigs);
+            (cc, (pool / cc).saturating_sub(1).max(1))
+        }
+    }
+}
+
+/// Largest dense chunk (variants) at which the core-bound reader count is
+/// affordable under `inp.max_mem_bytes`:
+///
+/// ```text
+///   chunk_MB <= (budget - baseline - cc*per_contig_mb)
+///               / (cc * (kappa*w + in_flight_chunks(w)))
+/// ```
+///
+/// i.e. the inverse of [`memory_fits`] in `chunk_bytes`, at the `(cc, w)` of
+/// [`core_bound_shape`] (an explicit `reader_workers`/`concurrent_chroms` in
+/// `inp` pins that side). Clamped to `[min(MIN_DERIVED_CHUNK, max_chunk),
+/// max_chunk]`. `inp.chunk_bytes` is ignored. With no budget the cap applies.
+///
+/// A budget too small even for the floor is NOT hidden here: the floor chunk
+/// is returned and [`plan_sharded`] then refuses (explicit `w`) or gives back
+/// readers (derived `w`) against it.
+pub fn derive_chunk_size(inp: &PlanInputs, per_variant_bytes: u64, max_chunk: usize) -> usize {
+    let max_chunk = max_chunk.max(1);
+    let floor = MIN_DERIVED_CHUNK.min(max_chunk);
+    let Some(budget) = inp.max_mem_bytes else {
+        return max_chunk;
+    };
+    let (cc, w) = core_bound_shape(inp);
+    let baseline_mb = inp.ram.base_mb + inp.ram.per_sample_mb * inp.n_samples as f64;
+    let avail_mb = budget as f64 / 1e6 - baseline_mb - inp.ram.per_contig_mb * cc as f64;
+    // MB of RAM per MB of chunk: the readers' working chunks plus the bounded
+    // channel and backlog, exactly the chunk-proportional terms of `memory_fits`.
+    let slots =
+        inp.ram.kappa * w as f64 + in_flight_budget_bytes(1_000_000, w, inp.backlog) as f64 / 1e6;
+    let chunk_mb = avail_mb / (cc as f64 * slots);
+    if chunk_mb.is_nan() || chunk_mb <= 0.0 {
+        return floor;
+    }
+    let variants = (chunk_mb * 1e6 / per_variant_bytes.max(1) as f64).floor();
+    (variants.min(max_chunk as f64) as usize).clamp(floor, max_chunk)
+}
+
 /// Cores left after the planned concurrency's executors and readers.
 ///
 /// Sizes the merge tail — `merge.rs`'s var_key gather pool and
@@ -802,6 +869,90 @@ pub fn processing_threads_for(usable_cores: usize, cc: usize, w: usize) -> usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn w1_inputs(n_samples: usize, cores: usize, mem: u64) -> PlanInputs {
+        PlanInputs {
+            usable_cores: cores,
+            n_contigs: 1,
+            n_samples,
+            chunk_bytes: 0,
+            max_mem_bytes: Some(mem),
+            concurrent_chroms: None,
+            reader_workers: None,
+            ram: RamLaw::VCF,
+            backlog: BacklogGate::Enforced,
+        }
+    }
+
+    /// Plan end-to-end the way the writer does: derive the chunk, then plan.
+    fn w1_plan(mut inp: PlanInputs, ploidy: usize) -> (usize, Result<ShardedPlan, PlanError>) {
+        let per_variant = (2 * inp.n_samples * ploidy / 8) as u64;
+        let chunk = derive_chunk_size(&inp, per_variant, 25_000);
+        inp.chunk_bytes = chunk as u64 * per_variant;
+        (chunk, plan_sharded(inp))
+    }
+
+    #[test]
+    fn derived_chunk_gives_core_bound_readers_at_1m_samples() {
+        // 1M samples, 120 cores (119 usable), 1 TB: pool = 119 - 30 = 89, one
+        // contig => w_core = 88. The fixed 25k chunk planned w=8 here.
+        let (chunk, plan) = w1_plan(w1_inputs(1_000_000, 119, 1_000_000_000_000), 2);
+        let plan = plan.unwrap();
+        assert_eq!(plan.reader_workers, 88);
+        assert!((256..25_000).contains(&chunk), "chunk={chunk}");
+    }
+
+    #[test]
+    fn fixed_25k_chunk_caps_readers_at_biobank_width() {
+        // The pre-derivation behaviour this change replaces: 25k variants at
+        // 500 KB/variant is a 12.5 GB chunk, so 1 TB affords only w = 8.
+        let mut inp = w1_inputs(1_000_000, 119, 1_000_000_000_000);
+        inp.chunk_bytes = 25_000 * 500_000;
+        assert_eq!(plan_sharded(inp).unwrap().reader_workers, 8);
+    }
+
+    #[test]
+    fn derived_chunk_fixes_issue_249_config() {
+        // 535,662 samples, threads=62 (61 usable), 467 GiB.
+        let (chunk, plan) = w1_plan(w1_inputs(535_662, 61, 467 * (1u64 << 30)), 2);
+        let plan = plan.unwrap();
+        assert!(plan.reader_workers >= 40, "w={}", plan.reader_workers);
+        assert_eq!(plan.reader_workers, 44);
+        assert!(chunk >= 256);
+    }
+
+    #[test]
+    fn derived_chunk_is_capped_when_memory_is_plentiful() {
+        assert_eq!(
+            derive_chunk_size(&w1_inputs(1_000, 8, 1u64 << 40), 500, 25_000),
+            25_000
+        );
+        let mut inp = w1_inputs(1_000, 8, 1u64 << 40);
+        inp.max_mem_bytes = None;
+        assert_eq!(derive_chunk_size(&inp, 500, 25_000), 25_000);
+    }
+
+    #[test]
+    fn derived_chunk_floors_when_budget_is_tiny() {
+        let inp = w1_inputs(1_000_000, 119, 12_000_000_000);
+        assert_eq!(derive_chunk_size(&inp, 500_000, 25_000), MIN_DERIVED_CHUNK);
+    }
+
+    #[test]
+    fn over_budget_explicit_reader_workers_is_refused_not_shrunk() {
+        let mut inp = w1_inputs(1_000_000, 119, 50_000_000_000);
+        inp.reader_workers = Some(88);
+        let (_, plan) = w1_plan(inp, 2);
+        assert!(matches!(plan, Err(PlanError::InsufficientMemory { .. })));
+    }
+
+    #[test]
+    fn explicit_reader_workers_that_fit_are_honoured_by_the_derived_chunk() {
+        let mut inp = w1_inputs(1_000_000, 119, 1_000_000_000_000);
+        inp.reader_workers = Some(40);
+        let (_, plan) = w1_plan(inp, 2);
+        assert_eq!(plan.unwrap().reader_workers, 40);
+    }
 
     #[test]
     fn test_low_end_one_chrom_min_htslib() {

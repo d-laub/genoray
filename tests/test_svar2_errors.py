@@ -54,7 +54,13 @@ def test_sharded_ref_mismatch_includes_shard_region(tmp_path: Path):
     ref = _write_ref(tmp_path)
     # threads=16 leaves a non-trivial reader-side shard budget for this
     # one-contig input, so the REF mismatch is raised from a VCF shard worker.
-    vcf = _write_vcf(tmp_path, "chr1\t3\t.\tG\tT\t.\t.\t.\tGT\t0|1\t0|0\n")
+    # The contig must span several `MIN_UNIT_SPAN_BP` (100 kb) work units, or
+    # the planner (rightly) keeps it in one unshaded unit.
+    vcf = _write_vcf(
+        tmp_path,
+        "chr1\t3\t.\tG\tT\t.\t.\t.\tGT\t0|1\t0|0\n",
+        contig_len=1_000_000,
+    )
     with pytest.raises(
         ValueError,
         match=r"VCF shard chr1.*ownership \[\d+, \d+\).*fetch \[\d+, \d+\).*failed: REF 'G'.*disagrees",
