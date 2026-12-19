@@ -85,6 +85,52 @@ pub fn plan_unit_count(
     }
 }
 
+/// Work units per reader worker the planner aims for, so a slow unit is
+/// at most `1 / (UNITS_PER_WORKER * workers)` of the contig and the tail of
+/// the queue keeps every worker busy (issue #249 request 2).
+pub const UNITS_PER_WORKER: usize = 8;
+
+/// Records per work unit for the LARGEST contig: at least
+/// [`UNITS_PER_WORKER`] units per worker, but never longer than the legacy
+/// [`UNITS_TARGET_CHUNKS`] chunks.
+pub fn target_unit_records(max_contig_records: u64, workers: usize, chunk_size: usize) -> u64 {
+    let per_worker = max_contig_records.div_ceil((UNITS_PER_WORKER * workers.max(1)) as u64);
+    let legacy = (UNITS_TARGET_CHUNKS as u64).saturating_mul(chunk_size.max(1) as u64);
+    per_worker.min(legacy).max(1)
+}
+
+/// Split `owned` at the given ascending `cuts` (each strictly inside some
+/// range; others are ignored) into ordered units, padding fetch bounds by
+/// `pad`. The units partition `owned` exactly, whatever the cuts are.
+pub fn plan_ranges_at(owned: &[(u32, u32)], cuts: &[u32], pad: u32) -> Vec<WorkUnit> {
+    let mut out = Vec::new();
+    let mut ci = cuts.partition_point(|&c| c <= owned.first().map_or(0, |r| r.0));
+    for &(rs, re) in owned {
+        let mut own_start = rs;
+        while ci < cuts.len() && cuts[ci] < re {
+            let c = cuts[ci];
+            ci += 1;
+            if c <= own_start {
+                continue;
+            }
+            out.push(unit(own_start, c, pad, out.len()));
+            own_start = c;
+        }
+        out.push(unit(own_start, re, pad, out.len()));
+    }
+    out
+}
+
+fn unit(own_start: u32, own_end: u32, pad: u32, ordinal: usize) -> WorkUnit {
+    WorkUnit {
+        own_start,
+        own_end,
+        fetch_start: own_start.saturating_sub(pad),
+        fetch_end: own_end.saturating_add(pad),
+        ordinal,
+    }
+}
+
 /// Split coalesced, sorted, disjoint `owned` ranges into ordered units of
 /// ~`target_span`, capped at `max_shards`, padding fetch by `pad` (saturating)
 /// on each side.
@@ -149,6 +195,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 25), (25, 50), (50, 75), (75, 100)]
         );
+    }
+
+    #[test]
+    fn cuts_partition_owned_exactly() {
+        let owned = [(10u32, 100u32), (200, 300)];
+        let u = plan_ranges_at(&owned, &[10, 40, 40, 99, 100, 150, 250, 300], 5);
+        let own: Vec<_> = u.iter().map(|w| (w.own_start, w.own_end)).collect();
+        assert_eq!(
+            own,
+            vec![(10, 40), (40, 99), (99, 100), (200, 250), (250, 300)]
+        );
+        assert!(u.iter().enumerate().all(|(i, w)| w.ordinal == i));
+        assert_eq!(u[0].fetch_start, 5);
+        assert_eq!(u[3].fetch_end, 255);
+        assert_eq!(plan_ranges_at(&owned, &[], 0).len(), 2);
+    }
+
+    #[test]
+    fn target_unit_records_gives_eight_units_per_worker_up_to_legacy() {
+        // 1M records, 16 workers, 25k chunks: 1M/128 = 7,813 << 100k legacy.
+        assert_eq!(target_unit_records(1_000_000, 16, 25_000), 7_813);
+        // Tiny worker count: the legacy 4-chunk cap wins.
+        assert_eq!(target_unit_records(10_000_000, 1, 5_000), 20_000);
+        assert_eq!(target_unit_records(0, 4, 5_000), 1);
     }
 
     #[test]

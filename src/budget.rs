@@ -76,6 +76,90 @@ pub fn pending_budget_bytes(chunk_bytes: u64) -> u64 {
     chunk_bytes.saturating_mul(PENDING_BUDGET_CHUNKS.max(2))
 }
 
+/// What the planner knows about one sharded contig's work-unit output, so the
+/// reorder backlog can be sized in BYTES against it (issue #249 request 2).
+///
+/// A unit's whole output must fit in the backlog for every worker at once:
+/// when the head-of-line unit is slow, the other `w - 1` workers each finish
+/// a unit's worth of chunks ahead of it, and any shortfall parks them in
+/// `Frontier::admit` (idle cores). The fixed `PENDING_BUDGET_CHUNKS` chunks
+/// were smaller than ONE unit at biobank width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitSizing {
+    /// Bytes of one dense variant row (`chunk_bytes / chunk_size`).
+    pub per_variant_bytes: u64,
+    /// Records per chunk (the RAW `chunk_size`, not the resident-narrowed one).
+    pub chunk_size: usize,
+    /// Record count of the largest contig -- the one that binds.
+    pub max_contig_records: u64,
+}
+
+impl UnitSizing {
+    /// Records per work unit for the LARGEST contig at `w` readers.
+    ///
+    /// `crate::shard::target_unit_records`, i.e. `>= UNITS_PER_WORKER` units
+    /// per worker, never longer than the legacy `UNITS_TARGET_CHUNKS` chunks.
+    /// Candidate sizes, largest first: the target, then repeated halvings
+    /// down to one chunk. [`memory_fits`] takes the first that fits, which
+    /// is how "if it doesn't fit, shrink units, don't overcommit" is
+    /// realised.
+    pub fn unit_records_ladder(&self, w: usize) -> impl Iterator<Item = u64> + use<> {
+        let target = crate::shard::target_unit_records(self.max_contig_records, w, self.chunk_size);
+        let floor = (self.chunk_size as u64).min(target).max(1);
+        std::iter::successors(Some(target), move |&u| {
+            (u > floor).then(|| (u / 2).max(floor))
+        })
+    }
+
+    /// Output bytes of one unit of `unit_records` records.
+    pub fn unit_bytes(&self, unit_records: u64) -> u64 {
+        self.per_variant_bytes.saturating_mul(unit_records)
+    }
+}
+
+/// Units of output the byte-sized backlog holds PER WORKER.
+///
+/// One for the unit each worker has in flight (every worker ahead of the
+/// head buffers its whole unit), one for units that finished while the head
+/// unit was still running. Measured on a 10x-density-hotspot corpus at 16
+/// readers: a budget of exactly `w` units still parked the pool for ~29 % of
+/// its worker-seconds because the workers run in lockstep waves; 2 removes
+/// it (see the PR for the parked-seconds table).
+pub const BACKLOG_UNITS_PER_WORKER: u64 = 2;
+
+/// Backlog ceiling when units are byte-sized: at least the fixed
+/// [`pending_budget_bytes`] floor, and at least [`BACKLOG_UNITS_PER_WORKER`]
+/// units of output per worker so no worker parks while the head unit is slow.
+pub fn unit_backlog_bytes(chunk_bytes: u64, w: usize, unit_bytes: u64) -> u64 {
+    pending_budget_bytes(chunk_bytes).max(
+        unit_bytes
+            .saturating_mul(w.max(1) as u64)
+            .saturating_mul(BACKLOG_UNITS_PER_WORKER),
+    )
+}
+
+/// The unit size ([`UnitSizing::unit_records_ladder`] rung) and backlog budget
+/// the sharded VCF path should run with, for a plan [`plan_sharded`] already
+/// accepted. `unit_records == 0` means "legacy sizing" (no [`UnitSizing`], or
+/// the plan was never memory-checked).
+pub fn sized_backlog(inp: &PlanInputs, plan: ShardedPlan) -> (u64, u64) {
+    let Some(sz) = inp.units else {
+        return (0, pending_budget_bytes(inp.chunk_bytes));
+    };
+    let w = plan.reader_workers;
+    let rung = sz
+        .unit_records_ladder(w)
+        .find(|&u| memory_fits_at(inp, plan.concurrent_chroms, w, Some(u)).is_ok())
+        // Unreachable after `plan_sharded` succeeded; the smallest rung is
+        // the safest answer if a caller passes a plan it did not validate.
+        .or_else(|| sz.unit_records_ladder(w).last())
+        .unwrap_or(0);
+    (
+        rung,
+        unit_backlog_bytes(inp.chunk_bytes, w, sz.unit_bytes(rung)),
+    )
+}
+
 /// Whether the path being planned actually runs `shard_exec`'s reorder
 /// frontier -- i.e. whether [`pending_budget_bytes`] is a ceiling that exists.
 ///
@@ -548,6 +632,10 @@ pub struct PlanInputs {
     /// so has to afford it. Separate from `ram` on purpose -- see
     /// [`BacklogGate`].
     pub backlog: BacklogGate,
+    /// Work-unit output sizing, so the backlog is charged in bytes of `w`
+    /// units (see [`UnitSizing`]). `None` keeps the fixed
+    /// [`PENDING_BUDGET_CHUNKS`] backlog.
+    pub units: Option<UnitSizing>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -765,14 +853,45 @@ pub fn plan_sharded(inp: PlanInputs) -> Result<ShardedPlan, PlanError> {
 /// plans that would in fact fit (#173). The readers' own `w` working chunks
 /// stay in the `kappa` term and are not double-counted here.
 fn memory_fits(inp: &PlanInputs, cc: usize, w: usize) -> Result<(), PlanError> {
+    // With byte-sized units, ANY rung of the shrink ladder fitting is a fit:
+    // `sized_backlog` then picks the largest such rung. Report the error of
+    // the smallest rung, the cheapest shape.
+    match inp.units.filter(|_| inp.backlog == BacklogGate::Enforced) {
+        None => memory_fits_at(inp, cc, w, None),
+        Some(sz) => {
+            let mut last = Ok(());
+            for u in sz.unit_records_ladder(w) {
+                last = memory_fits_at(inp, cc, w, Some(u));
+                if last.is_ok() {
+                    break;
+                }
+            }
+            last
+        }
+    }
+}
+
+/// [`memory_fits`] at ONE unit size (`None`: the fixed legacy backlog).
+fn memory_fits_at(
+    inp: &PlanInputs,
+    cc: usize,
+    w: usize,
+    unit_records: Option<u64>,
+) -> Result<(), PlanError> {
     let Some(budget) = inp.max_mem_bytes else {
         return Ok(());
     };
     let budget_mb = budget as f64 / 1e6;
     let baseline_mb = inp.ram.base_mb + inp.ram.per_sample_mb * inp.n_samples as f64;
+    let mut in_flight = in_flight_budget_bytes(inp.chunk_bytes, w, inp.backlog);
+    if let (Some(sz), Some(u), BacklogGate::Enforced) = (inp.units, unit_records, inp.backlog) {
+        // Charge the byte-sized backlog in place of the fixed one.
+        let fixed = pending_budget_bytes(inp.chunk_bytes);
+        in_flight = in_flight - fixed + unit_backlog_bytes(inp.chunk_bytes, w, sz.unit_bytes(u));
+    }
     let per_contig_mb = inp.ram.per_contig_mb
         + inp.ram.kappa * w as f64 * (inp.chunk_bytes as f64 / 1e6)
-        + in_flight_budget_bytes(inp.chunk_bytes, w, inp.backlog) as f64 / 1e6;
+        + in_flight as f64 / 1e6;
     let needed_mb = baseline_mb + per_contig_mb * cc as f64;
     if budget_mb < needed_mb {
         return Err(PlanError::InsufficientMemory {
@@ -881,6 +1000,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         }
     }
 
@@ -1057,6 +1177,7 @@ mod tests {
             reader_workers: Some(2),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(
@@ -1085,6 +1206,7 @@ mod tests {
             reader_workers: Some(2),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(
@@ -1124,6 +1246,7 @@ mod tests {
             reader_workers: Some(2),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(
@@ -1152,6 +1275,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(plan.concurrent_chroms, 2);
@@ -1172,6 +1296,7 @@ mod tests {
             reader_workers: Some(5),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(plan.concurrent_chroms, 3);
@@ -1195,6 +1320,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap_err();
         match err {
@@ -1221,6 +1347,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert!(plan.concurrent_chroms < 16);
@@ -1243,6 +1370,7 @@ mod tests {
             reader_workers: Some(2),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap_err();
         match err {
@@ -1275,6 +1403,7 @@ mod tests {
             reader_workers: Some(2),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap_err();
         let msg = err.to_string();
@@ -1301,6 +1430,7 @@ mod tests {
             reader_workers: Some(16),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap_err();
         let msg = err.to_string();
@@ -1323,6 +1453,7 @@ mod tests {
             reader_workers: Some(4),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(
@@ -1347,6 +1478,7 @@ mod tests {
             reader_workers: Some(2),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(
@@ -1385,6 +1517,7 @@ mod tests {
             reader_workers: Some(16),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         };
         assert!(matches!(
             plan_sharded(inp),
@@ -1536,6 +1669,7 @@ mod tests {
             reader_workers: Some(1),
             ram: RamLaw::PGEN,
             backlog: BacklogGate::Disabled,
+            units: None,
         })
         .unwrap();
         assert_eq!(plan.concurrent_chroms, 2);
@@ -1569,6 +1703,7 @@ mod tests {
             reader_workers: Some(1),
             ram: RamLaw::PGEN,
             backlog,
+            units: None,
         };
         assert_eq!(
             plan_sharded(inp(BacklogGate::Disabled))
@@ -1603,6 +1738,7 @@ mod tests {
             reader_workers: Some(1),
             ram: RamLaw::PGEN,
             backlog: BacklogGate::Disabled,
+            units: None,
         })
         .unwrap_err();
         match err {
@@ -1667,6 +1803,7 @@ mod tests {
                 kappa: 0.0,
             },
             backlog: BacklogGate::Enforced,
+            units: None,
         };
         let doubled = PlanInputs {
             concurrent_chroms: None,
@@ -1770,6 +1907,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(
@@ -1793,6 +1931,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert_eq!(plan.concurrent_chroms, 1);
@@ -1815,6 +1954,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         let tight = plan_sharded(PlanInputs {
@@ -1827,6 +1967,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap();
         assert!(
@@ -1848,6 +1989,7 @@ mod tests {
             reader_workers: Some(24),
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         };
         assert_eq!(plan_sharded(inp).unwrap().reader_workers, 24);
 
@@ -1878,6 +2020,7 @@ mod tests {
             reader_workers: None,
             ram: RamLaw::VCF,
             backlog: BacklogGate::Enforced,
+            units: None,
         })
         .unwrap_err();
         let PlanError::InsufficientMemory {
@@ -1909,6 +2052,7 @@ mod tests {
                 reader_workers: None,
                 ram: RamLaw::VCF,
                 backlog: BacklogGate::Enforced,
+                units: None,
             };
             // One MB under the published floor must refuse...
             assert!(
@@ -1920,5 +2064,70 @@ mod tests {
             assert_eq!(plan.reader_workers, 1, "S={n_samples}");
             assert_eq!(plan.concurrent_chroms, 1, "S={n_samples}");
         }
+    }
+
+    fn sized_inputs(max_mem_mb: Option<u64>) -> PlanInputs {
+        // 1M-sample-like: 250 KB/record, 1k-record chunks, 1M-record contig.
+        let per_variant_bytes = 250_000u64;
+        PlanInputs {
+            usable_cores: 64,
+            n_contigs: 1,
+            n_samples: 1,
+            chunk_bytes: per_variant_bytes * 1_000,
+            max_mem_bytes: max_mem_mb.map(|m| m * 1_000_000),
+            concurrent_chroms: Some(1),
+            reader_workers: Some(16),
+            ram: RamLaw::VCF,
+            backlog: BacklogGate::Enforced,
+            units: Some(UnitSizing {
+                per_variant_bytes,
+                chunk_size: 1_000,
+                max_contig_records: 1_000_000,
+            }),
+        }
+    }
+
+    #[test]
+    fn byte_backlog_holds_w_units_so_no_worker_parks() {
+        let inp = sized_inputs(None);
+        let plan = plan_sharded(inp).unwrap();
+        let (unit_records, backlog) = sized_backlog(&inp, plan);
+        // 1M / (8 units per worker * 16 workers) = 7,813, capped at the
+        // legacy 4 chunks = 4,000 records.
+        assert_eq!(unit_records, 4_000);
+        let unit_bytes = 250_000 * unit_records;
+        assert!(backlog >= 32 * unit_bytes, "{backlog} < 32 * {unit_bytes}");
+        // ...and never below the legacy fixed floor.
+        assert!(backlog >= pending_budget_bytes(inp.chunk_bytes));
+    }
+
+    #[test]
+    fn tight_memory_shrinks_units_instead_of_overcommitting() {
+        let roomy = sized_inputs(None);
+        let (u_roomy, b_roomy) = sized_backlog(&roomy, plan_sharded(roomy).unwrap());
+        // Charge needed for the roomy rung, then budget just under it.
+        let need_mb = |inp: &PlanInputs, u: u64| {
+            let mut i = *inp;
+            i.max_mem_bytes = Some(u64::MAX / 2);
+            let w = 16;
+            let fixed = pending_budget_bytes(i.chunk_bytes);
+            let infl = in_flight_budget_bytes(i.chunk_bytes, w, i.backlog) - fixed
+                + unit_backlog_bytes(i.chunk_bytes, w, 250_000 * u);
+            (i.ram.base_mb
+                + i.ram.per_sample_mb * i.n_samples as f64
+                + i.ram.per_contig_mb
+                + i.ram.kappa * w as f64 * i.chunk_bytes as f64 / 1e6
+                + infl as f64 / 1e6)
+                .ceil() as u64
+        };
+        let mb = need_mb(&roomy, u_roomy) - 1;
+        let tight = sized_inputs(Some(mb));
+        let plan = plan_sharded(tight).expect("a smaller rung must fit");
+        let (u_tight, b_tight) = sized_backlog(&tight, plan);
+        assert!(
+            u_tight < u_roomy && b_tight < b_roomy,
+            "{u_tight} {b_tight}"
+        );
+        assert!(memory_fits_at(&tight, 1, 16, Some(u_tight)).is_ok());
     }
 }

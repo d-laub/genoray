@@ -4102,6 +4102,7 @@ mod tests {
                 overshard: 1,
                 contig_records: None,
                 pending_budget_bytes: 1 << 30,
+                unit_records: 0,
                 regions: Vec::new(),
                 overlap: crate::svar2_view::OverlapMode::Pos,
             };

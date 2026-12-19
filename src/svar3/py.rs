@@ -163,7 +163,9 @@ fn plan_chunk_and_workers(
     max_contig_records: Option<usize>,
     ram: crate::budget::RamLaw,
     backlog: crate::budget::BacklogGate,
-) -> Result<(usize, u64, crate::budget::ShardedPlan), crate::budget::PlanError> {
+    byte_units: bool,
+) -> Result<(usize, crate::budget::PlanInputs, crate::budget::ShardedPlan), crate::budget::PlanError>
+{
     let mut inp = crate::budget::PlanInputs {
         usable_cores,
         n_contigs,
@@ -174,13 +176,23 @@ fn plan_chunk_and_workers(
         reader_workers: requested.reader_workers,
         ram,
         backlog,
+        units: None,
     };
     let chunk_size = requested_chunk
         .unwrap_or_else(|| crate::budget::derive_chunk_size(&inp, per_variant_bytes, max_chunk));
     let resident = max_contig_records.map_or(chunk_size, |m| chunk_size.min(m));
     inp.chunk_bytes = per_variant_bytes * resident as u64;
+    // Byte-balanced shard units (and a backlog sized to them) need the
+    // contig record count; without it the legacy unit sizing applies.
+    if byte_units {
+        inp.units = max_contig_records.map(|m| crate::budget::UnitSizing {
+            per_variant_bytes,
+            chunk_size,
+            max_contig_records: m as u64,
+        });
+    }
     let plan = crate::budget::plan_sharded(inp)?;
-    Ok((chunk_size, inp.chunk_bytes, plan))
+    Ok((chunk_size, inp, plan))
 }
 
 /// `"requested"` / `"planned"` provenance tag for the config log line.
@@ -261,7 +273,7 @@ pub fn run_svar3_conversion(
                 None
             };
             let requested = tuning.unwrap_or_default();
-            let (chunk_size, chunk_bytes, sharded) = plan_chunk_and_workers(
+            let (chunk_size, plan_inputs, sharded) = plan_chunk_and_workers(
                 usable_cores,
                 chroms.len(),
                 samples.len(),
@@ -273,6 +285,7 @@ pub fn run_svar3_conversion(
                 max_contig_records,
                 crate::budget::RamLaw::VCF,
                 crate::budget::BacklogGate::Enforced,
+                true,
             )?;
             let tuning = requested.resolve(sharded.concurrent_chroms, sharded.reader_workers);
             let overshard = tuning.overshard();
@@ -284,7 +297,8 @@ pub fn run_svar3_conversion(
             let resolved = tuning.with_merge_threads(processing_threads);
             let processing_threads = resolved.merge_threads;
             let htslib_threads = crate::budget::fallback_htslib_threads(sharded.reader_workers);
-            let pending_budget_bytes = crate::budget::pending_budget_bytes(chunk_bytes);
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
             tracing::info!(
                 concurrent_chroms = sharded.concurrent_chroms,
                 concurrent_chroms_src = src_tag(requested.concurrent_chroms),
@@ -313,6 +327,7 @@ pub fn run_svar3_conversion(
                             None
                         },
                         pending_budget_bytes,
+                        unit_records,
                         regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
                         overlap,
                     };
@@ -612,6 +627,7 @@ pub fn run_svar3_pgen_conversion(
                 max_records,
                 crate::budget::RamLaw::PGEN,
                 crate::budget::BacklogGate::Disabled,
+                false,
             )?;
             let concurrent = sharded
                 .concurrent_chroms
