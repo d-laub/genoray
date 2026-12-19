@@ -466,7 +466,7 @@ pub(crate) fn spawn_reader(
                                     chunk_size,
                                     overshard,
                                 ),
-                                chunk_size as u32,
+                                (chunk_size as u32).max(crate::shard::MIN_UNIT_SPAN_BP),
                             )?
                         } else {
                             Vec::new()
