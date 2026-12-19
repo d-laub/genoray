@@ -211,7 +211,7 @@ pub fn run_svar3_conversion(
             let resident_chunk_size =
                 max_contig_records.map_or(chunk_size, |m| chunk_size.min(m as usize));
             let chunk_bytes = per_variant_bytes * resident_chunk_size as u64;
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
+            let plan_inputs = crate::budget::PlanInputs {
                 usable_cores,
                 n_contigs: chroms.len(),
                 n_samples: samples.len(),
@@ -221,7 +221,13 @@ pub fn run_svar3_conversion(
                 reader_workers: None,
                 ram: crate::budget::RamLaw::VCF,
                 backlog: crate::budget::BacklogGate::Enforced,
-            })?;
+                units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
+                    per_variant_bytes,
+                    chunk_size,
+                    max_contig_records,
+                }),
+            };
+            let sharded = crate::budget::plan_sharded(plan_inputs)?;
             let tuning = crate::tuning::TuningIn::default()
                 .resolve(sharded.concurrent_chroms, sharded.reader_workers);
             let overshard = tuning.overshard();
@@ -232,7 +238,8 @@ pub fn run_svar3_conversion(
             );
             let resolved = tuning.with_merge_threads(processing_threads);
             let htslib_threads = crate::budget::fallback_htslib_threads(sharded.reader_workers);
-            let pending_budget_bytes = crate::budget::pending_budget_bytes(chunk_bytes);
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
             tracing::info!(
                 concurrent_chroms = sharded.concurrent_chroms,
                 reader_workers = sharded.reader_workers,
@@ -256,6 +263,7 @@ pub fn run_svar3_conversion(
                             None
                         },
                         pending_budget_bytes,
+                        unit_records,
                         regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
                         overlap,
                     };
@@ -544,6 +552,7 @@ pub fn run_svar3_pgen_conversion(
                 reader_workers: Some(1),
                 ram: crate::budget::RamLaw::PGEN,
                 backlog: crate::budget::BacklogGate::Disabled,
+                units: None,
             })?;
             let concurrent = sharded
                 .concurrent_chroms
