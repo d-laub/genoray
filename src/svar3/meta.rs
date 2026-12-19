@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -288,6 +289,15 @@ pub struct Meta3 {
     pub committed: BTreeMap<String, CommittedLens>,
 }
 
+/// Number of [`Meta3::load`] calls in this process (test hook: the Python
+/// layer asserts one parse per `SparseVar3` open).
+static LOADS: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`LOADS`].
+pub fn load_count() -> usize {
+    LOADS.load(Ordering::Relaxed)
+}
+
 impl Meta3 {
     /// An empty store description: no samples, blocks, callsets or contigs.
     pub fn new(ploidy: u32, tile_size: u32, block_size: u32, missingness: Missingness) -> Self {
@@ -323,29 +333,36 @@ impl Meta3 {
     /// ignored.
     pub fn load(store: &Path) -> io::Result<Self> {
         let bytes = fs::read(layout::meta_json(store))?;
-        // Check the major version before the full parse, so a store of
-        // another major gets this message, not a schema error.
-        #[derive(Deserialize)]
-        struct Major {
-            format_version: Option<u32>,
+        LOADS.fetch_add(1, Ordering::Relaxed);
+        // One full parse. Only if it fails, or names another major, is the
+        // (cheap) major probe run, so a store of another major gets this
+        // message, not a schema error.
+        let parsed = serde_json::from_slice::<Meta3>(&bytes);
+        if parsed
+            .as_ref()
+            .map_or(true, |m| m.format_version != FORMAT_VERSION)
+        {
+            #[derive(Deserialize)]
+            struct Major {
+                format_version: Option<u32>,
+            }
+            let major: Major = serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if major.format_version != Some(FORMAT_VERSION) {
+                let v = major
+                    .format_version
+                    .map_or_else(|| "missing".to_string(), |v| v.to_string());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "meta.json format_version is {v}; this genoray reads SVAR3 \
+                         format_version {FORMAT_VERSION} only (re-convert the store with this \
+                         genoray, or read it with the genoray that wrote it)"
+                    ),
+                ));
+            }
         }
-        let major: Major = serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if major.format_version != Some(FORMAT_VERSION) {
-            let v = major
-                .format_version
-                .map_or_else(|| "missing".to_string(), |v| v.to_string());
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "meta.json format_version is {v}; this genoray reads SVAR3 format_version \
-                     {FORMAT_VERSION} only (re-convert the store with this genoray, or read it \
-                     with the genoray that wrote it)"
-                ),
-            ));
-        }
-        let meta: Meta3 = serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let meta = parsed.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let unknown = meta.features.unknown_required();
         if !unknown.is_empty() {
             return Err(io::Error::new(

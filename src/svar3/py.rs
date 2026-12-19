@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23,8 +24,8 @@ use crate::orchestrator::SourceSpec;
 use crate::pipeline_args::{PlanSettings, RegionSpec};
 use crate::svar3::meta::{Meta3, Missingness};
 use crate::svar3::reader::{
-    BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, OpenOptions3, Overlap, ReadError,
-    SiteTable, SlabLayout,
+    BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, IoMode, OpenOptions3, Overlap,
+    ReadError, SiteTable, SlabLayout,
 };
 use crate::svar3::write::{WriteParams, append_callset, convert};
 
@@ -136,17 +137,92 @@ fn cores(max_threads: Option<usize>) -> (usize, usize) {
 
 /// Bytes one resident dense chunk variant costs: genotype grid + missing grid
 /// + staged FORMAT values.
+///
+/// SVAR3 readers carry `Presence::Sparse` sets instead of grids. Each set is
+/// the smaller of a list and an `S * P`-bit bitset, so a variant's carriers
+/// cost at most `S * P / 8` bytes and its (record-shared) missing set at most
+/// the same -- the grid terms are still an upper bound on the payload -- plus
+/// `HAPSET_FIXED_BYTES` per set, which dominates only at toy widths (charged
+/// for both sets, ignoring the missing-set sharing, to stay conservative).
 fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
     ((2 * n_samples * ploidy / 8
+        + 2 * crate::types::HAPSET_FIXED_BYTES as usize
         + n_format * n_samples * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT) as u64)
         .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT)
+}
+
+/// Pick the dense chunk size (variants) and plan `(cc, w)` against it.
+///
+/// An explicit `requested_chunk` is used as given (the planner then honours or
+/// refuses it); otherwise the chunk is DERIVED as the largest that makes the
+/// core-bound reader count affordable ([`crate::budget::derive_chunk_size`]),
+/// capped at `max_chunk`. `max_contig_records` (exact counts only) narrows the
+/// resident chunk the RAM law is charged for.
+#[allow(clippy::too_many_arguments)]
+fn plan_chunk_and_workers(
+    usable_cores: usize,
+    n_contigs: usize,
+    n_samples: usize,
+    per_variant_bytes: u64,
+    max_mem_bytes: Option<u64>,
+    requested: &crate::tuning::TuningIn,
+    requested_chunk: Option<usize>,
+    max_chunk: usize,
+    max_contig_records: Option<usize>,
+    ram: crate::budget::RamLaw,
+    backlog: crate::budget::BacklogGate,
+    byte_units: bool,
+) -> Result<(usize, crate::budget::PlanInputs, crate::budget::ShardedPlan), crate::budget::PlanError>
+{
+    let mut inp = crate::budget::PlanInputs {
+        usable_cores,
+        n_contigs,
+        n_samples,
+        chunk_bytes: 0,
+        max_mem_bytes,
+        concurrent_chroms: requested.concurrent_chroms,
+        reader_workers: requested.reader_workers,
+        ram,
+        backlog,
+        units: None,
+    };
+    let chunk_size = requested_chunk.unwrap_or_else(|| {
+        crate::budget::derive_chunk_size(
+            &inp,
+            per_variant_bytes,
+            max_chunk,
+            byte_units && max_contig_records.is_some(),
+        )
+    });
+    let resident = max_contig_records.map_or(chunk_size, |m| chunk_size.min(m));
+    inp.chunk_bytes = per_variant_bytes * resident as u64;
+    // Byte-balanced shard units (and a backlog sized to them) need the
+    // contig record count; without it the legacy unit sizing applies.
+    if byte_units {
+        inp.units = max_contig_records.map(|m| crate::budget::UnitSizing {
+            per_variant_bytes,
+            chunk_size,
+            max_contig_records: m as u64,
+        });
+    }
+    let plan = crate::budget::plan_sharded(inp)?;
+    Ok((chunk_size, inp, plan))
+}
+
+/// `"requested"` / `"planned"` provenance tag for the config log line.
+fn src_tag<T>(requested: Option<T>) -> &'static str {
+    if requested.is_some() {
+        "requested"
+    } else {
+        "planned"
+    }
 }
 
 /// Convert a bgzipped VCF/BCF into a new SVAR3 store at `output_dir` and
 /// commit its `meta.json`. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
+#[pyo3(signature = (*, vcf_path, reference_path, output_dir, regions, plan, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
 pub fn run_svar3_conversion(
     py: Python,
     vcf_path: String,
@@ -165,6 +241,8 @@ pub fn run_svar3_conversion(
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
     ilen_prefix: bool,
+    tuning: Option<crate::tuning::TuningIn>,
+    chunk_size_request: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -204,26 +282,26 @@ pub fn run_svar3_conversion(
             let per_variant_bytes = per_variant_bytes(samples.len(), ploidy, n_format);
             let costs = crate::contig_cost::estimate_contig_costs(&vcf_path, &chroms);
             let max_contig_records = if costs.exact_counts {
-                costs.values.values().copied().max()
+                costs.values.values().copied().max().map(|m| m as usize)
             } else {
                 None
             };
-            let resident_chunk_size =
-                max_contig_records.map_or(chunk_size, |m| chunk_size.min(m as usize));
-            let chunk_bytes = per_variant_bytes * resident_chunk_size as u64;
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
+            let requested = tuning.unwrap_or_default();
+            let (chunk_size, plan_inputs, sharded) = plan_chunk_and_workers(
                 usable_cores,
-                n_contigs: chroms.len(),
-                n_samples: samples.len(),
-                chunk_bytes,
+                chroms.len(),
+                samples.len(),
+                per_variant_bytes,
                 max_mem_bytes,
-                concurrent_chroms: None,
-                reader_workers: None,
-                ram: crate::budget::RamLaw::VCF,
-                backlog: crate::budget::BacklogGate::Enforced,
-            })?;
-            let tuning = crate::tuning::TuningIn::default()
-                .resolve(sharded.concurrent_chroms, sharded.reader_workers);
+                &requested,
+                chunk_size_request,
+                chunk_size,
+                max_contig_records,
+                crate::budget::RamLaw::VCF,
+                crate::budget::BacklogGate::Enforced,
+                true,
+            )?;
+            let tuning = requested.resolve(sharded.concurrent_chroms, sharded.reader_workers);
             let overshard = tuning.overshard();
             let processing_threads = crate::budget::processing_threads_for(
                 usable_cores,
@@ -231,11 +309,18 @@ pub fn run_svar3_conversion(
                 sharded.reader_workers,
             );
             let resolved = tuning.with_merge_threads(processing_threads);
+            let processing_threads = resolved.merge_threads;
             let htslib_threads = crate::budget::fallback_htslib_threads(sharded.reader_workers);
-            let pending_budget_bytes = crate::budget::pending_budget_bytes(chunk_bytes);
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
             tracing::info!(
                 concurrent_chroms = sharded.concurrent_chroms,
+                concurrent_chroms_src = src_tag(requested.concurrent_chroms),
                 reader_workers = sharded.reader_workers,
+                reader_workers_src = src_tag(requested.reader_workers),
+                chunk_size,
+                chunk_size_src = src_tag(chunk_size_request),
+                overshard,
                 processing_threads,
                 tile_size,
                 block_size,
@@ -256,6 +341,7 @@ pub fn run_svar3_conversion(
                             None
                         },
                         pending_budget_bytes,
+                        unit_records,
                         regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
                         overlap,
                     };
@@ -298,7 +384,7 @@ pub fn run_svar3_conversion(
 /// Contigs run one at a time. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
+#[pyo3(signature = (*, vcf_paths, reference_path, output_dir, regions, plan, contig_membership, fields=None, ploidy=2, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
 pub fn run_svar3_vcf_list_conversion(
     py: Python,
     vcf_paths: Vec<String>,
@@ -318,6 +404,8 @@ pub fn run_svar3_vcf_list_conversion(
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
     ilen_prefix: bool,
+    tuning: Option<crate::tuning::TuningIn>,
+    chunk_size_request: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -360,6 +448,7 @@ pub fn run_svar3_vcf_list_conversion(
         ilen_prefix,
     )?;
     let ranges_by_chrom = group_ranges(region_ranges);
+    let chunk_size = chunk_size_request.unwrap_or(chunk_size);
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
 
@@ -369,9 +458,11 @@ pub fn run_svar3_vcf_list_conversion(
             let concurrent = crate::orchestrator::VCF_LIST_CONCURRENT_CHROMS;
             let processing_threads =
                 crate::budget::plan_thread_budget(available_cores, concurrent).processing_threads;
-            let resolved = crate::tuning::TuningIn::default()
+            let resolved = tuning
+                .unwrap_or_default()
                 .resolve(concurrent, 1)
                 .with_merge_threads(processing_threads);
+            let processing_threads = resolved.merge_threads;
             tracing::info!(
                 n_files = vcf_paths.len(),
                 processing_threads,
@@ -433,7 +524,7 @@ pub fn run_svar3_vcf_list_conversion(
 /// subset. Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -456,6 +547,8 @@ pub fn run_svar3_pgen_conversion(
     receiver: Option<Py<crate::PyEventReceiver>>,
     append: bool,
     ilen_prefix: bool,
+    tuning: Option<crate::tuning::TuningIn>,
+    chunk_size_request: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -529,22 +622,27 @@ pub fn run_svar3_pgen_conversion(
             let (_, usable_cores) = cores(max_threads);
             // A contig's `.pvar` index range is its exact record count.
             let max_records = contig_ranges.iter().map(|&(lo, hi)| hi - lo).max();
-            let resident_chunk_size = max_records.map_or(chunk_size, |m| chunk_size.min(m));
-            let chunk_bytes =
-                per_variant_bytes(samples.len(), ploidy, n_format) * resident_chunk_size as u64;
             // As SVAR2's PGEN pipeline: one pgenlib reader per contig, no
-            // reorder backlog (one producer per contig).
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
-                usable_cores,
-                n_contigs: chroms.len(),
-                n_samples: samples.len(),
-                chunk_bytes,
-                max_mem_bytes,
-                concurrent_chroms: None,
+            // reorder backlog (one producer per contig). `reader_workers` is
+            // pinned to 1 and is not a `Tuning` knob here.
+            let requested = crate::tuning::TuningIn {
                 reader_workers: Some(1),
-                ram: crate::budget::RamLaw::PGEN,
-                backlog: crate::budget::BacklogGate::Disabled,
-            })?;
+                ..tuning.unwrap_or_default()
+            };
+            let (chunk_size, _, sharded) = plan_chunk_and_workers(
+                usable_cores,
+                chroms.len(),
+                samples.len(),
+                per_variant_bytes(samples.len(), ploidy, n_format),
+                max_mem_bytes,
+                &requested,
+                chunk_size_request,
+                chunk_size,
+                max_records,
+                crate::budget::RamLaw::PGEN,
+                crate::budget::BacklogGate::Disabled,
+                false,
+            )?;
             let concurrent = sharded
                 .concurrent_chroms
                 .clamp(1, crate::budget::PGEN_MAX_CONCURRENT);
@@ -553,11 +651,16 @@ pub fn run_svar3_pgen_conversion(
                 concurrent,
                 sharded.reader_workers,
             );
-            let resolved = crate::tuning::TuningIn::default()
+            let resolved = tuning
+                .unwrap_or_default()
                 .resolve(concurrent, sharded.reader_workers)
                 .with_merge_threads(processing_threads);
+            let processing_threads = resolved.merge_threads;
             tracing::info!(
                 concurrent_chroms = concurrent,
+                concurrent_chroms_src = src_tag(requested.concurrent_chroms),
+                chunk_size,
+                chunk_size_src = src_tag(chunk_size_request),
                 processing_threads,
                 tile_size,
                 block_size,
@@ -1318,6 +1421,56 @@ impl PyChunkCache3 {
     }
 }
 
+/// A store's parsed `meta.json`, shared by every contig reader opened from
+/// it (one parse per `SparseVar3`, not one per contig). Sample names are
+/// held apart from the shared `Meta3` (which has them emptied), so the
+/// Python layer can read the rest of the metadata as small JSON and fetch
+/// the names only when it needs them.
+#[pyclass]
+pub struct PyMeta3 {
+    meta: Arc<Meta3>,
+    samples: Vec<String>,
+}
+
+#[pymethods]
+impl PyMeta3 {
+    /// Parse and check `store/meta.json` (format major, required features);
+    /// `OSError` naming the problem.
+    #[staticmethod]
+    fn load(store: String) -> PyResult<Self> {
+        let mut meta = guard(|| Meta3::load(Path::new(&store)))?
+            .map_err(|e| PyIOError::new_err(format!("cannot read meta.json of {store}: {e}")))?;
+        let samples = std::mem::take(&mut meta.samples);
+        Ok(Self {
+            meta: Arc::new(meta),
+            samples,
+        })
+    }
+
+    /// The metadata as JSON, with `samples` emptied (see `n_samples` and
+    /// `samples`).
+    fn json(&self) -> PyResult<String> {
+        serde_json::to_string(&*self.meta).map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    #[getter]
+    fn n_samples(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Sample names in store order.
+    fn samples(&self) -> Vec<String> {
+        self.samples.clone()
+    }
+
+    /// `Meta3::load` calls so far in this process. Test hook.
+    #[staticmethod]
+    #[pyo3(name = "_load_count")]
+    fn load_count() -> usize {
+        super::meta::load_count()
+    }
+}
+
 #[pymethods]
 impl PyContigReader3 {
     /// `verify_checksums`: check each chunk's CRC-32 on first read
@@ -1326,25 +1479,44 @@ impl PyContigReader3 {
     /// (`OpenOptions3::cache`; per-query view caches can pin up to 64
     /// decoded chunks per concurrent task beyond its budget); omitted: a
     /// private default-budget cache (one reader used alone).
+    /// `io`: `"prefetch"` (default; `MADV_RANDOM` plus explicit WILLNEED of
+    /// the spans a batch or stream reads) or `"mmap"` (kernel readahead).
     #[new]
-    #[pyo3(signature = (store, contig, cache=None, verify_checksums=false))]
+    #[pyo3(signature = (store, contig, cache=None, verify_checksums=false, meta=None, io="prefetch"))]
     fn new(
         store: String,
         contig: String,
         cache: Option<PyRef<'_, PyChunkCache3>>,
         verify_checksums: bool,
+        meta: Option<PyRef<'_, PyMeta3>>,
+        io: &str,
     ) -> PyResult<Self> {
+        let io = match io {
+            "prefetch" => IoMode::Prefetch,
+            "mmap" => IoMode::Mmap,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "io must be \"prefetch\" or \"mmap\", got {other:?}"
+                )));
+            }
+        };
         let store = Path::new(&store);
         // Guarded as a backstop: `Meta3::load` / `ContigReader3::open` return
         // `io::Error` for the corruption they detect (a bad meta.json or
         // index raises `OSError` through the `map_err`s below); the guard
         // only catches a missed check so it cannot panic across the FFI
         // boundary.
-        let meta = guard(|| Meta3::load(store))?
-            .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?;
+        let meta = match meta {
+            Some(m) => Arc::clone(&m.meta),
+            None => Arc::new(
+                guard(|| Meta3::load(store))?
+                    .map_err(|e| PyIOError::new_err(format!("cannot read meta.json: {e}")))?,
+            ),
+        };
         let opts = OpenOptions3 {
             verify_checksums,
             cache: cache.map_or_else(|| OpenOptions3::default().cache, |c| c.0.clone()),
+            io,
         };
         let inner = guard(|| ContigReader3::open_with(store, &contig, &meta, opts))?.map_err(
             |e| match e.kind() {
@@ -1837,6 +2009,38 @@ impl PyContigReader3 {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Biobank shape with byte-sized units: the chunk is derived with the
+    /// unit-sized backlog charged, so the derived reader count survives the
+    /// final `memory_fits` and an explicit request for it is honoured.
+    #[test]
+    fn byte_units_derived_chunk_agrees_with_final_fit() {
+        let pvb = per_variant_bytes(1_000_000, 2, 0);
+        let plan = |workers: Option<usize>| {
+            let requested = crate::tuning::TuningIn {
+                reader_workers: workers,
+                ..Default::default()
+            };
+            plan_chunk_and_workers(
+                119,
+                1,
+                1_000_000,
+                pvb,
+                Some(1_000_000_000_000),
+                &requested,
+                None,
+                25_000,
+                Some(15_000_000),
+                crate::budget::RamLaw::VCF,
+                crate::budget::BacklogGate::Enforced,
+                true,
+            )
+        };
+        let (_, _, derived) = plan(None).expect("default plan fits");
+        assert_eq!(derived.reader_workers, 88);
+        let (_, _, explicit) = plan(Some(88)).expect("explicit w=88 is honoured");
+        assert_eq!(explicit.reader_workers, 88);
+    }
 
     thread_local! {
         static PRINTED: Cell<u32> = const { Cell::new(0) };

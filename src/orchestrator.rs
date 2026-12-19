@@ -76,6 +76,10 @@ pub enum SourceSpec {
         contig_records: Option<u64>,
         /// Byte ceiling on `shard_exec`'s reorder backlog for this contig.
         pending_budget_bytes: u64,
+        /// Target records per work unit (`budget::sized_backlog`), or 0 for
+        /// the legacy `UNITS_TARGET_CHUNKS`-chunk sizing. The backlog above
+        /// was sized to hold `reader_workers` units of this many records.
+        unit_records: u64,
         regions: Vec<(u32, u32)>,
         overlap: crate::svar2_view::OverlapMode,
     },
@@ -367,6 +371,9 @@ pub(crate) struct ReaderCtx {
     pub pending_gauge: Arc<crate::monitor::PendingGauge>,
     /// Forwarded to every `ChunkAssembler` (per-record missing mask).
     pub track_missing: bool,
+    /// How every `ChunkAssembler` of this contig carries presence: SVAR3 writers
+    /// use `Sparse`, SVAR2 `Grid`.
+    pub presence: crate::types::Presence,
     /// Every `ChunkAssembler` of this contig reports its source's phase flags
     /// here (SVAR3 `phasing`).
     pub phase: Arc<crate::record_source::PhaseTally>,
@@ -400,6 +407,7 @@ pub(crate) fn spawn_reader(
                 shard_worker_tids,
                 pending_gauge,
                 track_missing,
+                presence,
                 phase,
             } = ctx;
 
@@ -422,6 +430,7 @@ pub(crate) fn spawn_reader(
                         overshard,
                         contig_records,
                         pending_budget_bytes,
+                        unit_records,
                         regions,
                         overlap,
                     } => {
@@ -457,17 +466,46 @@ pub(crate) fn spawn_reader(
                         // narrowed value the RAM law was fitted against. Both
                         // are correct for what they size; do not "unify" them.
                         let shards = if overlap == crate::svar2_view::OverlapMode::Pos {
-                            crate::vcf_reader::plan_vcf_shards(
-                                &regions,
-                                &chr,
-                                crate::shard::plan_unit_count(
-                                    contig_records,
-                                    reader_workers,
-                                    chunk_size,
-                                    overshard,
-                                ),
-                                chunk_size as u32,
-                            )?
+                            let n_units = crate::shard::plan_unit_count(
+                                contig_records,
+                                reader_workers,
+                                chunk_size,
+                                overshard,
+                            )
+                            .max(match contig_records {
+                                Some(r) if unit_records > 0 => {
+                                    usize::try_from(r.div_ceil(unit_records))
+                                        .unwrap_or(crate::shard::MAX_UNITS_PER_CONTIG)
+                                        .min(crate::shard::MAX_UNITS_PER_CONTIG)
+                                }
+                                _ => 0,
+                            });
+                            // Equal COMPRESSED bytes per unit (index virtual
+                            // offsets), so one dense stretch cannot hold the
+                            // head of the reorder frontier for the whole run;
+                            // equal-bp is only the fallback for an index we
+                            // cannot read.
+                            match crate::vcf_byte_split::plan_byte_balanced_shards(
+                                &vcf_path, &chr, &regions, n_units,
+                            ) {
+                                Ok(Some(shards)) => shards,
+                                // Too small to balance (or an index we cannot
+                                // read): the plain equal-bp plan.
+                                other => {
+                                    if let Err(e) = &other {
+                                        tracing::warn!(
+                                            chrom = %chr, error = %e,
+                                            "byte-balanced unit plan unavailable; using equal-bp units"
+                                        );
+                                    }
+                                    crate::vcf_reader::plan_vcf_shards(
+                                        &regions,
+                                        &chr,
+                                        n_units,
+                                        (chunk_size as u32).max(crate::shard::MIN_UNIT_SPAN_BP),
+                                    )?
+                                }
+                            }
                         } else {
                             Vec::new()
                         };
@@ -496,6 +534,8 @@ pub(crate) fn spawn_reader(
                                 chrom = %chr,
                                 reader_workers,
                                 units = units.len(),
+                                unit_records,
+                                unit_starts = ?units.iter().map(|u| u.own_start).collect::<Vec<_>>(),
                                 pending_budget_mb =
                                     pending_budget_bytes as f64 / 1e6,
                                 "shard plan"
@@ -548,7 +588,8 @@ pub(crate) fn spawn_reader(
                                         Some((unit.own_start, unit.own_end)),
                                         track_missing,
                                     )
-                                    .with_phase_tally(Arc::clone(&phase)))
+                                    .with_phase_tally(Arc::clone(&phase))
+                                    .with_presence(presence))
                                 },
                                 |e, unit| {
                                     with_vcf_shard_context(
@@ -742,7 +783,8 @@ pub(crate) fn spawn_reader(
                                         Some((unit.own_start, unit.own_end)),
                                         track_missing,
                                     )
-                                    .with_phase_tally(Arc::clone(&phase)))
+                                    .with_phase_tally(Arc::clone(&phase))
+                                    .with_presence(presence))
                                 },
                                 |e, unit| with_pgen_shard_context(e, &chr, unit),
                                 chunk_size,
@@ -861,7 +903,8 @@ pub(crate) fn spawn_reader(
                     &fields_owned,
                     track_missing,
                 )?
-                .with_phase_tally(phase);
+                .with_phase_tally(phase)
+                .with_presence(presence);
                 let mut chunk_id = 0;
                 rss_mark(&chr, "reader_ready");
                 while let Some(dense_chunk) =
@@ -1017,6 +1060,7 @@ pub fn process_chromosome(
             shard_worker_tids: Arc::clone(&shard_worker_tids),
             pending_gauge: Arc::clone(&pending_gauge),
             track_missing: false,
+            presence: crate::types::Presence::Grid,
             phase: Arc::default(),
         },
         tx_dense,

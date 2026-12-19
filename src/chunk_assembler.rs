@@ -5,7 +5,9 @@ use crate::record_source::{
     Calls, Carriers, FormatVals, PhaseTally, RawRecord, RecordSource, resolve_format,
     resolve_scalar,
 };
-use crate::types::{BitGrid3, DenseChunk, StagedColumn};
+use crate::types::{
+    BitGrid3, DenseChunk, HapSet, Presence, SparsePresence, StagedColumn, arcs_approx_bytes,
+};
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -376,6 +378,11 @@ struct AtomMeta {
     /// dense, where recovering carriers from the grid is correct and cheaper than
     /// retaining them (see `DenseChunk::carriers`, src/types.rs).
     carriers: Option<Carriers>,
+    /// The atom came from a carrier-bearing (`Calls::Sparse`) source. Equals
+    /// `carriers.is_some()` under `Presence::Grid`; under `Presence::Sparse`
+    /// `carriers` is never retained (the sets replace it) but this still
+    /// routes FORMAT by carrier.
+    by_carrier: bool,
 }
 
 // ***********************************************************************
@@ -486,6 +493,97 @@ fn pack_missing_row(
     }
 }
 
+/// Cap on the presence payload one `Presence::Sparse` chunk may hold, in
+/// bytes. A chunk closes at `chunk_size` variants OR once its sets reach this,
+/// whichever comes first, so a chunk's size is bounded by construction rather
+/// than by the planner's per-variant estimate. Checked after each pack window,
+/// so a chunk overshoots by at most one window (<= 2 x `MASK_STAGE_BYTES`).
+pub(crate) const SPARSE_CHUNK_BYTE_CAP: u64 = 256 << 20;
+
+/// Identity of the source record an atom was decomposed from (atoms of one
+/// record share their calls / masks allocation).
+fn record_key(a: &PendingAtom) -> usize {
+    match &a.calls {
+        AtomCalls::Masks { masks, .. } => Arc::as_ptr(masks) as usize,
+        AtomCalls::Sparse(c) => Arc::as_ptr(c) as usize,
+    }
+}
+
+/// The atom's carrier set, in the smaller representation. Equals what
+/// `HapSet::from_bits` cuts from the grid row `pack_row` would fill.
+fn carrier_set(a: &PendingAtom, columns: usize) -> HapSet {
+    match &a.calls {
+        AtomCalls::Masks { masks, slot } => HapSet::from_words(masks.mask(*slot), columns),
+        AtomCalls::Sparse(calls) => {
+            let src = a.source_alt_index as i32;
+            let ids = calls
+                .iter_non_ref()
+                .filter(|&(_, allele)| allele == src)
+                .map(|(col, _)| col)
+                .collect();
+            HapSet::from_sorted(ids, columns as u32)
+        }
+    }
+}
+
+/// The record-level no-call set (`pack_missing_row`'s sparse counterpart).
+fn missing_set(a: &PendingAtom, columns: usize) -> HapSet {
+    match &a.calls {
+        AtomCalls::Masks { masks, .. } if masks.missing.is_empty() => HapSet::List(Vec::new()),
+        AtomCalls::Masks { masks, .. } => HapSet::from_words(&masks.missing, columns),
+        AtomCalls::Sparse(calls) => {
+            let ids = calls
+                .iter_non_ref()
+                .filter(|&(_, allele)| allele < 0)
+                .map(|(col, _)| col)
+                .collect();
+            HapSet::from_sorted(ids, columns as u32)
+        }
+    }
+}
+
+/// Build the presence sets of `buf`'s atoms (in order) -- the `Presence::Sparse`
+/// counterpart of `pack_presence_*` + `pack_missing_row`. Runs on `pool` when
+/// the window is worth parallelising; the result is identical either way.
+fn build_sets(
+    buf: &[PendingAtom],
+    columns: usize,
+    track_missing: bool,
+    pool: Option<&rayon::ThreadPool>,
+) -> (Vec<Arc<HapSet>>, Vec<Arc<HapSet>>) {
+    let one = |a: &PendingAtom| {
+        (
+            Arc::new(carrier_set(a, columns)),
+            track_missing.then(|| Arc::new(missing_set(a, columns))),
+        )
+    };
+    let parallel = matches!(pool, Some(p) if p.current_num_threads() >= 2)
+        && buf.len().saturating_mul(columns) >= PARALLEL_MIN_CELLS;
+    let pairs: Vec<_> = if parallel {
+        pool.unwrap().install(|| buf.par_iter().map(one).collect())
+    } else {
+        buf.iter().map(one).collect()
+    };
+    let mut carriers = Vec::with_capacity(pairs.len());
+    let mut missing: Vec<Arc<HapSet>> = Vec::new();
+    if track_missing {
+        missing.reserve(pairs.len());
+    }
+    for (i, (c, m)) in pairs.into_iter().enumerate() {
+        carriers.push(c);
+        if let Some(m) = m {
+            // Atoms of one record share one missing set; keep one allocation.
+            let shared = i > 0 && record_key(&buf[i - 1]) == record_key(&buf[i]);
+            missing.push(if shared {
+                Arc::clone(missing.last().expect("i > 0"))
+            } else {
+                m
+            });
+        }
+    }
+    (carriers, missing)
+}
+
 // Pack `buf`'s presence bits into `genos` starting at variant offset `v0`, then
 // move each atom's metadata into `metas`, dropping `gt`.
 //
@@ -526,15 +624,22 @@ fn flush_window(
         }
     }
 
+    drain_into_metas(metas, buf, true);
+}
+
+/// Move `buf`'s atoms' metadata into `metas`, dropping their calls.
+/// `keep_carriers` retains `Carriers` for `Calls::Sparse` atoms (`Presence::Grid`
+/// only: the sets of `Presence::Sparse` replace them).
+fn drain_into_metas(metas: &mut Vec<AtomMeta>, buf: &mut Vec<PendingAtom>, keep_carriers: bool) {
     metas.reserve(buf.len());
     for a in buf.drain(..) {
-        // Reuses the same `allele == src` filter `pack_row` already applies (see
-        // above) -- O(carriers), not a new scan. `Calls::Sparse`'s carrier list is
-        // ascending by construction (Task 3-7), and filtering an ascending sequence
-        // keeps it ascending, so `Carriers::push`'s ordering invariant holds.
+        let by_carrier = matches!(a.calls, AtomCalls::Sparse(_));
+        // Reuses the same `allele == src` filter `pack_row` already applies --
+        // O(carriers), not a new scan. `Calls::Sparse`'s carrier list is
+        // ascending by construction, and filtering an ascending sequence keeps
+        // it ascending, so `Carriers::push`'s ordering invariant holds.
         let carriers = match &a.calls {
-            AtomCalls::Masks { .. } => None,
-            AtomCalls::Sparse(calls) => {
+            AtomCalls::Sparse(calls) if keep_carriers => {
                 let src = a.source_alt_index as i32;
                 let mut c = Carriers::new();
                 for (col, allele) in calls.iter_non_ref() {
@@ -544,6 +649,7 @@ fn flush_window(
                 }
                 Some(c)
             }
+            _ => None,
         };
         metas.push(AtomMeta {
             pos: a.pos,
@@ -554,8 +660,23 @@ fn flush_window(
             format_vals: a.format_vals,
             global_idx: a.global_idx,
             carriers,
+            by_carrier,
         });
     }
+}
+
+/// `Presence::Sparse` flush: build `buf`'s sets, move its metadata into
+/// `metas`, and return the sets (carriers, missing).
+fn flush_window_sparse(
+    metas: &mut Vec<AtomMeta>,
+    buf: &mut Vec<PendingAtom>,
+    columns: usize,
+    track_missing: bool,
+    pool: Option<&rayon::ThreadPool>,
+) -> (Vec<Arc<HapSet>>, Vec<Arc<HapSet>>) {
+    let sets = build_sets(buf, columns, track_missing, pool);
+    drain_into_metas(metas, buf, false);
+    sets
 }
 
 pub struct ChunkAssembler {
@@ -568,6 +689,10 @@ pub struct ChunkAssembler {
     owned_range: Option<(u32, u32)>,
     /// Emit `DenseChunk::missing` (per-record no-call bits). Off for SVAR2.
     track_missing: bool,
+    /// How presence is carried; see [`Presence`]. Default `Grid`.
+    presence: Presence,
+    /// Payload cap of a `Presence::Sparse` chunk, bytes.
+    chunk_byte_cap: u64,
     skip_out_of_scope: bool,
     check_ref: crate::normalize::CheckRef,
     /// Contig label, used only to tag `tracing` events.
@@ -794,6 +919,8 @@ impl ChunkAssembler {
     ) -> Self {
         Self {
             track_missing,
+            presence: Presence::Grid,
+            chunk_byte_cap: SPARSE_CHUNK_BYTE_CAP,
             source,
             num_samples,
             ploidy,
@@ -822,6 +949,20 @@ impl ChunkAssembler {
             next_seq: 0,
             phase_tally: None,
         }
+    }
+
+    /// Close `Presence::Sparse` chunks once their sets reach `cap` bytes
+    /// (default [`SPARSE_CHUNK_BYTE_CAP`]).
+    #[cfg(test)]
+    pub(crate) fn with_chunk_byte_cap(mut self, cap: u64) -> Self {
+        self.chunk_byte_cap = cap;
+        self
+    }
+
+    /// Carry presence as `presence` (default `Presence::Grid`).
+    pub(crate) fn with_presence(mut self, presence: Presence) -> Self {
+        self.presence = presence;
+        self
     }
 
     /// Report the source's phase flags into `tally` after every record batch.
@@ -992,36 +1133,58 @@ impl ChunkAssembler {
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<Option<DenseChunk>, ConversionError> {
         let columns = self.num_samples * self.ploidy;
+        let sparse = self.presence == Presence::Sparse;
         // Word-aligned block size: `g` variants span exactly `columns/gcd` u64 words.
-        let g = 64 / gcd(columns, 64);
+        // Sparse chunks have no grid, so no alignment is needed.
+        let g = if sparse { 1 } else { 64 / gcd(columns, 64) };
         let window = pack_window(columns).div_ceil(g) * g;
 
-        // Allocate for the full chunk up front (packed size: chunk_size*columns bits),
-        // then shrink to the true variant count after EOF.
-        let mut genos = BitGrid3::zeros(chunk_size, self.num_samples, self.ploidy);
+        // Grid: allocate for the full chunk up front (packed size:
+        // chunk_size*columns bits), then shrink to the true variant count after
+        // EOF. Sparse: no bits at all, only the (S, P) shape.
+        let rows = if sparse { 0 } else { chunk_size };
+        let mut genos = BitGrid3::zeros(rows, self.num_samples, self.ploidy);
         let mut missing = if self.track_missing {
-            BitGrid3::zeros(chunk_size, self.num_samples, self.ploidy)
+            BitGrid3::zeros(rows, self.num_samples, self.ploidy)
         } else {
             BitGrid3::zeros(0, 0, 0)
         };
+        let mut set_carriers: Vec<Arc<HapSet>> = Vec::new();
+        let mut set_missing: Vec<Arc<HapSet>> = Vec::new();
+        let mut payload = 0u64;
         let mut metas: Vec<AtomMeta> = Vec::with_capacity(chunk_size);
         let mut buf: Vec<PendingAtom> = Vec::with_capacity(window);
         let mut v = 0usize;
 
-        while v + buf.len() < chunk_size {
+        let track_missing = self.track_missing;
+        let chunk_byte_cap = self.chunk_byte_cap;
+        // Returns the presence payload bytes the flush added (0 for Grid).
+        let mut flush = |buf: &mut Vec<PendingAtom>, metas: &mut Vec<AtomMeta>, v: usize| -> u64 {
+            if sparse {
+                let (c, m) = flush_window_sparse(metas, buf, columns, track_missing, pool);
+                let bytes = arcs_approx_bytes(&c) + arcs_approx_bytes(&m);
+                set_carriers.extend(c);
+                set_missing.extend(m);
+                bytes
+            } else {
+                flush_window(
+                    &mut genos,
+                    track_missing.then_some(&mut missing),
+                    metas,
+                    buf,
+                    v,
+                    columns,
+                    pool,
+                );
+                0
+            }
+        };
+        while v + buf.len() < chunk_size && payload < chunk_byte_cap {
             match self.next_atom(pool)? {
                 Some(a) => {
                     buf.push(a);
                     if buf.len() == window {
-                        flush_window(
-                            &mut genos,
-                            self.track_missing.then_some(&mut missing),
-                            &mut metas,
-                            &mut buf,
-                            v,
-                            columns,
-                            pool,
-                        );
+                        payload += flush(&mut buf, &mut metas, v);
                         v += window;
                     }
                 }
@@ -1030,24 +1193,18 @@ impl ChunkAssembler {
         }
         if !buf.is_empty() {
             let n = buf.len();
-            flush_window(
-                &mut genos,
-                self.track_missing.then_some(&mut missing),
-                &mut metas,
-                &mut buf,
-                v,
-                columns,
-                pool,
-            );
+            let _ = flush(&mut buf, &mut metas, v);
             v += n;
         }
 
         if v == 0 {
             return Ok(None);
         }
-        genos.truncate_v(v);
-        if self.track_missing {
-            missing.truncate_v(v);
+        if !sparse {
+            genos.truncate_v(v);
+            if self.track_missing {
+                missing.truncate_v(v);
+            }
         }
 
         let num_samples = self.num_samples;
@@ -1065,7 +1222,7 @@ impl ChunkAssembler {
         // A chunk is carrier-bearing iff its first atom carries (uniformity is
         // asserted below). Decide once, up front, so FORMAT staging can be
         // skipped entirely for carrier-bearing chunks.
-        let carrier_bearing = metas.first().is_some_and(|a| a.carriers.is_some());
+        let carrier_bearing = metas.first().is_some_and(|a| a.by_carrier);
         let mut format_staged: Vec<StagedColumn> = if carrier_bearing {
             Vec::new()
         } else {
@@ -1078,6 +1235,7 @@ impl ChunkAssembler {
         // Sequential metadata pass (cheap, ordering-preserving).
         let mut off = 0u32;
         let mut carrier_opts: Vec<Option<Carriers>> = Vec::with_capacity(metas.len());
+        let mut by_carrier_flags: Vec<bool> = Vec::with_capacity(metas.len());
         let mut format_arcs: Vec<Arc<FormatVals>> = Vec::with_capacity(metas.len());
         for a in metas.iter_mut() {
             pos.push(a.pos);
@@ -1110,6 +1268,7 @@ impl ChunkAssembler {
                 }
             }
             format_arcs.push(Arc::clone(&a.format_vals));
+            by_carrier_flags.push(a.by_carrier);
             carrier_opts.push(a.carriers.take());
         }
 
@@ -1118,13 +1277,20 @@ impl ChunkAssembler {
         // dense source). `rvk` treats `Some`/`None` as its routing switch, so a
         // mixed chunk would silently corrupt that decision -- assert the
         // uniformity here rather than downstream.
-        let all_some = carrier_opts.iter().all(|c| c.is_some());
-        let all_none = carrier_opts.iter().all(|c| c.is_none());
+        let all_some = by_carrier_flags.iter().all(|&c| c);
+        let all_none = by_carrier_flags.iter().all(|&c| !c);
+        // Exception: a chunk of a source that emits both (the text/BCF fast GT
+        // decode falls back to dense rows for busy records; it feeds both
+        // `Presence::Sparse` and `Presence::Grid`) may mix them when no FORMAT
+        // field is requested, so nothing routes on the flag. A mixed Grid chunk
+        // takes `carriers = None` below, i.e. the grid scan.
         debug_assert!(
-            all_some || all_none,
+            all_some || all_none || self.format_fields.is_empty(),
             "a chunk must not mix carrier-bearing and dense-source atoms"
         );
-        let carriers = if all_some {
+        // `carriers` exists only under `Presence::Grid`; sparse chunks carry
+        // the sets instead.
+        let carriers = if all_some && !sparse {
             Some(
                 carrier_opts
                     .into_iter()
@@ -1149,6 +1315,10 @@ impl ChunkAssembler {
             alt_offsets,
             genos,
             missing,
+            sparse: sparse.then_some(SparsePresence {
+                carriers: set_carriers,
+                missing: set_missing,
+            }),
             info_staged,
             format_staged,
             carriers,
@@ -2034,6 +2204,179 @@ mod tests {
         );
         assert!(c.missing.words.is_empty());
         assert_eq!(row_bits(&c.genos, 0), vec![3]);
+    }
+
+    /// Every chunk `src` yields, under `presence`, chunked by `chunk_size`.
+    fn drain(
+        recs: Vec<RawRecord>,
+        samples: usize,
+        presence: Presence,
+        chunk_size: usize,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Vec<DenseChunk> {
+        let mut a = ChunkAssembler::new(
+            Box::new(VecSrc(recs.into())),
+            samples,
+            2,
+            None,
+            "chr1",
+            false,
+            crate::normalize::CheckRef::Error,
+            &[],
+            true,
+        )
+        .unwrap()
+        .with_presence(presence);
+        let mut out = Vec::new();
+        while let Some(c) = a.read_next_chunk(chunk_size, out.len(), pool).unwrap() {
+            out.push(c);
+        }
+        out
+    }
+
+    /// Per-atom `(pos, carriers, missing)` of a chunk stream, cut from the grid
+    /// with `from_bits` or taken from the sparse sets.
+    fn atom_sets(chunks: &[DenseChunk]) -> Vec<(u32, HapSet, HapSet)> {
+        let mut out = Vec::new();
+        for c in chunks {
+            for (v, &pos) in c.pos.iter().enumerate() {
+                out.push(match &c.sparse {
+                    Some(sp) => (pos, (*sp.carriers[v]).clone(), (*sp.missing[v]).clone()),
+                    None => (
+                        pos,
+                        HapSet::from_bits(&c.genos, v),
+                        HapSet::from_bits(&c.missing, v),
+                    ),
+                });
+            }
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        // `Presence::Sparse` is byte-for-byte what `from_bits` cuts from the
+        // grid, for Dense AND Sparse record sources, both List and Bits
+        // representations (up to 2 x 100 columns, density from rare to dense),
+        // multi-allelic records, any chunk size and with/without a pool.
+        #[test]
+        fn sparse_presence_equals_grid_from_bits(
+            samples in 1usize..100,
+            n_recs in 1usize..40,
+            chunk_size in 1usize..9,
+            density in 1u64..100,
+            seed in any::<u64>(),
+            use_pool in any::<bool>(),
+        ) {
+            let cols = samples * 2;
+            let mut state = seed | 1;
+            let mut next = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+            let mut dense = Vec::new();
+            let mut sparse = Vec::new();
+            for r in 0..n_recs {
+                let gt: Vec<i32> = (0..cols)
+                    .map(|_| if next() % 100 < density { [1, 2, -1][(next() % 3) as usize] } else { 0 })
+                    .collect();
+                let mut k = Carriers::new();
+                for (c, &a) in gt.iter().enumerate() {
+                    if a != 0 {
+                        k.push(c as u32, a);
+                    }
+                }
+                dense.push(miss_rec(r as u32, &[b"C", b"G"], Calls::Dense(gt)));
+                sparse.push(miss_rec(r as u32, &[b"C", b"G"], Calls::Sparse(k)));
+            }
+            let pool = use_pool.then(test_pool);
+            let want = atom_sets(&drain(dense.clone(), samples, Presence::Grid, chunk_size, pool));
+            let got_d = drain(dense, samples, Presence::Sparse, chunk_size, pool);
+            let got_s = drain(sparse, samples, Presence::Sparse, chunk_size, pool);
+            for c in got_d.iter().chain(&got_s) {
+                prop_assert!(c.genos.words.is_empty() && c.missing.words.is_empty());
+                prop_assert!(c.approx_bytes() > 0);
+            }
+            prop_assert_eq!(&atom_sets(&got_d), &want);
+            prop_assert_eq!(&atom_sets(&got_s), &want);
+        }
+    }
+
+    #[test]
+    fn sparse_presence_accepts_mixed_dense_and_sparse_records() {
+        // The fast GT decode emits `Calls::Sparse` for quiet records and
+        // `Calls::Dense` for busy ones, within one chunk.
+        let gt = |r: u32| vec![1, 0, -1, r as i32 % 2, 0, 0];
+        let as_sparse = |g: &[i32]| {
+            let mut k = Carriers::new();
+            for (c, &a) in g.iter().enumerate() {
+                if a != 0 {
+                    k.push(c as u32, a);
+                }
+            }
+            Calls::Sparse(k)
+        };
+        let dense: Vec<RawRecord> = (0..6)
+            .map(|r| miss_rec(r, &[b"C"], Calls::Dense(gt(r))))
+            .collect();
+        let mixed: Vec<RawRecord> = (0..6)
+            .map(|r| {
+                let c = if r % 2 == 0 {
+                    as_sparse(&gt(r))
+                } else {
+                    Calls::Dense(gt(r))
+                };
+                miss_rec(r, &[b"C"], c)
+            })
+            .collect();
+        let want = atom_sets(&drain(dense, 3, Presence::Grid, 4, None));
+        assert_eq!(
+            atom_sets(&drain(mixed.clone(), 3, Presence::Sparse, 4, None)),
+            want
+        );
+        // SVAR2 consumes the same fast decode under `Presence::Grid`; a mixed
+        // chunk must not trip the uniformity debug_assert there either.
+        assert_eq!(atom_sets(&drain(mixed, 3, Presence::Grid, 4, None)), want);
+    }
+
+    #[test]
+    fn sparse_chunk_closes_at_byte_cap_not_chunk_size() {
+        // A 1-byte cap closes the chunk at the first window flush, long before
+        // `chunk_size`; the stream is the same either way.
+        let recs = || -> Vec<RawRecord> {
+            (0..2500)
+                .map(|r| miss_rec(r, &[b"C"], Calls::Dense(vec![1, 0, 0, 1])))
+                .collect()
+        };
+        let mk = |cap: u64| {
+            let mut a = ChunkAssembler::new(
+                Box::new(VecSrc(recs().into())),
+                2,
+                2,
+                None,
+                "chr1",
+                false,
+                crate::normalize::CheckRef::Error,
+                &[],
+                true,
+            )
+            .unwrap()
+            .with_presence(Presence::Sparse)
+            .with_chunk_byte_cap(cap);
+            let mut out = Vec::new();
+            while let Some(c) = a.read_next_chunk(100_000, out.len(), None).unwrap() {
+                out.push(c);
+            }
+            out
+        };
+        let capped = mk(1);
+        let sizes: Vec<usize> = capped.iter().map(|c| c.pos.len()).collect();
+        assert_eq!(
+            sizes,
+            vec![MAX_PACK_WINDOW, MAX_PACK_WINDOW, 2500 - 2 * MAX_PACK_WINDOW]
+        );
+        let free = mk(SPARSE_CHUNK_BYTE_CAP);
+        assert_eq!(free.len(), 1);
+        assert_eq!(atom_sets(&capped), atom_sets(&free));
+        assert!(free[0].approx_bytes() > capped[0].approx_bytes());
     }
 
     proptest! {

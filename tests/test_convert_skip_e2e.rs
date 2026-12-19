@@ -48,6 +48,7 @@ fn convert(
             overshard: 4,
             contig_records: None,
             pending_budget_bytes: u64::MAX,
+            unit_records: 0,
             regions: Vec::new(),
             overlap: genoray_core::svar2_view::OverlapMode::Pos,
         },

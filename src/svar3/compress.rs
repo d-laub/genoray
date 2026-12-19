@@ -370,6 +370,9 @@ fn rewrite_contig(
         OpenOptions3 {
             verify_checksums: false,
             cache: Arc::new(ChunkCache::plain_only(PLAIN_ROWS_BYTES)),
+            // The rows are read once, in file order, a batch at a time: the
+            // next batch is prefetched while this one is encoded.
+            ..OpenOptions3::default()
         },
     )
     .map_err(io_err(format!("open contig {contig:?}")))?;
@@ -398,8 +401,14 @@ fn rewrite_contig(
         .map(|&r| reader.chunk_bytes(r).map_or(0, |b| b.len() as u64))
         .collect();
     let batches = batch_ranges(&lens_in_order, batch_bytes);
-    for range in batches {
-        let batch = &order[range];
+    for (i, range) in batches.iter().enumerate() {
+        if i == 0 {
+            reader.prefetch_rows(&order[range.clone()]);
+        }
+        if let Some(next) = batches.get(i + 1) {
+            reader.prefetch_rows(&order[next.clone()]);
+        }
+        let batch = &order[range.clone()];
         let encoded: Vec<_> = pool.install(|| {
             batch
                 .par_iter()

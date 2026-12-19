@@ -756,6 +756,23 @@ impl<'a> DictView<'a> {
         (self.n_sites - win * s).min(s)
     }
 
+    /// Byte range (in the data section) of the blocks of windows
+    /// `first..=last` (clamped to the dictionary), and the offset table's
+    /// byte range. For prefetch planning.
+    pub fn win_span(&self, first: u32, last: u32) -> Option<std::ops::Range<usize>> {
+        let last = last.min(self.n_win.checked_sub(1)?);
+        if first > last {
+            return None;
+        }
+        let start = rd_u32(self.table, first as usize * TABLE_ENTRY) as usize;
+        let end = if last + 1 < self.n_win {
+            rd_u32(self.table, (last + 1) as usize * TABLE_ENTRY)
+        } else {
+            self.data_bytes
+        } as usize;
+        Some(start..end)
+    }
+
     /// Window `win`'s block, its head checked against the block's length.
     #[inline(always)]
     pub fn win(&self, win: u32) -> Result<Win<'a>, ChunkError> {
