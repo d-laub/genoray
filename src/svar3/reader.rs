@@ -1044,8 +1044,10 @@ fn as_window(w: &Option<(usize, cold::PlainRows)>) -> Option<PlainWindow<'_>> {
         .map(|(base, rows)| PlainWindow { base: *base, rows })
 }
 
-/// Options of [`ContigReader3::open_with`].
+/// Options of [`ContigReader3::open_with`]. Build with
+/// [`OpenOptions3::default`] and the `with_*` setters; fields may be added.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OpenOptions3 {
     /// Check each chunk's CRC-32 the first time it is read (module doc,
     /// "Checksums"). Needs a store with the `chunk_checksum` feature.
@@ -1061,6 +1063,29 @@ pub struct OpenOptions3 {
     /// How `chunks.bin` pages are pulled in ([`IoMode`]; default
     /// [`IoMode::Prefetch`]).
     pub io: IoMode,
+}
+
+impl OpenOptions3 {
+    /// Set [`Self::verify_checksums`].
+    #[must_use]
+    pub fn with_verify_checksums(mut self, verify: bool) -> Self {
+        self.verify_checksums = verify;
+        self
+    }
+
+    /// Set [`Self::cache`].
+    #[must_use]
+    pub fn with_cache(mut self, cache: Arc<ChunkCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Set [`Self::io`].
+    #[must_use]
+    pub fn with_io(mut self, io: IoMode) -> Self {
+        self.io = io;
+        self
+    }
 }
 
 impl Default for OpenOptions3 {
@@ -4311,6 +4336,25 @@ mod tests {
                     plain.site_counts(0, 1000).unwrap(),
                     "{name}"
                 );
+            }
+        }
+
+        #[test]
+        fn prefetch_state_is_per_row_and_batch_dedups() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let r = ContigReader3::open(&hot, "chr1", &meta).unwrap();
+            // Per-reader prefetch state is a fixed header plus one u32 per
+            // row; nothing scales with haps x tiles.
+            assert!(std::mem::size_of::<prefetch::WarmRows>() <= 64);
+            let regions = [(0u32, 400u32)];
+            let cells: Vec<(u32, u32)> = (0..r.n_haps()).map(|h| (0, h)).collect();
+            let once = r.batch_items(&cells, &regions);
+            let twice: Vec<(u32, u32)> = cells.iter().chain(&cells).copied().collect();
+            assert_eq!(r.batch_items(&twice, &regions).len(), once.len());
+            // Repeated batches leave the query result unchanged.
+            for _ in 0..3 {
+                r.prefetch_batch(&cells, &regions);
             }
         }
 

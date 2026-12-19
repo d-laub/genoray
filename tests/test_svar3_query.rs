@@ -577,10 +577,7 @@ fn chunk_checksums() {
     assert_eq!(crcs.len(), lens.len());
     let n_chunks = lens.iter().filter(|&&l| l > 0).count() as u64;
     assert!(n_chunks > 0);
-    let verify = OpenOptions3 {
-        verify_checksums: true,
-        ..OpenOptions3::default()
-    };
+    let verify = OpenOptions3::default().with_verify_checksums(true);
     let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
     assert!(plain.has_chunk_checksums());
     assert_eq!(plain.verify_checksums().unwrap(), n_chunks);
@@ -647,10 +644,7 @@ fn chunk_checksum_catches_zeroed_len() {
     lens[row] = 0;
     let raw: Vec<u8> = lens.iter().flat_map(|l| l.to_le_bytes()).collect();
     fs::write(p.chunk_len_bin(), raw).unwrap();
-    let verify = OpenOptions3 {
-        verify_checksums: true,
-        ..OpenOptions3::default()
-    };
+    let verify = OpenOptions3::default().with_verify_checksums(true);
 
     // Off: the hidden chunk just reads as empty.
     let plain = ContigReader3::open(&store, CHROM, &meta).unwrap();
