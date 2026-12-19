@@ -171,8 +171,8 @@ use std::io;
 use std::marker::PhantomData;
 use std::ops::{Deref, Range};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -193,6 +193,40 @@ use crate::field_finalize::{ResolvedField, encode};
 /// Chunk views parsed by one [`HapOut`] are kept up to this many at a time
 /// (consecutive cells usually share region and block, so the same chunks).
 const VIEW_CACHE_CAP: usize = 64;
+
+/// One atomic bit per chunk-index row (a row's flag is set at most once).
+#[derive(Debug)]
+struct RowBits {
+    words: Box<[AtomicU64]>,
+    len: usize,
+}
+
+impl RowBits {
+    fn new(len: usize) -> Self {
+        Self {
+            words: (0..len.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            len,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.words[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0
+    }
+
+    fn set(&self, i: usize) {
+        self.swap(i);
+    }
+
+    /// Set bit `i`; its previous value.
+    fn swap(&self, i: usize) -> bool {
+        let bit = 1u64 << (i % 64);
+        self.words[i / 64].fetch_or(bit, Ordering::Relaxed) & bit != 0
+    }
+}
 
 /// A read-only file mapping clamped to its committed length.
 #[derive(Debug)]
@@ -1136,18 +1170,18 @@ pub struct ContigReader3 {
     /// O(sites) checks that dominate a warm parse. Atomic flags, so the
     /// reader stays `Sync` across rayon workers without a lock; two threads
     /// racing on a row both validate it, which is harmless.
-    validated: Vec<AtomicBool>,
+    validated: RowBits,
     /// Per chunk row, allocated on first use: one bit per local hap, set once
     /// [`ContigReader3::slab_tile`] has validated that hap's sparse lists in
     /// full (`ChunkView::run_has_finish`), so later probes of it gallop
-    /// (`ChunkView::run_has_trusted`). Memory is one pointer per row plus
-    /// `n_haps / 8` bytes per row a slab has touched.
-    hap_validated: Vec<OnceLock<Box<[AtomicU64]>>>,
+    /// (`ChunkView::run_has_trusted`). Nothing is allocated up front: a row
+    /// costs `n_haps / 8` bytes (plus a map entry) once a slab touches it.
+    hap_validated: RwLock<std::collections::HashMap<u32, Arc<[AtomicU64]>>>,
     /// Per row: set by the row's first dictionary slab. The first slab decodes
     /// only the probed sites of each pattern; later slabs fill and use
     /// the store-wide cached pattern masks ([`ChunkCache::get_or_insert_masks`]),
     /// which pays for itself only when a pattern is reused.
-    pat_warm: Vec<std::sync::atomic::AtomicBool>,
+    pat_warm: RowBits,
     /// Multi-callset stores: the site-id map for the store's callset count
     /// (`site_ids/{n}.bin`, [`super::site_ids`]), if written.
     site_ids: Option<(Bytes, SiteIdLayout)>,
@@ -1271,26 +1305,8 @@ impl ContigReader3 {
                  re-convert to add them, or open without verification",
             ));
         }
-        let chunk_codec = match std::fs::metadata(p.chunk_codec_bin()) {
-            Ok(m) if m.len() == rows => {
-                let codecs = Bytes::open(&p.chunk_codec_bin(), rows)?;
-                let cold = meta.has_cold_chunks();
-                for (r, &c) in codecs.get().iter().enumerate() {
-                    if c != 0 && !cold {
-                        return Err(invalid(format!(
-                            "chunk_codec.bin of {contig} has codec id {c} at row {r} but the \
-                             store does not declare the 'cold_chunks' feature"
-                        )));
-                    }
-                    // The writer stores an empty chunk as hot (0).
-                    if c != 0 && rd_u32(chunk_len.get(), r) == 0 {
-                        return Err(invalid(format!(
-                            "chunk_codec.bin of {contig} has codec id {c} at empty row {r}"
-                        )));
-                    }
-                }
-                Some(codecs)
-            }
+        let codec_file = match std::fs::metadata(p.chunk_codec_bin()) {
+            Ok(m) if m.len() == rows => Some(Bytes::open(&p.chunk_codec_bin(), rows)?),
             Ok(m) => {
                 return Err(invalid(format!(
                     "chunk_codec.bin of {contig} has {} bytes for {rows} rows",
@@ -1306,11 +1322,30 @@ impl ContigReader3 {
         } else {
             None
         };
-        // Every non-empty chunk must lie inside the committed chunks.bin, so
-        // queries never index past it.
+        // One pass over the chunk index. Every non-empty chunk must lie
+        // inside the committed chunks.bin, so queries never index past it;
+        // every codec id must be declared (`cold_chunks`) and sit on a
+        // non-empty row (the writer stores an empty chunk as hot, 0).
+        let cold = meta.has_cold_chunks();
         let (offs, lens) = (chunk_offset.get(), chunk_len.get());
+        let codecs = codec_file.as_ref().map(Bytes::get);
         for r in 0..rows as usize {
             let len = rd_u32(lens, r) as u64;
+            if let Some(&c) = codecs.and_then(|c| c.get(r))
+                && c != 0
+            {
+                if !cold {
+                    return Err(invalid(format!(
+                        "chunk_codec.bin of {contig} has codec id {c} at row {r} but the \
+                         store does not declare the 'cold_chunks' feature"
+                    )));
+                }
+                if len == 0 {
+                    return Err(invalid(format!(
+                        "chunk_codec.bin of {contig} has codec id {c} at empty row {r}"
+                    )));
+                }
+            }
             let in_bounds = rd_u64(offs, r)
                 .checked_add(len)
                 .is_some_and(|end| end <= chunks.len as u64);
@@ -1322,6 +1357,7 @@ impl ContigReader3 {
                 )));
             }
         }
+        let chunk_codec = codec_file;
         let mut field_layout = Vec::with_capacity(meta.fields.len());
         let mut n_fmt = 0u32;
         for f in &meta.fields {
@@ -1498,12 +1534,30 @@ impl ContigReader3 {
             field_layout,
             ilen_prefix,
             ilen_prefix_start,
-            validated: (0..rows).map(|_| AtomicBool::new(false)).collect(),
-            hap_validated: (0..rows).map(|_| OnceLock::new()).collect(),
-            pat_warm: (0..rows)
-                .map(|_| std::sync::atomic::AtomicBool::new(false))
-                .collect(),
+            validated: RowBits::new(rows as usize),
+            hap_validated: RwLock::default(),
+            pat_warm: RowBits::new(rows as usize),
         })
+    }
+
+    /// The row's per-hap validation memo (`n_local` bits), created on first
+    /// use. Racing threads get the same table.
+    fn hap_memo(&self, row: u32, n_local: u32) -> Arc<[AtomicU64]> {
+        let table = |m: &std::collections::HashMap<u32, Arc<[AtomicU64]>>| m.get(&row).cloned();
+        if let Some(t) = table(&self.hap_validated.read().unwrap_or_else(|e| e.into_inner())) {
+            return t;
+        }
+        let mut w = self
+            .hap_validated
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        w.entry(row)
+            .or_insert_with(|| {
+                (0..(n_local as usize).div_ceil(64))
+                    .map(|_| AtomicU64::new(0))
+                    .collect()
+            })
+            .clone()
     }
 
     /// Whether the store has `ilen_prefix.bin` (written with
@@ -1824,8 +1878,7 @@ impl ContigReader3 {
         // so a row that passed full validation once needs only the O(1)
         // structural parse. The CRC covers the hot bytes (rebuilt ones for
         // a cold row).
-        let flag = &self.validated[r];
-        let prevalidated = flag.load(Ordering::Relaxed);
+        let prevalidated = self.validated.get(r);
         if !prevalidated
             && self.verify
             && let Some(crc) = &self.chunk_crc
@@ -1857,7 +1910,7 @@ impl ContigReader3 {
             }
         };
         if !prevalidated {
-            flag.store(true, Ordering::Relaxed);
+            self.validated.set(r);
         }
         Ok(Some(chunk))
     }
@@ -3686,17 +3739,14 @@ impl ContigReader3 {
             return Ok(());
         }
         let n_local = view.n_haps();
-        let memo = self.hap_validated[row as usize].get_or_init(|| {
-            (0..(n_local as usize).div_ceil(64))
-                .map(|_| AtomicU64::new(0))
-                .collect()
-        });
+        let memo = self.hap_memo(row as u32, n_local);
+        let memo = &*memo;
         // A dictionary chunk: window-outer, so each window's block is read
         // once, each distinct pattern is decoded once, and each hap reads one
         // id per window (not one probe per site).
         let dict_groups = view.dict_view().map(|d| SlabWindows::new(d, &sites));
         // Decided once per row and call, not per hap chunk.
-        let warm = self.pat_warm[row as usize].swap(true, Ordering::Relaxed);
+        let warm = self.pat_warm.swap(row as usize);
         let run_haps = |part: &[(u32, u32)]| -> Result<(), ReadError> {
             if let (Some(d), Some(groups)) = (view.dict_view(), &dict_groups) {
                 for &(_, local) in part {
@@ -4043,6 +4093,28 @@ mod tests {
                 cache: Arc::new(ChunkCache::new(cache)),
             };
             ContigReader3::open_with(store, "chr1", meta, opts).unwrap()
+        }
+
+        /// Eager per-row state is one bit per row per flag (≤ 1 B/row for
+        /// both), and `hap_validated` allocates nothing until a slab runs.
+        #[test]
+        fn per_row_state_is_bitsets() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (hot, meta) = hot_store(tmp.path());
+            let r = open_with_cache(&hot, &meta, 1 << 20, true);
+            let rows = r.validated.len();
+            assert!(rows > 1);
+            let eager = 8 * (r.validated.words.len() + r.pat_warm.words.len());
+            assert!(eager <= rows.div_ceil(64) * 16);
+            assert!(eager <= rows.max(16), "{eager} B for {rows} rows");
+            assert!(r.hap_validated.read().unwrap().is_empty());
+            // Flags start clear, set once, and are per row.
+            for i in 0..rows {
+                assert!(!r.validated.get(i) && !r.pat_warm.get(i));
+            }
+            assert!(!r.pat_warm.swap(rows - 1));
+            assert!(r.pat_warm.swap(rows - 1));
+            assert!(r.pat_warm.get(rows - 1) && !r.pat_warm.get(0));
         }
 
         /// Every chunk's hot bytes and its decoded calls, sites and slots.

@@ -9,6 +9,7 @@ the commit point.
 
 from __future__ import annotations
 
+import functools
 import json
 import warnings
 from dataclasses import dataclass
@@ -150,9 +151,12 @@ class SparseVar3:
         meta_path = self.path / "meta.json"
         if not meta_path.is_file():
             raise FileNotFoundError(f"{self.path} is not an SVAR3 store (no meta.json)")
-        meta = json.loads(meta_path.read_text())
-        # Format major and required features, checked by the Rust reader.
-        _core.PyContigReader3.check_meta(str(self.path))
+        # Parsed once, in Rust (format major and required features checked
+        # there), and shared with every contig reader. The names stay in
+        # Rust until asked for: `self._meta` has `samples` emptied.
+        self.__dict__.pop("_sample_idx", None)  # re-init after an append
+        self._rmeta = _core.PyMeta3.load(str(self.path))
+        meta = json.loads(self._rmeta.json())
         self._meta = meta
         self._verify_checksums = bool(verify_checksums)
         if self._verify_checksums and not self.has_checksums:
@@ -173,7 +177,6 @@ class SparseVar3:
         from genoray._contigs import ContigNormalizer
 
         self._cnorm = ContigNormalizer(self.contigs)
-        self._sample_idx = {s: i for i, s in enumerate(meta["samples"])}
         self._readers: dict[str, Any] = {}
 
     def with_fields(self, fields: Sequence[str]) -> SparseVar3:
@@ -262,11 +265,11 @@ class SparseVar3:
     @property
     def available_samples(self) -> list[str]:
         """Sample names, in store (block) order."""
-        return list(self._meta["samples"])
+        return self._rmeta.samples()
 
     @property
     def n_samples(self) -> int:
-        return len(self._meta["samples"])
+        return self._rmeta.n_samples
 
     @property
     def ploidy(self) -> int:
@@ -302,6 +305,11 @@ class SparseVar3:
         """
         return self._meta.get("phasing", "unknown")
 
+    @functools.cached_property
+    def _sample_idx(self) -> dict[Any, int]:
+        """Sample name -> index; built on first use (O(n_samples))."""
+        return {s: i for i, s in enumerate(self._rmeta.samples())}
+
     def _resolve_contig(self, contig: str) -> str:
         norm = self._cnorm.norm(contig)
         if norm is None:
@@ -315,7 +323,11 @@ class SparseVar3:
         r = self._readers.get(resolved)
         if r is None:
             r = self._readers[resolved] = _core.PyContigReader3(
-                str(self.path), resolved, self._cache, self._verify_checksums
+                str(self.path),
+                resolved,
+                self._cache,
+                self._verify_checksums,
+                self._rmeta,
             )
         return r
 
