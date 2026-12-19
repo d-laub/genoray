@@ -243,7 +243,6 @@ fn pad(w: &mut BitWriter) {
 pub struct SiteListLayout {
     n_rows: u32,
     n_dict: u32,
-    n_blocks: u32,
     dict: usize,
     heads: usize,
     data: usize,
@@ -311,7 +310,6 @@ impl SiteListLayout {
         let l = SiteListLayout {
             n_rows,
             n_dict,
-            n_blocks,
             dict,
             heads,
             data,
@@ -523,6 +521,16 @@ impl<'a> SiteList<'a> {
         out
     }
 
+    /// `(pos, key)` of rows `rows` (clamped to the list), in order: decodes
+    /// from the first row's block head, so it costs the window plus under
+    /// one block.
+    pub fn decode_pairs_in(&self, rows: Range<usize>) -> Vec<(u32, u32)> {
+        let end = rows.end.min(self.n_rows());
+        let mut out = Vec::with_capacity(end.saturating_sub(rows.start));
+        self.for_each_row_in(rows.start..end, |pos, key| out.push((pos, key)));
+        out
+    }
+
     /// Every row's `(pos, key)`, in order.
     pub fn decode_all(&self) -> (Vec<u32>, Vec<u32>) {
         self.decode_pairs().into_iter().unzip()
@@ -532,8 +540,17 @@ impl<'a> SiteList<'a> {
     /// [`Self::pos_at`] / [`Self::key_at`] (also on corrupt lists), but the
     /// high parts are walked bit by bit instead of selected per row, so a
     /// row costs O(1) instead of a scan over the block's high words.
-    fn for_each_row(&self, mut f: impl FnMut(u32, u32)) {
-        for blk in 0..self.l.n_blocks as usize {
+    fn for_each_row(&self, f: impl FnMut(u32, u32)) {
+        self.for_each_row_in(0..self.n_rows(), f)
+    }
+
+    /// [`Self::for_each_row`] over rows `rows` (`end <= n_rows`) only.
+    fn for_each_row_in(&self, rows: Range<usize>, mut f: impl FnMut(u32, u32)) {
+        if rows.start >= rows.end {
+            return;
+        }
+        let blks = rows.start / ROWS_PER_BLOCK..rows.end.div_ceil(ROWS_PER_BLOCK);
+        for blk in blks {
             let h = self.head(blk);
             let low = self.b.get(h.low..).unwrap_or(&[]);
             let hb = self.b.get(h.high..h.high + 8 * h.n_high).unwrap_or(&[]);
@@ -555,6 +572,13 @@ impl<'a> SiteList<'a> {
                 let pos = h.first.wrapping_add(
                     hi.checked_shl(h.l).unwrap_or(0) | bits(low, j * h.l as usize, h.l),
                 );
+                let row = blk * ROWS_PER_BLOCK + j;
+                if row < rows.start {
+                    continue;
+                }
+                if row >= rows.end {
+                    return;
+                }
                 let idx = self.idx_in(&h, j);
                 let key = if idx < self.l.n_dict {
                     rd_u32(self.b, self.l.dict + 4 * idx as usize)
@@ -911,6 +935,19 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// A row window decodes like the same slice of the whole list.
+        #[test]
+        fn decode_pairs_in_matches_slice(rows in sorted_rows(), a in 0usize..2000, b in 0usize..2000) {
+            let (pos, key): (Vec<u32>, Vec<u32>) = rows.iter().copied().unzip();
+            let bytes = encode(&pos, &key);
+            let v = SiteListLayout::parse(&bytes).unwrap().view(&bytes);
+            let all = v.decode_pairs();
+            let (lo, hi) = (a.min(all.len()), b.min(all.len()));
+            let want = if lo < hi { all[lo..hi].to_vec() } else { vec![] };
+            prop_assert_eq!(v.decode_pairs_in(lo..hi), want);
+            prop_assert_eq!(v.decode_pairs_in(0..usize::MAX), all);
         }
 
         /// Arbitrary bytes after a valid header never panic.

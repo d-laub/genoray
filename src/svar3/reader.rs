@@ -180,7 +180,7 @@ use svar2_codec::{ILEN_SHIFT, MAX_INLINE_ALT_LEN, decode_alt_inline_into, decode
 
 use super::chunk::{CallKind, CallLoc, ChunkError, ChunkView, Class, FormatCols, HapRun, SiteOut};
 use super::cold::{self, ChunkCache, Codec, PatMasks, z_decode};
-use super::cold_h::{HCtx, h_decode};
+use super::cold_h::{HCtx, PlainWindow, h_decode};
 use super::hapdict::{DictView, Win};
 use super::layout::Paths3;
 use super::meta::Meta3;
@@ -995,6 +995,12 @@ impl CallsetSites {
     }
 }
 
+/// A cached plain-row window as the decoder's view of it.
+fn as_window(w: &Option<(usize, cold::PlainRows)>) -> Option<PlainWindow<'_>> {
+    w.as_ref()
+        .map(|(base, rows)| PlainWindow { base: *base, rows })
+}
+
 /// Options of [`ContigReader3::open_with`].
 #[derive(Debug, Clone)]
 pub struct OpenOptions3 {
@@ -1661,31 +1667,50 @@ impl ContigReader3 {
         }
     }
 
-    /// `class`'s site list of the callset owning `row` as plain `(pos, key)`
-    /// rows, kept in the shared cache, or `None` when the cache declines to
-    /// build it (over the plain share, being built by another task, or
-    /// evicted and its compact-read demand since eviction still below
-    /// [`cold::REBUILD_DEMAND`] x its size; see [`ChunkCache`]): the H
-    /// decoder then reads the compact list row by row.
+    /// The part of `class`'s site list (of the callset owning `row`) that
+    /// `row`'s tile can reference, as plain `(pos, key)` rows kept in the
+    /// shared cache: positions in `[tile_start - lookback, tile_end)`, where
+    /// `lookback` covers the deletions that reach into the tile (the longest
+    /// deletion, at most one tile). Returns the window's first row and its
+    /// rows, or `None` when the decoder should read the compact list: the
+    /// window is empty, over the plain share, being built by another task
+    /// (waited for, see [`ChunkCache`]), or evicted and its compact-read
+    /// demand since still below [`cold::REBUILD_DEMAND`] x its size. Rows
+    /// outside the window (a deletion longer than the lookback) are read
+    /// compact by the decoder, so a window never changes the decoded bytes.
     ///
-    /// Built serially on purpose. Deadlock pattern to avoid: an initializer
-    /// that runs `par_iter` (or anything that needs the rayon pool) while the
-    /// pool's other workers wait on the same entry: no worker is left to run
-    /// the nested tasks. Decode workers call this, so the builder must not
-    /// use rayon.
+    /// Built serially on purpose, and at most one tile wide (milliseconds).
+    /// Deadlock pattern to avoid: an initializer that runs `par_iter` (or
+    /// anything that needs the rayon pool) while the pool's other workers
+    /// wait on the same entry: no worker is left to run the nested tasks.
+    /// Decode workers call this, so the builder must not use rayon.
     /// `demand`: the stored size of the chunk being decoded (rebuild
     /// admission, see [`ChunkCache::get_or_insert_plain`]).
-    fn plain_rows(&self, row: u64, class: Class, demand: u64) -> Option<cold::PlainRows> {
-        let (b, _) = self.row_loc(row);
+    fn plain_rows(&self, row: u64, class: Class, demand: u64) -> Option<(usize, cold::PlainRows)> {
+        let (b, t) = self.row_loc(row);
         let j = self.block_callset[b] as usize;
         let l = self.callsets[j].list(class);
-        let bytes = (l.n_rows() * std::mem::size_of::<(u32, u32)>()) as u64;
-        self.cache.get_or_insert_plain(
-            cold::plain_key(self.cache_owner, j * 2 + class as usize),
-            bytes,
-            demand,
-            || l.decode_pairs(),
-        )
+        let tile_size = self.tile_size as u64;
+        let (start, end) = (t * tile_size, (t + 1) * tile_size);
+        let lookback = match class {
+            Class::Snp => 0,
+            Class::Indel => (self.callsets[j].max_del() as u64).min(tile_size),
+        };
+        let clamp = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
+        let lo = l.lower_bound(0, clamp(start.saturating_sub(lookback)));
+        let hi = l.lower_bound(lo, clamp(end));
+        let bytes = ((hi - lo) * std::mem::size_of::<(u32, u32)>()) as u64;
+        if bytes == 0 {
+            return None;
+        }
+        self.cache
+            .get_or_insert_plain(
+                cold::plain_key(self.cache_owner, j * 2 + class as usize, t),
+                bytes,
+                demand,
+                || l.decode_pairs_in(lo..hi),
+            )
+            .map(|rows| (lo, rows))
     }
 
     /// The hot bytes of the chunk at `row` (empty for an empty chunk): the
@@ -1704,13 +1729,14 @@ impl ContigReader3 {
                 match codec {
                     Codec::Z => z_decode(stored),
                     Codec::H => {
+                        let demand = stored.len() as u64;
                         let (snp, indel) = (
-                            self.plain_rows(row, Class::Snp, stored.len() as u64),
-                            self.plain_rows(row, Class::Indel, stored.len() as u64),
+                            self.plain_rows(row, Class::Snp, demand),
+                            self.plain_rows(row, Class::Indel, demand),
                         );
                         let ctx = HCtx {
-                            snp_rows: snp.as_deref(),
-                            indel_rows: indel.as_deref(),
+                            snp_rows: as_window(&snp),
+                            indel_rows: as_window(&indel),
                             ..self.row_ctx(row)
                         };
                         h_decode(stored, &ctx)
