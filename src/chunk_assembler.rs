@@ -1279,8 +1279,12 @@ impl ChunkAssembler {
         // uniformity here rather than downstream.
         let all_some = by_carrier_flags.iter().all(|&c| c);
         let all_none = by_carrier_flags.iter().all(|&c| !c);
+        // Exception: a `Presence::Sparse` chunk of a source that emits both
+        // (the text/BCF fast GT decode falls back to dense rows for busy
+        // records) may mix them. Presence is per-atom there and no FORMAT
+        // field is requested, so nothing routes on the flag.
         debug_assert!(
-            all_some || all_none,
+            all_some || all_none || (sparse && self.format_fields.is_empty()),
             "a chunk must not mix carrier-bearing and dense-source atoms"
         );
         // `carriers` exists only under `Presence::Grid`; sparse chunks carry
@@ -2293,6 +2297,37 @@ mod tests {
             prop_assert_eq!(&atom_sets(&got_d), &want);
             prop_assert_eq!(&atom_sets(&got_s), &want);
         }
+    }
+
+    #[test]
+    fn sparse_presence_accepts_mixed_dense_and_sparse_records() {
+        // The fast GT decode emits `Calls::Sparse` for quiet records and
+        // `Calls::Dense` for busy ones, within one chunk.
+        let gt = |r: u32| vec![1, 0, -1, r as i32 % 2, 0, 0];
+        let as_sparse = |g: &[i32]| {
+            let mut k = Carriers::new();
+            for (c, &a) in g.iter().enumerate() {
+                if a != 0 {
+                    k.push(c as u32, a);
+                }
+            }
+            Calls::Sparse(k)
+        };
+        let dense: Vec<RawRecord> = (0..6)
+            .map(|r| miss_rec(r, &[b"C"], Calls::Dense(gt(r))))
+            .collect();
+        let mixed: Vec<RawRecord> = (0..6)
+            .map(|r| {
+                let c = if r % 2 == 0 {
+                    as_sparse(&gt(r))
+                } else {
+                    Calls::Dense(gt(r))
+                };
+                miss_rec(r, &[b"C"], c)
+            })
+            .collect();
+        let want = atom_sets(&drain(dense, 3, Presence::Grid, 4, None));
+        assert_eq!(atom_sets(&drain(mixed, 3, Presence::Sparse, 4, None)), want);
     }
 
     #[test]
