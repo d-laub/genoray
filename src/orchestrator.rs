@@ -367,6 +367,9 @@ pub(crate) struct ReaderCtx {
     pub pending_gauge: Arc<crate::monitor::PendingGauge>,
     /// Forwarded to every `ChunkAssembler` (per-record missing mask).
     pub track_missing: bool,
+    /// How every `ChunkAssembler` of this contig carries presence: SVAR3 writers
+    /// use `Sparse`, SVAR2 `Grid`.
+    pub presence: crate::types::Presence,
     /// Every `ChunkAssembler` of this contig reports its source's phase flags
     /// here (SVAR3 `phasing`).
     pub phase: Arc<crate::record_source::PhaseTally>,
@@ -400,6 +403,7 @@ pub(crate) fn spawn_reader(
                 shard_worker_tids,
                 pending_gauge,
                 track_missing,
+                presence,
                 phase,
             } = ctx;
 
@@ -548,7 +552,8 @@ pub(crate) fn spawn_reader(
                                         Some((unit.own_start, unit.own_end)),
                                         track_missing,
                                     )
-                                    .with_phase_tally(Arc::clone(&phase)))
+                                    .with_phase_tally(Arc::clone(&phase))
+                                    .with_presence(presence))
                                 },
                                 |e, unit| {
                                     with_vcf_shard_context(
@@ -742,7 +747,8 @@ pub(crate) fn spawn_reader(
                                         Some((unit.own_start, unit.own_end)),
                                         track_missing,
                                     )
-                                    .with_phase_tally(Arc::clone(&phase)))
+                                    .with_phase_tally(Arc::clone(&phase))
+                                    .with_presence(presence))
                                 },
                                 |e, unit| with_pgen_shard_context(e, &chr, unit),
                                 chunk_size,
@@ -861,7 +867,8 @@ pub(crate) fn spawn_reader(
                     &fields_owned,
                     track_missing,
                 )?
-                .with_phase_tally(phase);
+                .with_phase_tally(phase)
+                .with_presence(presence);
                 let mut chunk_id = 0;
                 rss_mark(&chr, "reader_ready");
                 while let Some(dense_chunk) =
@@ -1017,6 +1024,7 @@ pub fn process_chromosome(
             shard_worker_tids: Arc::clone(&shard_worker_tids),
             pending_gauge: Arc::clone(&pending_gauge),
             track_missing: false,
+            presence: crate::types::Presence::Grid,
             phase: Arc::default(),
         },
         tx_dense,

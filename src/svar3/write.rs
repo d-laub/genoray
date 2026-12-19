@@ -779,6 +779,9 @@ struct ContigCtx<'a> {
     /// and the Tiler requires them. `unknown` (SVAR1/SVAR2 sources) runs
     /// without missing tracking.
     missing_recorded: bool,
+    /// How the readers carry presence (`Sparse` in production; tests force
+    /// `Grid` to prove the stores byte-identical).
+    presence: crate::types::Presence,
     encode_pool: &'a rayon::ThreadPool,
     sink: &'a EventSink,
     /// Test probe counting live contigs.
@@ -814,6 +817,13 @@ impl Drop for LiveGuard<'_> {
             .live
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Presence representation of the readers [`write_callset`] spawns.
+    static PRESENCE_OVERRIDE: std::cell::Cell<crate::types::Presence> =
+        const { std::cell::Cell::new(crate::types::Presence::Sparse) };
 }
 
 #[cfg(test)]
@@ -884,6 +894,9 @@ fn write_contig(
             // The Tiler needs the per-record missing mask, unless the store's
             // missingness is unknown (the source has none to give).
             track_missing: cx.missing_recorded,
+            // No per-chunk presence grid: the Tiler consumes sets built on
+            // the reader threads.
+            presence: cx.presence,
             phase: Arc::clone(&phase),
         },
         tx_dense,
@@ -1724,6 +1737,10 @@ pub fn write_callset(
         committed: &meta.committed,
         params: &params,
         missing_recorded: meta.missingness == Missingness::Recorded,
+        #[cfg(test)]
+        presence: PRESENCE_OVERRIDE.with(|p| p.get()),
+        #[cfg(not(test))]
+        presence: crate::types::Presence::Sparse,
         encode_pool: &encode_pool,
         sink,
         #[cfg(test)]
@@ -2101,6 +2118,67 @@ pub(crate) mod tests {
             .iter()
             .map(|&c| u64::from_le_bytes(c))
             .collect()
+    }
+
+    /// Every file under `dir`, as (relative path, bytes).
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+                    out.push((rel, fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Grid and sparse presence write byte-identical stores, at any chunk
+    /// size and thread count.
+    #[test]
+    fn sparse_presence_stores_equal_grid_stores() {
+        use crate::types::Presence;
+        let tmp = tempfile::tempdir().unwrap();
+        let bcf = tmp.path().join("in.bcf");
+        build_bcf(&bcf, "chr1", &SAMPLES, &records());
+        let mut reference: Option<Vec<(String, Vec<u8>)>> = None;
+        for presence in [Presence::Grid, Presence::Sparse] {
+            for chunk_size in [1usize, 2, 3, 100] {
+                for threads in [1usize, 4] {
+                    PRESENCE_OVERRIDE.with(|p| p.set(presence));
+                    let store = tmp
+                        .path()
+                        .join(format!("s-{presence:?}-{chunk_size}-{threads}"));
+                    let mut meta = Meta3::new(2, 100, 2, Missingness::Recorded);
+                    let mut prm = params(&SAMPLES);
+                    prm.chunk_size = chunk_size;
+                    prm.processing_threads = threads;
+                    convert(
+                        vec![("chr1".into(), vcf_source(&bcf))],
+                        &store,
+                        &mut meta,
+                        prm,
+                        &EventSink::disabled(),
+                    )
+                    .unwrap();
+                    PRESENCE_OVERRIDE.with(|p| p.set(Presence::Sparse));
+                    let files = tree(&store);
+                    match &reference {
+                        None => reference = Some(files),
+                        Some(r) => assert_eq!(
+                            &files, r,
+                            "{presence:?} chunk_size={chunk_size} threads={threads}"
+                        ),
+                    }
+                }
+            }
+        }
     }
 
     #[test]

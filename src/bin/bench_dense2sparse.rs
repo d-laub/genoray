@@ -131,6 +131,7 @@ fn main() {
         alt_offsets,
         genos,
         missing: BitGrid3::zeros(0, 0, 0),
+        sparse: None,
         info_staged: Vec::new(),
         format_staged: Vec::new(),
         carriers: None,

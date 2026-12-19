@@ -136,8 +136,16 @@ fn cores(max_threads: Option<usize>) -> (usize, usize) {
 
 /// Bytes one resident dense chunk variant costs: genotype grid + missing grid
 /// + staged FORMAT values.
+///
+/// SVAR3 readers carry `Presence::Sparse` sets instead of grids. Each set is
+/// the smaller of a list and an `S * P`-bit bitset, so a variant's carriers
+/// cost at most `S * P / 8` bytes and its (record-shared) missing set at most
+/// the same -- the grid terms are still an upper bound on the payload -- plus
+/// `HAPSET_FIXED_BYTES` per set, which dominates only at toy widths (charged
+/// for both sets, ignoring the missing-set sharing, to stay conservative).
 fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
     ((2 * n_samples * ploidy / 8
+        + 2 * crate::types::HAPSET_FIXED_BYTES as usize
         + n_format * n_samples * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT) as u64)
         .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT)
 }
