@@ -1,12 +1,14 @@
 use crate::error::ConversionError;
 use crate::field::{FieldCategory, FieldSpec, HtslibType};
-use crate::record_source::{DenseField, PhaseFlags, RawRecord, RecordSource};
+use crate::record_source::{Calls, DenseField, PhaseFlags, RawRecord, RecordSource};
 use crate::svar2_view::{self, OverlapMode};
+use crate::vcf_gt_fast::{self, Ev, GtDecode, Line, SampleMap, TextReader};
 use rust_htslib::bcf::header::HeaderView;
 use rust_htslib::bcf::record::Record;
 use rust_htslib::bcf::{IndexedReader, Read};
 use rust_htslib::errors::Error as HtslibError;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Resolve requested sample names to header column indices in O(S) total.
 ///
@@ -267,8 +269,15 @@ pub(crate) fn validate_contigs_in_fasta(
     Ok(())
 }
 
+/// Where raw records come from: htslib's synced reader (BCF, and any text VCF
+/// the fast route does not take) or a raw-line tabix reader (GT-only text VCF).
+enum Backend {
+    Htslib(IndexedReader),
+    Text(TextReader),
+}
+
 pub struct VcfRecordSource {
-    inner_reader: IndexedReader,
+    backend: Backend,
     chrom: String,
     rid: u32,
     /// The ORIGINAL (unwidened) coalesced query intervals, indexed by
@@ -293,6 +302,17 @@ pub struct VcfRecordSource {
     eof: bool,
     /// Phase states of the het calls served so far ([`RecordSource::phase_flags`]).
     phase: PhaseFlags,
+    /// Fast GT decode policy (see [`crate::vcf_gt_fast`]).
+    gt_decode: GtDecode,
+    /// Header-column -> selected-sample map for the fast scanners; `None`
+    /// disables them (out-of-range sample indices stay on the htslib route).
+    sample_map: Option<SampleMap>,
+    n_header_samples: usize,
+    /// Reused per-record scratch for the fast scanners.
+    events: Vec<Ev>,
+    scratch: Vec<(u32, i32)>,
+    /// Records served by the fast scanners (tests assert the route was taken).
+    fast_records: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,19 +403,60 @@ fn fetch_region(
         })
 }
 
+/// The raw-line text route only ever produces GT calls, so it needs a GT-only
+/// request on a diploid cohort, and the process-wide decode policy on `Auto`.
+fn text_fast_applies(ploidy: usize, fields: &[FieldSpec], decode: GtDecode) -> bool {
+    ploidy == 2 && fields.is_empty() && decode == GtDecode::Auto
+}
+
 /// Everything `new` and `with_sample_indices` must do exactly once, before
 /// either diverges on how it resolves `sample_indices`: open the file, spin
 /// up HTSlib threads, resolve the header/rid, coalesce+fetch the first
 /// region, and allocate the empty record buffer. Opening happens exactly
 /// once here — callers must not call this more than once per constructor.
 struct OpenedVcf {
-    reader: IndexedReader,
-    header: HeaderView,
+    backend: Backend,
+    header: Arc<HeaderView>,
     rid: u32,
     regions: Vec<(u32, u32)>,
     fetch_regions: Vec<(u32, u32)>,
     overlap: OverlapMode,
     record: Record,
+}
+
+/// Open a bgzipped, tabix-indexed text VCF for the raw-line fast route.
+/// `Ok(None)` = not applicable here; the caller takes the htslib route.
+fn open_text(
+    vcf_path: &str,
+    chrom: &str,
+    htslib_threads: usize,
+    regions: &[(u32, u32)],
+    overlap: OverlapMode,
+) -> Result<Option<OpenedVcf>, ConversionError> {
+    let Some((mut reader, header)) = TextReader::open(vcf_path, chrom, htslib_threads) else {
+        return Ok(None);
+    };
+    let Ok(rid) = header.name2rid(chrom.as_bytes()) else {
+        return Ok(None);
+    };
+    let regions = coalesce_fetch_regions(regions.to_vec(), chrom)?;
+    let fetch_regions = svar2_view::query_window(&regions, overlap);
+    let start = fetch_regions.first().map_or(0, |r| r.0);
+    reader.seek(start).map_err(|_| ConversionError::Io {
+        context: format!("fetching region for chromosome '{chrom}'"),
+        source: std::io::Error::other("tabix seek failed"),
+    })?;
+    let header = Arc::new(header);
+    let record = Record::new(Arc::clone(&header));
+    Ok(Some(OpenedVcf {
+        backend: Backend::Text(reader),
+        header,
+        rid,
+        regions,
+        fetch_regions,
+        overlap,
+        record,
+    }))
 }
 
 fn open_vcf(
@@ -404,6 +465,7 @@ fn open_vcf(
     htslib_threads: usize,
     regions: Vec<(u32, u32)>,
     overlap: OverlapMode,
+    text_fast: bool,
 ) -> Result<OpenedVcf, ConversionError> {
     // A wrong VCF path reaches Rust when the file was removed after Python's
     // upstream indexing/open; surface it as FileNotFoundError, not a ".tbi?" Input.
@@ -411,6 +473,12 @@ fn open_vcf(
         return Err(ConversionError::MissingFile {
             path: vcf_path.to_string(),
         });
+    }
+
+    if text_fast
+        && let Some(opened) = open_text(vcf_path, chrom, htslib_threads, &regions, overlap)?
+    {
+        return Ok(opened);
     }
 
     let mut reader = IndexedReader::from_path(vcf_path).map_err(|e| {
@@ -431,7 +499,7 @@ fn open_vcf(
             })?;
     }
 
-    let header = reader.header().clone();
+    let header = Arc::new(reader.header().clone());
 
     let rid =
         header
@@ -452,7 +520,7 @@ fn open_vcf(
     let record = reader.empty_record();
 
     Ok(OpenedVcf {
-        reader,
+        backend: Backend::Htslib(reader),
         header,
         rid,
         regions,
@@ -503,12 +571,27 @@ impl VcfRecordSource {
         regions: Vec<(u32, u32)>,
         overlap: OverlapMode,
     ) -> Result<Self, ConversionError> {
-        let opened = open_vcf(vcf_path, chrom, htslib_threads, regions, overlap)?;
+        let opened = open_vcf(
+            vcf_path,
+            chrom,
+            htslib_threads,
+            regions,
+            overlap,
+            text_fast_applies(ploidy, fields, GtDecode::current()),
+        )?;
 
         let sample_indices = resolve_against_header(&opened.header, samples)?;
         let num_samples = samples.len();
 
-        Self::from_opened(opened, chrom, ploidy, sample_indices, num_samples, fields)
+        Self::from_opened(
+            opened,
+            chrom,
+            ploidy,
+            sample_indices,
+            num_samples,
+            fields,
+            GtDecode::current(),
+        )
     }
 
     /// Same as `new`, but takes header-column `sample_indices` already
@@ -535,10 +618,52 @@ impl VcfRecordSource {
         regions: Vec<(u32, u32)>,
         overlap: OverlapMode,
     ) -> Result<Self, ConversionError> {
-        let opened = open_vcf(vcf_path, chrom, htslib_threads, regions, overlap)?;
+        Self::with_sample_indices_decode(
+            vcf_path,
+            chrom,
+            sample_indices,
+            htslib_threads,
+            ploidy,
+            fields,
+            regions,
+            overlap,
+            GtDecode::current(),
+        )
+    }
+
+    /// [`Self::with_sample_indices`] with an explicit GT decode policy
+    /// (differential tests and benches; the output is identical either way).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_sample_indices_decode(
+        vcf_path: &str,
+        chrom: &str,
+        sample_indices: Vec<usize>,
+        htslib_threads: usize,
+        ploidy: usize,
+        fields: &[FieldSpec],
+        regions: Vec<(u32, u32)>,
+        overlap: OverlapMode,
+        gt_decode: GtDecode,
+    ) -> Result<Self, ConversionError> {
+        let opened = open_vcf(
+            vcf_path,
+            chrom,
+            htslib_threads,
+            regions,
+            overlap,
+            text_fast_applies(ploidy, fields, gt_decode),
+        )?;
         let num_samples = sample_indices.len();
 
-        Self::from_opened(opened, chrom, ploidy, sample_indices, num_samples, fields)
+        Self::from_opened(
+            opened,
+            chrom,
+            ploidy,
+            sample_indices,
+            num_samples,
+            fields,
+            gt_decode,
+        )
     }
 
     /// Shared tail of `new`/`with_sample_indices`: split `fields` into
@@ -551,6 +676,7 @@ impl VcfRecordSource {
         sample_indices: Vec<usize>,
         num_samples: usize,
         fields: &[FieldSpec],
+        gt_decode: GtDecode,
     ) -> Result<Self, ConversionError> {
         let info_fields: Vec<FieldSpec> = fields
             .iter()
@@ -563,8 +689,15 @@ impl VcfRecordSource {
             .cloned()
             .collect();
 
+        let n_header_samples = opened.header.sample_count() as usize;
+        let sample_map = if gt_decode == GtDecode::Auto && ploidy == 2 {
+            SampleMap::new(&sample_indices, n_header_samples)
+        } else {
+            None
+        };
+
         Ok(Self {
-            inner_reader: opened.reader,
+            backend: opened.backend,
             chrom: chrom.to_string(),
             rid: opened.rid,
             regions: opened.regions,
@@ -579,6 +712,12 @@ impl VcfRecordSource {
             record: opened.record,
             eof: false,
             phase: PhaseFlags::NONE,
+            gt_decode,
+            sample_map,
+            n_header_samples,
+            events: Vec::new(),
+            scratch: Vec::new(),
+            fast_records: 0,
         })
     }
 
@@ -593,14 +732,63 @@ impl VcfRecordSource {
         self.current_region += 1;
         // Fetch the WIDENED interval; the per-record predicate still tests the
         // original `regions[current_region]` returned by `active_region()`.
-        fetch_region(
-            &mut self.inner_reader,
-            self.rid,
-            &self.chrom,
-            self.fetch_regions.get(self.current_region).copied(),
-        )?;
+        let window = self.fetch_regions.get(self.current_region).copied();
+        match &mut self.backend {
+            Backend::Htslib(reader) => fetch_region(reader, self.rid, &self.chrom, window)?,
+            Backend::Text(reader) => {
+                reader
+                    .seek(window.map_or(0, |w| w.0))
+                    .map_err(|_| ConversionError::Io {
+                        context: format!("fetching region for chromosome '{}'", self.chrom),
+                        source: std::io::Error::other("tabix seek failed"),
+                    })?
+            }
+        }
         Ok(true)
     }
+
+    /// Inclusive end of the current fetch window: the first record past it ends
+    /// the window (mirrors rust-htslib's `IndexedReader::read`).
+    fn window_end(&self) -> u64 {
+        self.fetch_regions
+            .get(self.current_region)
+            .map_or(u64::MAX, |w| w.1 as u64)
+    }
+}
+
+/// Whether a record at `pos` is kept for the original query window `region`
+/// (`None` = whole contig) under `overlap`. `alts` is only read in `Variant`
+/// mode, so POS-rule callers may pass an empty slice.
+fn region_kept(
+    overlap: OverlapMode,
+    region: Option<(u32, u32)>,
+    pos: u32,
+    reference: &[u8],
+    alts: &[&[u8]],
+) -> bool {
+    let Some((q_start, q_end)) = region else {
+        return true;
+    };
+    match overlap {
+        OverlapMode::Variant => svar2_view::extent_overlaps(
+            pos,
+            reference.len() as u32,
+            alts,
+            reference,
+            q_start,
+            q_end,
+        ),
+        m => svar2_view::keeps(m, q_start, q_end, pos),
+    }
+}
+
+/// One step of the record loop.
+enum Step {
+    Rec(RawRecord),
+    /// Record filtered out; read the next one.
+    Skip,
+    /// This fetch window has no more records.
+    EndRegion,
 }
 
 impl RecordSource for VcfRecordSource {
@@ -609,58 +797,191 @@ impl RecordSource for VcfRecordSource {
             return Ok(None);
         }
         loop {
-            match self.inner_reader.read(&mut self.record) {
-                None => {
-                    if self.advance_region()? {
-                        continue;
+            let step = match self.backend {
+                Backend::Htslib(_) => self.step_htslib()?,
+                Backend::Text(_) => self.step_text()?,
+            };
+            match step {
+                Step::Rec(r) => return Ok(Some(r)),
+                Step::Skip => {}
+                Step::EndRegion => {
+                    if !self.advance_region()? {
+                        self.eof = true;
+                        return Ok(None);
                     }
-                    self.eof = true;
-                    return Ok(None);
-                }
-                Some(Err(e)) => {
-                    return Err(ConversionError::Io {
-                        context: "reading next VCF record".to_string(),
-                        source: std::io::Error::other(e.to_string()),
-                    });
-                }
-                Some(Ok(())) => {}
-            }
-
-            let pos = self.record.pos() as u32;
-            // `active_region()` returns the ORIGINAL (unwidened) interval for
-            // this record's fetch window; the fetch itself used the widened
-            // `fetch_regions[current_region]`. `Variant` is an extent rule
-            // (`extent_overlaps`, the only arm that needs allele bytes); `Pos`/
-            // `Record` are POS rules (`keeps`, `pos` only). Bind `alleles` ONLY
-            // for the Variant arm so the default/full-conversion and Pos/Record
-            // paths pay zero extra allele-decode cost per record.
-            if let Some((q_start, q_end)) = self.active_region() {
-                let kept = match self.overlap {
-                    OverlapMode::Variant => {
-                        let alleles = self.record.alleles();
-                        let ref_allele = alleles[0];
-                        svar2_view::extent_overlaps(
-                            pos,
-                            ref_allele.len() as u32,
-                            &alleles[1..],
-                            ref_allele,
-                            q_start,
-                            q_end,
-                        )
-                    }
-                    m => svar2_view::keeps(m, q_start, q_end, pos),
-                };
-                if !kept {
-                    continue;
                 }
             }
-
-            return self.record_to_raw(pos);
         }
     }
 
     fn phase_flags(&self) -> PhaseFlags {
         self.phase
+    }
+}
+
+impl VcfRecordSource {
+    /// Read and filter one record through htslib's synced reader.
+    fn step_htslib(&mut self) -> Result<Step, ConversionError> {
+        let Backend::Htslib(reader) = &mut self.backend else {
+            unreachable!("step_htslib on a text backend");
+        };
+        match reader.read(&mut self.record) {
+            None => return Ok(Step::EndRegion),
+            Some(Err(e)) => {
+                return Err(ConversionError::Io {
+                    context: "reading next VCF record".to_string(),
+                    source: std::io::Error::other(e.to_string()),
+                });
+            }
+            Some(Ok(())) => {}
+        }
+        self.filter_parsed_record()
+    }
+
+    /// Apply the region predicate to `self.record` and decode it if kept.
+    fn filter_parsed_record(&mut self) -> Result<Step, ConversionError> {
+        let pos = self.record.pos() as u32;
+        // `active_region()` returns the ORIGINAL (unwidened) interval for
+        // this record's fetch window; the fetch itself used the widened
+        // `fetch_regions[current_region]`. `Variant` is an extent rule
+        // (`extent_overlaps`, the only arm that needs allele bytes); `Pos`/
+        // `Record` are POS rules (`keeps`, `pos` only). Bind `alleles` ONLY
+        // for the Variant arm so the default/full-conversion and Pos/Record
+        // paths pay zero extra allele-decode cost per record.
+        let kept = if self.overlap == OverlapMode::Variant {
+            let alleles = self.record.alleles();
+            region_kept(
+                self.overlap,
+                self.active_region(),
+                pos,
+                alleles[0],
+                &alleles[1..],
+            )
+        } else {
+            region_kept(self.overlap, self.active_region(), pos, &[], &[])
+        };
+        if !kept {
+            return Ok(Step::Skip);
+        }
+        Ok(match self.record_to_raw(pos)? {
+            Some(r) => Step::Rec(r),
+            None => Step::Skip,
+        })
+    }
+
+    /// Read one raw tabix line; decode GT with the word scanner when the line
+    /// is regular, else parse it with htslib's `vcf_parse` and take the shared
+    /// per-record route.
+    fn step_text(&mut self) -> Result<Step, ConversionError> {
+        let window_end = self.window_end();
+        let region = self.active_region();
+        let Backend::Text(reader) = &mut self.backend else {
+            unreachable!("step_text on an htslib backend");
+        };
+        match reader.next_line() {
+            Line::Eof => return Ok(Step::EndRegion),
+            Line::Err(code) => {
+                return Err(ConversionError::Io {
+                    context: "reading next VCF record".to_string(),
+                    source: std::io::Error::other(format!("htslib status {code}")),
+                });
+            }
+            Line::Ok => {}
+        }
+        let line = reader.line();
+        if self.gt_decode == GtDecode::Auto
+            && let Some(map) = &self.sample_map
+            && let Some(fixed) = vcf_gt_fast::parse_fixed(line)
+            && let Some(off) = fixed.gt_samples
+            && let Some(alts) = vcf_gt_fast::split_alts(fixed.alt)
+        {
+            if fixed.pos as u64 > window_end {
+                return Ok(Step::EndRegion);
+            }
+            if !region_kept(self.overlap, region, fixed.pos, fixed.reference, &alts) {
+                return Ok(Step::Skip);
+            }
+            if vcf_gt_fast::scan_text(&line[off..], self.n_header_samples, &mut self.events) {
+                self.fast_records += 1;
+                let calls = vcf_gt_fast::events_to_calls(
+                    &self.events,
+                    map,
+                    &mut self.phase,
+                    &mut self.scratch,
+                );
+                return Ok(Step::Rec(RawRecord {
+                    pos: fixed.pos,
+                    reference: fixed.reference.to_vec(),
+                    alts: alts.iter().map(|a| a.to_vec()).collect(),
+                    calls,
+                    info_raw: Vec::new(),
+                    format_vals: crate::record_source::FormatVals::Dense(Vec::new()),
+                    global_idx: -1,
+                }));
+            }
+        }
+        // Irregular line (or fast route off): htslib parses the same bytes.
+        // SAFETY: the header pointer belongs to the live `self.record`'s header.
+        let hdr = unsafe { self.record.header().as_ptr() };
+        // SAFETY: `hdr` and `record.inner` are the live header and bcf1_t of `self.record`.
+        let status = unsafe { reader.parse_into(hdr, self.record.inner) };
+        if status != 0 {
+            return Err(ConversionError::Io {
+                context: "reading next VCF record".to_string(),
+                source: std::io::Error::other(format!("vcf_parse status {status}")),
+            });
+        }
+        if self.record.pos() as u64 > window_end {
+            return Ok(Step::EndRegion);
+        }
+        self.filter_parsed_record()
+    }
+
+    /// BCF-style GT decode straight from the record's int8 FORMAT/GT bytes
+    /// (no widening, no per-sample slices). `None` = not applicable (non-int8
+    /// storage, ploidy != 2, fast route off); the caller widens through htslib.
+    fn fast_bcf_calls(&mut self) -> Option<Calls> {
+        use rust_htslib::htslib;
+        // Sparse calls make the chunk carrier-addressed, and FORMAT values must
+        // then arrive per carrier (`FormatVals::ByCarrier`); this reader only
+        // gathers them densely, so FORMAT requests keep the dense route.
+        if self.gt_decode != GtDecode::Auto || self.ploidy != 2 || !self.format_fields.is_empty() {
+            return None;
+        }
+        let map = self.sample_map.as_ref()?;
+        let n = self.n_header_samples;
+        // SAFETY: the record is unpacked (`IndexedReader::read` / `parse_into`
+        // unpack everything) and its header outlives this call; the fmt block
+        // and its payload stay valid until the next read.
+        let bytes = unsafe {
+            let fmt = htslib::bcf_get_fmt(
+                self.record.header().as_ptr(),
+                self.record.inner,
+                c"GT".as_ptr(),
+            );
+            if fmt.is_null() {
+                return None;
+            }
+            let f = &*fmt;
+            if f.type_ != htslib::BCF_BT_INT8 as i32
+                || f.n != 2
+                || f.size != 2
+                || (f.p_len as usize) < 2 * n
+            {
+                return None;
+            }
+            std::slice::from_raw_parts(f.p as *const u8, 2 * n)
+        };
+        if !vcf_gt_fast::scan_bcf_i8(bytes, n, &mut self.events) {
+            return None;
+        }
+        self.fast_records += 1;
+        Some(vcf_gt_fast::events_to_calls(
+            &self.events,
+            map,
+            &mut self.phase,
+            &mut self.scratch,
+        ))
     }
 }
 
@@ -684,36 +1005,41 @@ impl VcfRecordSource {
         // The phase bit of a diploid het call is the 2nd allele's (VCF spec: the
         // separator before it; the 1st allele's bit is ignored), tallied here
         // for the store's `phasing` (SVAR3 spec 5.5).
-        let mut phase = self.phase;
-        let columns = self.num_samples * self.ploidy;
-        let mut gt = vec![-1i32; columns];
-        {
-            let gts = self.record.format(b"GT").integer().map_err(|e| {
-                ConversionError::Input(format!("Failed to read GT format at pos {pos}: {e}"))
-            })?;
-            let ploidy = self.ploidy;
-            for (s_idx, &vcf_idx) in self.sample_indices.iter().enumerate() {
-                let raw = gts[vcf_idx];
-                let base = s_idx * ploidy;
-                for p in 0..ploidy {
-                    gt[base + p] = match raw.get(p) {
-                        Some(&e) if e >= 2 => (e >> 1) - 1,
-                        _ => -1,
-                    };
-                }
-                if ploidy == 2
-                    && !phase.is_saturated()
-                    && raw.len() >= 2
-                    && raw.get(2).is_none_or(|&e| e < 2)
-                {
-                    let (a, b) = (raw[0], raw[1]);
-                    if a >= 2 && b >= 2 && (a >> 1) != (b >> 1) {
-                        phase.observe(b & 1 == 1);
+        let calls = if let Some(calls) = self.fast_bcf_calls() {
+            calls
+        } else {
+            let mut phase = self.phase;
+            let columns = self.num_samples * self.ploidy;
+            let mut gt = vec![-1i32; columns];
+            {
+                let gts = self.record.format(b"GT").integer().map_err(|e| {
+                    ConversionError::Input(format!("Failed to read GT format at pos {pos}: {e}"))
+                })?;
+                let ploidy = self.ploidy;
+                for (s_idx, &vcf_idx) in self.sample_indices.iter().enumerate() {
+                    let raw = gts[vcf_idx];
+                    let base = s_idx * ploidy;
+                    for p in 0..ploidy {
+                        gt[base + p] = match raw.get(p) {
+                            Some(&e) if e >= 2 => (e >> 1) - 1,
+                            _ => -1,
+                        };
+                    }
+                    if ploidy == 2
+                        && !phase.is_saturated()
+                        && raw.len() >= 2
+                        && raw.get(2).is_none_or(|&e| e < 2)
+                    {
+                        let (a, b) = (raw[0], raw[1]);
+                        if a >= 2 && b >= 2 && (a >> 1) != (b >> 1) {
+                            phase.observe(b & 1 == 1);
+                        }
                     }
                 }
             }
-        }
-        self.phase = phase;
+            self.phase = phase;
+            crate::record_source::Calls::Dense(gt)
+        };
 
         let info_raw: Vec<Option<Vec<f64>>> = self
             .info_fields
@@ -734,7 +1060,7 @@ impl VcfRecordSource {
             pos,
             reference,
             alts,
-            calls: crate::record_source::Calls::Dense(gt),
+            calls,
             info_raw,
             format_vals: crate::record_source::FormatVals::Dense(format_raw),
             global_idx: -1,
@@ -1070,6 +1396,348 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 25), (25, 50), (50, 75), (75, 100)]
         );
+    }
+
+    // ---- fast GT decode vs htslib (differential) -------------------------
+
+    /// xorshift64: deterministic fixtures without a rand dependency.
+    fn rng(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Text VCF body: `n` samples, records of assorted shapes. `weird` mixes in
+    /// calls the fast scanner must refuse (haploid, triploid, multi-digit).
+    fn fixture_lines(n: usize, n_rec: usize, weird_every: usize, seed: u64) -> Vec<String> {
+        let mut st = seed;
+        let alt_sets = [
+            "T",
+            "T,G",
+            "T,G,C",
+            ".",
+            "<DEL>",
+            "*,T",
+            "AC",
+            "C,G,T,AC,AG,AT,CA,CG,CT,GA,GT", // 11 alts -> two-digit allele 10/11
+        ];
+        let calls = [
+            "0|0", "0|0", "0|0", "0|0", "0|0", "0|1", "1|0", "1|1", "0/1", "1/0", "1/1", "./.",
+            ".|.", "0|.", ".|1", "./1", "1|2", "2|1", "2/2", "1/2",
+        ];
+        let mut out = Vec::new();
+        let mut pos = 100u32;
+        for r in 0..n_rec {
+            pos += (rng(&mut st) % 4) as u32; // 0 => duplicate POS
+            let alt = alt_sets[(rng(&mut st) % alt_sets.len() as u64) as usize];
+            let n_alt = if alt == "." {
+                0
+            } else {
+                alt.split(',').count()
+            };
+            let reference = if r % 7 == 3 { "acgt" } else { "ACGT" };
+            let sparsity = 1 + (rng(&mut st) % 4) as usize; // 1 = dense row
+            let mut row = Vec::with_capacity(n);
+            for _ in 0..n {
+                let c = if rng(&mut st).is_multiple_of(sparsity as u64 * 6) {
+                    calls[(rng(&mut st) % calls.len() as u64) as usize]
+                } else {
+                    "0|0"
+                };
+                // keep allele indices inside this record's ALT count
+                let c = if n_alt == 0 {
+                    "0|0"
+                } else if n_alt == 1 && c.contains('2') {
+                    "1|1"
+                } else {
+                    c
+                };
+                row.push(c.to_string());
+            }
+            if n_alt >= 11 {
+                let k = (rng(&mut st) % n as u64) as usize;
+                row[k] = "10|11".replace('|', if r % 2 == 0 { "|" } else { "/" });
+            }
+            if weird_every != 0 && r % weird_every == weird_every - 1 {
+                let k = (rng(&mut st) % n as u64) as usize;
+                row[k] = ["1", "0|1|1", ".", "0"][r % 4].to_string();
+            }
+            out.push(format!(
+                "1\t{pos}\t.\t{reference}\t{alt}\t.\t.\t.\tGT\t{}",
+                row.join("\t")
+            ));
+        }
+        out
+    }
+
+    fn write_text_vcf(
+        dir: &std::path::Path,
+        name: &str,
+        samples: &[String],
+        lines: &[String],
+        format_col: &str,
+    ) -> String {
+        use std::io::Write;
+        let path = dir.join(name);
+        let mut w = rust_htslib::bgzf::Writer::from_path(&path).expect("bgzf writer");
+        writeln!(w, "##fileformat=VCFv4.2").unwrap();
+        writeln!(w, "##contig=<ID=1,length=100000>").unwrap();
+        writeln!(
+            w,
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+        )
+        .unwrap();
+        writeln!(
+            w,
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">"
+        )
+        .unwrap();
+        writeln!(
+            w,
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{}",
+            samples.join("\t")
+        )
+        .unwrap();
+        for l in lines {
+            writeln!(w, "{}", l.replace("\tGT\t", &format!("\t{format_col}\t"))).unwrap();
+        }
+        drop(w);
+        rust_htslib::bcf::index::build(&path, None, 0, rust_htslib::bcf::index::Type::Tbx)
+            .expect("tabix index");
+        path.to_str().unwrap().to_string()
+    }
+
+    /// Re-encode a text VCF as BCF (same header/records, int8 GT).
+    fn text_to_bcf(dir: &std::path::Path, vcf: &str) -> String {
+        use rust_htslib::bcf::Read;
+        let path = dir.join("fixture.bcf");
+        let mut r = rust_htslib::bcf::Reader::from_path(vcf).unwrap();
+        let header = Header::from_template(r.header());
+        let mut w = Writer::from_path(&path, &header, false, Format::Bcf).unwrap();
+        for rec in r.records() {
+            let mut rec = rec.unwrap();
+            w.translate(&mut rec);
+            w.write(&rec).unwrap();
+        }
+        drop(w);
+        rust_htslib::bcf::index::build(&path, None, 0, rust_htslib::bcf::index::Type::Csi(14))
+            .unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// `(pos, ref, alts, non-ref calls, format)` for every record plus the phase
+    /// flags -- the representation-independent view of a `RawRecord` stream.
+    type View = (
+        Vec<(u32, Vec<u8>, Vec<Vec<u8>>, Vec<(u32, i32)>)>,
+        PhaseFlags,
+    );
+
+    fn drain_view(mut src: VcfRecordSource) -> View {
+        let mut recs = Vec::new();
+        while let Some(r) = src.next_record().expect("next_record") {
+            assert!(r.info_raw.is_empty());
+            recs.push((
+                r.pos,
+                r.reference.clone(),
+                r.alts.clone(),
+                r.calls.iter_non_ref().collect(),
+            ));
+        }
+        FAST_SEEN.with(|c| c.set(src.fast_records));
+        (recs, src.phase_flags())
+    }
+
+    thread_local! {
+        /// `fast_records` of the source most recently drained by `drain_view`.
+        static FAST_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn open_decode(
+        path: &str,
+        idx: &[usize],
+        fields: &[FieldSpec],
+        regions: &[(u32, u32)],
+        overlap: OverlapMode,
+        decode: GtDecode,
+    ) -> VcfRecordSource {
+        VcfRecordSource::with_sample_indices_decode(
+            path,
+            "1",
+            idx.to_vec(),
+            0,
+            2,
+            fields,
+            regions.to_vec(),
+            overlap,
+            decode,
+        )
+        .expect("open")
+    }
+
+    fn assert_fast_matches_htslib(path: &str, n_header: usize, expect_text_fast: bool) {
+        let ident: Vec<usize> = (0..n_header).collect();
+        let reversed: Vec<usize> = (0..n_header).rev().collect();
+        let subset: Vec<usize> = (0..n_header).filter(|i| i % 3 != 1).rev().collect();
+        let dup: Vec<usize> = vec![n_header - 1, 0, 0, n_header / 2];
+        let region_sets: [&[(u32, u32)]; 4] =
+            [&[], &[(130, 400)], &[(105, 140), (300, 330)], &[(0, 90)]];
+        for idx in [&ident, &reversed, &subset, &dup] {
+            for regions in region_sets {
+                for overlap in [OverlapMode::Pos, OverlapMode::Record, OverlapMode::Variant] {
+                    let fast = open_decode(path, idx, &[], regions, overlap, GtDecode::Auto);
+                    assert_eq!(
+                        matches!(fast.backend, Backend::Text(_)),
+                        expect_text_fast,
+                        "backend selection"
+                    );
+                    let slow = open_decode(path, idx, &[], regions, overlap, GtDecode::ForceHtslib);
+                    assert!(matches!(slow.backend, Backend::Htslib(_)));
+                    let a = drain_view(fast);
+                    let fast_n = FAST_SEEN.with(|c| c.get());
+                    let b = drain_view(slow);
+                    assert_eq!(FAST_SEEN.with(|c| c.get()), 0, "forced htslib never scans");
+                    if regions.is_empty() && overlap == OverlapMode::Pos {
+                        assert!(fast_n > 20, "fast route served only {fast_n} records");
+                    }
+                    assert!(
+                        !b.0.is_empty() || regions == [(0, 90)],
+                        "fixture yields records"
+                    );
+                    assert_eq!(a, b, "idx={idx:?} regions={regions:?} overlap={overlap:?}");
+                }
+            }
+        }
+    }
+
+    fn samples(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("s{i}")).collect()
+    }
+
+    #[test]
+    fn fast_text_gt_matches_htslib() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 83; // > 16-sample blocks, ragged tail
+        let lines = fixture_lines(n, 120, 5, 0x9E37_79B9);
+        let path = write_text_vcf(dir.path(), "a.vcf.gz", &samples(n), &lines, "GT");
+        assert_fast_matches_htslib(&path, n, true);
+    }
+
+    #[test]
+    fn fast_text_gt_matches_htslib_on_tiny_cohorts() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [1usize, 2, 15, 16, 17, 33] {
+            let lines = fixture_lines(n, 40, 0, n as u64 + 1);
+            let path = write_text_vcf(
+                dir.path(),
+                &format!("t{n}.vcf.gz"),
+                &samples(n),
+                &lines,
+                "GT",
+            );
+            let ident: Vec<usize> = (0..n).collect();
+            let a = drain_view(open_decode(
+                &path,
+                &ident,
+                &[],
+                &[],
+                OverlapMode::Pos,
+                GtDecode::Auto,
+            ));
+            let b = drain_view(open_decode(
+                &path,
+                &ident,
+                &[],
+                &[],
+                OverlapMode::Pos,
+                GtDecode::ForceHtslib,
+            ));
+            assert_eq!(a, b, "n={n}");
+        }
+    }
+
+    #[test]
+    fn fast_bcf_gt_matches_htslib() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 83;
+        // No weird (haploid/triploid) calls: BCF would widen the record to
+        // the max ploidy and leave the int8 diploid fast route.
+        let lines = fixture_lines(n, 120, 0, 0xBEEF);
+        let vcf = write_text_vcf(dir.path(), "b.vcf.gz", &samples(n), &lines, "GT");
+        let bcf = text_to_bcf(dir.path(), &vcf);
+        assert_fast_matches_htslib(&bcf, n, false);
+    }
+
+    #[test]
+    fn fast_bcf_gt_matches_htslib_with_irregular_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 40;
+        let lines = fixture_lines(n, 90, 4, 0xF00D);
+        let vcf = write_text_vcf(dir.path(), "c.vcf.gz", &samples(n), &lines, "GT");
+        let bcf = text_to_bcf(dir.path(), &vcf);
+        assert_fast_matches_htslib(&bcf, n, false);
+    }
+
+    // Subfields after GT, or a GT column the scanner cannot take, must still
+    // decode identically (per-record htslib fallback behind the raw reader).
+    #[test]
+    fn text_fallback_for_extra_subfields_matches_htslib() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 30;
+        let lines: Vec<String> = fixture_lines(n, 30, 0, 7)
+            .into_iter()
+            .map(|l| {
+                // "0|1" -> "0|1:7" on every sample column
+                let (head, cols) = l.split_once("\tGT\t").unwrap();
+                let cols: Vec<String> = cols.split('\t').map(|c| format!("{c}:7")).collect();
+                format!("{head}\tGT:DP\t{}", cols.join("\t"))
+            })
+            .collect();
+        let path = write_text_vcf(dir.path(), "d.vcf.gz", &samples(n), &lines, "GT:DP");
+        let ident: Vec<usize> = (0..n).collect();
+        let a = drain_view(open_decode(
+            &path,
+            &ident,
+            &[],
+            &[],
+            OverlapMode::Pos,
+            GtDecode::Auto,
+        ));
+        let b = drain_view(open_decode(
+            &path,
+            &ident,
+            &[],
+            &[],
+            OverlapMode::Pos,
+            GtDecode::ForceHtslib,
+        ));
+        assert_eq!(a, b);
+        assert!(!a.0.is_empty());
+    }
+
+    // Requested INFO/FORMAT fields keep the htslib route entirely.
+    #[test]
+    fn requested_fields_stay_on_htslib_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 5;
+        let lines = fixture_lines(n, 5, 0, 3);
+        let path = write_text_vcf(dir.path(), "e.vcf.gz", &samples(n), &lines, "GT");
+        let spec = FieldSpec {
+            name: "DP".into(),
+            category: FieldCategory::Format,
+            htype: HtslibType::Int,
+            dtype: crate::field::StorageDtype::Auto,
+            default: None,
+        };
+        let src = open_decode(
+            &path,
+            &(0..n).collect::<Vec<_>>(),
+            &[spec],
+            &[],
+            OverlapMode::Pos,
+            GtDecode::Auto,
+        );
+        assert!(matches!(src.backend, Backend::Htslib(_)));
     }
 
     // MUST match tests/test_contig_resolver_parity.py::PARITY_CASES verbatim.
