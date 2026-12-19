@@ -949,7 +949,18 @@ fn core_bound_shape(inp: &PlanInputs) -> (usize, usize) {
 /// A budget too small even for the floor is NOT hidden here: the floor chunk
 /// is returned and [`plan_sharded`] then refuses (explicit `w`) or gives back
 /// readers (derived `w`) against it.
-pub fn derive_chunk_size(inp: &PlanInputs, per_variant_bytes: u64, max_chunk: usize) -> usize {
+///
+/// `byte_units` says the plan will run with byte-sized shard units
+/// ([`PlanInputs::units`]): the backlog is then charged at the smallest
+/// ladder rung (one chunk per unit), `max(PENDING_BUDGET_CHUNKS,
+/// BACKLOG_UNITS_PER_WORKER * w)` chunks, so the derived chunk and the final
+/// [`memory_fits`] agree on the reader count.
+pub fn derive_chunk_size(
+    inp: &PlanInputs,
+    per_variant_bytes: u64,
+    max_chunk: usize,
+    byte_units: bool,
+) -> usize {
     let max_chunk = max_chunk.max(1);
     let floor = MIN_DERIVED_CHUNK.min(max_chunk);
     let Some(budget) = inp.max_mem_bytes else {
@@ -960,8 +971,12 @@ pub fn derive_chunk_size(inp: &PlanInputs, per_variant_bytes: u64, max_chunk: us
     let avail_mb = budget as f64 / 1e6 - baseline_mb - inp.ram.per_contig_mb * cc as f64;
     // MB of RAM per MB of chunk: the readers' working chunks plus the bounded
     // channel and backlog, exactly the chunk-proportional terms of `memory_fits`.
-    let slots =
-        inp.ram.kappa * w as f64 + in_flight_budget_bytes(1_000_000, w, inp.backlog) as f64 / 1e6;
+    let mut in_flight = in_flight_budget_bytes(1_000_000, w, inp.backlog);
+    if byte_units && inp.backlog == BacklogGate::Enforced {
+        in_flight = in_flight - pending_budget_bytes(1_000_000)
+            + unit_backlog_bytes(1_000_000, w, 1_000_000);
+    }
+    let slots = inp.ram.kappa * w as f64 + in_flight as f64 / 1e6;
     let chunk_mb = avail_mb / (cc as f64 * slots);
     if chunk_mb.is_nan() || chunk_mb <= 0.0 {
         return floor;
@@ -1007,7 +1022,7 @@ mod tests {
     /// Plan end-to-end the way the writer does: derive the chunk, then plan.
     fn w1_plan(mut inp: PlanInputs, ploidy: usize) -> (usize, Result<ShardedPlan, PlanError>) {
         let per_variant = (2 * inp.n_samples * ploidy / 8) as u64;
-        let chunk = derive_chunk_size(&inp, per_variant, 25_000);
+        let chunk = derive_chunk_size(&inp, per_variant, 25_000, false);
         inp.chunk_bytes = chunk as u64 * per_variant;
         (chunk, plan_sharded(inp))
     }
@@ -1044,18 +1059,21 @@ mod tests {
     #[test]
     fn derived_chunk_is_capped_when_memory_is_plentiful() {
         assert_eq!(
-            derive_chunk_size(&w1_inputs(1_000, 8, 1u64 << 40), 500, 25_000),
+            derive_chunk_size(&w1_inputs(1_000, 8, 1u64 << 40), 500, 25_000, false),
             25_000
         );
         let mut inp = w1_inputs(1_000, 8, 1u64 << 40);
         inp.max_mem_bytes = None;
-        assert_eq!(derive_chunk_size(&inp, 500, 25_000), 25_000);
+        assert_eq!(derive_chunk_size(&inp, 500, 25_000, false), 25_000);
     }
 
     #[test]
     fn derived_chunk_floors_when_budget_is_tiny() {
         let inp = w1_inputs(1_000_000, 119, 12_000_000_000);
-        assert_eq!(derive_chunk_size(&inp, 500_000, 25_000), MIN_DERIVED_CHUNK);
+        assert_eq!(
+            derive_chunk_size(&inp, 500_000, 25_000, false),
+            MIN_DERIVED_CHUNK
+        );
     }
 
     #[test]
