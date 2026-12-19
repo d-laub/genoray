@@ -19,6 +19,7 @@ import glob
 import hashlib
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -79,12 +80,14 @@ def worker(a: argparse.Namespace) -> None:
     if a.ids:
         sv._decode_pairs_ids(a.contig, starts[:1], ends[:1], samples[:1])
     evict(f"{a.store}/{a.contig}")
+    ru0 = resource.getrusage(resource.RUSAGE_SELF)
     b0, t0 = read_bytes(a.store), time.perf_counter()
     if a.ids:
         out = sv._decode_pairs_ids(a.contig, starts, ends, samples)
     else:
         out = sv._decode_pairs(a.contig, starts, ends, samples)
     dt, db = time.perf_counter() - t0, read_bytes(a.store) - b0
+    ru1 = resource.getrusage(resource.RUSAGE_SELF)
     h = hashlib.sha1()
     if a.ids:
         for k in sorted(out):
@@ -95,7 +98,18 @@ def worker(a: argparse.Namespace) -> None:
             h.update(v.tobytes())
         h.update(out.offsets.tobytes())
         calls = int(out.offsets[-1])
-    print(json.dumps({"s": dt, "mb": db / 1e6, "sha": h.hexdigest(), "calls": calls}))
+    print(
+        json.dumps(
+            {
+                "s": dt,
+                "mb": db / 1e6,
+                "majflt": ru1.ru_majflt - ru0.ru_majflt,
+                "cpu": ru1.ru_utime + ru1.ru_stime - ru0.ru_utime - ru0.ru_stime,
+                "sha": h.hexdigest(),
+                "calls": calls,
+            }
+        )
+    )
 
 
 def main() -> None:
@@ -147,7 +161,10 @@ def main() -> None:
         f"calls {best[a.modes[0]]['calls']}"
     )
     for m, r in best.items():
-        print(f"{m:9s} min {r['s'] * 1e3:7.0f} ms  read {r['mb']:8.1f} MB")
+        print(
+            f"{m:9s} min {r['s'] * 1e3:7.0f} ms  read {r['mb']:8.1f} MB  "
+            f"majflt {r['majflt']:7d}  cpu {r['cpu'] * 1e3:6.0f} ms"
+        )
 
 
 if __name__ == "__main__":

@@ -20,12 +20,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use memmap2::{Advice, Mmap};
 use rayon::prelude::*;
 
+use super::cold::Codec;
 use super::{ChunkView, ContigReader3, rd_u32, rd_u64};
 
 /// One chunk a batch cell scans: the cell's hap (local to its block) and
 /// its window in tile offsets.
 #[derive(Clone, Copy)]
-struct Item {
+pub(super) struct Item {
     row: u64,
     local: u32,
     qs_off: u32,
@@ -77,12 +78,6 @@ pub(crate) struct WarmRows {
     batches: AtomicU64,
     /// Window id (+1) in which each row was last found resident; 0 = never.
     seen: OnceLock<Box<[AtomicU32]>>,
-    /// One bit per (row, hap of its block) already planned this window, and
-    /// the window it belongs to: a batch repeating cells skips them.
-    planned: OnceLock<Box<[AtomicU64]>>,
-    planned_window: AtomicU32,
-    /// First bit of each block in `planned`, and the total.
-    bit_base: OnceLock<(Vec<u64>, u64)>,
 }
 
 impl WarmRows {
@@ -93,24 +88,6 @@ impl WarmRows {
             .get_or_init(|| (0..n_rows).map(|_| AtomicU32::new(0)).collect());
         let w = self.batches.load(Ordering::Relaxed) / WARM_PERIOD + 1;
         (w as u32, seen)
-    }
-
-    /// Marks the (row, hap) bit `bit` planned in `window` (of `n_bits`
-    /// bits); false if it already was.
-    fn first_plan(&self, n_bits: u64, window: u32, bit: u64) -> bool {
-        let bits = self.planned.get_or_init(|| {
-            (0..n_bits.div_ceil(64))
-                .map(|_| AtomicU64::new(0))
-                .collect()
-        });
-        if self.planned_window.load(Ordering::Relaxed) != window {
-            // New window: forget everything (racing batches only re-plan).
-            if self.planned_window.swap(window, Ordering::Relaxed) != window {
-                bits.iter().for_each(|w| w.store(0, Ordering::Relaxed));
-            }
-        }
-        let m = 1u64 << (bit % 64);
-        bits[(bit / 64) as usize].fetch_or(m, Ordering::Relaxed) & m == 0
     }
 
     /// Starts a batch; returns its window id (never 0).
@@ -218,24 +195,7 @@ impl ContigReader3 {
 
     /// What a batch cell reads of chunk `row`: its hap (local to the block)
     /// and the tile-relative window, as `query_hap_sel` computes them.
-    fn batch_items(
-        &self,
-        cells: &[(u32, u32)],
-        regions: &[(u32, u32)],
-        window: Option<u32>,
-    ) -> Vec<Item> {
-        let (base, n_bits) = self.warm.bit_base.get_or_init(|| {
-            let (mut at, mut prev) = (0u64, 0u32);
-            let base = (0..self.block_ntiles.len())
-                .map(|b| {
-                    let o = at;
-                    at += (self.block_hap_end[b] - prev) as u64 * self.block_ntiles[b] as u64;
-                    prev = self.block_hap_end[b];
-                    o
-                })
-                .collect();
-            (base, at)
-        });
+    pub(super) fn batch_items(&self, cells: &[(u32, u32)], regions: &[(u32, u32)]) -> Vec<Item> {
         let t_size = self.tile_size as u64;
         let mut items: Vec<Item> = cells
             .par_iter()
@@ -246,27 +206,21 @@ impl ContigReader3 {
                 let rows = self.cell_rows(hap, qs, qe);
                 let t0 = rows.start.saturating_sub(self.block_row_start[b]);
                 let qe_scan = (qe as u64).max(qs as u64 + 1);
-                let bh = (self.block_hap_end[b]
-                    - b.checked_sub(1).map_or(0, |p| self.block_hap_end[p]))
-                    as u64;
-                rows.enumerate().filter_map(move |(i, row)| {
-                    if let Some(w) = window {
-                        let bit = base[b] + (row - self.block_row_start[b]) * bh + local as u64;
-                        if !self.warm.first_plan(*n_bits, w, bit) {
-                            return None;
-                        }
-                    }
+                rows.enumerate().map(move |(i, row)| {
                     let ts = (t0 + i as u64) * t_size;
-                    Some(Item {
+                    Item {
                         row,
                         local,
                         qs_off: (qs as u64).saturating_sub(ts) as u32,
                         qe_off: (qe_scan - ts).min(u32::MAX as u64) as u32,
-                    })
+                    }
                 })
             })
             .collect();
-        items.par_sort_unstable_by_key(|i| i.row);
+        // Dedup within the batch only: state across batches is the per-row
+        // `seen` window plus `mincore`, O(rows), never O(haps x tiles).
+        items.par_sort_unstable_by_key(|i| (i.row, i.local, i.qs_off, i.qe_off));
+        items.dedup_by_key(|i| (i.row, i.local, i.qs_off, i.qe_off));
         items
     }
 
@@ -302,7 +256,7 @@ impl ContigReader3 {
             return;
         };
         let (window, seen) = self.warm.begin(self.chunk_len.get().len() / 4);
-        let mut items = self.batch_items(cells, regions, skip_resident.then_some(window));
+        let mut items = self.batch_items(cells, regions);
         items.retain(|i| self.row_span(i.row).is_some());
         let mut groups: Vec<Range<usize>> = Vec::new();
         let mut at = 0;
@@ -349,6 +303,25 @@ impl ContigReader3 {
                 true
             })
             .collect();
+        if groups.is_empty() {
+            return;
+        }
+        // Cold-coded rows (Z/H) are opaque until decoded and are read
+        // whole: WILLNEED them entire (MADV_RANDOM would otherwise fault a
+        // compressed chunk in 4 KB at a time). Hot rows get their head now
+        // and exactly the spans their cells read below.
+        let (cold, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| {
+            !self
+                .chunk_codec(items[g.start].row)
+                .is_ok_and(|c| c == Codec::Hot)
+        });
+        if !cold.is_empty() {
+            self.willneed_spans(
+                cold.iter()
+                    .map(|g| self.row_span(items[g.start].row).expect("filtered above"))
+                    .collect(),
+            );
+        }
         if groups.is_empty() {
             return;
         }
