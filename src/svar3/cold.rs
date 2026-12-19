@@ -44,10 +44,17 @@ impl TryFrom<u8> for Codec {
     }
 }
 
-/// Compact-read demand (stored chunk bytes decoded against an evicted list)
-/// that admits rebuilding the list, as a multiple of the list's plain bytes.
-/// Chosen by measurement (cold-tier fix report, "Escalated fix, round 2").
-pub const REBUILD_DEMAND: u64 = 16;
+/// Compact-read demand (stored chunk bytes decoded against an evicted
+/// window) that admits rebuilding it, as a multiple of the window's plain
+/// bytes. Measured on GDC chr1 (1 Mb tiles, ~0.9 MB windows, 8 threads, CPU
+/// seconds, `scripts/bench_svar3/cold_read_bench.py`): building costs ~2 ns
+/// per plain byte and a compact-read chunk costs ~22 ns more per stored byte
+/// than a plain one, so a rebuild breaks even after ~0.1x demand; rebuilding
+/// at once (0) costs +47% CPU on cyclic and random scans that outrun the
+/// share, while 1 matches reading compact there and beats 16 by ~25% when
+/// the working set moves (16 waits ~680 chunk reads, ~250 ms of compact
+/// penalty, to save a ~2 ms build).
+pub const REBUILD_DEMAND: u64 = 1;
 
 /// A decoded (hot) chunk is never larger than this; same order as H's bound
 /// (`cold_h::MAX_RAW_TOTAL`). The writer's real chunks are KB to a few MB.
@@ -321,7 +328,11 @@ impl State {
 ///
 /// One budget `B` covers everything the store keeps resident across
 /// queries: decoded cold chunks, and the plain-row expansions of site lists
-/// that the H codec decodes against (cold design §7).
+/// that the H codec decodes against (cold design §7). Plain rows are kept
+/// per tile window (a tile's rows plus the lookback that deletions reach
+/// back through, keyed `(owner, list, tile)`), not per contig list, so a
+/// contig list of any size (a biobank chromosome is ~1 GB of plain rows)
+/// still gets plain rows tile by tile.
 ///
 /// - Plain rows (resident plus builds in flight) and hap-dictionary pattern
 ///   masks together never exceed `B / 2`, the plain share, so chunks always
@@ -338,12 +349,14 @@ impl State {
 /// - A mask is decoded outside the lock; that transient buffer (one
 ///   window's masks, per decoding task) is not counted, unlike a plain
 ///   list build, which is reserved.
-/// - A list is built by one task at a time, outside the cache lock, with its
-///   bytes reserved against the plain share before it starts: transient
-///   build memory is inside the budget. Another task wanting the same list
-///   meanwhile does not wait: it decodes against the compact list.
-/// - The H decoder reads the compact list row by row instead of building it
-///   when the list is over the plain share, or when builds in flight hold
+/// - A window is built by one task at a time, outside the cache lock, with
+///   its bytes reserved against the plain share before it starts: transient
+///   build memory is inside the budget. Another task wanting the same window
+///   meanwhile waits for it (a build is milliseconds and every block of the
+///   tile wants the same rows). A builder never needs the rayon pool, so
+///   waiting on it cannot deadlock.
+/// - The H decoder reads the compact list row by row instead of building a
+///   window when it is over the plain share, or when builds in flight hold
 ///   the share.
 /// - Rebuilds are admitted by demand. A list never built before is built on
 ///   first use. An evicted list that fits without evicting another is
