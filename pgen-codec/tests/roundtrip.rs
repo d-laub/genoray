@@ -180,9 +180,14 @@ fn expected(vidx: u32, v: &ModelVariant, out_to_file: &[u32], want: Want) -> Row
             }
         }
         if want.dosage {
+            // A stored dosage is the ALT1 dosage: `v - sum(rare)` (spec §2.3.7), which is
+            // `per_allele[0]` in the model. `sum(rare) > v` is unrepresentable here since
+            // `v` is defined as the sum of all `per_allele`, so no case expects `Err`.
             let d = v.dosage.as_ref().and_then(|d| d[f].as_ref());
-            r.dosage
-                .push(d.map_or(hard, |d| d.total() as f32 / 16384.0).to_bits());
+            r.dosage.push(
+                d.map_or(hard, |d| d.per_allele[0] as f32 / 16384.0)
+                    .to_bits(),
+            );
         }
     }
     r
@@ -252,6 +257,10 @@ fn check_dataset(
             Want {
                 phase: true,
                 dosage: false,
+            },
+            Want {
+                phase: false,
+                dosage: true,
             },
         ] {
             for (a, b) in [(0, m), (lo, hi)] {
@@ -429,7 +438,14 @@ fn drain_files(pgen: &Path, idx: Option<&Path>, n: u32) -> bool {
     };
     let sm = SampleMap::identity(n);
     let mut errored = false;
-    for want in [BOTH, Want::default()] {
+    for want in [
+        BOTH,
+        Want::default(),
+        Want {
+            phase: false,
+            dosage: true,
+        },
+    ] {
         for hint in [None, Some(2)] {
             let Ok(mut d) = f.decoder(0, f.header().n_variants(), &sm, want) else {
                 errored = true;
@@ -469,8 +485,8 @@ fn every_prefix_truncation_errors() {
         let enc = encode(n, &vars, &opts);
         let dir = TempDir::new();
         let full = enc.pgen.len();
-        // The extension footer (`03 'f' 't' 'r'`) is opaque to the decoder: cutting only
-        // it leaves a complete set of records.
+        // The extension footer (`03 'f' 't' 'r'`) is opaque to the decoder (accepted
+        // behaviour): cutting only it leaves a complete set of records, which decodes fine.
         let footer = if opts.extensions && matches!(opts.mode, 0x11 | 0x21) {
             4
         } else {
@@ -574,5 +590,45 @@ fn single_bit_flips_never_panic() {
                 ib[bit / 8] ^= 1 << (bit % 8);
             }
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(3000))]
+
+    /// Valid header and index, one record's bytes replaced by random bytes of the same
+    /// length (rewriting lengths would mean re-encoding the header). Reaches the per-track
+    /// parsers with attacker-controlled content.
+    #[test]
+    fn random_record_content_never_panics(
+        (n, vars, opts) in arb_dataset(),
+        pick in any::<u64>(),
+        junk in prop::collection::vec(any::<u8>(), 1..64),
+        whole in any::<bool>(),
+    ) {
+        if opts.mode < 0x10 {
+            return Ok(());
+        }
+        let enc = encode(n, &vars, &opts);
+        let dir = TempDir::new();
+        let (pgen, idx) = write_enc(&dir, &enc);
+        let f = PgenFile::open(&pgen, idx.as_deref(), n).unwrap();
+        let mut recs = vec![];
+        f.header().records(0, vars.len() as u32, &mut recs).unwrap();
+        drop(f);
+        let r = recs[(pick % recs.len() as u64) as usize];
+        if r.len == 0 {
+            return Ok(());
+        }
+        let mut bytes = enc.pgen.clone();
+        let span = &mut bytes[r.offset as usize..r.offset as usize + r.len as usize];
+        // Either overwrite the whole record or just a random window of it.
+        let start = if whole { 0 } else { (pick >> 32) as usize % span.len() };
+        for (i, x) in span[start..].iter_mut().enumerate() {
+            *x = junk[i % junk.len()];
+        }
+        let len = bytes.len();
+        let (_, peak) = peak_of(|| drain(&dir, &bytes, enc.index.as_deref(), n));
+        prop_assert!(peak < alloc_bound(len) + 16 * n as usize, "peak {peak}");
     }
 }
