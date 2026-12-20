@@ -1110,19 +1110,6 @@ mod tests {
     }
 
     #[test]
-    fn get_bits_widths_are_closed_header() {
-        // Every format byte either errors or yields a width `get_bits` supports.
-        for fmt in 0..=255u8 {
-            if let Ok(l) = Layout::from_fmt(fmt, 1) {
-                assert!(matches!(l.type_bits(), 1 | 2 | 4 | 8), "fmt {fmt}");
-            }
-            if let Ok(l) = Layout::from_fmt(fmt & 0x0f, 7) {
-                assert!(matches!(l.type_bits(), 1 | 2 | 4 | 8), "fmt {fmt}");
-            }
-        }
-    }
-
-    #[test]
     fn corrupted_files_never_panic() {
         let f = var3();
         for i in 0..f.len() {

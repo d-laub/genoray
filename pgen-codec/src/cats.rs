@@ -54,6 +54,7 @@ impl SparseCats {
 
     /// For decoders that have already validated the invariants of [`SparseCats::new`] while
     /// parsing; re-checked in debug builds.
+    #[inline]
     pub(crate) fn from_parts(n: u32, base: u8, ids: Vec<u32>, cats: Vec<u8>) -> Self {
         debug_assert!(
             Self::new(n, base, ids.clone(), cats.clone()).is_ok(),
@@ -81,6 +82,7 @@ impl SparseCats {
     }
 
     /// Empties the buffers (keeping capacity) and returns them for reuse.
+    #[inline]
     pub(crate) fn take_bufs(&mut self) -> (Vec<u32>, Vec<u8>) {
         let (mut i, mut c) = (
             std::mem::take(&mut self.ids),

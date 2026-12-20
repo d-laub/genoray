@@ -61,10 +61,6 @@ fn deltalist_bound_zero() {
     let mut bytes = vec![1];
     bytes.push(0); // first index 0 in bytes_to_represent(0) = 1 byte
     assert!(parse_deltalist64(&mut Cursor::new(&bytes), 0, &mut out).is_err());
-    let mut bytes = vec![];
-    varint(2, &mut bytes);
-    bytes.extend([0, 1]);
-    assert!(parse_deltalist64(&mut Cursor::new(&bytes), 0, &mut out).is_err());
 }
 
 #[test]

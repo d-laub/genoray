@@ -274,7 +274,7 @@ impl VariantDecoder<'_> {
         // Applied for ranges of >= BLOCK (65536) variants. Measured on n100k_1Mb (whole-file
         // decode, 12 interleaved runs each): CPU time identical with and without (0.91 s
         // both); median wall 1.07 s vs 1.16 s cold-cache and 1.10 s vs 1.17 s warm, within
-        // noise on a loaded host. Kept: it is never slower, and the threshold only guards the
+        // noise on a loaded host. Kept: on this one file (71,751 variants, just over the threshold) it was not slower; the threshold only guards the
         // many-small-ranges mmap-lock case, which is not measured here.
         if self.hi - self.lo >= BLOCK
             && let Ok(len) = h.record_bytes(anchor, self.hi)
