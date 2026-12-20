@@ -521,7 +521,7 @@ pub fn run_svar3_vcf_list_conversion(
 /// Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, dosage_paths, n_file_samples, sample_idx, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, dosage_paths, n_file_samples, sample_idx, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None, max_tile_records=None))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -546,6 +546,7 @@ pub fn run_svar3_pgen_conversion(
     ilen_prefix: bool,
     tuning: Option<crate::tuning::TuningIn>,
     chunk_size_request: Option<usize>,
+    max_tile_records: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -618,7 +619,9 @@ pub fn run_svar3_pgen_conversion(
                 crate::budget::RamLaw::pgen(
                     n_format,
                     samples.len(),
-                    max_records.map_or(0, |r| r as u64),
+                    // The open tile's records (exact, from Python); the whole
+                    // contig when unknown -- an upper bound.
+                    max_tile_records.or(max_records).map_or(0, |r| r as u64),
                 ),
                 true,
             )?;
