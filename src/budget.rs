@@ -138,6 +138,17 @@ pub fn unit_backlog_bytes(chunk_bytes: u64, w: usize, unit_bytes: u64) -> u64 {
     )
 }
 
+/// The reader-worker request to plan a PGEN run with.
+///
+/// A run that converts dosages makes every record a dense O(samples) one, and a
+/// sharded unit packs those serially, so extra readers multiply per-chunk cost
+/// and starve the `pack` pool of cores. Such a run therefore plans ONE reader and
+/// gives the cores to `processing_threads`. An explicit user request always
+/// wins; hardcall-only runs (sparse records) are unchanged.
+pub fn pgen_reader_request(requested: Option<usize>, n_dosage_fields: usize) -> Option<usize> {
+    requested.or((n_dosage_fields > 0).then_some(1))
+}
+
 /// The unit size ([`UnitSizing::unit_records_ladder`] rung) and backlog budget
 /// the sharded VCF path should run with, for a plan [`plan_sharded`] already
 /// accepted. `unit_records == 0` means "legacy sizing" (no [`UnitSizing`], or

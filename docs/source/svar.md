@@ -103,8 +103,11 @@ raises `ValueError` rather than being silently ignored:
 | `merge_threads` | yes | yes | yes | yes |
 | `sample_interval` | yes | yes | yes | yes |
 
-`reader_workers`/`overshard` apply to `from_vcf` and `from_pgen`, which shard
-each contig across readers; neither `from_vcf_list` nor `from_svar1` shards
+`reader_workers`/`overshard` apply to `from_vcf` and to hardcall-only
+`from_pgen`, which shard each contig across readers. A `from_pgen` run that
+converts dosages plans **one reader plus a processing pool** instead (dense
+dosage records pack on that pool; sharded units pack them serially), unless
+you set `reader_workers` explicitly. Neither `from_vcf_list` nor `from_svar1` shards
 within a contig at all. `concurrent_chroms` is
 unavailable on `from_vcf_list` because that pipeline walks contigs
 sequentially by design.

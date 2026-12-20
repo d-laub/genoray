@@ -647,7 +647,16 @@ pub(crate) fn spawn_reader(
                         // the file from the top.
                         // Units per contig as a function of its row count; shared by the
                         // pre-scan sharding estimate and the real plan below.
+                        // A dosage run with a single reader (the planner's choice, see
+                        // `budget::pgen_reader_request`) never shards: sharded units
+                        // pack their dense O(N) records serially (no `pack` pool), so
+                        // many small units cost more than they save. It takes the
+                        // single-source path below, whose chunks pack on the rayon pool.
+                        let single_dosage_reader = !dosage_paths.is_empty() && reader_workers <= 1;
                         let unit_count = |n: usize| -> usize {
+                            if single_dosage_reader {
+                                return 1;
+                            }
                             crate::shard::plan_unit_count(
                                 Some(n as u64),
                                 reader_workers,
