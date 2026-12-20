@@ -634,6 +634,16 @@ fn drain_into_metas(metas: &mut Vec<AtomMeta>, buf: &mut Vec<PendingAtom>, keep_
     metas.reserve(buf.len());
     for a in buf.drain(..) {
         let by_carrier = matches!(a.calls, AtomCalls::Sparse(_));
+        // `Sparse` atoms resolve FORMAT per carrier, so a full-cohort `Dense` FORMAT field
+        // would silently default every non-carrier (see `record_source::Calls`).
+        debug_assert!(
+            !by_carrier
+                || match &*a.format_vals {
+                    FormatVals::Dense(raw) => raw.iter().flatten().all(|f| f.num_samples() == 0),
+                    FormatVals::ByCarrier(_) => true,
+                },
+            "a Sparse-call record must not carry a full-cohort Dense FORMAT field; emit Calls::Dense"
+        );
         // Reuses the same `allele == src` filter `pack_row` already applies --
         // O(carriers), not a new scan. `Calls::Sparse`'s carrier list is
         // ascending by construction, and filtering an ascending sequence keeps

@@ -104,6 +104,7 @@ pub struct NativePgenRecordSource {
     pvar: PvarReader,
     /// Exclusive end of this contig's variant index range.
     var_end: usize,
+    pvar_path: String,
     regions: Vec<(u32, u32)>,
     overlap: OverlapMode,
     cur_region: usize,
@@ -182,6 +183,7 @@ impl NativePgenRecordSource {
             phase: PhaseFlags::NONE,
             pvar,
             var_end,
+            pvar_path: pvar_path.to_string(),
             regions,
             overlap,
             cur_region: 0,
@@ -208,11 +210,11 @@ impl RecordSource for NativePgenRecordSource {
                 return Ok(None);
             }
             let Some(meta) = self.pvar.next_variant()? else {
-                return Err(ConversionError::Input(
-                    "pvar ran out of variants before the .pgen did; \
-                     the .pvar and .pgen disagree on variant count"
-                        .to_string(),
-                ));
+                return Err(ConversionError::Input(format!(
+                    "{}: ran out of variants at index {gidx} (contig range ends at {}) before the \
+                     .pgen did; the .pvar and .pgen disagree on variant count",
+                    self.pvar_path, self.var_end
+                )));
             };
 
             // Decode every stream for this variant, even when the region filter drops it:
@@ -350,5 +352,89 @@ impl RecordSource for NativePgenRecordSource {
                 global_idx: gidx as i32, // absolute .pvar row index; survives region gaps
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgen_codec::testenc::{EncodeOpts, ModelVariant, encode};
+
+    const N: u32 = 2;
+
+    /// A 2-sample, 2-variant (biallelic) `.pgen` and a `.pvar` with `pvar_rows` rows.
+    fn fixture(pvar_rows: usize) -> (tempfile::TempDir, String, String) {
+        let var = ModelVariant {
+            n_alleles: 2,
+            gts: vec![Some((0, 1)), Some((1, 1))],
+            phase: vec![None, None],
+            dosage: None,
+        };
+        let enc = encode(N, &[var.clone(), var], &EncodeOpts::default());
+        let dir = tempfile::tempdir().unwrap();
+        let pgen = dir.path().join("t.pgen");
+        std::fs::write(&pgen, &enc.pgen).unwrap();
+        let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\n");
+        for i in 0..pvar_rows {
+            pvar += &format!("1\t{}\tv{i}\tA\tG\n", 10 + i);
+        }
+        let pvar_path = dir.path().join("t.pvar");
+        std::fs::write(&pvar_path, pvar).unwrap();
+        (
+            dir,
+            pgen.to_str().unwrap().to_string(),
+            pvar_path.to_str().unwrap().to_string(),
+        )
+    }
+
+    fn source(
+        pgen: &str,
+        pvar: &str,
+        var_end: usize,
+    ) -> Result<NativePgenRecordSource, ConversionError> {
+        let inp = open_inputs(pgen, &[], N, &[0, 1])?;
+        NativePgenRecordSource::new(
+            inp.file,
+            vec![],
+            inp.samples,
+            vec![pgen.to_string()],
+            pvar,
+            0,
+            var_end,
+            vec![],
+            OverlapMode::Pos,
+        )
+    }
+
+    #[test]
+    fn matching_pvar_and_pgen_decode() {
+        let (_d, pgen, pvar) = fixture(2);
+        let mut s = source(&pgen, &pvar, 2).unwrap();
+        assert!(s.next_record().unwrap().is_some());
+        assert!(s.next_record().unwrap().is_some());
+        assert!(s.next_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn pvar_with_fewer_variants_than_pgen_errors_with_path_and_index() {
+        // The .pgen has 2 variants; the .pvar only 1, but the contig range claims 2.
+        let (_d, pgen, pvar) = fixture(1);
+        let mut s = source(&pgen, &pvar, 2).unwrap();
+        assert!(s.next_record().unwrap().is_some());
+        let err = s.next_record().expect_err("must error").to_string();
+        assert!(err.contains(&pvar), "{err}");
+        assert!(err.contains("index 1"), "{err}");
+    }
+
+    #[test]
+    fn pvar_with_more_variants_than_pgen_errors_at_construction() {
+        // The .pvar has 3 rows, so its contig range is [0, 3); the .pgen only has 2.
+        let (_d, pgen, pvar) = fixture(3);
+        let err = source(&pgen, &pvar, 3)
+            .err()
+            .expect("must error")
+            .to_string();
+        assert!(err.contains("outside"), "{err}");
+        assert!(err.contains(&pgen), "{err}");
     }
 }

@@ -183,6 +183,12 @@ impl Carriers {
 /// of single-sample files produces `Sparse`. Both must be indistinguishable through
 /// the accessors below, since they feed the same store.
 #[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// **Contract with `FormatVals`:** a `Sparse` record's FORMAT is resolved *per carrier*
+/// (the assembler routes it through `format_by_carrier`), so non-carriers read the field
+/// default. A source whose FORMAT covers the whole cohort (e.g. PGEN dosages) must therefore
+/// emit `Dense` calls; `ChunkAssembler` debug-asserts that a `Sparse` record carries no
+/// full-cohort `FormatVals::Dense` field.
 pub enum Calls {
     /// Allele index per haplotype column, length `num_samples * ploidy`, sample-major
     /// then ploidy-minor. `0` = REF, `k` = ALT k, `-1` = missing.
