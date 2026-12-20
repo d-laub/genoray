@@ -235,32 +235,79 @@ fn golden_all_fixtures() {
     }
 }
 
+/// Dense per-sample `(hap0, hap1)` (REF = 0, missing = −1) from sparse output.
+fn dense_pairs(cols: &[u32], alleles: &[i32], n_out: usize) -> Vec<[i32; 2]> {
+    let mut d = vec![[0i32; 2]; n_out];
+    for (&c, &a) in cols.iter().zip(alleles) {
+        d[(c / 2) as usize][(c % 2) as usize] = a;
+    }
+    d
+}
+
 #[test]
-fn golden_flags_off() {
-    // Want{phase:false,dosage:false}: same hap_cols/alleles up to hap order of phased hets,
-    // flags false, dosage empty.
+fn golden_partial_wants() {
+    // Every other `Want` combination. Without phase, hap order within a het pair is
+    // unspecified (ascending), so compare sorted pairs and require the flags to be false.
     let Some(fx) = fixtures() else { return };
+    let wants = [
+        Want {
+            phase: false,
+            dosage: false,
+        },
+        Want {
+            phase: false,
+            dosage: true,
+        },
+        Want {
+            phase: true,
+            dosage: false,
+        },
+    ];
     for (name, npz) in fx {
         let g = load_golden(&npz);
         let n = (g.alleles.ncols() / 2) as u32;
-        let (main, _) = pgen_paths(&name);
+        let v = g.alleles.nrows() as u32;
+        let counts = g.counts.to_vec();
+        let (main, dose_path) = pgen_paths(&name);
         let f = PgenFile::open(&main, None, n).unwrap();
+        let df = (dose_path != main).then(|| PgenFile::open(&dose_path, None, n).unwrap());
         let map = SampleMap::identity(n);
-        let want = Want::default();
-        let rows = decode_all(
-            &f,
-            0,
-            g.alleles.nrows() as u32,
-            &map,
-            want,
-            &g.counts.to_vec(),
-        );
-        for r in &rows {
-            assert!(!r.phased && !r.unphased && r.dosage.is_empty(), "{name}");
-            // Strictly ascending columns.
-            assert!(r.cols.windows(2).all(|w| w[0] < w[1]), "{name}");
+        for want in wants {
+            let rows = decode_all(&f, 0, v, &map, want, &counts);
+            let drows = df
+                .as_ref()
+                .filter(|_| want.dosage)
+                .map(|df| decode_all(df, 0, v, &map, want, &vec![2u32; v as usize]));
+            assert_eq!(rows.len(), v as usize, "{name} {want:?}");
+            for (i, r) in rows.iter().enumerate() {
+                let ctx = format!("{name} {want:?} v{i}");
+                assert!(r.cols.windows(2).all(|w| w[0] < w[1]), "{ctx}: ascending");
+                let mut got = dense_pairs(&r.cols, &r.alleles, n as usize);
+                let mut exp: Vec<[i32; 2]> = (0..n as usize)
+                    .map(|s| {
+                        let m = |x: i32| if x == -9 { -1 } else { x };
+                        [m(g.alleles[[i, 2 * s]]), m(g.alleles[[i, 2 * s + 1]])]
+                    })
+                    .collect();
+                if !want.phase {
+                    got.iter_mut()
+                        .chain(exp.iter_mut())
+                        .for_each(|p| p.sort_unstable());
+                    assert!(!r.phased && !r.unphased, "{ctx}: flags must be false");
+                }
+                assert_eq!(got, exp, "{ctx}: alleles");
+                if want.dosage {
+                    let dr = drows.as_ref().map_or(r, |d| &d[i]);
+                    let exp_d: Vec<u32> = (0..n as usize)
+                        .map(|s| expect_nan_bits(g.dosages[[i, s]]))
+                        .collect();
+                    assert_eq!(dr.dosage, exp_d, "{ctx}: dosage");
+                } else {
+                    assert!(r.dosage.is_empty(), "{ctx}: dosage must be empty");
+                }
+            }
+            println!("PASS {name}/{want:?}");
         }
-        println!("PASS {name}/flags-off");
     }
 }
 
