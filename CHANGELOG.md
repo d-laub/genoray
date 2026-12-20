@@ -1,3 +1,9 @@
+## 6.5.2 (2026-12-19)
+
+### Fix
+
+- **svar3**: build prefetch on macOS and align to the OS page size
+
 ## 6.5.1 (2026-12-19)
 
 ### Fix
