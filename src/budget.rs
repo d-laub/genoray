@@ -1657,7 +1657,10 @@ mod tests {
         // this whole change exists to remove.
         // kappa is retired for the native decoder; the per-reader term must
         // be what keeps the bound from going vacuous.
-        assert!(RamLaw::PGEN.reader_mb > 0.0, "per-reader term must be positive");
+        assert!(
+            RamLaw::PGEN.reader_mb > 0.0,
+            "per-reader term must be positive"
+        );
         assert!(RamLaw::PGEN.reader_per_sample_mb > 0.0);
         assert!(RamLaw::PGEN.base_mb > 0.0, "baseline must be positive");
         assert!(RamLaw::PGEN.per_sample_mb >= 0.0);
@@ -1723,6 +1726,7 @@ mod tests {
         let baseline_mb = RamLaw::PGEN.base_mb + RamLaw::PGEN.per_sample_mb * n_samples as f64;
         let per_contig_mb = RamLaw::PGEN.per_contig_mb
             + RamLaw::PGEN.kappa * (chunk_bytes as f64 / 1e6)
+            + RamLaw::PGEN.reader_cost_mb(n_samples)
             + in_flight_budget_bytes(chunk_bytes, 1, BacklogGate::Disabled) as f64 / 1e6;
         let budget = ((baseline_mb + per_contig_mb) * 1e6).ceil() as u64;
         let inp = |backlog| PlanInputs {
