@@ -615,7 +615,7 @@ pub fn run_svar3_pgen_conversion(
                 usable_cores,
                 chroms.len(),
                 samples.len(),
-                per_variant_bytes(samples.len(), ploidy, n_format),
+                crate::budget::pgen_slot_variant_bytes(samples.len(), ploidy, n_format),
                 max_mem_bytes,
                 &crate::tuning::TuningIn {
                     reader_workers: crate::budget::pgen_reader_request(
