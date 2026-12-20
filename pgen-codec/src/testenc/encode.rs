@@ -458,6 +458,11 @@ fn tracks_for(
     if explicit.is_empty() && !force_bit7 {
         return Some(t);
     }
+    // §2.3.8: in the full layout -32768 means "missing dosage", so every sample with a
+    // dosage must carry an explicit dosage-phase there.
+    if lay == Lay::Full && ds.iter().any(|&s| d(s).dphase.is_none()) {
+        return None;
+    }
     t.type_bits |= 0x80;
     let dp = |s: usize| &d(s).dphase.as_ref().unwrap()[..];
     if lay == Lay::Full {
@@ -559,6 +564,10 @@ fn check_variant(n: u32, v: &ModelVariant, counts_alt: bool) {
             continue;
         };
         assert_eq!(d.per_allele.len(), na);
+        assert!(
+            d.per_allele.iter().skip(1).filter(|&&u| u > 0).count() <= 255,
+            "more than 255 rare-ALT pairs for sample {s}"
+        );
         let tot = d.total() as i64;
         assert!(tot <= 32768, "dosage total above 2^15");
         if let Some(g) = v.gts[s] {
@@ -569,6 +578,10 @@ fn check_variant(n: u32, v: &ModelVariant, counts_alt: bool) {
         }
         if let Some(dp) = &d.dphase {
             assert_eq!(dp.len(), na);
+            assert!(
+                dp.iter().skip(1).filter(|&&x| x != 0).count() <= 255,
+                "more than 255 dosage-phase pairs for sample {s}"
+            );
             let delta = i64::from(dp[0]);
             assert!(delta.abs() <= tot.min(32768 - tot), "|δ| too large");
             let (mut plus, mut minus) = (0i64, 0i64);
@@ -668,6 +681,9 @@ fn fused_bits(fmt: u8) -> u32 {
 
 /// Fused header entry for a record (§2.2.3), if the record is expressible.
 fn fused_entry(fmt: u8, n: u32, rtype: u8, len: u64) -> Option<u8> {
+    if matches!(fmt, 12 | 14) && n != 1 {
+        return None; // formats 12 and 14 require N == 1
+    }
     let w = u64::from(n.div_ceil(4));
     if rtype == 5 && len == 0 {
         return Some(0);
@@ -727,7 +743,9 @@ fn allele_count_bytes(recs: &[Rec], store: bool) -> usize {
     if !store {
         return 0;
     }
-    width_for(u64::from(recs.iter().map(|r| r.a).max().unwrap_or(2)))
+    let w = width_for(u64::from(recs.iter().map(|r| r.a).max().unwrap_or(2)));
+    assert!(w <= 3, "allele count needs more than 3 bytes");
+    w
 }
 
 fn header_body(fmt: u8, n: u32, recs: &[Rec], cw: usize, prov: bool, base: usize) -> Vec<u8> {
@@ -896,6 +914,16 @@ pub fn encode(n_samples: u32, vars: &[ModelVariant], opts: &EncodeOpts) -> Encod
                     0x02 => assert!(v.dosage.is_none()),
                     m => {
                         assert!(v.dosage.is_some(), "fixed dosage mode needs dosage");
+                        if m == 0x04 {
+                            assert!(
+                                v.dosage
+                                    .iter()
+                                    .flatten()
+                                    .flatten()
+                                    .all(|d| d.dphase.is_some()),
+                                "mode 0x04: every sample with a dosage needs explicit dphase"
+                            );
+                        }
                         let t = dosage_tracks(n, v, DosageLayout::Full, false, m == 0x04, &mut fb);
                         assert_eq!(
                             t.type_bits,
@@ -1143,6 +1171,55 @@ mod tests {
         let mut v = ModelVariant::from_cats(&[1, 2]);
         v.n_alleles = 3;
         assert!(multiallelic_track(2, &v, &v.cats()).is_none());
+    }
+
+    #[test]
+    fn fused_12_14_require_single_sample() {
+        let vars = vec![ModelVariant::from_cats(&[0, 0])];
+        for fmt in [12, 14] {
+            let o = EncodeOpts {
+                header_fmt: fmt,
+                ..Default::default()
+            };
+            let e = encode(2, &vars, &o);
+            assert!(e.header_fmt < 8 && e.fallbacks.len() == 1, "fmt {fmt}");
+        }
+        let vars = vec![ModelVariant::from_cats(&[0])];
+        let o = EncodeOpts {
+            header_fmt: 12,
+            ..Default::default()
+        };
+        assert_eq!(encode(1, &vars, &o).header_fmt, 12);
+    }
+
+    #[test]
+    fn wide_patch_widths_24_bit() {
+        let mut v = ModelVariant::from_cats(&[1, 1, 2]);
+        v.n_alleles = 65_539; // 65538 ALT alleles
+        v.gts = vec![Some((0, 65_538)), Some((0, 1)), Some((1, 65_538))];
+        let t = multiallelic_track(3, &v, &v.cats()).unwrap();
+        assert_eq!(
+            t,
+            [
+                0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01
+            ]
+        );
+    }
+
+    #[test]
+    fn full_layout_dphase_sentinel() {
+        let mut v = ModelVariant::from_cats(&[1, 1]);
+        v.dosage = Some(vec![
+            Some(ModelDosage {
+                per_allele: vec![16384],
+                dphase: Some(vec![0]),
+            }),
+            dos(vec![16384]),
+        ]);
+        let mut fb = vec![];
+        let t = dosage_tracks(2, &v, DosageLayout::Full, true, false, &mut fb);
+        assert_eq!(fb.len(), 1);
+        assert_ne!(t.type_bits & 0x20, 0, "fell back to a non-full layout");
     }
 
     #[test]

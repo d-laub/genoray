@@ -200,6 +200,7 @@ fn gen_dosage(
     v: &ModelVariant,
     full_coverage: bool,
     allow_dphase: bool,
+    all_dphase: bool,
 ) -> Vec<Option<ModelDosage>> {
     let pd = rng.pick(&[1.0, 0.5, 0.1, 0.02]);
     let p_expl = rng.pick(&[0.0, 0.5, 1.0]);
@@ -217,8 +218,8 @@ fn gen_dosage(
             }
             let per = gen_per_allele(rng, v.n_alleles, *g);
             let need = allow_dphase && v.n_alleles > 2 && ph.is_some();
-            let dphase =
-                (allow_dphase && (need || rng.chance(p_expl * 0.5))).then(|| gen_dphase(rng, &per));
+            let dphase = (allow_dphase && (need || all_dphase || rng.chance(p_expl * 0.5)))
+                .then(|| gen_dphase(rng, &per));
             Some(ModelDosage {
                 per_allele: per,
                 dphase,
@@ -285,9 +286,9 @@ fn build(seed: u64, n: u32, m: usize, counts_alt: bool) -> (u32, Vec<ModelVarian
             dosage: None,
         };
         if mode == 0x03 || mode == 0x04 {
-            v.dosage = Some(gen_dosage(&mut rng, &v, true, mode == 0x04));
+            v.dosage = Some(gen_dosage(&mut rng, &v, true, mode == 0x04, mode == 0x04));
         } else if rng.chance(k.p_dosage_variant) {
-            v.dosage = Some(gen_dosage(&mut rng, &v, false, true));
+            v.dosage = Some(gen_dosage(&mut rng, &v, false, true, false));
         }
         vars.push(v);
     }
