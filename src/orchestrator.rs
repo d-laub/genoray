@@ -790,13 +790,17 @@ pub(crate) fn spawn_reader(
                             let shard_pack_pool = if dosage_paths.is_empty() {
                                 None
                             } else {
-                                Some(
+                                crate::budget::shared_pack_pool_threads(
+                                    processing_threads,
+                                    reader_workers,
+                                )
+                                .map(|threads| {
                                     rayon::ThreadPoolBuilder::new()
-                                        .num_threads(processing_threads.max(1))
+                                        .num_threads(threads)
                                         .thread_name(|i| format!("pack-{}", i))
                                         .build()
-                                        .expect("build shard pack pool"),
-                                )
+                                        .expect("build shard pack pool")
+                                })
                             };
                             let totals = crate::shard_exec::run(
                                 units,

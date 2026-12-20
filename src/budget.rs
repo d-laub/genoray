@@ -253,6 +253,14 @@ pub fn in_flight_budget_bytes(chunk_bytes: u64, workers: usize) -> u64 {
         .saturating_add(chunk_bytes.saturating_mul(2u64.saturating_mul(workers.max(1) as u64)))
 }
 
+/// Threads for the pack pool shared by sharded PGEN dosage workers: the pool is
+/// built only when it is at least as wide as the `workers` it serves, else each
+/// worker packs serially as before (a pool narrower than the worker count would
+/// serialize them all behind it).
+pub fn shared_pack_pool_threads(processing_threads: usize, workers: usize) -> Option<usize> {
+    (processing_threads >= workers.max(1)).then_some(processing_threads)
+}
+
 /// Cores available to executors and readers after the merge-tail reserve.
 /// Floored at 1 so a single-core host still plans.
 pub fn reader_pool_cores(usable_cores: usize) -> usize {
@@ -2200,6 +2208,15 @@ mod tests {
         assert!(plan(common) <= 8, "{}", plan(common));
         let rare = pgen_slot_variant_bytes(1_000_000, 2, 0, Some(&corpus_sample(1_000_000)));
         assert_eq!(plan(rare), 23);
+    }
+
+    #[test]
+    fn shared_pack_pool_needs_at_least_one_thread_per_worker() {
+        assert_eq!(shared_pack_pool_threads(7, 23), None);
+        assert_eq!(shared_pack_pool_threads(1, 30), None);
+        assert_eq!(shared_pack_pool_threads(8, 8), Some(8));
+        assert_eq!(shared_pack_pool_threads(23, 4), Some(23));
+        assert_eq!(shared_pack_pool_threads(1, 1), Some(1));
     }
 
     #[test]
