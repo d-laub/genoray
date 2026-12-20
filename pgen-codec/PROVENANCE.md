@@ -12,13 +12,54 @@ The sole format reference is the PGEN specification:
 
 ## Clean-room rules
 
-- Never open plink-ng source code, pgenlib's installed package files
-  (`.pyx` / `.pxd` / `.cc` / `.h` / `.so` strings), or the `genoio` package; never
-  search the web for their code.
-- pgenlib and plink2 may only be *run* (Python API / CLI) to produce golden outputs.
-- Where the spec is silent, behaviour is decided by black-box differential testing
-  against pgenlib/plink2 outputs, and the finding is recorded below.
+- The spec is the **sole** format source. Implementers never read GPL sources:
+  not plink-ng source code, not pgenlib's installed package files
+  (`.pyx` / `.pxd` / `.cc` / `.h` / `.so` strings), not the `genoio` package; and
+  nobody searched the web for their code.
+- pgenlib and plink2 were only *run* (Python API / CLI) to produce golden outputs.
+- Where the spec is silent, behaviour was decided by black-box differential testing
+  against pgenlib/plink2 outputs and recorded below.
 
-## Black-box findings
+## Semantics: spec versus black-box runs
 
-<!-- One entry per spec gap: what was asked, the experiment, the observed behaviour. -->
+Taken from the spec: the header layout (including the record-type and length
+tables and the writer-id extension), every record type (raw 1-bit/2-bit, difflist,
+LD-compressed, the multiallelic and phase tracks, dosage tracks), storage modes,
+and the fused single-sample header encodings (implemented from the spec, never
+exercised, because plink2 cannot emit them).
+
+Decided by black-box runs (fixtures built by
+`tests/data/pgen_native/make_fixtures.py` with plink2 `2.0.0a.6.9` and pgenlib
+`0.91.0`; full tables in `tests/data/pgen_native/FINDINGS.md`):
+
+- **Allele order of a het.** Unphased hets come back in ascending allele index
+  (`2/1` is `[1, 2]`); phased hets keep their stored order (`2|1` is `[2, 1]`),
+  for every het kind including ALTx|ALTy.
+- **Phase track scope.** It covers every heterozygous hard-call, not just
+  REF/ALT1.
+- **`phasepresent` for non-het calls.** True for every non-missing homozygous
+  call, false for missing calls and unphased hets. Consumers must AND it with
+  het-ness; `pgen-codec` reports phase flags for het calls only.
+- **Half-calls.** The `.pgen` stores none; the outcome depends only on plink2's
+  `--vcf-half-call` (`m`: whole call missing; `r`: missing allele becomes REF;
+  `h`: homozygous for the present allele).
+- **Dosage with no stored dosage.** The hard-call ALT1 copy count (0/1/2);
+  missing when the hard-call is missing. At multiallelic sites ALT2+ count as 0.
+- **Stored dosages.** Returned verbatim (1/16384 quantisation); phased dosages
+  are the per-sample `h1+h2`; a call with a missing hard-call can still carry a
+  dosage. plink2 regenerates hard-calls from dosages on import.
+- **Header facts.** The block offset table at byte 12 points at the records, and
+  the type/length arrays follow it. 4-bit type entries hold the full type value.
+  plink2 never writes allele counts into the header, so they come from the
+  `.pvar`. Type 5 is never emitted.
+
+Not produced by plink2, so unexercised against a real file: an external index
+(`0x20`/`0x21`), fixed-width dosage modes `0x03`/`0x04`, the fused single-sample
+header encodings, 16-bit patch widths (>=258 ALTs), and provisional-REF code 3.
+
+## Parity manifests
+
+The frozen parity manifests (`tests/data/pgen_native/manifests/`) were produced
+by the old pgenlib-backed `from_pgen`. They cannot be regenerated now that
+`from_pgen` no longer uses pgenlib. Re-blessing would require checking out a
+pre-switch commit (see `tests/data/pgen_native/README.md`).

@@ -1,7 +1,6 @@
 //! Native PGEN record source: decodes straight from the memory-mapped `.pgen` with the
-//! clean-room `pgen-codec` crate. No pgenlib, no GIL.
+//! clean-room `pgen-codec` crate; holds no GIL.
 //!
-//! Semantics mirror the (now unused) pgenlib-backed `pgen_reader::PgenRecordSource`:
 //! `.pvar` and `.pgen` advance in lockstep, region/overlap filtering and `global_idx`
 //! are identical, phase flags count het calls only, and dosages are `FormatVals::Dense`
 //! f64 scalars per output sample (missing = NaN).
@@ -314,8 +313,8 @@ impl RecordSource for NativePgenRecordSource {
 
             // With dosage FORMAT fields the record must be `Dense`: the assembler routes a
             // `Sparse` record's FORMAT per carrier (`by_carrier`), which would default every
-            // non-carrier's dosage, whereas the pgenlib-backed source (and the stored
-            // parity oracle) keeps every sample's dosage. Hardcall-only records are
+            // non-carrier's dosage, whereas the stored parity oracle keeps every
+            // sample's dosage. Hardcall-only records are
             // identical either way, so they stay sparse (O(carriers), not O(samples)).
             let calls = if self.dosage_dv.is_empty() {
                 Calls::Sparse(Carriers::from_sorted_parts(

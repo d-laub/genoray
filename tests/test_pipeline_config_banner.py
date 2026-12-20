@@ -86,12 +86,11 @@ def test_unset_values_are_tagged_planner(tmp_path, small_vcf, capfd):
         assert fields[f"{knob}_src"] == "planner", knob
 
 
-def test_banner_omits_knobs_the_backend_cannot_use(tmp_path, small_pgen, capfd):
+def test_pgen_banner_reports_shard_knobs(tmp_path, small_pgen, capfd):
     out = tmp_path / "pgen.svar"
     SparseVar2.from_pgen(out, small_pgen, no_reference=True, log_filter="genoray=info")
     fields = _banner(capfd.readouterr().err)
-    # from_pgen pins P=1 and never shards within a contig, so advertising these
-    # would be advertising an inert knob.
-    assert "overshard" not in fields
-    assert "reader_workers_src" not in fields
+    # from_pgen shards each contig across native readers, so both knobs apply.
+    assert fields["overshard_src"] == "planner"
+    assert fields["reader_workers_src"] == "planner"
     assert fields["concurrent_chroms_src"] == "planner"

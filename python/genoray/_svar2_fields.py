@@ -98,7 +98,7 @@ class DosageField:
 
     Dosages come from a PLINK2 ``.pgen`` — either the hardcall file itself
     (``source="self"``) or a separate ``.pgen`` (e.g. VAF/CCF stored as dosage,
-    kept separate because pgenlib derives hard calls from dosage when present).
+    kept separate because plink2 derives hard calls from dosage when present).
     Stored genotype-aligned like any FORMAT field: under var_key routing a
     non-carrier's dosage is dropped (fine for VAF/CCF, ~0 for non-carriers).
     """

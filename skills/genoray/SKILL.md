@@ -6,7 +6,7 @@ description: Use when writing or modifying Python code that imports `genoray` to
 # genoray public API
 
 `genoray` is a NumPy-first range-query layer over VCF/BCF (cyvcf2), PGEN
-(pgenlib), and a sparse memmap format (`SparseVar` / `.svar`).
+(pgenlib for reads; `from_pgen` conversion decodes natively), and a sparse memmap format (`SparseVar` / `.svar`).
 
 ## Public surface
 
@@ -587,17 +587,11 @@ Signature: `from_pgen(out, source, reference=None, *, regions=None, samples=None
   `reference`/`no_reference`, `skip_out_of_scope`, `overwrite`,
   `long_allele_capacity`, `signatures`, and `check_ref` all mean the same as
   `from_vcf` (above), and return the same `int` (dropped out-of-scope ALTs).
-- Unlike `from_vcf`, PGEN sub-contig **sharding is disabled** (single reader
-  per contig) and `threads` never changes a single output byte. Reason
-  (measured, chr21c ~1M variants x 3202 samples): single-reader conversion is
-  already fast (~33s) and bound by the shared executor/writer + reference I/O,
-  not by pgenlib decode -- so sharding cannot beat that floor and measured
-  as *slower* (44.9s at threads=24 vs 32.6s serial). Bumping `pgenlib` to a
-  GIL-releasing build (>=0.94.x, which parallelizes decode via `prange`) does
-  not help either: the conversion is flat at ~33s across `OMP_NUM_THREADS`
-  1..32, so decode parallelism buys nothing. The sharding machinery exists and
-  is byte-identical (validated to 1M variants) for re-enablement only if a
-  future change shifts the bottleneck onto decode.
+- Genotypes are decoded natively in Rust (no GIL) from the memory-mapped
+  `.pgen`. `threads` scales conversion within a contig: each contig is split
+  into byte-balanced shards decoded in parallel, and the store is byte-identical at any `threads`.
+  `tuning=Tuning(reader_workers=, overshard=)` are accepted and steer the
+  shard count; leave them `None` unless you are benchmarking.
 - **Diploid only** — no `ploidy=` kwarg (`from_vcf`'s default `ploidy=2` is
   implicit and fixed here).
 - `chunk_size=None` — unlike `from_vcf`'s fixed `25_000` default, `None` here
@@ -657,7 +651,7 @@ Signature: `from_pgen(out, source, reference=None, *, regions=None, samples=None
   FORMAT fields. Each `DosageField(name="dosage", source="self"|Path,
   dtype="f16"|"f32"="f32", default=None)`: `source="self"` reads dosages from
   the hardcall `.pgen` (`source` above) itself; a `Path` reads from a
-  *separate* `.pgen` (e.g. a VAF/CCF file kept apart because pgenlib derives
+  *separate* `.pgen` (e.g. a VAF/CCF file kept apart because plink2 derives
   hardcalls from dosage when both live in one file) — it must share the
   hardcall `.psam`'s samples and align 1:1 on the hardcall `.pvar`'s variants.
   Stored genotype-aligned like any FORMAT field: under var_key routing a
@@ -674,12 +668,12 @@ Signature: `from_pgen(out, source, reference=None, *, regions=None, samples=None
   SparseVar2.from_pgen("out.svar2", "hardcalls.pgen", "ref.fa",
                        dosages=[DosageField(name="VAF", source="vaf.pgen")])
   ```
-- Unphased heterozygotes resolve haplotypes in the allele-code order
-  `pgenlib` returns — the same caveat `from_vcf` carries for unphased `GT`.
+- Unphased heterozygotes resolve haplotypes in the ascending
+  allele-index order the `.pgen` stores — the same caveat `from_vcf` carries for unphased `GT`.
 - **`progress=False`/`log_level="info"`/`log_filter=None`** — same as
   `from_vcf` (above). `tuning=` accepts `concurrent_chroms`, `dense_cap`,
   `merge_threads`, `sample_interval`, `reader_workers`, `overshard`
-  (`from_pgen` shards each contig across readers — see "Tuning" above).
+  (`from_pgen` shards each contig across native readers — see "Tuning" above).
 
 ### Conversion from a list of single-sample VCFs
 
@@ -1497,8 +1491,8 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
   merge_overlapping=False, samples=None, dosages=None, tile_size=1_000_000, block_size=1024, ilen_prefix=False,
   threads=None, overwrite=False, check_ref="e", progress=False,
   log_level="info", max_mem=None) -> int` converts a `.pgen` (+ `.pvar`/
-  `.pvar.zst` + `.psam`) through pgenlib, as `SparseVar2.from_pgen`. Diploid
-  only (no `ploidy`); pgenlib missing genotypes are recorded as missing.
+  `.pvar.zst` + `.psam`) with the native decoder, as `SparseVar2.from_pgen`. Diploid
+  only (no `ploidy`); PGEN no-calls are recorded as missing.
   `samples=` selects and reorders `.psam` samples; an atom with no carrier
   among the selected samples is dropped, with its no-calls. `dosages=` takes
   `DosageField`s and stores each as a FORMAT field, per carrier call
