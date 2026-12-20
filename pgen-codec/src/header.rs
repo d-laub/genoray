@@ -395,8 +395,9 @@ impl PgenHeader {
             ));
         }
         let hdr = pgen[12..start as usize].to_vec();
-        check_zero_tail(&hdr, p.m as usize, 1, "provisional-REF bitarray")
-            .or_else(|e| if prov == 3 { Err(e) } else { Ok(()) })?;
+        if prov == 3 {
+            check_zero_tail(&hdr, p.m as usize, 1, "provisional-REF bitarray")?;
+        }
         Ok(Self {
             mode,
             m: p.m,
@@ -627,6 +628,9 @@ impl PgenHeader {
     }
 
     /// Touches only blocks overlapping `[lo, hi)`.
+    ///
+    /// Cost: O(blocks touched × 2^16); each touched block is fully re-validated on every
+    /// call, so batch queries per block.
     pub fn records(&self, lo: u32, hi: u32, out: &mut Vec<RecordInfo>) -> Result<()> {
         self.check_range(lo, hi)?;
         out.clear();
@@ -683,6 +687,8 @@ impl PgenHeader {
         Ok(true)
     }
 
+    /// Cost: O(2^16) per call in variable-width files (block re-checked each call).
+    ///
     /// `Some(true)` = the reference allele is provisional. `None` = not stored in PGEN.
     pub fn provisional_ref(&self, v: u32) -> Result<Option<bool>> {
         self.check_range(v, v.saturating_add(1))?;
@@ -705,6 +711,8 @@ impl PgenHeader {
     }
 
     /// Greatest `u <= v` whose main-track type (`rtype & 7`) is not in {2, 3}.
+    ///
+    /// Cost: up to O(2^16) per call (block header re-checked each call); batch per block.
     pub fn ld_anchor(&self, v: u32) -> Result<u32> {
         self.check_range(v, v.saturating_add(1))?;
         if !self.is_variable_width() {
@@ -725,6 +733,8 @@ impl PgenHeader {
         ))
     }
 
+    /// Cost: O(blocks touched) for whole blocks, O(2^16) per partially covered block
+    /// (revalidated each call).
     pub fn record_bytes(&self, lo: u32, hi: u32) -> Result<u64> {
         self.check_range(lo, hi)?;
         match &self.body {
