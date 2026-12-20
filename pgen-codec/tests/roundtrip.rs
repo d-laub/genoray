@@ -285,8 +285,34 @@ fn check_dataset(
 
 // ------------------------------------------------------------- (a) round trips
 
+/// Fixed seed and no persistence file: every run explores the same cases, so a CI failure
+/// replays locally by running the same test.
+fn pt_config(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        cases,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x5eed_5eed),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+/// Runs `f`; on panic, re-panics naming the input (`ctx`) so non-proptest loops identify it.
+fn with_ctx<T>(ctx: impl FnOnce() -> String, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = e
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| e.downcast_ref::<&str>().copied())
+                .unwrap_or("<non-string panic>");
+            panic!("{}: {msg}", ctx())
+        }
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2000))]
+    #![proptest_config(pt_config(2000))]
 
     #[test]
     fn roundtrip_arb_dataset(
@@ -373,13 +399,81 @@ fn roundtrip_explicit_sample_counts() {
     }
 }
 
+/// Many-allele sites: patch allele-index widths and allele-count widths at the 8/16/24-bit
+/// boundaries (A-2 and A-1 straddle 255/256/65535/65536).
+#[test]
+fn roundtrip_many_alts() {
+    use pgen_codec::testenc::ModelDosage;
+    let n = 6usize;
+    for a in [255u32, 256, 257, 300, 65536 + 3] {
+        let (x, y) = (a - 2, a - 1);
+        let dose = |per: &[(usize, u16)]| {
+            let mut v = vec![0u16; (a - 1) as usize];
+            for &(i, u) in per {
+                v[i] = u;
+            }
+            ModelDosage {
+                per_allele: v,
+                dphase: None,
+            }
+        };
+        let mut v = ModelVariant {
+            n_alleles: a,
+            gts: vec![
+                Some((0, y)),
+                Some((1, y)),
+                Some((x, y)),
+                None,
+                Some((y, y)),
+                Some((0, 0)),
+            ],
+            phase: vec![Some(true), Some(false), Some(true), None, None, None],
+            dosage: None,
+        };
+        let plain = v.clone();
+        // Stored dosages incl. a rare ALT (index a-2 = ALT a-1) on a het and a hom.
+        v.dosage = Some(vec![
+            Some(dose(&[((a - 2) as usize, 16384)])),
+            Some(dose(&[(0, 16384), ((a - 2) as usize, 16384)])),
+            None,
+            None,
+            Some(dose(&[((a - 2) as usize, 32768)])),
+            None,
+        ]);
+        assert_eq!(v.gts.len(), n);
+        // Phased multiallelic hets with dosage would need explicit dosage-phase.
+        v.phase = vec![None; n];
+        let with_dosage = v;
+        for store in [true, false] {
+            for mode in [0x10u8, 0x20] {
+                for vars in [
+                    vec![plain.clone(), with_dosage.clone(), plain.clone()],
+                    vec![with_dosage.clone()],
+                ] {
+                    let opts = EncodeOpts {
+                        mode,
+                        store_allele_counts: store,
+                        ..Default::default()
+                    };
+                    check_dataset(n as u32, &vars, &opts, (3, 5), mode == 0x20);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn roundtrip_huge_n_sparse_only() {
-    let n = (1u32 << 24) + 3;
+    for n in [65536u32, 65537, 1 << 24, (1 << 24) + 3] {
+        sparse_roundtrip(n);
+    }
+}
+
+fn sparse_roundtrip(n: u32) {
     let vars: Vec<Vec<(u32, u8)>> = vec![
         vec![(0, 1), (7, 2), (n - 1, 3)],
         vec![],
-        vec![(1 << 23, 2), (n - 2, 1)],
+        vec![(100, 2), (1000, 1), (n - 2, 1)],
         vec![(5, 3)],
         vec![(n - 1, 1)],
     ];
@@ -436,29 +530,39 @@ fn drain_files(pgen: &Path, idx: Option<&Path>, n: u32) -> bool {
         Ok(f) => f,
         Err(_) => return true,
     };
-    let sm = SampleMap::identity(n);
+    let m = f.header().n_variants();
+    let rev: Vec<u32> = (0..n).step_by(2).rev().collect();
+    let maps = [SampleMap::identity(n), SampleMap::new(n, &rev).unwrap()];
     let mut errored = false;
-    for want in [
-        BOTH,
-        Want::default(),
-        Want {
-            phase: false,
-            dosage: true,
-        },
-    ] {
-        for hint in [None, Some(2)] {
-            let Ok(mut d) = f.decoder(0, f.header().n_variants(), &sm, want) else {
-                errored = true;
-                continue;
-            };
-            let mut out = DecodedVariant::default();
-            loop {
-                match d.next_variant(hint, &mut out) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(_) => {
+    for sm in &maps {
+        for want in [
+            BOTH,
+            Want::default(),
+            Want {
+                phase: false,
+                dosage: true,
+            },
+            Want {
+                phase: true,
+                dosage: false,
+            },
+        ] {
+            for (lo, hi) in [(0, m), (m / 4, m - m / 4)] {
+                for hint in [None, Some(2)] {
+                    let Ok(mut d) = f.decoder(lo, hi, sm, want) else {
                         errored = true;
-                        break;
+                        continue;
+                    };
+                    let mut out = DecodedVariant::default();
+                    loop {
+                        match d.next_variant(hint, &mut out) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(_) => {
+                                errored = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -481,7 +585,7 @@ fn sample_datasets(k: usize) -> Vec<(u32, Vec<ModelVariant>, EncodeOpts)> {
 
 #[test]
 fn every_prefix_truncation_errors() {
-    for (n, vars, opts) in sample_datasets(20) {
+    for (di, (n, vars, opts)) in sample_datasets(20).into_iter().enumerate() {
         let enc = encode(n, &vars, &opts);
         let dir = TempDir::new();
         let full = enc.pgen.len();
@@ -496,7 +600,10 @@ fn every_prefix_truncation_errors() {
         let step = (full / 3000).max(1);
         let lens = (0..full).filter(|l| l % step == 0 || *l + 64 >= full);
         for len in lens {
-            let errored = drain(&dir, &enc.pgen[..len], enc.index.as_deref(), n);
+            let errored = with_ctx(
+                || format!("dataset {di}: pgen prefix {len}/{full}"),
+                || drain(&dir, &enc.pgen[..len], enc.index.as_deref(), n),
+            );
             // PLINK 1 `.bed` has no header counts, so a record-aligned prefix is a valid
             // smaller file; everything else must be rejected.
             if opts.mode != 0x01 && len + footer < full {
@@ -511,7 +618,10 @@ fn every_prefix_truncation_errors() {
             let pgen = dir.path("g.pgen");
             fs::write(&pgen, &enc.pgen).unwrap();
             for len in 0..idx.len() {
-                let errored = drain(&dir, &enc.pgen, Some(&idx[..len]), n);
+                let errored = with_ctx(
+                    || format!("dataset {di}: index prefix {len}/{}", idx.len()),
+                    || drain(&dir, &enc.pgen, Some(&idx[..len]), n),
+                );
                 assert!(errored, "index prefix {len}/{} decoded cleanly", idx.len());
             }
         }
@@ -525,7 +635,7 @@ fn alloc_bound(len: usize) -> usize {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4000))]
+    #![proptest_config(pt_config(4000))]
 
     #[test]
     fn random_bytes_never_panic_and_stay_bounded(
@@ -568,17 +678,20 @@ proptest! {
 
 #[test]
 fn single_bit_flips_never_panic() {
-    for (n, vars, opts) in sample_datasets(12) {
+    for (di, (n, vars, opts)) in sample_datasets(12).into_iter().enumerate() {
         let enc = encode(n, &vars, &opts);
         let dir = TempDir::new();
         let mut buf = enc.pgen.clone();
         let step = (buf.len() * 8 / 4000).max(1);
         for bit in (0..buf.len() * 8).step_by(step) {
             buf[bit / 8] ^= 1 << (bit % 8);
-            let (_, peak) = peak_of(|| drain(&dir, &buf, enc.index.as_deref(), n));
+            let (_, peak) = with_ctx(
+                || format!("dataset {di}: pgen bit {bit} (byte {})", bit / 8),
+                || peak_of(|| drain(&dir, &buf, enc.index.as_deref(), n)),
+            );
             assert!(
                 peak < alloc_bound(buf.len()) + 16 * n as usize,
-                "bit {bit}: peak {peak}"
+                "dataset {di} bit {bit}: peak {peak}"
             );
             buf[bit / 8] ^= 1 << (bit % 8);
         }
@@ -586,7 +699,14 @@ fn single_bit_flips_never_panic() {
             let mut ib = idx.clone();
             for bit in (0..ib.len() * 8).step_by((ib.len() * 8 / 1000).max(1)) {
                 ib[bit / 8] ^= 1 << (bit % 8);
-                drain(&dir, &enc.pgen, Some(&ib), n);
+                let (_, peak) = with_ctx(
+                    || format!("dataset {di}: index bit {bit} (byte {})", bit / 8),
+                    || peak_of(|| drain(&dir, &enc.pgen, Some(&ib), n)),
+                );
+                assert!(
+                    peak < alloc_bound(ib.len() + enc.pgen.len()) + 16 * n as usize,
+                    "dataset {di} index bit {bit}: peak {peak}"
+                );
                 ib[bit / 8] ^= 1 << (bit % 8);
             }
         }
@@ -594,7 +714,7 @@ fn single_bit_flips_never_panic() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(3000))]
+    #![proptest_config(pt_config(3000))]
 
     /// Valid header and index, one record's bytes replaced by random bytes of the same
     /// length (rewriting lengths would mean re-encoding the header). Reaches the per-track
