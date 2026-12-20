@@ -39,10 +39,10 @@ fn invalid(what: &'static str, detail: impl Into<String>) -> PgenError {
 #[allow(unsafe_code)]
 fn map_file(path: &Path) -> Result<Mmap> {
     let file = File::open(path)?;
-    // SAFETY: the mapping is read-only. As with every memory-mapped reader, the file must not
-    // be truncated or rewritten by another process while mapped; all accesses are
-    // bounds-checked against the mapped length, so a concurrent change can corrupt decoded
-    // values but cannot cause out-of-bounds access through this API.
+    // SAFETY: the mapping is read-only and never exposed as a `&mut`. Precondition (documented
+    // on `PgenFile::open`): the file must not be mutated or truncated while mapped. Truncation
+    // raises SIGBUS on access and concurrent modification is undefined behaviour; both are
+    // outside this API's contract.
     unsafe { Mmap::map(&file) }.map_err(PgenError::from)
 }
 
@@ -54,6 +54,10 @@ pub struct PgenFile {
 
 impl PgenFile {
     /// `index`: external index path; `None` ⇒ `<pgen>.pgi` is tried for modes 0x20/0x21.
+    ///
+    /// The files are memory-mapped. **Contract:** they must not be modified or truncated while
+    /// this `PgenFile` (or any decoder borrowed from it) is alive. Truncation raises `SIGBUS`
+    /// on access and concurrent modification is undefined behaviour.
     pub fn open(pgen: &Path, index: Option<&Path>, n_samples: u32) -> Result<Self> {
         let map = map_file(pgen)?;
         let index_map = match index {
@@ -128,6 +132,7 @@ impl PgenFile {
             patches: Patches::default(),
             phase: Phase::default(),
             dosages: Dosages::default(),
+            pairs: Vec::new(),
         };
         if lo < hi {
             d.warm_up()?;
@@ -236,6 +241,8 @@ pub struct VariantDecoder<'a> {
     patches: Patches,
     phase: Phase,
     dosages: Dosages,
+    /// Scratch for sorting non-monotone output.
+    pairs: Vec<(u32, i32)>,
 }
 
 impl VariantDecoder<'_> {
@@ -267,7 +274,12 @@ impl VariantDecoder<'_> {
         let anchor = h.ld_anchor(self.lo)?;
         let (mode, n) = (h.mode(), h.n_samples());
         let first = self.rec(anchor)?;
-        if let Ok(len) = h.record_bytes(anchor, self.hi) {
+        // Only for shard-sized ranges: `madvise` takes the mmap lock for writing and can split
+        // VMAs, which hurts when many threads decode small ranges from one mapping.
+        // Task 13 measures whether this helps.
+        if self.hi - self.lo >= BLOCK
+            && let Ok(len) = h.record_bytes(anchor, self.hi)
+        {
             // Best effort only: never a correctness dependency.
             let _ =
                 self.file
@@ -326,8 +338,7 @@ impl VariantDecoder<'_> {
         } else {
             rec.rtype
         };
-        let (has_multi, has_phase, has_dosage) =
-            (rtype & 8 != 0, rtype & 16 != 0, rtype & 0xe0 != 0);
+        let (has_multi, has_phase) = (rtype & 8 != 0, rtype & 16 != 0);
 
         // Resolve the allele count.
         let stored = self
@@ -362,7 +373,7 @@ impl VariantDecoder<'_> {
         }
 
         // Phase track: needed for hap order (want.phase) and to locate the dosage tracks.
-        let parse_ph = has_phase && (self.want.phase || (self.want.dosage && has_dosage));
+        let parse_ph = has_phase && (self.want.phase || self.want.dosage);
         if parse_ph {
             let hets = self.cats.count(1)
                 + self.patches.hom.iter().filter(|&&(_, a, b)| a != b).count() as u32;
@@ -406,8 +417,9 @@ impl VariantDecoder<'_> {
         }
 
         self.emit_calls(use_phase, out);
+        self.sort_output(out);
         if self.want.dosage {
-            self.apply_stored_dosages(out);
+            self.apply_stored_dosages(n_alleles, out)?;
         }
         Ok(())
     }
@@ -503,34 +515,62 @@ impl VariantDecoder<'_> {
                 }
             }
         });
+    }
 
-        if !self.samples.monotone && hap_cols.len() > 1 {
-            let mut pairs: Vec<(u32, i32)> = hap_cols
+    /// Restores ascending column order when the sample map is not monotone.
+    fn sort_output(&mut self, out: &mut DecodedVariant) {
+        if self.samples.monotone || out.hap_cols.len() < 2 {
+            return;
+        }
+        self.pairs.clear();
+        self.pairs.extend(
+            out.hap_cols
                 .iter()
                 .copied()
-                .zip(alleles.iter().copied())
-                .collect();
-            pairs.sort_unstable_by_key(|p| p.0);
-            for (i, (c, a)) in pairs.into_iter().enumerate() {
-                hap_cols[i] = c;
-                alleles[i] = a;
-            }
+                .zip(out.alleles.iter().copied()),
+        );
+        self.pairs.sort_unstable_by_key(|p| p.0);
+        for (i, &(c, a)) in self.pairs.iter().enumerate() {
+            out.hap_cols[i] = c;
+            out.alleles[i] = a;
         }
     }
 
-    /// Stored dosages (track 4) override the hard-call defaults.
-    fn apply_stored_dosages(&self, out: &mut DecodedVariant) {
+    /// Stored dosages override the hard-call defaults. Track 4 holds the *total* ALT dosage; on
+    /// multiallelic variants the ALT1 dosage (what the hard-call default also means, FINDINGS
+    /// Q7) is `v − Σ rare-ALT dosages` of that sample (spec §2.3.7).
+    fn apply_stored_dosages(&self, n_alleles: u32, out: &mut DecodedVariant) -> Result<()> {
         let map = &self.samples.to_out;
-        for (&s, &v) in self.dosages.ids.iter().zip(&self.dosages.values) {
-            let so = map[s as usize];
-            if so != u32::MAX {
-                out.dosage[so as usize] = if v == MISSING_DOSAGE {
-                    f32::NAN
-                } else {
-                    f32::from(v) / DOSAGE_SCALE
-                };
+        let d = &self.dosages;
+        // Rare keys are `sample << b | (allele − 2)`, sorted, hence grouped by sample.
+        let b = 32 - n_alleles.saturating_sub(3).leading_zeros();
+        let mut j = 0usize;
+        for (&s, &v) in d.ids.iter().zip(&d.values) {
+            let mut rare_sum = 0u32;
+            while j < d.rare.len() && (d.rare[j].0 >> b) < u64::from(s) {
+                j += 1;
             }
+            while j < d.rare.len() && (d.rare[j].0 >> b) == u64::from(s) {
+                rare_sum += u32::from(d.rare[j].1);
+                j += 1;
+            }
+            let so = map[s as usize];
+            if so == u32::MAX {
+                continue;
+            }
+            out.dosage[so as usize] = if v == MISSING_DOSAGE {
+                f32::NAN
+            } else {
+                let alt1 = u32::from(v).checked_sub(rare_sum).ok_or_else(|| {
+                    invalid(
+                        "dosage",
+                        format!("sample {s}: rare ALT dosages {rare_sum} exceed total {v}"),
+                    )
+                })?;
+                alt1 as f32 / DOSAGE_SCALE
+            };
         }
+        Ok(())
     }
 }
 
@@ -561,6 +601,46 @@ mod tests {
         assert!(!m.monotone);
         assert_eq!(m.n_out(), 2);
         assert_eq!(m.to_out, [u32::MAX, 1, u32::MAX, u32::MAX, 0]);
+    }
+
+    #[cfg(feature = "testenc")]
+    #[test]
+    fn multiallelic_stored_dosage_is_alt1_only() {
+        use crate::testenc::{EncodeOpts, ModelDosage, ModelVariant, encode};
+        let dos = |per_allele: Vec<u16>| {
+            Some(ModelDosage {
+                per_allele,
+                dphase: None,
+            })
+        };
+        let v = ModelVariant {
+            n_alleles: 3,
+            gts: vec![Some((0, 2)), Some((1, 1)), Some((0, 0)), None],
+            phase: vec![None; 4],
+            dosage: Some(vec![
+                dos(vec![1000, 15000]),
+                dos(vec![32000, 0]),
+                dos(vec![0, 0]),
+                None,
+            ]),
+        };
+        let enc = encode(4, &[v], &EncodeOpts::default());
+        let p = std::env::temp_dir().join(format!("pgen_t9_alt1_{}.pgen", std::process::id()));
+        std::fs::write(&p, &enc.pgen).unwrap();
+        let f = PgenFile::open(&p, None, 4).unwrap();
+        let map = SampleMap::identity(4);
+        let want = Want {
+            phase: false,
+            dosage: true,
+        };
+        let mut d = f.decoder(0, 1, &map, want).unwrap();
+        let mut out = DecodedVariant::default();
+        assert!(d.next_variant(Some(3), &mut out).unwrap());
+        std::fs::remove_file(&p).ok();
+        assert_eq!(out.dosage[0], 1000.0 / 16384.0); // v = 16000, u(ALT2) = 15000
+        assert_eq!(out.dosage[1], 32000.0 / 16384.0);
+        assert_eq!(out.dosage[2], 0.0);
+        assert!(out.dosage[3].is_nan());
     }
 
     #[test]

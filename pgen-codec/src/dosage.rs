@@ -69,7 +69,8 @@ fn i16_at(c: &[u8]) -> i16 {
 /// `validate` adds the hard-call consistency check for biallelic variants (§2.3.6) and the
 /// sum/inequality rules of §2.3.7 (`Σ ua ≤ v`) and §2.3.9. The multiallelic hard-call
 /// consistency sum (§2.3.7) needs per-allele hard-call copies, which `cats` cannot supply, so it
-/// is deferred to the reader.
+/// is not checked here (nor by the reader, which only derives the ALT1 dosage `v − Σ ua` from
+/// the rare tracks and rejects `Σ ua > v`).
 #[allow(clippy::too_many_arguments)]
 pub fn parse_dosage_tracks(
     cur: &mut Cursor,
