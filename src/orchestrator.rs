@@ -642,16 +642,12 @@ pub(crate) fn spawn_reader(
                         // shards into contiguous, gap-free position ranges. Every
                         // variant (including co-located multiallelic groups sharing a
                         // position) is then owned by exactly one shard.
-                        let mut positions: Vec<u32> = Vec::with_capacity(var_end - var_start);
-                        {
-                            let mut pvar = crate::pvar::PvarReader::open(&pvar_path, var_start)?;
-                            for _ in var_start..var_end {
-                                match pvar.next_variant()? {
-                                    Some(rec) => positions.push(rec.pos),
-                                    None => break,
-                                }
-                            }
-                        }
+                        // The same pass indexes where each row starts, so shards open
+                        // their reader at their own first row rather than re-scanning
+                        // the file from the top.
+                        let (pvar_contig, positions) =
+                            crate::pvar::PvarContig::scan(&pvar_path, var_start, var_end)?;
+                        let pvar_contig = Arc::new(pvar_contig);
                         let n = positions.len();
                         // Intra-contig sharding is restricted to `Pos` overlap: like
                         // the VCF path, POS-ownership dedup only reproduces
@@ -729,7 +725,7 @@ pub(crate) fn spawn_reader(
                                 dosage_files,
                                 sample_map,
                                 src_paths,
-                                &pvar_path,
+                                pvar_contig.reader_at(var_start)?,
                                 var_start,
                                 var_end,
                                 regions,
@@ -774,7 +770,7 @@ pub(crate) fn spawn_reader(
                                         dosage_files.clone(),
                                         Arc::clone(&sample_map),
                                         src_paths.clone(),
-                                        &pvar_path,
+                                        pvar_contig.reader_at(unit.fetch_start as usize)?,
                                         unit.fetch_start as usize,
                                         unit.fetch_end as usize,
                                         // Sharding is `Pos`-only, so each shard applies the

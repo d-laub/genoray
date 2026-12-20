@@ -116,14 +116,14 @@ impl NativePgenRecordSource {
         dosage_files: Vec<Arc<PgenFile>>,
         samples: Arc<SampleMap>,
         paths: Vec<String>,
-        pvar_path: &str,
+        pvar: PvarReader,
         var_start: usize,
         var_end: usize,
         regions: Vec<(u32, u32)>,
         overlap: OverlapMode,
     ) -> Result<Self, ConversionError> {
         let n_out = samples.n_out() as usize;
-        let pvar = PvarReader::open(pvar_path, var_start)?;
+        let pvar_path = pvar.path().to_string();
         let dosage_shares_pvar = dosage_files.iter().map(|d| Arc::ptr_eq(d, &file)).collect();
         let n_dosage = dosage_files.len();
         let (lo, hi) = (to_u32(var_start)?, to_u32(var_end)?);
@@ -182,7 +182,7 @@ impl NativePgenRecordSource {
             phase: PhaseFlags::NONE,
             pvar,
             var_end,
-            pvar_path: pvar_path.to_string(),
+            pvar_path,
             regions,
             overlap,
             cur_region: 0,
@@ -397,7 +397,7 @@ mod tests {
             vec![],
             inp.samples,
             vec![pgen.to_string()],
-            pvar,
+            PvarReader::open(pvar, 0)?,
             0,
             var_end,
             vec![],
