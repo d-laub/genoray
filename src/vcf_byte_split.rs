@@ -664,6 +664,9 @@ mod tests {
         });
         let n_samples = 40usize;
         let mut header = Header::new();
+        // A leading contig, so `leaf_offsets` must parse past another ref
+        // (bins, chunks and linear index) to reach chrG at tid 1.
+        header.push_record(b"##contig=<ID=chrA,length=3000000>");
         header.push_record(format!("##contig=<ID=chrG,length={GAP_LEN}>").as_bytes());
         header.push_record(b"##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">");
         header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">");
@@ -684,6 +687,19 @@ mod tests {
                 rng ^= rng << 17;
                 rng
             };
+            // chrA: sparse records plus one long one (a coarse bin with chunks).
+            for (i, a) in (1_000..2_000_000u32).step_by(997).enumerate() {
+                let mut r = w.empty_record();
+                r.set_rid(Some(0));
+                r.set_pos(i64::from(a));
+                r.set_alleles(&[b"A", b"G"]).unwrap();
+                if i == 500 {
+                    r.push_info_integer(b"END", &[2_500_000]).unwrap();
+                }
+                let gts = vec![GenotypeAllele::Unphased(0); 2 * n_samples];
+                r.push_genotypes(&gts).unwrap();
+                w.write(&r).unwrap();
+            }
             let mut pos = 100_000u32;
             let mut sv_done = false;
             while pos < data_end - 1000 {
@@ -696,7 +712,7 @@ mod tests {
                     sv_done = true;
                 }
                 let mut r = w.empty_record();
-                r.set_rid(Some(0));
+                r.set_rid(Some(1));
                 r.set_pos(i64::from(pos));
                 r.set_alleles(&[b"A", b"G"]).unwrap();
                 if is_sv {
