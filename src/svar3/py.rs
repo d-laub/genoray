@@ -144,7 +144,7 @@ fn cores(max_threads: Option<usize>) -> (usize, usize) {
 /// the same -- the grid terms are still an upper bound on the payload -- plus
 /// `HAPSET_FIXED_BYTES` per set, which dominates only at toy widths (charged
 /// for both sets, ignoring the missing-set sharing, to stay conservative).
-fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
+pub(crate) fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
     ((2 * n_samples * ploidy / 8
         + 2 * crate::types::HAPSET_FIXED_BYTES as usize
         + n_format * n_samples * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT) as u64)
@@ -159,7 +159,7 @@ fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
 /// capped at `max_chunk`. `max_contig_records` (exact counts only) narrows the
 /// resident chunk the RAM law is charged for.
 #[allow(clippy::too_many_arguments)]
-fn plan_chunk_and_workers(
+pub(crate) fn plan_chunk_and_workers(
     usable_cores: usize,
     n_contigs: usize,
     n_samples: usize,
@@ -615,7 +615,11 @@ pub fn run_svar3_pgen_conversion(
                 chunk_size_request,
                 chunk_size,
                 max_records,
-                crate::budget::RamLaw::PGEN,
+                crate::budget::RamLaw::pgen(
+                    n_format,
+                    samples.len(),
+                    max_records.map_or(0, |r| r as u64),
+                ),
                 true,
             )?;
             let concurrent = sharded.concurrent_chroms;
