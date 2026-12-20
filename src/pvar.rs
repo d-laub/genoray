@@ -271,6 +271,9 @@ pub struct PvarContig {
     mem: Option<Arc<Vec<u8>>>,
 }
 
+/// Rows decompressed before a `.zst` contig buffer is reserved to its estimated size.
+const RESERVE_AFTER_ROWS: usize = 4096;
+
 impl PvarContig {
     /// Scan rows `[var_start, var_end)` of `path`, returning the index and the 0-based
     /// POS of each row found (shorter than the range if the file ends early).
@@ -292,11 +295,19 @@ impl PvarContig {
             if i % CHECKPOINT_ROWS == 0 {
                 checkpoints.push(r.consumed - base);
             }
+            if keep && i == RESERVE_AFTER_ROWS {
+                // Size the buffer once from the rows seen so far (x1.1) rather than
+                // letting it double: spare capacity would eat the priced margin.
+                let total = var_end - var_start;
+                let est = (mem.len() as f64 / i as f64 * total as f64 * 1.1) as usize;
+                mem.reserve_exact(est.saturating_sub(mem.len()));
+            }
             match r.next_variant_capturing(if keep { Some(&mut mem) } else { None })? {
                 Some(rec) => positions.push(rec.pos),
                 None => break,
             }
         }
+        mem.shrink_to_fit();
         let n_rows = positions.len();
         if n_rows % CHECKPOINT_ROWS == 0 && checkpoints.len() == n_rows / CHECKPOINT_ROWS {
             checkpoints.push(r.consumed - base);
@@ -694,6 +705,24 @@ chr1\t7\t.\tC\tCAT
         enc.write_all(big_body().as_bytes()).unwrap();
         enc.finish().unwrap();
         check_big(p.to_str().unwrap(), false);
+    }
+
+    #[test]
+    fn zst_contig_buffer_carries_no_spare_capacity() {
+        let mut body = String::from("#CHROM\tPOS\tID\tREF\tALT\n");
+        for i in 0..20_000 {
+            body += &format!("1\t{}\t.\tA\tG\n", 1 + i);
+        }
+        let zdir = tempfile::tempdir().unwrap();
+        let p = zdir.path().join("u.pvar.zst");
+        let mut enc =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&p).unwrap(), 3).unwrap();
+        enc.write_all(body.as_bytes()).unwrap();
+        enc.finish().unwrap();
+        let (c, pos) = PvarContig::scan(p.to_str().unwrap(), 0, 20_000, true).unwrap();
+        assert_eq!(pos.len(), 20_000);
+        let mem = c.mem.as_ref().unwrap();
+        assert_eq!(mem.capacity(), mem.len());
     }
 
     #[test]
