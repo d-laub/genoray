@@ -61,8 +61,6 @@ pub mod orchestrator;
 #[cfg(feature = "conversion")]
 pub mod pgen_native;
 #[cfg(feature = "conversion")]
-pub mod pgen_reader;
-#[cfg(feature = "conversion")]
 pub mod pgen_shard;
 #[cfg(feature = "conversion")]
 pub mod pipeline_args;
@@ -721,7 +719,7 @@ fn run_pgen_conversion_pipeline(
 
             // Longest-first DISPATCH order. Sort the jobs themselves, not a
             // separate name list: each tuple carries that contig's own
-            // pgenlib reader pool and dosage-reader pool, so reordering names
+            // PGEN reader pool and dosage-reader pool, so reordering names
             // alone would pair contigs with the wrong readers.
             //
             // `chroms` keeps its original order for finalize_fields/write_meta

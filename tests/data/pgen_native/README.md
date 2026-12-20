@@ -21,6 +21,10 @@ pgenlib-backed `from_pgen`. Never regenerate them with the native decoder.
 The default run recomputes the fixture file hashes and **exits non-zero ("FIXTURE DRIFT")** if any differs from
 `fixtures.sha256.json` (e.g. a plink2 version change): the committed manifests would then describe different inputs.
 
+**The manifests cannot be regenerated on current code**: `from_pgen` no longer uses pgenlib, so
+`--write-manifests` would record the native decoder, not the oracle. Re-blessing requires checking out a pre-switch
+commit (one before `from_pgen` moved to `pgen-codec`).
+
 Re-bless procedure (only if the inputs must change): check out a commit that still has the pgenlib path,
 run with `--write-manifests`, review the diff of `manifests/` and `fixtures.sha256.json`, commit.
 The golden `.npz` files need no freezing (pgenlib stays installed for `genoray.PGEN`).

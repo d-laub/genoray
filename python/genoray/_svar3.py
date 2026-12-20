@@ -2548,7 +2548,7 @@ def _pgen_job(
     """`from_pgen`'s input checks and its writer call (PGEN is diploid)."""
     tuning = resolve_tuning(tuning, "pgen")
     _check_chunk_size(chunk_size)
-    from genoray._pgen import _read_psam
+    from genoray._pgen_meta import _read_psam
 
     _validate_check_ref(check_ref)
     source = Path(source)
@@ -2566,7 +2566,7 @@ def _pgen_job(
     selected, sample_idx = _pgen_sample_selection(samples, all_psam_samples)
     dosage_specs, dosage_tuples = _pgen_dosage_specs(dosages)
 
-    contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
+    contigs, ranges, n_variants = _pvar_contig_ranges(pvar)
     if not contigs:
         raise ValueError(f"No variants found in {pvar}.")
     region_ranges = _normalize_svar2_regions(
@@ -2582,7 +2582,7 @@ def _pgen_job(
         len(selected), 2 * 2, n_format_fields=len(dosage_specs)
     )
     dosage_paths = _pgen_dosage_paths(
-        source, all_psam_samples, allele_idx_offsets, dosage_specs
+        source, all_psam_samples, n_variants, dosage_specs
     )
     max_mem_bytes = _max_mem_bytes(max_mem)
 

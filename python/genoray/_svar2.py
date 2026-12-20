@@ -38,8 +38,6 @@ from genoray._utils import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from numpy.typing import NDArray
-
     from genoray._svar2_fields import CallFilter, DosageField, FormatField, InfoField
 
 
@@ -1068,9 +1066,9 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
     ) -> int:
         """Convert a PLINK2 PGEN to an SVAR2 store.
 
-        Genotypes are decoded natively from the memory-mapped ``.pgen`` (no
-        ``pgenlib``, no GIL); variant metadata comes
-        from the sibling ``.pvar``/``.pvar.zst`` and sample names from the ``.psam``.
+        Genotypes are decoded natively, in Rust and without the GIL, from the
+        memory-mapped ``.pgen``; variant metadata comes from the sibling
+        ``.pvar``/``.pvar.zst`` and sample names from the ``.psam``.
 
         Exactly one of `reference` or `no_reference=True` is required, with the same
         meaning as :meth:`from_vcf`: with a reference, indels are validated against
@@ -1148,7 +1146,7 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
         Each :class:`DosageField` names its ``source``: ``"self"`` reads the
         dosage track from `source` itself (the same file supplying hardcalls),
         while a separate ``.pgen`` path reads dosages from that file instead
-        (e.g. a VAF/CCF track kept apart because pgenlib derives hardcalls
+        (e.g. a VAF/CCF track kept apart because plink2 derives hardcalls
         from dosage when both live in one file). A separate dosage file's
         ``.psam`` samples must match `source`'s exactly, same names in the
         same order, and its ``.pvar`` must align 1:1 on variant count with
@@ -1160,8 +1158,8 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
 
         - **INFO fields.** ``.pvar`` INFO extraction is not implemented.
 
-        Haplotype resolution for *unphased* heterozygotes follows the allele-code
-        order ``pgenlib`` returns — the same caveat :meth:`from_vcf` carries for
+        Haplotype resolution for *unphased* heterozygotes follows the ascending
+        allele-index order the ``.pgen`` stores — the same caveat :meth:`from_vcf` carries for
         unphased ``GT``.
 
         check_ref: policy for a record whose REF disagrees with the reference
@@ -1206,7 +1204,7 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
         stderr silent; an unparseable directive silences stderr rather than
         raising.
         """
-        from genoray._pgen import _read_psam
+        from genoray._pgen_meta import _read_psam
 
         tuning = resolve_tuning(tuning, "pgen")
 
@@ -1250,7 +1248,7 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
 
         dosage_specs, dosage_field_tuples = _pgen_dosage_specs(dosages)
 
-        contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
+        contigs, ranges, n_variants = _pvar_contig_ranges(pvar)
         if not contigs:
             raise ValueError(f"No variants found in {pvar}.")
 
@@ -1278,7 +1276,7 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
             )
 
         dosage_paths = _pgen_dosage_paths(
-            source, all_psam_samples, allele_idx_offsets, dosage_specs
+            source, all_psam_samples, n_variants, dosage_specs
         )
 
         _validate_check_ref(check_ref)
@@ -2092,7 +2090,7 @@ def _pgen_dosage_specs(
 def _pgen_dosage_paths(
     source: Path,
     all_psam_samples: list[str],
-    allele_idx_offsets: NDArray[np.uintp],
+    n_variants: int,
     dosage_specs: "list[DosageField]",
 ) -> list[str]:
     """Validate each dosage field's source and return its `.pgen` path, in field order.
@@ -2102,7 +2100,7 @@ def _pgen_dosage_paths(
 
     Shared by `SparseVar2.from_pgen` and `SparseVar3.from_pgen`.
     """
-    from genoray._pgen import _read_psam
+    from genoray._pgen_meta import _read_psam
 
     paths: list[str] = []
     for df in dosage_specs:
@@ -2123,12 +2121,11 @@ def _pgen_dosage_paths(
             raise FileNotFoundError(dose_psam)
         if _read_psam(dose_psam).tolist() != all_psam_samples:
             raise ValueError(f"dosage file {dpath} samples do not match {source} .psam")
-        _dc, _dr, d_offsets = _pvar_contig_ranges(_find_pvar(dpath))
-        # offset arrays are length n_variants + 1.
-        if len(d_offsets) != len(allele_idx_offsets):
+        _dc, _dr, d_n_variants = _pvar_contig_ranges(_find_pvar(dpath))
+        if d_n_variants != n_variants:
             raise ValueError(
-                f"dosage file {dpath} has {len(d_offsets) - 1} variants; "
-                f"{source} has {len(allele_idx_offsets) - 1} variants -- "
+                f"dosage file {dpath} has {d_n_variants} variants; "
+                f"{source} has {n_variants} variants -- "
                 ".pvar must align 1:1"
             )
         # (position/allele identity beyond count is a caller precondition.)
@@ -2150,19 +2147,8 @@ def _find_pvar(pgen: Path) -> Path:
 
 def _pvar_contig_ranges(
     pvar: Path,
-) -> tuple[list[str], list[tuple[int, int]], NDArray[np.uintp]]:
-    """Contigs in `.pvar` file order, each one's half-open `[lo, hi)` variant index range, and the file-wide `allele_idx_offsets` array.
-
-    The `allele_idx_offsets` array is what `pgenlib.PgenReader` requires once any
-    variant in the file is multiallelic.
-
-    `allele_idx_offsets` has length `n_variants + 1`: `offsets[0] = 0` and
-    `offsets[i+1] = offsets[i] + 1 + n_alts(i)`, where `n_alts(i)` is the number of
-    comma-separated ALT tokens of variant `i` -- including a variant whose ALT is
-    the bare `.` sentinel (no ALT observed), which still counts as 1 token/2 total
-    alleles, matching `pgenlib`'s on-disk model (see the comment at its
-    computation below). It is a single, file-wide array -- every per-contig reader
-    is constructed with the same one, not a per-contig slice.
+) -> tuple[list[str], list[tuple[int, int]], int]:
+    """Contigs in `.pvar` file order, each one's half-open `[lo, hi)` variant index range, and the file's total variant count.
 
     Raises if a contig's variants are not contiguous -- SVAR2 converts one contig at
     a time from a variant index range, which requires the `.pvar` to be grouped by
@@ -2170,47 +2156,10 @@ def _pvar_contig_ranges(
     """
     import polars as pl
 
-    from genoray._pgen import _scan_pvar
+    from genoray._pgen_meta import _scan_pvar
 
-    df = _scan_pvar(pvar).select("#CHROM", "ALT").with_row_index("vidx").collect()
-
-    # `_scan_pvar` opens the .pvar with `null_values="."`, so a monomorphic
-    # variant's ALT ('.' -- no alternate allele observed) reads as a polars
-    # null, and `.list.len()` on a null is null. Left un-guarded, `.to_numpy()`
-    # would upcast to float64 (NaN for that slot) and
-    # `np.cumsum(..., out=<uintp>)` would silently reinterpret that NaN as a
-    # huge garbage integer -- for that variant *and every one after it*, since
-    # cumsum is prefix-summed.
-    #
-    # The count to fill in is 1, not 0: `pgenlib`'s on-disk `allele_idx_offsets`
-    # model reserves a minimum of 2 allele slots (REF + one ALT slot) per
-    # variant, even when plink2 has no observed ALT to report -- the ALT
-    # column's bare '.' is a *display* convention for "no ALT was observed",
-    # not "no ALT slot exists". Verified directly against `pgenlib`: building
-    # `allele_idx_offsets` with a 0-count (1 total allele) for a '.'-ALT
-    # variant makes `PgenReader.read_alleles_range` segfault on every
-    # multiallelic variant after it (offsets one short of what the file
-    # actually stores); a 1-count (2 total alleles, matching every other
-    # biallelic row) reads correctly and matches the VCF-derived genotypes.
-    # (Rust's `PvarReader` separately empties `alts` for a '.' ALT -- that's
-    # about which alleles the *conversion spine* atomizes, an independent
-    # question from what `pgenlib` needs to step through the file.)
-    n_alts_col = df["ALT"].str.split(",").list.len().fill_null(1)
-    if n_alts_col.null_count():  # pragma: no cover - defensive, should be unreachable
-        raise ValueError(
-            f"Could not determine the ALT-allele count for every variant in {pvar}; "
-            "expected only null ALTs (from the '.' monomorphic sentinel) to be null "
-            "here, but some remained null after filling."
-        )
-    n_alts = n_alts_col.to_numpy()
-    if n_alts.dtype.kind not in "iu" or (n_alts < 0).any():
-        raise ValueError(
-            f"Computed a negative or non-integer ALT-allele count while parsing {pvar} "
-            f"(dtype={n_alts.dtype}); this indicates a malformed ALT column."
-        )
-    allele_idx_offsets = np.empty(len(n_alts) + 1, dtype=np.uintp)
-    allele_idx_offsets[0] = 0
-    np.cumsum(n_alts + 1, out=allele_idx_offsets[1:])
+    df = _scan_pvar(pvar).select("#CHROM").with_row_index("vidx").collect()
+    n_variants = df.height
 
     grouped = (
         df.lazy()
@@ -2233,7 +2182,7 @@ def _pvar_contig_ranges(
             )
         contigs.append(str(chrom))
         ranges.append((int(lo), int(hi) + 1))
-    return contigs, ranges, allele_idx_offsets
+    return contigs, ranges, n_variants
 
 
 def _pvar_covering_ranges(
@@ -2249,7 +2198,7 @@ def _pvar_covering_ranges(
     contig's `.pvar` POS column.
 
     This is ONLY an optimization for how much of the `.pgen`/`.pvar` gets
-    scanned -- the per-record Rust filter (`PgenRecordSource`, via
+    scanned -- the per-record Rust filter (`NativePgenRecordSource`, via
     `svar2_view::keeps`/`extent_overlaps`) is the source of truth for which
     variants are actually kept. The covering range returned here MUST include
     every variant the per-record filter would keep, or a real match would
@@ -2268,7 +2217,7 @@ def _pvar_covering_ranges(
 
     Returns only the contigs with >= 1 region AND >= 1 covered variant.
     """
-    from genoray._pgen import _scan_pvar
+    from genoray._pgen_meta import _scan_pvar
 
     by_contig: dict[str, list[tuple[int, int]]] = {}
     for chrom, start, end in region_ranges:

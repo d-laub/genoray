@@ -1,5 +1,5 @@
 //! The seam between "where variant records come from" (VCF via htslib, PGEN via
-//! pgenlib) and the source-agnostic conversion spine (`chunk_assembler`).
+//! the native `pgen-codec` decoder) and the source-agnostic conversion spine (`chunk_assembler`).
 //!
 //! `RawRecord` is deliberately OWNED rather than borrowed: the assembler mutates
 //! its heap while consuming a record, and the VCF path already allocates every one
@@ -32,7 +32,7 @@ pub struct RawRecord {
     pub format_vals: FormatVals,
     /// Dataset-global variant id, threaded verbatim onto every atom this record
     /// decomposes into. `-1` for sources that don't have one yet (everything but
-    /// PGEN, for now -- see `pgen_reader.rs`).
+    /// PGEN, for now -- see `pgen_native.rs`).
     pub global_idx: i32,
 }
 

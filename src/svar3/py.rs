@@ -512,7 +512,7 @@ pub fn run_svar3_vcf_list_conversion(
 }
 
 /// Convert a PLINK2 PGEN (`SparseVar3.from_pgen`) into a new SVAR3 store.
-/// pgenlib's missing code is recorded as missing (spec §5.5). Diploid.
+/// A PGEN no-call is recorded as missing (spec §5.5). Diploid.
 ///
 /// Per contig `c`: `.pvar` variant index range `contig_ranges[c]`. The `.pgen` (and one
 /// `.pgen` per dosage field, `dosage_paths` in field order) is memory-mapped and decoded
