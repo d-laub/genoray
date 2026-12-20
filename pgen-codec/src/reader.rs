@@ -276,7 +276,7 @@ impl VariantDecoder<'_> {
         let first = self.rec(anchor)?;
         // Only for shard-sized ranges: `madvise` takes the mmap lock for writing and can split
         // VMAs, which hurts when many threads decode small ranges from one mapping.
-        // Task 13 measures whether this helps.
+        // Status: applied for ranges of >= BLOCK (65536) variants; its benefit is unmeasured.
         if self.hi - self.lo >= BLOCK
             && let Ok(len) = h.record_bytes(anchor, self.hi)
         {
