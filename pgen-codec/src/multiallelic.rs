@@ -193,6 +193,7 @@ pub fn parse_patches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cats::SparseCats;
 
     fn varint(mut x: u64, out: &mut Vec<u8>) {
         while x >= 0x80 {
@@ -215,12 +216,15 @@ mod tests {
 
     /// n=64: samples 0..10 het(cat1), 10..20 hom-alt(cat2), rest ref.
     fn cats() -> Cats {
-        Cats::Sparse {
-            n: 64,
-            base: 0,
-            ids: (0..20).collect(),
-            cats: (0..20).map(|i| if i < 10 { 1 } else { 2 }).collect(),
-        }
+        Cats::Sparse(
+            SparseCats::new(
+                64,
+                0,
+                (0..20).collect(),
+                (0..20).map(|i| if i < 10 { 1 } else { 2 }).collect(),
+            )
+            .unwrap(),
+        )
     }
 
     fn run(bytes: &[u8], a: u32) -> Result<(Patches, usize)> {
@@ -321,5 +325,18 @@ mod tests {
         ));
         // A < 3.
         assert!(run(&[0xf0, 1, 0], 2).is_err());
+    }
+
+    #[test]
+    fn get_bits_widths_are_closed_patch() {
+        // Boundaries of every match arm, plus the extremes.
+        let mut alts: Vec<u32> = vec![0, 1, 2, 3, 4, 5, 6, 16, 17, 18, 256, 257, 258, 65536, 65537];
+        alts.extend([65538, 1 << 24, u32::MAX]);
+        for a in alts {
+            let w1 = cat1_width(a);
+            assert!(w1 == 0 || matches!(w1, 1 | 2 | 4 | 8 | 16 | 24), "cat1 {a}");
+            let w2 = cat2_width(a);
+            assert!(matches!(w2, 2 | 4 | 8 | 16 | 24), "cat2 {a}");
+        }
     }
 }

@@ -12,7 +12,7 @@
 use crate::{
     PgenError, Result,
     bits::Cursor,
-    cats::Cats,
+    cats::{Cats, SparseCats},
     dosage::{Dosages, parse_dosage_tracks},
     header::{PgenHeader, RecordInfo, StorageMode},
     main_track::{LdRef, decode_main},
@@ -123,12 +123,7 @@ impl PgenFile {
             counts: Vec::new(),
             counts_stored: false,
             ld: LdRef::default(),
-            cats: Cats::Sparse {
-                n: 0,
-                base: 0,
-                ids: Vec::new(),
-                cats: Vec::new(),
-            },
+            cats: Cats::Sparse(SparseCats::from_parts(0, 0, Vec::new(), Vec::new())),
             patches: Patches::default(),
             phase: Phase::default(),
             dosages: Dosages::default(),
@@ -279,7 +274,11 @@ impl VariantDecoder<'_> {
         let first = self.rec(anchor)?;
         // Only for shard-sized ranges: `madvise` takes the mmap lock for writing and can split
         // VMAs, which hurts when many threads decode small ranges from one mapping.
-        // Status: applied for ranges of >= BLOCK (65536) variants; its benefit is unmeasured.
+        // Applied for ranges of >= BLOCK (65536) variants. Measured on n100k_1Mb (whole-file
+        // decode, 12 interleaved runs each): CPU time identical with and without (0.91 s
+        // both); median wall 1.07 s vs 1.16 s cold-cache and 1.10 s vs 1.17 s warm, within
+        // noise on a loaded host. Kept: on this one file (71,751 variants, just over the threshold) it was not slower; the threshold only guards the
+        // many-small-ranges mmap-lock case, which is not measured here.
         if self.hi - self.lo >= BLOCK
             && let Ok(len) = h.record_bytes(anchor, self.hi)
         {
