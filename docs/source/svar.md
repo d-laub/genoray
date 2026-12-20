@@ -97,16 +97,18 @@ raises `ValueError` rather than being silently ignored:
 | field | `from_vcf` | `from_pgen` | `from_vcf_list` | `from_svar1` |
 |---|---|---|---|---|
 | `concurrent_chroms` | yes | yes | no | yes |
-| `reader_workers` | yes | no | no | no |
-| `overshard` | yes | no | no | no |
+| `reader_workers` | yes | yes | no | no |
+| `overshard` | yes | yes | no | no |
 | `dense_cap` | yes | yes | yes | yes |
 | `merge_threads` | yes | yes | yes | yes |
 | `sample_interval` | yes | yes | yes | yes |
 
-`reader_workers`/`overshard` are sharded-VCF only: `from_pgen` pins a single
-reader per contig because `pgenlib` holds the GIL through genotype decode, so
-sub-contig sharding there is pure overhead, and neither `from_vcf_list` nor
-`from_svar1` shards within a contig at all. `concurrent_chroms` is
+`reader_workers`/`overshard` apply to `from_vcf` and to hardcall-only
+`from_pgen`, which shard each contig across readers. A `from_pgen` run that
+converts dosages plans **one reader plus a processing pool** instead (dense
+dosage records pack on that pool; sharded units pack them serially), unless
+you set `reader_workers` explicitly. Neither `from_vcf_list` nor `from_svar1` shards
+within a contig at all. `concurrent_chroms` is
 unavailable on `from_vcf_list` because that pipeline walks contigs
 sequentially by design.
 
@@ -183,12 +185,9 @@ The two backends behave differently:
 - **VCF** scales well: ~3.9× wall-clock speedup at 32 cores on a chr21 germline
   BCF (1176s → 300s), byte-identical. The VCF path over-decomposes shards
   (factor 4) for work-stealing load balance.
-- **PGEN** sub-contig sharding is **disabled** (`from_pgen` pins a single reader
-  per contig). It is byte-identical but not faster: `pgenlib`'s genotype decode
-  holds the CPython GIL, so shard readers serialize on it, and a reproducible
-  chr21c benchmark measured sharding as net slower than serial (44.9s vs 32.6s)
-  from added coordination overhead. The machinery is retained for re-enablement
-  if a future reader/executor change shifts the bottleneck onto decode.
+- **PGEN** decodes natively in Rust, without the GIL, and shards each contig
+  into byte-balanced units that `threads` decode in parallel. Output is
+  byte-identical at any thread count.
 
 `SparseVar2.from_vcf_list` (merging N single-sample VCFs) does not shard within
 a contig — it already opens one file descriptor per input file per contig.

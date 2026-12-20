@@ -44,6 +44,11 @@ genoray.** If a native decoder is ever written, it must be written from
 
 ## Rejected alternative: a native Rust PGEN decoder
 
+> **Superseded.** A clean-room native decoder (`pgen-codec`) was later built from
+> the PGEN spec and now backs `from_pgen`; see
+> `docs/superpowers/specs/2026-12-19-native-pgen-decoder-design.md` and
+> `pgen-codec/PROVENANCE.md`. The reasoning below records the original decision.
+
 `genoio` (github.com/mancusolab/genoio, MIT) has a from-spec Rust PGEN decoder.
 Its Rust sources contain no reference to plink-ng, pgenlib, Purcell, or Chang,
 and read as independent work — the MIT label appears accurate. It is still not

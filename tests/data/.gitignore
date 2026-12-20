@@ -4,3 +4,9 @@
 !*.py
 !*.txt
 !README.md
+!pgen_native/
+!pgen_native/*.md
+pgen_native/out/
+!pgen_native/*.json
+!pgen_native/manifests/
+!pgen_native/manifests/*.json

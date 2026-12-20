@@ -28,6 +28,10 @@ crc32fast = "1.5"
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"], optional = true }
 half = "2"
+# Native PGEN decoder + its self-referential decoder holder: conversion-only (the query
+# core never reads .pgen), same reasoning as tracing/rust-htslib above.
+pgen-codec = { path = "pgen-codec", optional = true }
+self_cell = { version = "1", optional = true }
 libc = "0.2"
 memmap2 = "0.9.10"
 ndarray = "0.17.2"
@@ -59,6 +63,8 @@ zstd = "0.13"
 dhat = { version = "0.3", optional = true }
 
 [dev-dependencies]
+# Spec-derived PGEN encoder for the native record source's failure-path tests.
+pgen-codec = { path = "pgen-codec", features = ["testenc"] }
 proptest = "1.11.0"
 tempfile = "3.10"
 # auto-initialize only takes effect for test/bench/example targets (dev-dependency
@@ -71,7 +77,7 @@ pyo3 = { version = "0.29", features = ["auto-initialize"] }
 # `conversion` pulls in rust-htslib and gates the VCF→svar2 write/convert
 # pipeline. Off => query-only core (what gvl links as a path-dep).
 default = ["conversion", "extension-module"]
-conversion = ["dep:rust-htslib", "dep:tracing", "dep:tracing-subscriber"]
+conversion = ["dep:rust-htslib", "dep:tracing", "dep:tracing-subscriber", "dep:pgen-codec", "dep:self_cell"]
 extension-module = ["pyo3/extension-module"]
 # abi3 (stable ABI) is opt-in ONLY at wheel-build time (`maturin build --features
 # abi3`) so lint hooks (default features) and `cargo test --no-default-features`
@@ -83,7 +89,7 @@ abi3 = ["pyo3/abi3-py310"]
 dhat-heap = ["dep:dhat"]
 
 [workspace]
-members = ["svar2-codec"]
+members = ["svar2-codec", "pgen-codec"]
 
 # Profiling build: release optimizations + debuginfo so perf/flamegraph symbolize
 # the conversion hot path. Build with:

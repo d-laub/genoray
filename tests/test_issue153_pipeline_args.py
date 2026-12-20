@@ -163,7 +163,7 @@ def test_pgen_still_honours_max_mem_bytes():
             plan=PlanSettings(max_mem_bytes=1 << 30),
             contig_ranges=[(0, 0)],
             dosage_fields=[],
-            readers=[[]],
-            dosage_readers=[[]],
-            sample_perm=[],
+            dosage_paths=[],
+            n_file_samples=1,
+            sample_idx=[],
         )

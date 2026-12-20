@@ -36,7 +36,7 @@ from genoray._svar2 import (
     _ensure_index,
     _find_pvar,
     _normalize_svar2_regions,
-    _open_pgen_readers,
+    _pgen_dosage_paths,
     _pgen_dosage_specs,
     _pgen_sample_selection,
     _probe_vcf_list,
@@ -1167,8 +1167,8 @@ class SparseVar3:
     ) -> int:
         """Convert a PLINK2 PGEN (with its `.pvar`/`.pvar.zst` and `.psam`) to SVAR3.
 
-        Genotypes are read through `pgenlib`, as `SparseVar2.from_pgen`.
-        pgenlib's missing genotype (`-1` from `PGEN.read`) is recorded as
+        Genotypes are decoded natively, as `SparseVar2.from_pgen`.
+        The missing genotype (`-1` from `PGEN.read`) is recorded as
         missing, so `missingness` is `"recorded"`. PGEN is diploid (no
         `ploidy`). Returns the number of out-of-scope (symbolic/breakend)
         ALTs dropped (0 unless `skip_out_of_scope`).
@@ -2530,6 +2530,32 @@ def _vcf_list_job(
     return _Job(samples, flds, contigs, lambda: _vcf_ploidy(paths[0]), run)
 
 
+def _max_tile_records(pvar: Path, contigs: list[str], tile_size: int) -> int | None:
+    """Most `.pvar` records in any single `tile_size` tile of `contigs`.
+
+    The SVAR3 Tiler keeps one open tile's site data resident (dosage runs make
+    that dense), so the PGEN RAM law charges this, not the contig's record
+    count (`None` when no record matches, so the planner falls back to the
+    contig record count rather than charging nothing). Tile = 0-based
+    position // `tile_size`, as the Tiler keys it. Region restriction is
+    ignored, which only over-counts.
+    """
+    import polars as pl
+
+    from genoray._pgen import _scan_pvar
+
+    counts = (
+        _scan_pvar(pvar)
+        .filter(pl.col("#CHROM").is_in(contigs))
+        .group_by("#CHROM", ((pl.col("POS") - 1) // tile_size).alias("tile"))
+        .len()
+        .select(pl.col("len").max())
+        .collect()
+    )
+    top = counts.item()
+    return None if top is None else int(top)
+
+
 def _pgen_job(
     source: str | Path,
     reference: str | Path | None = None,
@@ -2548,7 +2574,7 @@ def _pgen_job(
     """`from_pgen`'s input checks and its writer call (PGEN is diploid)."""
     tuning = resolve_tuning(tuning, "pgen")
     _check_chunk_size(chunk_size)
-    from genoray._pgen import _read_psam
+    from genoray._pgen_meta import _read_psam
 
     _validate_check_ref(check_ref)
     source = Path(source)
@@ -2563,12 +2589,10 @@ def _pgen_job(
     all_psam_samples = [str(x) for x in _read_psam(psam).tolist()]
     if not all_psam_samples:
         raise ValueError(f"No samples found in {psam}.")
-    selected, sample_perm, subset_idx = _pgen_sample_selection(
-        samples, all_psam_samples
-    )
+    selected, sample_idx = _pgen_sample_selection(samples, all_psam_samples)
     dosage_specs, dosage_tuples = _pgen_dosage_specs(dosages)
 
-    contigs, ranges, allele_idx_offsets = _pvar_contig_ranges(pvar)
+    contigs, ranges, n_variants = _pvar_contig_ranges(pvar)
     if not contigs:
         raise ValueError(f"No variants found in {pvar}.")
     region_ranges = _normalize_svar2_regions(
@@ -2583,13 +2607,8 @@ def _pgen_job(
     auto_chunk = _auto_chunk_size(
         len(selected), 2 * 2, n_format_fields=len(dosage_specs)
     )
-    readers, dosage_readers = _open_pgen_readers(
-        source,
-        contigs,
-        all_psam_samples,
-        allele_idx_offsets,
-        subset_idx,
-        dosage_specs,
+    dosage_paths = _pgen_dosage_paths(
+        source, all_psam_samples, n_variants, dosage_specs
     )
     max_mem_bytes = _max_mem_bytes(max_mem)
 
@@ -2627,10 +2646,9 @@ def _pgen_job(
                 ),
                 contig_ranges=ranges,
                 dosage_fields=dosage_tuples,
-                # P = 1: one reader per contig (pool of one), as SVAR2.
-                readers=[pool[0] for pool in readers],
-                dosage_readers=[pool[0] for pool in dosage_readers],
-                sample_perm=sample_perm,
+                dosage_paths=dosage_paths,
+                n_file_samples=len(all_psam_samples),
+                sample_idx=sample_idx,
                 tile_size=tile_size,
                 block_size=block_size,
                 check_ref=check_ref,
@@ -2641,6 +2659,11 @@ def _pgen_job(
                 ilen_prefix=bool(ilen_prefix),
                 tuning=tuning,
                 chunk_size_request=chunk_size,
+                max_tile_records=(
+                    _max_tile_records(pvar, contigs, tile_size)
+                    if dosage_specs
+                    else None
+                ),
             )
 
     return _Job(selected, list(dosage_tuples), contigs, lambda: 2, run)
