@@ -17,15 +17,15 @@ Backend = Literal["vcf", "pgen", "vcf_list", "svar1"]
 # that cannot use it raises rather than being silently ignored -- silent
 # ignoring is the failure mode this whole module exists to remove.
 #
-# `reader_workers`/`overshard` are sharded-VCF only: `from_pgen` pins P=1
-# (pgenlib holds the GIL through decode, so sub-contig sharding is pure
-# overhead) and neither `from_vcf_list` nor `from_svar1` shards within a contig.
+# `reader_workers`/`overshard` apply to the backends that shard within a contig
+# (`from_vcf`, and `from_pgen` with its native GIL-free decoder); neither
+# `from_vcf_list` nor `from_svar1` does.
 # `concurrent_chroms` is unavailable on `from_vcf_list` because that pipeline
 # walks contigs sequentially by design (`orchestrator::run_vcf_list`).
 _ALWAYS = frozenset({"dense_cap", "merge_threads", "sample_interval"})
 _APPLICABLE: dict[Backend, frozenset[str]] = {
     "vcf": _ALWAYS | {"concurrent_chroms", "reader_workers", "overshard"},
-    "pgen": _ALWAYS | {"concurrent_chroms"},
+    "pgen": _ALWAYS | {"concurrent_chroms", "reader_workers", "overshard"},
     "vcf_list": _ALWAYS,
     "svar1": _ALWAYS | {"concurrent_chroms"},
 }
@@ -56,8 +56,8 @@ class Tuning:
     | field | `from_vcf` | `from_pgen` | `from_vcf_list` | `from_svar1` |
     |---|---|---|---|---|
     | `concurrent_chroms` | yes | yes | no | yes |
-    | `reader_workers` | yes | no | no | no |
-    | `overshard` | yes | no | no | no |
+    | `reader_workers` | yes | yes | no | no |
+    | `overshard` | yes | yes | no | no |
     | `dense_cap` | yes | yes | yes | yes |
     | `merge_threads` | yes | yes | yes | yes |
     | `sample_interval` | yes | yes | yes | yes |

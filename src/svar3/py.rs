@@ -520,7 +520,7 @@ pub fn run_svar3_vcf_list_conversion(
 /// Per contig `c`: `.pvar` variant index range `contig_ranges[c]`. The `.pgen` (and one
 /// `.pgen` per dosage field, `dosage_paths` in field order) is memory-mapped and decoded
 /// natively; `n_file_samples` is its `.psam` row count and `sample_idx[o]` the `.psam` row
-/// of output sample `o` (as `SparseVar2.from_pgen`, P = 1: no sub-contig sharding).
+/// of output sample `o` (as `SparseVar2.from_pgen`; a contig is sharded across `reader_workers` decoders).
 /// Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
@@ -597,25 +597,6 @@ pub fn run_svar3_pgen_conversion(
         samples: sample_map,
     } = crate::pgen_native::open_inputs(&pgen_path, &dosage_paths, n_file_samples, &sample_idx)
         .map_err(PyErr::from)?;
-    let sources: Vec<(String, SourceSpec)> = chroms
-        .iter()
-        .zip(&contig_ranges)
-        .map(|(chrom, &(lo, hi))| {
-            let src = SourceSpec::Pgen {
-                pgen_path: pgen_path.clone(),
-                pvar_path: pvar_path.clone(),
-                var_start: lo,
-                var_end: hi,
-                file: Arc::clone(&file),
-                dosage_files: dosage_files.clone(),
-                dosage_paths: dosage_paths.clone(),
-                regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
-                overlap,
-                samples: Arc::clone(&sample_map),
-            };
-            (chrom.clone(), src)
-        })
-        .collect();
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
 
@@ -624,14 +605,10 @@ pub fn run_svar3_pgen_conversion(
             let (_, usable_cores) = cores(max_threads);
             // A contig's `.pvar` index range is its exact record count.
             let max_records = contig_ranges.iter().map(|&(lo, hi)| hi - lo).max();
-            // As SVAR2's PGEN pipeline: one decoder per contig, no
-            // reorder backlog (one producer per contig). `reader_workers` is
-            // pinned to 1 and is not a `Tuning` knob here.
-            let requested = crate::tuning::TuningIn {
-                reader_workers: Some(1),
-                ..tuning.unwrap_or_default()
-            };
-            let (chunk_size, _, sharded) = plan_chunk_and_workers(
+            // As SVAR2's PGEN pipeline: byte-balanced shard units decoded by
+            // `reader_workers` native decoders, with a real reorder backlog.
+            let requested = tuning.unwrap_or_default();
+            let (chunk_size, plan_inputs, sharded) = plan_chunk_and_workers(
                 usable_cores,
                 chroms.len(),
                 samples.len(),
@@ -642,25 +619,50 @@ pub fn run_svar3_pgen_conversion(
                 chunk_size,
                 max_records,
                 crate::budget::RamLaw::PGEN,
-                crate::budget::BacklogGate::Disabled,
-                false,
+                crate::budget::BacklogGate::Enforced,
+                true,
             )?;
-            let concurrent = sharded
-                .concurrent_chroms
-                .clamp(1, crate::budget::PGEN_MAX_CONCURRENT);
+            let concurrent = sharded.concurrent_chroms;
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
+            let partial = requested.resolve(concurrent, sharded.reader_workers);
+            let overshard = partial.overshard();
             let processing_threads = crate::budget::processing_threads_for(
                 usable_cores,
                 concurrent,
                 sharded.reader_workers,
             );
-            let resolved = tuning
-                .unwrap_or_default()
-                .resolve(concurrent, sharded.reader_workers)
-                .with_merge_threads(processing_threads);
+            let resolved = partial.with_merge_threads(processing_threads);
             let processing_threads = resolved.merge_threads;
+            let sources: Vec<(String, SourceSpec)> = chroms
+                .iter()
+                .zip(&contig_ranges)
+                .map(|(chrom, &(lo, hi))| {
+                    let src = SourceSpec::Pgen {
+                        pgen_path: pgen_path.clone(),
+                        pvar_path: pvar_path.clone(),
+                        var_start: lo,
+                        var_end: hi,
+                        file: Arc::clone(&file),
+                        dosage_files: dosage_files.clone(),
+                        dosage_paths: dosage_paths.clone(),
+                        regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
+                        overlap,
+                        samples: Arc::clone(&sample_map),
+                        reader_workers: sharded.reader_workers,
+                        overshard,
+                        pending_budget_bytes,
+                        unit_records,
+                    };
+                    (chrom.clone(), src)
+                })
+                .collect();
             tracing::info!(
                 concurrent_chroms = concurrent,
                 concurrent_chroms_src = src_tag(requested.concurrent_chroms),
+                reader_workers = sharded.reader_workers,
+                reader_workers_src = src_tag(requested.reader_workers),
+                overshard,
                 chunk_size,
                 chunk_size_src = src_tag(chunk_size_request),
                 processing_threads,

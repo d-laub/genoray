@@ -45,8 +45,8 @@ parallel memory architecture.
 /// more shards than workers means an idle worker always has something to
 /// steal. 4 is a starting value to be tuned from benchmark imbalance data.
 ///
-/// VCF-only: PGEN is intentionally NOT over-decomposed here (sub-contig PGEN
-/// sharding is pinned off; see the `SourceSpec::Pgen` branch below).
+/// VCF-only: PGEN sizes its units by bytes (`pgen_shard::plan_pgen_units_by_bytes`)
+/// and reads `overshard` from the tuning, not this constant.
 pub(crate) const OVERSHARD_FACTOR: usize = 4;
 
 /// Which backend a contig's records come from. Everything downstream of
@@ -93,6 +93,15 @@ pub enum SourceSpec {
         /// Output sample `o` is file sample `samples[o]`. One cohort-wide selection,
         /// not per-contig.
         samples: Arc<pgen_codec::reader::SampleMap>,
+        /// Concurrent shard decoders for this contig (planner-resolved).
+        reader_workers: usize,
+        /// Work units per reader when no `unit_records` target applies.
+        overshard: usize,
+        /// Byte ceiling on `shard_exec`'s reorder backlog for this contig.
+        pending_budget_bytes: u64,
+        /// Target records per work unit (`budget::sized_backlog`), or 0 for the
+        /// legacy `UNITS_TARGET_CHUNKS`-chunk sizing.
+        unit_records: u64,
     },
     /// `SparseVar2.from_vcf_list`: N single-sample VCFs with possibly disjoint
     /// site lists, k-way merged into ONE record stream (`VcfListRecordSource`).
@@ -619,12 +628,16 @@ pub(crate) fn spawn_reader(
                         regions,
                         overlap,
                         samples: sample_map,
+                        reader_workers,
+                        overshard,
+                        pending_budget_bytes,
+                        unit_records,
                     } => {
                         let src_paths: Vec<String> = std::iter::once(pgen_path.clone())
                             .chain(dosage_paths.iter().cloned())
                             .collect();
                         // Ownership is by POSITION (see ChunkAssembler::with_reference),
-                        // but the split is by INDEX (plan_pgen_units) -- so read this
+                        // but the split is by INDEX (plan_pgen_units_by_bytes) -- so read this
                         // contig's .pvar positions up front to translate index-range
                         // shards into contiguous, gap-free position ranges. Every
                         // variant (including co-located multiallelic groups sharing a
@@ -640,20 +653,74 @@ pub(crate) fn spawn_reader(
                             }
                         }
                         let n = positions.len();
-                        // Deliberately NOT over-decomposed with `OVERSHARD_FACTOR`
-                        // (VCF-only, see its doc comment). Sub-contig PGEN sharding stays
-                        // pinned off (one shard per contig, byte-identical to the serial
-                        // path); the native decoder holds no GIL, so lifting the pin is a
-                        // planner decision (TODO(Task 12)), not a correctness one.
+                        // Intra-contig sharding is restricted to `Pos` overlap: like
+                        // the VCF path, POS-ownership dedup only reproduces
+                        // `Record`/`Variant` semantics for `Pos`. Those modes are only
+                        // set with an explicit user region and take the single reader.
                         //
-                        // Were it lifted, sharding would still be restricted to `Pos`
-                        // overlap: like the VCF path, POS-ownership dedup only reproduces
-                        // `Record`/`Variant` semantics for `Pos`.
-                        let max_shards = 1usize;
-                        let punits = crate::pgen_shard::plan_pgen_units(
-                            &positions,
-                            max_shards,
-                            crate::normalize::L_MAX,
+                        // Units are balanced by RECORD BYTES (a dense 2-bit record is
+                        // ~N/4 bytes, a sparse one a handful), so a unit's decode cost
+                        // is even and one dense stretch cannot stall the reorder
+                        // frontier. Same unit count as the VCF path.
+                        let punits = if overlap == crate::svar2_view::OverlapMode::Pos && n > 1 {
+                            let n_units = crate::shard::plan_unit_count(
+                                Some(n as u64),
+                                reader_workers,
+                                chunk_size,
+                                overshard,
+                            )
+                            .max(if unit_records > 0 {
+                                usize::try_from(((n as u64).div_ceil(unit_records)).min(
+                                    crate::shard::MAX_UNITS_PER_CONTIG as u64,
+                                ))
+                                .unwrap_or(crate::shard::MAX_UNITS_PER_CONTIG)
+                            } else {
+                                0
+                            });
+                            if n_units > 1 {
+                                // One `records` call per contig touches each 2^16 block
+                                // once (it revalidates a block per call).
+                                let mut recs = Vec::new();
+                                let bad = |e: String| {
+                                    crate::error::ConversionError::Input(format!(
+                                        "{pgen_path}: cannot size records of variants \
+                                         [{var_start}, {var_end}): {e}"
+                                    ))
+                                };
+                                let lo = u32::try_from(var_start).map_err(|e| bad(e.to_string()))?;
+                                let hi = u32::try_from(var_end).map_err(|e| bad(e.to_string()))?;
+                                file.header()
+                                    .records(lo, hi, &mut recs)
+                                    .map_err(|e| bad(e.to_string()))?;
+                                let record_bytes: Vec<u64> =
+                                    recs.iter().map(|r| u64::from(r.len)).collect();
+                                drop(recs);
+                                let target_unit_bytes = if unit_records > 0 {
+                                    let total: u64 = record_bytes.iter().sum();
+                                    (total / n as u64).max(1).saturating_mul(unit_records)
+                                } else {
+                                    0
+                                };
+                                crate::pgen_shard::plan_pgen_units_by_bytes(
+                                    &positions,
+                                    &record_bytes,
+                                    n_units,
+                                    target_unit_bytes,
+                                    crate::normalize::L_MAX,
+                                )
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        tracing::debug!(
+                            chrom = %chr,
+                            reader_workers,
+                            units = punits.len(),
+                            unit_records,
+                            pending_budget_mb = pending_budget_bytes as f64 / 1e6,
+                            "pgen shard plan"
                         );
                         if punits.len() <= 1 {
                             // Single-source fallback: identical to today's behavior.
@@ -700,7 +767,7 @@ pub(crate) fn spawn_reader(
                                 .collect();
                             let totals = crate::shard_exec::run(
                                 units,
-                                processing_threads,
+                                reader_workers,
                                 |unit| {
                                     let source = crate::pgen_native::NativePgenRecordSource::new(
                                         Arc::clone(&file),
@@ -738,7 +805,7 @@ pub(crate) fn spawn_reader(
                                 &tx_dense,
                                 &shard_worker_tids,
                                 &pending_gauge,
-                                u64::MAX,
+                                pending_budget_bytes,
                             )?;
                             report_ref_excluded(&chr, totals.ref_excluded);
                             report_normalized(&chr, totals.normalized_total);

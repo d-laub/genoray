@@ -299,17 +299,18 @@ ignored:
 | field | `from_vcf` | `from_pgen` | `from_vcf_list` | `from_svar1` |
 |---|---|---|---|---|
 | `concurrent_chroms` | yes | yes | no | yes |
-| `reader_workers` | yes | no | no | no |
-| `overshard` | yes | no | no | no |
+| `reader_workers` | yes | yes | no | no |
+| `overshard` | yes | yes | no | no |
 | `dense_cap` | yes | yes | yes | yes |
 | `merge_threads` | yes | yes | yes | yes |
 | `sample_interval` | yes | yes | yes | yes |
 
 Why:
 
-- **`reader_workers`/`overshard` are sharded-VCF only.** `from_pgen` pins
-  `reader_workers=1` and never shards within a contig — `pgenlib` holds the
-  GIL through decode, so sub-contig sharding there is pure overhead. Neither
+- **`reader_workers`/`overshard` apply to `from_vcf` and `from_pgen`.**
+  `from_pgen` shards each contig into byte-balanced units decoded by
+  `reader_workers` native, GIL-free decoders (stores are byte-identical at
+  any thread count). Neither
   `from_vcf_list` (already one file descriptor per input file per contig) nor
   `from_svar1` (no VCF/htslib reader at all) shards within a contig either.
 - **`concurrent_chroms` is unavailable on `from_vcf_list`** because that
@@ -677,8 +678,8 @@ Signature: `from_pgen(out, source, reference=None, *, regions=None, samples=None
   `pgenlib` returns — the same caveat `from_vcf` carries for unphased `GT`.
 - **`progress=False`/`log_level="info"`/`log_filter=None`** — same as
   `from_vcf` (above). `tuning=` accepts `concurrent_chroms`, `dense_cap`,
-  `merge_threads`, `sample_interval`; setting `reader_workers`/`overshard`
-  raises (`from_pgen` pins a single reader per contig — see "Tuning" above).
+  `merge_threads`, `sample_interval`, `reader_workers`, `overshard`
+  (`from_pgen` shards each contig across readers — see "Tuning" above).
 
 ### Conversion from a list of single-sample VCFs
 

@@ -91,13 +91,19 @@ def _call_kwargs(name: str, variant: str, kind: str) -> dict:
     return p
 
 
+# Intra-contig sharding must not change a single byte: 1 thread is the serial
+# plan, 4 and 32 shard each contig across many byte-balanced units.
+@pytest.mark.parametrize("threads", [1, 4, 32])
 @pytest.mark.parametrize(
     "manifest", MANIFESTS, ids=lambda p: p.name.split(".manifest")[0]
 )
-def test_native_store_matches_pgenlib_manifest(manifest: Path, tmp_path: Path) -> None:
+def test_native_store_matches_pgenlib_manifest(
+    manifest: Path, tmp_path: Path, threads: int
+) -> None:
     name, kind, variant = manifest.name.removesuffix(".manifest.json").split(".")
     src = OUT / f"{name}.pgen"
     kw = _call_kwargs(name, variant, kind)
+    kw["threads"] = threads
     out = tmp_path / "store"
     reference = kw.pop("reference")
     if reference is not None:

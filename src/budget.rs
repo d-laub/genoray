@@ -174,9 +174,8 @@ pub enum BacklogGate {
     /// plan must afford. The sharded VCF path (`orchestrator.rs`).
     Enforced,
     /// `shard_exec::run` is handed `u64::MAX`: no backlog ceiling is enforced,
-    /// so no memory is reserved for one. The PGEN path (`orchestrator.rs`),
-    /// which also pins `reader_workers = 1` -- one producer per contig means
-    /// chunks arrive in order and the collector's `PendingBacklog` never fills.
+    /// so no memory is reserved for one. Only sound for a single-producer path
+    /// (no current path uses it since PGEN gained sub-contig sharding).
     ///
     /// Both halves of that matter. Charging nothing here is sound BECAUSE the
     /// path is single-producer; re-enabling PGEN sub-contig sharding while
@@ -355,6 +354,19 @@ pub struct RamLaw {
     /// exactly as it behaved before this field existed.
     pub per_contig_mb: f64,
     pub kappa: f64,
+    /// Per-READER bytes independent of chunk size, in MB: charged `w` times per
+    /// contig as `w * (reader_mb + reader_per_sample_mb * samples)`. `0.0`
+    /// (VCF) leaves the law as it was.
+    pub reader_mb: f64,
+    /// The per-sample part of the per-reader term (see `reader_mb`).
+    pub reader_per_sample_mb: f64,
+}
+
+impl RamLaw {
+    /// MB one reader holds: `reader_mb + reader_per_sample_mb * samples`.
+    fn reader_cost_mb(&self, n_samples: usize) -> f64 {
+        self.reader_mb + self.reader_per_sample_mb * n_samples as f64
+    }
 }
 
 impl RamLaw {
@@ -468,6 +480,8 @@ impl RamLaw {
         per_sample_mb: 0.011017408281198566,
         per_contig_mb: 111.42612019477279,
         kappa: 6.105786273211022,
+        reader_mb: 0.0,
+        reader_per_sample_mb: 0.0,
     };
 
     /// PGEN path, re-fitted 2026-08-08 against the crossed sweep (job
@@ -546,7 +560,7 @@ impl RamLaw {
     /// S=500,000.
     ///
     /// `cc <= 8` is enforced in code, not just documented: `src/lib.rs` clamps
-    /// every planned `concurrent_chroms` to `PGEN_MAX_CONCURRENT` below, so
+    /// every planned `concurrent_chroms` to the (since removed) PGEN knee, so
     /// `cc > 8` was reachable only via a since-removed bench-only sweep
     /// override. The `cc=16` rows exist to give the per-contig slope a lever
     /// arm and sit OUTSIDE the production domain.
@@ -565,36 +579,30 @@ impl RamLaw {
         base_mb: 2696.785976670047,
         per_sample_mb: 0.01575147162905773,
         per_contig_mb: 209.8696589690541,
-        kappa: 2.3847735782388906,
+        // Native-decoder refit (Task 12). `kappa` is retired for PGEN: the old
+        // `kappa * w * chunk_MB` term priced pgenlib's GIL-serialised readers
+        // against a fully-resident chunk (2.38 x 134 MB x 88 readers = 28 GB
+        // predicted at N = 100k, against 0.5 GB measured). Chunk-shaped bytes
+        // are still charged, by `in_flight_budget_bytes` (channel + sized
+        // backlog); what is left per reader is the fitted term below.
+        //
+        // Sweep: n100k corpus (71,755 variants, one contig), `threads = 120`,
+        // `SparseVar3.from_pgen`, peak RSS from `getrusage` (see the Task 12
+        // report). Over `reader_workers` w in {1, 44, 88} at N in
+        // {25k, 50k, 100k} (N by `samples=` subsets of the same file), RSS
+        // grew linearly in w at 2.15 / 3.63 / 5.60 MB per reader. The fit,
+        // per reader, is `a * N/4 + b * carriers + c`; carriers per variant
+        // scale with N at fixed allele-frequency spectrum, so a and b are
+        // collinear on one corpus and are folded into a:
+        //     a ~= 200 B per byte of N/4 (= 5.0e-5 MB per sample), c = 1.2 MB.
+        // That is the tightest line over-predicting all three N (c = 1.13
+        // is the floor), rounded up. n = 9 points + the threads {8, 32, 120}
+        // planner runs (w = 4, 22, 88; RSS 902 / 1238 / 2179 MB).
+        kappa: 0.0,
+        reader_mb: 1.2,
+        reader_per_sample_mb: 5.0e-5,
     };
 }
-
-/// Measured ceiling on useful PGEN contig concurrency: `pgenlib` holds the
-/// GIL through decode, so past this point extra concurrent contigs buy no
-/// wall time while still costing memory. Measured 2026-08-05 on carter-cn-04
-/// (48 CPUs / 64 GB) at
-/// one corpus shape (S=4,000, V=1,000,000, 22 contigs): wall time fell
-/// 31.20 -> 12.81 -> 10.18 s at cc = 1, 4, 8, then stayed within +/-2.4%
-/// through cc = 22 (cc=16->22 was actually +1.8%, slightly worse) while RSS
-/// trends upward (+12.7% cc=8->22, non-monotonically -- it actually falls
-/// 3917->3586 MB from cc=8->11 before rising again to 4416 MB by cc=22) for
-/// no further wall-time benefit. See
-/// docs/superpowers/plans/results/2026-08-05-pgen-ram-law-fit.md. NOT a
-/// guess; if a future pgenlib release drops the GIL through decode,
-/// re-measure before raising it.
-///
-/// CAVEAT: the sweep that produced this value (commit 80b5fd8) ran BEFORE
-/// `processing_threads_for` was wired onto the PGEN path (commit a39ebcb),
-/// so all 12 fitted/measured rows ran under `plan_thread_budget`'s
-/// `processing_threads = 5`, not the shipped `47 - 2*cc` (= 31 at cc=8) merge
-/// tail. Memory is unaffected either way -- both merge-tail consumers
-/// (`merge.rs`'s `TILE_RAM_BUDGET_BYTES`, a whole-stage budget divided by
-/// thread count, and `dense_merge`'s single output buffer split across
-/// threads) are thread-count-flat -- but the wall-time knee above was not
-/// measured under the thread configuration this constant now gates in
-/// production. Re-measure with the shipped tail-pool sizing before trusting
-/// the wall-time numbers precisely, not just the memory ones.
-pub const PGEN_MAX_CONCURRENT: usize = 8;
 
 /// Inputs to the sharded-VCF concurrency plan. Every field is data the caller
 /// already has before opening a single record.
@@ -891,6 +899,7 @@ fn memory_fits_at(
     }
     let per_contig_mb = inp.ram.per_contig_mb
         + inp.ram.kappa * w as f64 * (inp.chunk_bytes as f64 / 1e6)
+        + w as f64 * inp.ram.reader_cost_mb(inp.n_samples)
         + in_flight as f64 / 1e6;
     let needed_mb = baseline_mb + per_contig_mb * cc as f64;
     if budget_mb < needed_mb {
@@ -968,7 +977,9 @@ pub fn derive_chunk_size(
     };
     let (cc, w) = core_bound_shape(inp);
     let baseline_mb = inp.ram.base_mb + inp.ram.per_sample_mb * inp.n_samples as f64;
-    let avail_mb = budget as f64 / 1e6 - baseline_mb - inp.ram.per_contig_mb * cc as f64;
+    let avail_mb = budget as f64 / 1e6
+        - baseline_mb
+        - (inp.ram.per_contig_mb + w as f64 * inp.ram.reader_cost_mb(inp.n_samples)) * cc as f64;
     // MB of RAM per MB of chunk: the readers' working chunks plus the bounded
     // channel and backlog, exactly the chunk-proportional terms of `memory_fits`.
     let mut in_flight = in_flight_budget_bytes(1_000_000, w, inp.backlog);
@@ -1644,7 +1655,10 @@ mod tests {
         // Guards against a placeholder shipping: a zero kappa would make the
         // memory bound vacuous and silently restore the unbounded planning
         // this whole change exists to remove.
-        assert!(RamLaw::PGEN.kappa > 0.0, "kappa must be positive");
+        // kappa is retired for the native decoder; the per-reader term must
+        // be what keeps the bound from going vacuous.
+        assert!(RamLaw::PGEN.reader_mb > 0.0, "per-reader term must be positive");
+        assert!(RamLaw::PGEN.reader_per_sample_mb > 0.0);
         assert!(RamLaw::PGEN.base_mb > 0.0, "baseline must be positive");
         assert!(RamLaw::PGEN.per_sample_mb >= 0.0);
         // The PGEN law FITTED this term (0.0 would mean "not fitted for
@@ -1819,6 +1833,8 @@ mod tests {
                 per_sample_mb: 0.0,
                 per_contig_mb: 500.0,
                 kappa: 0.0,
+                reader_mb: 0.0,
+                reader_per_sample_mb: 0.0,
             },
             backlog: BacklogGate::Enforced,
             units: None,

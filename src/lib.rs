@@ -662,70 +662,47 @@ fn run_pgen_conversion_pipeline(
                 });
             let chunk_bytes = per_variant_bytes * resident_chunk_size as u64;
 
-            // reader_workers = 1: from_pgen pins P = 1, so a contig's demand
-            // is exactly one executor plus one pgenlib reader -- which is
-            // what plan_sharded's `1 + reader_workers` already models.
+            // Intra-contig sharding: `reader_workers` is planner-derived (or
+            // the caller's explicit request), exactly as for sharded VCF. The
+            // native decoder holds no GIL, so there is no concurrency knee.
+            let max_contig_records = costs.values.values().copied().max();
             let requested = tuning.unwrap_or_default();
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
+            let plan_inputs = crate::budget::PlanInputs {
                 usable_cores: available_cores.saturating_sub(1).max(1),
                 n_contigs: jobs.len(),
                 n_samples: samples.len(),
                 chunk_bytes,
                 max_mem_bytes,
                 concurrent_chroms: requested.concurrent_chroms,
-                reader_workers: Some(1),
+                reader_workers: requested.reader_workers,
                 ram: crate::budget::RamLaw::PGEN,
-                // The PGEN path hands `shard_exec::run` `u64::MAX`
-                // (`orchestrator.rs`), so there is no backlog ceiling to
-                // afford -- and with `reader_workers = 1` there is one
-                // producer per contig, so nothing to reorder either (#173).
-                backlog: crate::budget::BacklogGate::Disabled,
-                units: None,
-            });
-            let sharded = match sharded {
+                // A contig now has `reader_workers` producers, so the reorder
+                // backlog is real and `shard_exec::run` is handed its ceiling.
+                backlog: crate::budget::BacklogGate::Enforced,
+                units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
+                    per_variant_bytes,
+                    chunk_size,
+                    max_contig_records,
+                }),
+            };
+            let sharded = match crate::budget::plan_sharded(plan_inputs) {
                 Ok(p) => p,
                 Err(e) => return vec![Err(crate::error::ConversionError::from(e))],
             };
-            // `processing_threads_for` below consumes this final
-            // `concurrent_chroms`, so the merge tail stays sized against what
-            // is actually dispatched.
-            let concurrent_chroms = match requested.concurrent_chroms {
-                // An explicit `concurrent_chroms` is honoured PAST the measured
-                // knee (only warned about): clamping the escape hatch would
-                // make the constant unfalsifiable, which is why the env-var
-                // predecessor of this knob was also applied after the cap.
-                // `max_mem` is the one bound that still refuses it, in
-                // `plan_sharded` -- a hard ceiling, where the knee is a
-                // measured shape.
-                Some(_) => {
-                    let cc = sharded.concurrent_chroms;
-                    if cc > crate::budget::PGEN_MAX_CONCURRENT {
-                        tracing::warn!(
-                            concurrent_chroms = cc,
-                            measured_knee = crate::budget::PGEN_MAX_CONCURRENT,
-                            "explicit concurrent_chroms exceeds the measured \
-                             PGEN concurrency knee; honouring it so the knee \
-                             stays falsifiable, but peak RSS is unmodelled above it"
-                        );
-                    }
-                    cc
-                }
-                // Floored at 1 as well as capped:
-                // `ThreadPoolBuilder::num_threads(0)` means "use the global
-                // default", not "run serially", so a zero here would silently
-                // oversubscribe instead of serializing.
-                None => sharded
-                    .concurrent_chroms
-                    .clamp(1, crate::budget::PGEN_MAX_CONCURRENT),
-            };
+            let concurrent_chroms = sharded.concurrent_chroms;
+            let reader_workers = sharded.reader_workers;
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
+            // `overshard` is read off the partial resolution so the banner and
+            // the shard planner agree on it.
+            let partial = requested.resolve(concurrent_chroms, reader_workers);
+            let overshard = partial.overshard();
             let processing_threads = crate::budget::processing_threads_for(
                 available_cores.saturating_sub(1).max(1),
                 concurrent_chroms,
                 sharded.reader_workers,
             );
-            let resolved = requested
-                .resolve(concurrent_chroms, sharded.reader_workers)
-                .with_merge_threads(processing_threads);
+            let resolved = partial.with_merge_threads(processing_threads);
             tracing::info!(cores = available_cores, "using cores");
             tracing::info!(
                 concurrent_chroms = resolved.concurrent_chroms,
@@ -736,9 +713,10 @@ fn run_pgen_conversion_pipeline(
                 merge_threads_src = resolved.merge_threads_src(),
                 sample_interval = resolved.sample_interval,
                 sample_interval_src = resolved.sample_interval_src(),
-                // No `overshard`/`reader_workers_src`: `from_pgen` pins P=1 and
-                // never shards within a contig, so those knobs are inert here.
                 reader_workers = sharded.reader_workers,
+                reader_workers_src = resolved.reader_workers_src(),
+                overshard = resolved.overshard,
+                overshard_src = resolved.overshard_src(),
                 processing_threads,
                 "pipeline config (PGEN)"
             );
@@ -784,6 +762,10 @@ fn run_pgen_conversion_pipeline(
                                 regions: ranges_by_chrom.get(&chrom).cloned().unwrap_or_default(),
                                 overlap: overlap_mode,
                                 samples: std::sync::Arc::clone(&sample_map),
+                                reader_workers,
+                                overshard,
+                                pending_budget_bytes,
+                                unit_records,
                             },
                             reference_path.as_deref(),
                             &chrom,

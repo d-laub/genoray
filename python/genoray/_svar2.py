@@ -1182,11 +1182,11 @@ class SparseVar2(_BatchQueryMixin, _DecodeMixin, _MutcatMixin, _ClustersMixin):
 
         `tuning`: explicit scheduling knobs (see `Tuning`), replacing the
         old `GENORAY_*` environment variables. `None` (the default) is the
-        same as `Tuning()`: every knob is planner-derived. `from_pgen` pins
-        `reader_workers=1` and never shards within a contig (for now), so
-        setting `tuning.reader_workers` or `tuning.overshard` raises
-        `ValueError`; `concurrent_chroms`, `dense_cap`, `merge_threads`, and
-        `sample_interval` are honoured. A field you do set is honoured or
+        same as `Tuning()`: every knob is planner-derived. `from_pgen` shards
+        each contig into byte-balanced units decoded by `reader_workers`
+        native (GIL-free) decoders; `concurrent_chroms`, `reader_workers`,
+        `overshard`, `dense_cap`, `merge_threads`, and `sample_interval` are
+        honoured. A field you do set is honoured or
         refused -- never silently shrunk -- and is reported in the `pipeline
         config` log line tagged `explicit`; every field left `None` is
         reported tagged `planner`.
