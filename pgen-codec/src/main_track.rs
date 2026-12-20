@@ -133,6 +133,9 @@ fn take_sparse_bufs(out: &mut Cats) -> (Vec<u32>, Vec<u8>) {
 }
 
 fn dense_from(bytes: &[u8], n: u32, out: &mut Cats) -> Result<()> {
+    if let Cats::Dense(g) = out {
+        return g.refill_from_packed(bytes, n);
+    }
     *out = Cats::Dense(Genovec::from_packed(bytes, n)?);
     Ok(())
 }

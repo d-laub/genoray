@@ -45,28 +45,42 @@ impl Genovec {
 
     /// `bytes` is the spec's LE byte packing: `ceil(n/4)` bytes with zero padding bits.
     pub fn from_packed(bytes: &[u8], n: u32) -> Result<Self> {
+        let mut g = Self {
+            words: Vec::new(),
+            n: 0,
+        };
+        g.refill_from_packed(bytes, n)?;
+        Ok(g)
+    }
+
+    /// Like [`Genovec::from_packed`] but reuses this vector's word buffer. On error the
+    /// contents are unspecified (but valid) and `n` is unchanged-or-zero.
+    pub fn refill_from_packed(&mut self, bytes: &[u8], n: u32) -> Result<()> {
+        self.words.clear();
+        self.n = 0;
         if bytes.len() != (n as usize).div_ceil(4) {
             return Err(PgenError::Invalid {
                 what: "genotype vector",
                 detail: format!("{} bytes for {n} samples", bytes.len()),
             });
         }
-        let mut words = Vec::with_capacity(Self::n_words(n));
-        for chunk in bytes.chunks(8) {
+        self.words.extend(bytes.chunks(8).map(|chunk| {
             let mut w = [0u8; 8];
             w[..chunk.len()].copy_from_slice(chunk);
-            words.push(u64::from_le_bytes(w));
-        }
-        let g = Self { words, n };
-        if let Some(last) = g.words.len().checked_sub(1)
-            && g.words[last] & !g.valid_bits(last) != 0
+            u64::from_le_bytes(w)
+        }));
+        self.n = n;
+        if let Some(last) = self.words.len().checked_sub(1)
+            && self.words[last] & !self.valid_bits(last) != 0
         {
+            self.words.clear();
+            self.n = 0;
             return Err(PgenError::Invalid {
                 what: "genotype vector",
                 detail: "nonzero padding bits".into(),
             });
         }
-        Ok(g)
+        Ok(())
     }
 
     pub fn n(&self) -> u32 {
@@ -176,6 +190,22 @@ mod tests {
             Err(PgenError::Invalid { .. })
         ));
         assert_eq!(Genovec::from_packed(&[], 0).unwrap().n(), 0);
+    }
+
+    #[test]
+    fn refill_reuses_and_validates() {
+        let mut g = Genovec::from_packed(&[0xff; 20], 80).unwrap();
+        let cap = g.words.capacity();
+        g.refill_from_packed(&[0b10, 0b01], 6).unwrap();
+        assert_eq!((g.n(), g.words().len()), (6, 1));
+        assert_eq!((g.get(0), g.get(1), g.get(4)), (2, 0, 1));
+        assert_eq!(g.words.capacity(), cap);
+        assert!(g.refill_from_packed(&[0xff, 0x0f], 5).is_err());
+        assert!(g.refill_from_packed(&[0xff], 5).is_err());
+        g.refill_from_packed(&[0xff; 9], 36).unwrap();
+        assert_eq!(g.count(3), 36);
+        g.refill_from_packed(&[], 0).unwrap();
+        assert_eq!(g.n(), 0);
     }
 
     #[test]
