@@ -244,75 +244,100 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
-/// A one-pass index of a contig's `.pvar` rows `[var_start, var_end)`: where each row
-/// starts, so that shards of the contig open readers AT their first row instead of
-/// re-reading the file from the top.
+/// Rows between recorded row-start checkpoints.
+pub const CHECKPOINT_ROWS: usize = 1024;
+
+/// A one-pass index of a contig's `.pvar` rows `[var_start, var_end)`: a row-start
+/// checkpoint every [`CHECKPOINT_ROWS`] rows, so that shards of the contig open readers
+/// near their first row instead of re-reading the file from the top. A reader skips at
+/// most `CHECKPOINT_ROWS - 1` rows and never reads before its contig.
 ///
 /// A plain `.pvar` records file byte offsets (readers seek). A `.pvar.zst` cannot
-/// seek, so the contig's rows are decompressed once into shared memory and readers
-/// cursor into that.
+/// seek: when the caller asks for it (`buffer = true`, i.e. the contig will be
+/// sharded) the contig's rows are decompressed once into shared memory and readers
+/// cursor into that; otherwise no buffer is built and `reader_at` streams from the top
+/// like the single-reader path.
 pub struct PvarContig {
     path: String,
     pos_col: usize,
     ref_col: usize,
     alt_col: usize,
     var_start: usize,
-    /// Start of each scanned row plus the end offset (`n + 1` entries). File offsets
-    /// for plain files, offsets into `mem` for zstd.
-    offsets: Vec<u64>,
+    n_rows: usize,
+    /// Start of rows `0, K, 2K, ...` (relative to `var_start`), plus the end offset when
+    /// `n_rows` is a multiple of K. File offsets for plain files, offsets into `mem`
+    /// for zstd.
+    checkpoints: Vec<u64>,
     mem: Option<Arc<Vec<u8>>>,
 }
 
 impl PvarContig {
     /// Scan rows `[var_start, var_end)` of `path`, returning the index and the 0-based
     /// POS of each row found (shorter than the range if the file ends early).
+    /// `buffer` only matters for `.zst` files.
     pub fn scan(
         path: &str,
         var_start: usize,
         var_end: usize,
+        buffer: bool,
     ) -> Result<(Self, Vec<u32>), ConversionError> {
         let mut r = PvarReader::open(path, var_start)?;
         let zst = path.ends_with(".zst");
+        let keep = zst && buffer;
         let base = if zst { r.consumed } else { 0 };
         let mut mem: Vec<u8> = Vec::new();
-        let mut offsets = Vec::with_capacity(var_end.saturating_sub(var_start) + 1);
+        let mut checkpoints = Vec::new();
         let mut positions = Vec::with_capacity(var_end.saturating_sub(var_start));
-        for _ in var_start..var_end {
-            offsets.push(r.consumed - base);
-            match r.next_variant_capturing(if zst { Some(&mut mem) } else { None })? {
+        for i in 0..var_end.saturating_sub(var_start) {
+            if i % CHECKPOINT_ROWS == 0 {
+                checkpoints.push(r.consumed - base);
+            }
+            match r.next_variant_capturing(if keep { Some(&mut mem) } else { None })? {
                 Some(rec) => positions.push(rec.pos),
-                None => {
-                    offsets.pop();
-                    break;
-                }
+                None => break,
             }
         }
-        offsets.push(r.consumed - base);
+        let n_rows = positions.len();
+        if n_rows % CHECKPOINT_ROWS == 0 && checkpoints.len() == n_rows / CHECKPOINT_ROWS {
+            checkpoints.push(r.consumed - base);
+        }
         let me = Self {
             path: path.to_string(),
             pos_col: r.pos_col,
             ref_col: r.ref_col,
             alt_col: r.alt_col,
             var_start,
-            offsets,
-            mem: zst.then(|| Arc::new(mem)),
+            n_rows,
+            checkpoints,
+            mem: keep.then(|| Arc::new(mem)),
         };
         Ok((me, positions))
     }
 
+    /// Whether this index holds a decompressed copy of the contig.
+    pub fn has_buffer(&self) -> bool {
+        self.mem.is_some()
+    }
+
     /// A reader whose next row is absolute row `abs_row` (within the scanned range, or
-    /// one past its last row). Reads nothing before that row.
+    /// one past its last row). Reads nothing before its contig and skips at most
+    /// `CHECKPOINT_ROWS - 1` rows (a `.zst` contig without a buffer streams from the top
+    /// of the file, as a single reader does).
     pub fn reader_at(&self, abs_row: usize) -> Result<PvarReader, ConversionError> {
         let idx = abs_row
             .checked_sub(self.var_start)
-            .filter(|&i| i < self.offsets.len())
+            .filter(|&i| i <= self.n_rows)
             .ok_or_else(|| {
                 ConversionError::Input(format!(
                     "{}: row {abs_row} is outside the scanned contig rows",
                     self.path
                 ))
             })?;
-        let off = self.offsets[idx];
+        if self.mem.is_none() && self.path.ends_with(".zst") {
+            return PvarReader::open(&self.path, abs_row);
+        }
+        let ck = idx / CHECKPOINT_ROWS;
+        let off = self.checkpoints[ck];
         let lines: Box<dyn BufRead + Send> = match &self.mem {
             Some(m) => {
                 let mut c = Cursor::new(SharedBytes(Arc::clone(m)));
@@ -329,18 +354,64 @@ impl PvarContig {
                 Box::new(BufReader::new(f))
             }
         };
-        Ok(PvarReader {
+        let mut r = PvarReader {
             lines,
             path: self.path.clone(),
             pos_col: self.pos_col,
             ref_col: self.ref_col,
             alt_col: self.alt_col,
-            vidx: abs_row,
+            vidx: self.var_start + ck * CHECKPOINT_ROWS,
             buf: String::new(),
             consumed: off,
             rows_skipped: 0,
-        })
+        };
+        for _ in 0..idx - ck * CHECKPOINT_ROWS {
+            r.buf.clear();
+            if r.read_line()? == 0 {
+                return Err(ConversionError::Input(format!(
+                    "{}: ran out of variants while seeking to row {abs_row}",
+                    self.path
+                )));
+            }
+            r.vidx += 1;
+            r.rows_skipped += 1;
+        }
+        Ok(r)
     }
+}
+
+/// Bytes the decompressed contig buffer can hold for the busiest contig of `max_records`
+/// rows: `0` unless `path` is a `.pvar.zst` that may be sharded (`Pos` overlap).
+pub fn buffer_bytes(
+    path: &str,
+    pos_overlap: bool,
+    max_records: u64,
+) -> Result<u64, ConversionError> {
+    if !(pos_overlap && path.ends_with(".zst")) || max_records == 0 {
+        return Ok(0);
+    }
+    Ok(avg_row_bytes(path)?.saturating_mul(max_records))
+}
+
+/// Average bytes per data row of `path`'s decompressed text, measured over its first
+/// rows (header excluded). Prices the `.pvar.zst` contig buffer. `0` for an empty file.
+pub fn avg_row_bytes(path: &str) -> Result<u64, ConversionError> {
+    const SAMPLE_ROWS: usize = 4096;
+    let mut r = PvarReader::open(path, 0)?;
+    let base = r.consumed;
+    let mut n = 0u64;
+    while (n as usize) < SAMPLE_ROWS {
+        r.buf.clear();
+        if r.read_line()? == 0 {
+            break;
+        }
+        n += 1;
+    }
+    Ok(if n == 0 {
+        0
+    } else {
+        (r.consumed - base).div_ceil(n)
+    })
 }
 
 #[cfg(test)]
@@ -508,13 +579,18 @@ chr1\t7\t.\tC\tCAT
     }
 
     fn check_sharded_second_contig(path: &str) {
-        let (contig, positions) = PvarContig::scan(path, 40, 70).unwrap();
+        let (contig, positions) = PvarContig::scan(path, 40, 70, true).unwrap();
         assert_eq!(positions.len(), 30);
         assert_eq!(positions[0], 999);
         // 3 shards of 10 rows each, plus one empty reader at the end of the contig.
         for start in [40usize, 50, 60, 70] {
             let mut r = contig.reader_at(start).unwrap();
-            assert_eq!(r.rows_skipped(), 0, "reader for row {start} skipped rows");
+            assert!(r.rows_skipped() < CHECKPOINT_ROWS, "reader for row {start}");
+            assert_eq!(
+                r.rows_skipped(),
+                start - 40,
+                "skips from the contig's first row only"
+            );
             assert_eq!(r.current_vidx(), start);
             if start < 70 {
                 let v = r.next_variant().unwrap().unwrap();
@@ -552,8 +628,72 @@ chr1\t7\t.\tC\tCAT
     fn scan_of_short_pvar_truncates_positions() {
         let dir = write_tmp("s.pvar", BODY);
         let (c, pos) =
-            PvarContig::scan(dir.path().join("s.pvar").to_str().unwrap(), 1, 10).unwrap();
+            PvarContig::scan(dir.path().join("s.pvar").to_str().unwrap(), 1, 10, false).unwrap();
         assert_eq!(pos, vec![6, 11]);
         assert!(c.reader_at(3).unwrap().next_variant().unwrap().is_none());
+    }
+
+    /// A deep, many-checkpoint second contig: every reader starts at its row, reads
+    /// nothing before the contig and skips fewer than `CHECKPOINT_ROWS` rows.
+    fn big_body() -> String {
+        let mut b = String::from("#CHROM\tPOS\tID\tREF\tALT\n");
+        for i in 0..1500 {
+            b += &format!("1\t{}\t.\tA\tG\n", 1 + i);
+        }
+        for i in 0..3072 {
+            b += &format!("2\t{}\t.\tC\tT\n", 5000 + i);
+        }
+        b
+    }
+
+    fn check_big(path: &str, buffer: bool) {
+        let (c, pos) = PvarContig::scan(path, 1500, 1500 + 3072, buffer).unwrap();
+        assert_eq!(pos.len(), 3072);
+        assert_eq!(c.has_buffer(), buffer && path.ends_with(".zst"));
+        for off in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 3071, 3072] {
+            let mut r = c.reader_at(1500 + off).unwrap();
+            assert_eq!(r.current_vidx(), 1500 + off);
+            if path.ends_with(".zst") && !buffer {
+                // Streams from the top, as the single reader does.
+                assert_eq!(r.rows_skipped(), 1500 + off);
+            } else {
+                assert!(r.rows_skipped() < CHECKPOINT_ROWS, "off {off}");
+            }
+            match r.next_variant().unwrap() {
+                Some(v) => assert_eq!(v.pos, 4999 + off as u32),
+                None => assert_eq!(off, 3072),
+            }
+        }
+    }
+
+    #[test]
+    fn many_checkpoints_plain_and_zst() {
+        let dir = write_tmp("big.pvar", &big_body());
+        check_big(dir.path().join("big.pvar").to_str().unwrap(), true);
+        let zdir = tempfile::tempdir().unwrap();
+        let p = zdir.path().join("big.pvar.zst");
+        let mut enc =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&p).unwrap(), 3).unwrap();
+        enc.write_all(big_body().as_bytes()).unwrap();
+        enc.finish().unwrap();
+        check_big(p.to_str().unwrap(), true);
+    }
+
+    #[test]
+    fn unsharded_zst_builds_no_buffer() {
+        let zdir = tempfile::tempdir().unwrap();
+        let p = zdir.path().join("big.pvar.zst");
+        let mut enc =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&p).unwrap(), 3).unwrap();
+        enc.write_all(big_body().as_bytes()).unwrap();
+        enc.finish().unwrap();
+        check_big(p.to_str().unwrap(), false);
+    }
+
+    #[test]
+    fn avg_row_bytes_measures_data_rows() {
+        let dir = write_tmp("a.pvar", &big_body());
+        let avg = avg_row_bytes(dir.path().join("a.pvar").to_str().unwrap()).unwrap();
+        assert!((10..=20).contains(&avg), "{avg}");
     }
 }
