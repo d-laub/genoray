@@ -160,30 +160,9 @@ pub fn sized_backlog(inp: &PlanInputs, plan: ShardedPlan) -> (u64, u64) {
     )
 }
 
-/// Whether the path being planned actually runs `shard_exec`'s reorder
-/// frontier -- i.e. whether [`pending_budget_bytes`] is a ceiling that exists.
-///
-/// An explicit discriminator rather than something derived from
-/// [`PlanInputs::ram`]: `RamLaw` is a struct of fitted `f64` coefficients, and
-/// deciding a control-flow question by comparing floats for identity would
-/// break silently the first time a law is refitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BacklogGate {
-    /// `shard_exec::run` is handed [`pending_budget_bytes`], and `Frontier`
-    /// parks producers at that ceiling -- so the ceiling is real memory the
-    /// plan must afford. The sharded VCF path (`orchestrator.rs`).
-    Enforced,
-    /// `shard_exec::run` is handed `u64::MAX`: no backlog ceiling is enforced,
-    /// so no memory is reserved for one. Only sound for a single-producer path
-    /// (no current path uses it since PGEN gained sub-contig sharding).
-    ///
-    /// Both halves of that matter. Charging nothing here is sound BECAUSE the
-    /// path is single-producer; re-enabling PGEN sub-contig sharding while
-    /// still passing `u64::MAX` would make this term under-count real peak
-    /// RSS, which is the one direction that risks an OOM. `debug_assert`ed in
-    /// [`in_flight_budget_bytes`].
-    Disabled,
-}
+// Dosage fields emit `Calls::Dense`, so each PGEN reader's working chunk is
+// really `chunk_bytes`: the law must charge >= 1 chunk per reader.
+const _: () = assert!(RamLaw::PGEN.kappa >= 1.0);
 
 /// Chunk-shaped bytes one contig can hold in flight, for the memory law.
 ///
@@ -191,30 +170,24 @@ pub enum BacklogGate {
 /// hold assembled chunks at the same time, and pricing only the backlog
 /// under-counts real peak RSS:
 ///
-/// - the collector's `PendingBacklog` map: [`pending_budget_bytes`], enforced
-///   only when `gate` is [`BacklogGate::Enforced`] (see that type);
+/// - the collector's `PendingBacklog` map: [`pending_budget_bytes`], a ceiling
+///   `shard_exec::Frontier` enforces on every path;
 /// - `shard_exec`'s bounded result channel `tx_res`, capacity `workers * 2`,
 ///   enforced by the channel itself on BOTH backends;
 /// - each reader's own working chunk -- including the assembled chunk a parked
 ///   producer is holding, since `admit` is called BEFORE `tx_res.send`. That
-///   term is `w` chunks and is already carried by `ram.kappa * w * chunk_MB`
-///   in `plan_sharded`, so it is deliberately NOT repeated here.
+///   term is `w` chunks and is carried by `ram.kappa * w * chunk_MB` in
+///   `plan_sharded` -- `kappa >= 1` for every backend, PGEN included (it
+///   emits `Calls::Dense` chunks whenever dosage fields are requested) -- so
+///   it is deliberately NOT repeated here.
 ///
-/// So this returns the channel capacity, plus the backlog ceiling when one is
-/// enforced. Adding the channel term makes the planner strictly more
-/// conservative; it is not a refit of `RamLaw`'s fitted coefficients, and
-/// neither is gating the backlog term -- the `in_flight` term was added on top
-/// of the fitted laws as deliberate extra conservatism.
-pub fn in_flight_budget_bytes(chunk_bytes: u64, workers: usize, gate: BacklogGate) -> u64 {
-    debug_assert!(
-        gate == BacklogGate::Enforced || workers <= 1,
-        "BacklogGate::Disabled is only sound single-producer; got workers={workers}"
-    );
-    let backlog = match gate {
-        BacklogGate::Enforced => pending_budget_bytes(chunk_bytes),
-        BacklogGate::Disabled => 0,
-    };
-    backlog.saturating_add(chunk_bytes.saturating_mul(2u64.saturating_mul(workers.max(1) as u64)))
+/// So this returns the backlog ceiling plus the channel capacity. The channel
+/// term makes the planner strictly more conservative; it is not a refit of
+/// `RamLaw`'s fitted coefficients -- the `in_flight` term was added on top of
+/// the fitted laws as deliberate extra conservatism.
+pub fn in_flight_budget_bytes(chunk_bytes: u64, workers: usize) -> u64 {
+    pending_budget_bytes(chunk_bytes)
+        .saturating_add(chunk_bytes.saturating_mul(2u64.saturating_mul(workers.max(1) as u64)))
 }
 
 /// Cores available to executors and readers after the merge-tail reserve.
@@ -552,12 +525,19 @@ impl RamLaw {
     /// functional form remains a separate, still-open research question
     /// (see `RamLaw::VCF`'s doc comment).
     ///
-    /// Validity domain: S in {4,000, 32,000, 128,000}, chunk_bytes 3.125-250
-    /// MB, `cc` in {1,4,8,16}, `reader_workers == 1` and `pending == 0` in
-    /// every row, 22 contigs, one node (carter-cn-04), `multiallelic_rate`
-    /// 0.0, no FORMAT/dosage fields (see issue #156). `per_sample_mb` is
-    /// extrapolated ~3.9x beyond the largest measured cohort to reach
-    /// S=500,000.
+    /// Validity domain of `base_mb` / `per_sample_mb` / `per_contig_mb` (the
+    /// pgenlib-era fit, kept because it only ever over-predicts): S in
+    /// {4,000, 32,000, 128,000}, chunk_bytes 3.125-250 MB, `cc` in
+    /// {1,4,8,16}, 22 contigs, one node (carter-cn-04), `multiallelic_rate`
+    /// 0.0, no FORMAT/dosage fields (see issue #156). Those rows ran the
+    /// retired pgenlib reader (`reader_workers == 1`, `pending == 0`); the
+    /// native decoder's per-reader and working-chunk terms are separate
+    /// (`reader_mb`, `reader_per_sample_mb`, `kappa`, below). Validated
+    /// against the native path at S = 1,000,000 (Task 13): measured peak RSS
+    /// is 5.75-9.95 GB for w in {10, 22, 46, 88}, against 22.9-62.3 GB
+    /// predicted -- the law over-predicts 4x or more there, because
+    /// `per_sample_mb` (0.0158 MB/sample) is ~3x the native intercept
+    /// (~5 KB/sample, 5.3 GB at S = 1M).
     ///
     /// `cc <= 8` is enforced in code, not just documented: `src/lib.rs` clamps
     /// every planned `concurrent_chroms` to the (since removed) PGEN knee, so
@@ -579,28 +559,45 @@ impl RamLaw {
         base_mb: 2696.785976670047,
         per_sample_mb: 0.01575147162905773,
         per_contig_mb: 209.8696589690541,
-        // Native-decoder refit (Task 12). `kappa` is retired for PGEN: the old
-        // `kappa * w * chunk_MB` term priced pgenlib's GIL-serialised readers
-        // against a fully-resident chunk (2.38 x 134 MB x 88 readers = 28 GB
-        // predicted at N = 100k, against 0.5 GB measured). Chunk-shaped bytes
-        // are still charged, by `in_flight_budget_bytes` (channel + sized
-        // backlog); what is left per reader is the fitted term below.
+        // Native-decoder terms (Tasks 12 and 13). The old `kappa` priced
+        // pgenlib's GIL-serialised readers against a fully-resident chunk
+        // (2.38 x 134 MB x 88 readers = 28 GB predicted at N = 100k, against
+        // 0.5 GB measured), so Task 12 zeroed it. That left each reader's
+        // working chunk priced nowhere: the native readers decode carriers
+        // sparsely, so hardcall-only runs never show a chunk-sized RSS
+        // (measured at N = 1M, w = 88: chunk_size 268 / 536 / 1072 gave peak
+        // RSS 9.91 / 9.95 / 9.89 GB -- flat), but a run with dosage fields
+        // emits `Calls::Dense` and its working chunk really is
+        // `chunk_bytes` big. `kappa = 1.0` charges exactly one chunk per
+        // reader, the floor that holds in that case; it over-prices the
+        // sparse case, which is the safe direction. (Chunk-shaped bytes are
+        // additionally charged by `in_flight_budget_bytes`: backlog + 2w
+        // channel slots.)
         //
-        // Sweep: n100k corpus (71,755 variants, one contig), `threads = 120`,
-        // `SparseVar3.from_pgen`, peak RSS from `getrusage` (see the Task 12
-        // report). Over `reader_workers` w in {1, 44, 88} at N in
-        // {25k, 50k, 100k} (N by `samples=` subsets of the same file), RSS
-        // grew linearly in w at 2.15 / 3.63 / 5.60 MB per reader. The fit,
-        // per reader, is `a * N/4 + b * carriers + c`; carriers per variant
-        // scale with N at fixed allele-frequency spectrum, so a and b are
-        // collinear on one corpus and are folded into a:
-        //     a ~= 200 B per byte of N/4 (= 5.0e-5 MB per sample), c = 1.2 MB.
-        // That is the tightest line over-predicting all three N (c = 1.13
-        // is the floor), rounded up. n = 9 points + the threads {8, 32, 120}
-        // planner runs (w = 4, 22, 88; RSS 902 / 1238 / 2179 MB).
-        kappa: 0.0,
+        // `reader_mb` / `reader_per_sample_mb` per reader:
+        // N <= 100k (Task 12): n100k corpus (71,755 variants, one contig),
+        // `threads = 120`, over `reader_workers` w in {1, 44, 88} at N in
+        // {25k, 50k, 100k}, RSS grew linearly in w at 2.15 / 3.63 / 5.60 MB
+        // per reader. Per reader, `a * N/4 + b * carriers + c`; carriers per
+        // variant scale with N, so a and b are folded into a:
+        // a ~= 200 B per byte of N/4 (= 5.0e-5 MB per sample), c = 1.2 MB.
+        //
+        // N = 1M (Task 13): n1M corpus (143,220 variants, one contig),
+        // `threads` in {16, 32, 64, 120} -> w in {10, 22, 46, 88}, peak RSS
+        // 5.75 / 6.48 / 7.37 / 9.95 GB, i.e. 37-61 MB per reader (mean 54)
+        // against 51.2 MB from `5.0e-5`: no margin on the per-reader term
+        // itself (the total was saved only by the over-predicting baseline).
+        // Refit to `8.0e-5` (81.2 MB per reader at N = 1M, 1.5x the mean
+        // measured slope, 1.33x the worst; 9.2 MB at N = 100k, 1.64x the
+        // measured 5.6).
+        //
+        // Validity domain of the per-reader terms: N in [25k, 1M], w in
+        // [1, 88], one contig, no dosage fields (the dosage case is covered
+        // by `kappa` by design, not by measurement -- no dosage PGEN corpus
+        // exists at N = 1M). Beyond N = 1M, re-measure.
+        kappa: 1.0,
         reader_mb: 1.2,
-        reader_per_sample_mb: 5.0e-5,
+        reader_per_sample_mb: 8.0e-5,
     };
 }
 
@@ -636,10 +633,6 @@ pub struct PlanInputs {
     pub reader_workers: Option<usize>,
     /// Which backend's fitted peak-RSS law to plan against.
     pub ram: RamLaw,
-    /// Whether this path enforces `shard_exec`'s reorder-backlog ceiling, and
-    /// so has to afford it. Separate from `ram` on purpose -- see
-    /// [`BacklogGate`].
-    pub backlog: BacklogGate,
     /// Work-unit output sizing, so the backlog is charged in bytes of `w`
     /// units (see [`UnitSizing`]). `None` keeps the fixed
     /// [`PENDING_BUDGET_CHUNKS`] backlog.
@@ -854,17 +847,15 @@ pub fn plan_sharded(inp: PlanInputs) -> Result<ShardedPlan, PlanError> {
 ///
 /// `in_flight_MB` is [`in_flight_budget_bytes`], NOT `pending_budget_bytes`:
 /// the `workers * 2` capacity of `shard_exec`'s bounded result channel, plus
-/// the backlog ceiling on the paths that enforce one (`inp.backlog`; see
-/// [`BacklogGate`]). Pricing only the backlog under-counts real peak by up to
-/// `2 * w` chunks per contig, and charging a ceiling the path never enforces
-/// over-counts it by `PENDING_BUDGET_CHUNKS` chunks -- which refuses PGEN
-/// plans that would in fact fit (#173). The readers' own `w` working chunks
-/// stay in the `kappa` term and are not double-counted here.
+/// the backlog ceiling every sharded path enforces. Pricing only the backlog
+/// under-counts real peak by up to `2 * w` chunks per contig. The readers' own
+/// `w` working chunks stay in the `kappa` term and are not double-counted
+/// here.
 fn memory_fits(inp: &PlanInputs, cc: usize, w: usize) -> Result<(), PlanError> {
     // With byte-sized units, ANY rung of the shrink ladder fitting is a fit:
     // `sized_backlog` then picks the largest such rung. Report the error of
     // the smallest rung, the cheapest shape.
-    match inp.units.filter(|_| inp.backlog == BacklogGate::Enforced) {
+    match inp.units {
         None => memory_fits_at(inp, cc, w, None),
         Some(sz) => {
             let mut last = Ok(());
@@ -891,8 +882,8 @@ fn memory_fits_at(
     };
     let budget_mb = budget as f64 / 1e6;
     let baseline_mb = inp.ram.base_mb + inp.ram.per_sample_mb * inp.n_samples as f64;
-    let mut in_flight = in_flight_budget_bytes(inp.chunk_bytes, w, inp.backlog);
-    if let (Some(sz), Some(u), BacklogGate::Enforced) = (inp.units, unit_records, inp.backlog) {
+    let mut in_flight = in_flight_budget_bytes(inp.chunk_bytes, w);
+    if let (Some(sz), Some(u)) = (inp.units, unit_records) {
         // Charge the byte-sized backlog in place of the fixed one.
         let fixed = pending_budget_bytes(inp.chunk_bytes);
         in_flight = in_flight - fixed + unit_backlog_bytes(inp.chunk_bytes, w, sz.unit_bytes(u));
@@ -982,8 +973,8 @@ pub fn derive_chunk_size(
         - (inp.ram.per_contig_mb + w as f64 * inp.ram.reader_cost_mb(inp.n_samples)) * cc as f64;
     // MB of RAM per MB of chunk: the readers' working chunks plus the bounded
     // channel and backlog, exactly the chunk-proportional terms of `memory_fits`.
-    let mut in_flight = in_flight_budget_bytes(1_000_000, w, inp.backlog);
-    if byte_units && inp.backlog == BacklogGate::Enforced {
+    let mut in_flight = in_flight_budget_bytes(1_000_000, w);
+    if byte_units {
         in_flight = in_flight - pending_budget_bytes(1_000_000)
             + unit_backlog_bytes(1_000_000, w, 1_000_000);
     }
@@ -1025,7 +1016,6 @@ mod tests {
             concurrent_chroms: None,
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         }
     }
@@ -1205,7 +1195,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: Some(2),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1234,7 +1223,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: Some(2),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1274,7 +1262,6 @@ mod tests {
             max_mem_bytes: Some(200_000 * 1_000_000),
             reader_workers: Some(2),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1303,7 +1290,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1324,7 +1310,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: Some(5),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1348,7 +1333,6 @@ mod tests {
             max_mem_bytes: Some(64_000 * 1_000_000),
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap_err();
@@ -1375,7 +1359,6 @@ mod tests {
             max_mem_bytes: Some(64_000 * 1_000_000),
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1398,7 +1381,6 @@ mod tests {
             max_mem_bytes: Some(5_000 * 1_000_000),
             reader_workers: Some(2),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap_err();
@@ -1431,7 +1413,6 @@ mod tests {
             max_mem_bytes: Some(1_000_000), // 1 MB -- far below the cohort baseline
             reader_workers: Some(2),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap_err();
@@ -1458,7 +1439,6 @@ mod tests {
             max_mem_bytes: Some(1_200_000_000), // covers baseline (468.28 MB), not per-contig
             reader_workers: Some(16),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap_err();
@@ -1481,7 +1461,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: Some(4),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1506,7 +1485,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: Some(2),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1545,7 +1523,6 @@ mod tests {
             max_mem_bytes: Some(1_200_000_000),
             reader_workers: Some(16),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         };
         assert!(matches!(
@@ -1675,6 +1652,57 @@ mod tests {
         );
     }
 
+    /// Peak RSS measured at N = 1,000,000 on the n1M corpus (Task 13), native
+    /// path, `chunk_size = 536`: `(reader_workers, peak_rss_gb)`.
+    const PGEN_N1M_MEASURED: [(usize, f64); 4] = [(10, 5.75), (22, 6.48), (46, 7.37), (88, 9.95)];
+
+    /// The PGEN law's prediction for one contig at `n` samples, `w` readers.
+    fn pgen_predicted_mb(n: usize, w: usize, chunk_bytes: u64) -> f64 {
+        let law = RamLaw::PGEN;
+        law.base_mb
+            + law.per_sample_mb * n as f64
+            + law.per_contig_mb
+            + w as f64 * (law.kappa * chunk_bytes as f64 / 1e6 + law.reader_cost_mb(n))
+            + in_flight_budget_bytes(chunk_bytes, w) as f64 / 1e6
+    }
+
+    #[test]
+    fn pgen_law_over_predicts_n1m_measurements_by_1_5x() {
+        let chunk_bytes = 536 * (1_000_000 / 4);
+        for (w, gb) in PGEN_N1M_MEASURED {
+            let pred = pgen_predicted_mb(1_000_000, w, chunk_bytes);
+            assert!(pred >= 1.5 * gb * 1e3, "w={w}: {pred} MB < 1.5 x {gb} GB");
+        }
+        // The per-reader term alone must also clear the measured slope
+        // (54 MB/reader at N = 1M) by 1.5x.
+        let per_reader_mb = RamLaw::PGEN.reader_cost_mb(1_000_000);
+        assert!(per_reader_mb >= 1.5 * 54.0, "{per_reader_mb}");
+    }
+
+    #[test]
+    fn pgen_n1m_plan_is_not_throttled_below_the_core_bound() {
+        // 120 cores at N = 1M: with ample memory (200 GB, well under the box's
+        // 1 TB) the readers must equal the core-bound plan -- the 2w in-flight
+        // chunks and kappa working chunks must not bind.
+        let inp = |max_mem_bytes| PlanInputs {
+            concurrent_chroms: None,
+            usable_cores: 120,
+            n_contigs: 1,
+            n_samples: 1_000_000,
+            chunk_bytes: 536 * (1_000_000 / 4),
+            max_mem_bytes,
+            reader_workers: None,
+            ram: RamLaw::PGEN,
+            units: None,
+        };
+        let core_bound = plan_sharded(inp(None)).unwrap().reader_workers;
+        let planned = plan_sharded(inp(Some(200_000_000_000)))
+            .unwrap()
+            .reader_workers;
+        assert_eq!(planned, core_bound);
+        assert!(planned >= 88);
+    }
+
     #[test]
     fn pgen_memory_bound_actually_binds() {
         // A budget that fits the baseline plus two contigs (with headroom to
@@ -1691,7 +1719,7 @@ mod tests {
         // into a "cc=1" test that still looks like it is asserting 2.
         let per_contig_mb = RamLaw::PGEN.per_contig_mb
             + RamLaw::PGEN.kappa * 1.0 * (chunk_bytes as f64 / 1e6)
-            + in_flight_budget_bytes(chunk_bytes, 1, BacklogGate::Disabled) as f64 / 1e6;
+            + in_flight_budget_bytes(chunk_bytes, 1) as f64 / 1e6;
         let budget = ((baseline_mb + 2.5 * per_contig_mb) * 1e6) as u64;
 
         let plan = plan_sharded(PlanInputs {
@@ -1703,55 +1731,10 @@ mod tests {
             max_mem_bytes: Some(budget),
             reader_workers: Some(1),
             ram: RamLaw::PGEN,
-            backlog: BacklogGate::Disabled,
             units: None,
         })
         .unwrap();
         assert_eq!(plan.concurrent_chroms, 2);
-    }
-
-    #[test]
-    fn a_pgen_plan_is_not_charged_for_a_backlog_ceiling_it_never_enforces() {
-        // The PGEN path hands `shard_exec::run` `u64::MAX`, so `Frontier`
-        // enforces no backlog ceiling and none needs to be afforded. Charging
-        // it anyway reserved `PENDING_BUDGET_CHUNKS` (8) chunks per concurrent
-        // contig against a legitimate 2 -- 4x the real result-channel reserve,
-        // which refuses PGEN plans that would in fact run (#173).
-        //
-        // The budget below is exactly baseline + one contig under the
-        // corrected bracket. Planning the SAME inputs with the gate marked
-        // enforced must refuse: that is the over-charge, isolated.
-        let chunk_bytes = 100_000_000u64;
-        let n_samples = 1_000usize;
-        let baseline_mb = RamLaw::PGEN.base_mb + RamLaw::PGEN.per_sample_mb * n_samples as f64;
-        let per_contig_mb = RamLaw::PGEN.per_contig_mb
-            + RamLaw::PGEN.kappa * (chunk_bytes as f64 / 1e6)
-            + RamLaw::PGEN.reader_cost_mb(n_samples)
-            + in_flight_budget_bytes(chunk_bytes, 1, BacklogGate::Disabled) as f64 / 1e6;
-        let budget = ((baseline_mb + per_contig_mb) * 1e6).ceil() as u64;
-        let inp = |backlog| PlanInputs {
-            concurrent_chroms: None,
-            usable_cores: 64,
-            n_contigs: 22,
-            n_samples,
-            chunk_bytes,
-            max_mem_bytes: Some(budget),
-            reader_workers: Some(1),
-            ram: RamLaw::PGEN,
-            backlog,
-            units: None,
-        };
-        assert_eq!(
-            plan_sharded(inp(BacklogGate::Disabled))
-                .expect("a budget sized to the real bracket must plan")
-                .concurrent_chroms,
-            1
-        );
-        assert!(
-            plan_sharded(inp(BacklogGate::Enforced)).is_err(),
-            "the same budget must be short by the backlog ceiling when it IS \
-             enforced -- otherwise this test is not measuring the over-charge"
-        );
     }
 
     #[test]
@@ -1773,7 +1756,6 @@ mod tests {
             max_mem_bytes: Some(1_000_000),
             reader_workers: Some(1),
             ram: RamLaw::PGEN,
-            backlog: BacklogGate::Disabled,
             units: None,
         })
         .unwrap_err();
@@ -1840,7 +1822,6 @@ mod tests {
                 reader_mb: 0.0,
                 reader_per_sample_mb: 0.0,
             },
-            backlog: BacklogGate::Enforced,
             units: None,
         };
         let doubled = PlanInputs {
@@ -1888,42 +1869,13 @@ mod tests {
         // added here -- they live in the planner's `kappa * w` term.
         //   w=3:  8*10MB + 2*3*10MB  =  80 +  60 = 140 MB
         //   w=16: 8*10MB + 2*16*10MB =  80 + 320 = 400 MB
-        assert_eq!(
-            in_flight_budget_bytes(10_000_000, 3, BacklogGate::Enforced),
-            140_000_000
-        );
-        assert_eq!(
-            in_flight_budget_bytes(10_000_000, 16, BacklogGate::Enforced),
-            400_000_000
-        );
+        assert_eq!(in_flight_budget_bytes(10_000_000, 3), 140_000_000);
+        assert_eq!(in_flight_budget_bytes(10_000_000, 16), 400_000_000);
         // Never cheaper than the backlog ceiling alone, even at w=0.
         assert_eq!(
-            in_flight_budget_bytes(10_000_000, 0, BacklogGate::Enforced),
+            in_flight_budget_bytes(10_000_000, 0),
             100_000_000,
             "workers floors at 1"
-        );
-    }
-
-    #[test]
-    fn a_disabled_backlog_gate_charges_only_the_result_channel() {
-        // The PGEN path passes `u64::MAX` as `pending_budget_bytes`
-        // (`orchestrator.rs`), so no backlog ceiling exists to pay for -- but
-        // `tx_res` is bounded by the channel itself on every path, so that
-        // half stays (#173).
-        //   enforced, w=1: 8*10MB + 2*1*10MB = 80 + 20 = 100 MB
-        //   disabled, w=1:          2*1*10MB =       20 =  20 MB
-        assert_eq!(
-            in_flight_budget_bytes(10_000_000, 1, BacklogGate::Disabled),
-            20_000_000
-        );
-        assert_eq!(
-            in_flight_budget_bytes(10_000_000, 1, BacklogGate::Enforced),
-            100_000_000
-        );
-        // Still floors `workers` at 1: a zero must not zero the channel term.
-        assert_eq!(
-            in_flight_budget_bytes(10_000_000, 0, BacklogGate::Disabled),
-            20_000_000
         );
     }
 
@@ -1944,7 +1896,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1968,7 +1919,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -1991,7 +1941,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -2004,7 +1953,6 @@ mod tests {
             max_mem_bytes: Some(1_200_000_000),
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap();
@@ -2026,7 +1974,6 @@ mod tests {
             max_mem_bytes: None,
             reader_workers: Some(24),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         };
         assert_eq!(plan_sharded(inp).unwrap().reader_workers, 24);
@@ -2057,7 +2004,6 @@ mod tests {
             max_mem_bytes: Some(1_000_000),
             reader_workers: None,
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: None,
         })
         .unwrap_err();
@@ -2089,7 +2035,6 @@ mod tests {
                 max_mem_bytes: Some(budget_mb * 1_000_000),
                 reader_workers: None,
                 ram: RamLaw::VCF,
-                backlog: BacklogGate::Enforced,
                 units: None,
             };
             // One MB under the published floor must refuse...
@@ -2116,7 +2061,6 @@ mod tests {
             concurrent_chroms: Some(1),
             reader_workers: Some(16),
             ram: RamLaw::VCF,
-            backlog: BacklogGate::Enforced,
             units: Some(UnitSizing {
                 per_variant_bytes,
                 chunk_size: 1_000,
@@ -2149,7 +2093,7 @@ mod tests {
             i.max_mem_bytes = Some(u64::MAX / 2);
             let w = 16;
             let fixed = pending_budget_bytes(i.chunk_bytes);
-            let infl = in_flight_budget_bytes(i.chunk_bytes, w, i.backlog) - fixed
+            let infl = in_flight_budget_bytes(i.chunk_bytes, w) - fixed
                 + unit_backlog_bytes(i.chunk_bytes, w, 250_000 * u);
             (i.ram.base_mb
                 + i.ram.per_sample_mb * i.n_samples as f64

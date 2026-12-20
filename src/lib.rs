@@ -316,7 +316,6 @@ fn run_conversion_pipeline(
                 ram: crate::budget::RamLaw::VCF,
                 // The sharded VCF path hands `shard_exec::run` a real
                 // `pending_budget_bytes`, so the plan must afford that ceiling.
-                backlog: crate::budget::BacklogGate::Enforced,
                 units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
                     per_variant_bytes,
                     chunk_size,
@@ -678,7 +677,6 @@ fn run_pgen_conversion_pipeline(
                 ram: crate::budget::RamLaw::PGEN,
                 // A contig now has `reader_workers` producers, so the reorder
                 // backlog is real and `shard_exec::run` is handed its ceiling.
-                backlog: crate::budget::BacklogGate::Enforced,
                 units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
                     per_variant_bytes,
                     chunk_size,

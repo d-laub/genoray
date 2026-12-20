@@ -170,7 +170,6 @@ fn plan_chunk_and_workers(
     max_chunk: usize,
     max_contig_records: Option<usize>,
     ram: crate::budget::RamLaw,
-    backlog: crate::budget::BacklogGate,
     byte_units: bool,
 ) -> Result<(usize, crate::budget::PlanInputs, crate::budget::ShardedPlan), crate::budget::PlanError>
 {
@@ -183,7 +182,6 @@ fn plan_chunk_and_workers(
         concurrent_chroms: requested.concurrent_chroms,
         reader_workers: requested.reader_workers,
         ram,
-        backlog,
         units: None,
     };
     let chunk_size = requested_chunk.unwrap_or_else(|| {
@@ -298,7 +296,6 @@ pub fn run_svar3_conversion(
                 chunk_size,
                 max_contig_records,
                 crate::budget::RamLaw::VCF,
-                crate::budget::BacklogGate::Enforced,
                 true,
             )?;
             let tuning = requested.resolve(sharded.concurrent_chroms, sharded.reader_workers);
@@ -619,7 +616,6 @@ pub fn run_svar3_pgen_conversion(
                 chunk_size,
                 max_records,
                 crate::budget::RamLaw::PGEN,
-                crate::budget::BacklogGate::Enforced,
                 true,
             )?;
             let concurrent = sharded.concurrent_chroms;
@@ -2036,7 +2032,6 @@ mod tests {
                 25_000,
                 Some(15_000_000),
                 crate::budget::RamLaw::VCF,
-                crate::budget::BacklogGate::Enforced,
                 true,
             )
         };
