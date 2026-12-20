@@ -597,6 +597,7 @@ pub(crate) fn spawn_reader(
                                 &shard_worker_tids,
                                 &pending_gauge,
                                 pending_budget_bytes,
+                                None,
                             )?;
                             report_ref_excluded(&chr, totals.ref_excluded);
                             report_normalized(&chr, totals.normalized_total);
@@ -784,6 +785,19 @@ pub(crate) fn spawn_reader(
                                     }
                                 })
                                 .collect();
+                            // Dosage records are dense O(samples): one pool shared by all
+                            // workers packs them, as the single-reader path's pool does.
+                            let shard_pack_pool = if dosage_paths.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    rayon::ThreadPoolBuilder::new()
+                                        .num_threads(processing_threads.max(1))
+                                        .thread_name(|i| format!("pack-{}", i))
+                                        .build()
+                                        .expect("build shard pack pool"),
+                                )
+                            };
                             let totals = crate::shard_exec::run(
                                 units,
                                 reader_workers,
@@ -825,6 +839,7 @@ pub(crate) fn spawn_reader(
                                 &shard_worker_tids,
                                 &pending_gauge,
                                 pending_budget_bytes,
+                                shard_pack_pool.as_ref(),
                             )?;
                             report_ref_excluded(&chr, totals.ref_excluded);
                             report_normalized(&chr, totals.normalized_total);

@@ -385,6 +385,10 @@ pub struct ShardTotals {
 /// owns the reorder buffer's head, so the backlog can shrink instead of
 /// growing without limit. Pass `u64::MAX` to disable the gate.
 ///
+/// `pack_pool`, when given, is ONE rayon pool shared by every worker for
+/// intra-chunk presence packing (dense O(samples) records, i.e. dosage runs);
+/// `None` packs serially per worker.
+///
 /// Returns the [`ShardTotals`] (summed `dropped_out_of_scope`, `ref_excluded`,
 /// and `normalized_total`) across every unit, or the first error encountered
 /// (context-decorated).
@@ -399,6 +403,7 @@ pub fn run<F, G>(
     worker_tids: &Mutex<Vec<i32>>,
     pending_gauge: &Arc<crate::monitor::PendingGauge>,
     pending_budget_bytes: u64,
+    pack_pool: Option<&rayon::ThreadPool>,
 ) -> Result<ShardTotals, ConversionError>
 where
     F: Fn(&WorkUnit) -> Result<ChunkAssembler, ConversionError> + Sync,
@@ -498,7 +503,7 @@ where
                             if cancel.load(Ordering::Relaxed) {
                                 return;
                             }
-                            match asm.read_next_chunk(chunk_size, local, None) {
+                            match asm.read_next_chunk(chunk_size, local, pack_pool) {
                                 Ok(Some(chunk)) => {
                                     // Park if the backlog is over budget and this unit is not the
                                     // head. See `Frontier` for the deadlock argument.
@@ -1252,6 +1257,7 @@ mod tests {
                     &worker_tids,
                     &gauge,
                     pending_budget_bytes,
+                    None,
                 );
                 let _ = result_tx.send(res);
             });
