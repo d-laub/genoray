@@ -25,13 +25,11 @@ from ._var_ranges import var_counts, var_indices
 from .exprs import ILEN, _symbolic_ilen, is_biallelic
 
 V_IDX_TYPE = np.uint32
+"""Dtype for PGEN variant indices (uint32). This determines the maximum number of unique variants in a file."""
 
 
 def _u32(idxs: NDArray) -> NDArray[np.uint32]:
     return np.ascontiguousarray(idxs, dtype=np.uint32)
-
-
-"""Dtype for PGEN variant indices (uint32). This determines the maximum number of unique variants in a file."""
 
 
 _GenosBase = make_array_mode("Genos", np.int32, 3, genos=True)
@@ -798,7 +796,13 @@ class PGEN:
         Returns:
             int: Memory required per variant in bytes.
         """
-        return mode.nbytes_per_variant(self.n_samples, self.ploidy)
+        mem = mode.nbytes_per_variant(self.n_samples, self.ploidy)
+        if not isinstance(self._s_idx, slice):
+            # Kept from the pgenlib-backed reader so chunk sizes are unchanged: that reader
+            # re-ordered subsets with a copy. The native reader does not, so this is merely
+            # conservative.
+            mem *= 2
+        return mem
 
     def _read_genos(self, var_idxs: NDArray[V_IDX_TYPE]) -> Genos:
         out = np.empty(
@@ -815,9 +819,16 @@ class PGEN:
         return cast(Dosages, out)
 
     def _read_genos_dosages(self, var_idxs: NDArray[V_IDX_TYPE]) -> GenosDosages:
-        genos = self._read_genos(var_idxs)
-        dosages = self._read_dosages(var_idxs)
-        return cast(GenosDosages, (genos, dosages))
+        if self._dose_pgen is not self._geno_pgen:
+            genos = self._read_genos(var_idxs)
+            dosages = self._read_dosages(var_idxs)
+            return cast(GenosDosages, (genos, dosages))
+        n = len(var_idxs)
+        genos = np.empty((n, self.n_samples * self.ploidy), dtype=Genos._dtype)
+        dosages = np.empty((n, self.n_samples), dtype=Dosages._dtype)
+        self._geno_pgen.read_list(_u32(var_idxs), genos, None, dosages)
+        genos = genos.reshape(n, self.n_samples, self.ploidy).transpose(1, 2, 0)
+        return cast(GenosDosages, (genos, dosages.transpose(1, 0)))
 
     def _read_genos_phasing(self, var_idxs: NDArray[V_IDX_TYPE]) -> GenosPhasing:
         genos = np.empty(
@@ -837,9 +848,20 @@ class PGEN:
     def _read_genos_phasing_dosages(
         self, var_idxs: NDArray[V_IDX_TYPE]
     ) -> GenosPhasingDosages:
-        genos_phasing = self._read_genos_phasing(var_idxs)
-        dosages = self._read_dosages(var_idxs)
-        return cast(GenosPhasingDosages, (*genos_phasing, dosages))
+        if self._dose_pgen is not self._geno_pgen:
+            genos_phasing = self._read_genos_phasing(var_idxs)
+            dosages = self._read_dosages(var_idxs)
+            return cast(GenosPhasingDosages, (*genos_phasing, dosages))
+        n = len(var_idxs)
+        genos = np.empty((n, self.n_samples * self.ploidy), dtype=Genos._dtype)
+        phasing = np.empty((n, self.n_samples), dtype=Phasing._dtype)
+        dosages = np.empty((n, self.n_samples), dtype=Dosages._dtype)
+        self._geno_pgen.read_list(_u32(var_idxs), genos, phasing, dosages)
+        genos = genos.reshape(n, self.n_samples, self.ploidy).transpose(1, 2, 0)
+        return cast(
+            GenosPhasingDosages,
+            (genos, phasing.transpose(1, 0), dosages.transpose(1, 0)),
+        )
 
     def _reader_for(self, mode: type, include_dosages: bool = True) -> Callable:
         """Map a mode class to its bound ``_read_*`` method."""

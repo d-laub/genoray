@@ -52,16 +52,16 @@ def test_sample_subset_follows_given_order():
 def test_errors():
     ns = _n_samples()
     r = PgenReader(str(PGEN), ns)
-    with pytest.raises(IndexError):
+    with pytest.raises(RuntimeError):
         _read(r, [r.get_variant_ct()], ns)
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError):
         r.set_samples(np.array([0, 0], dtype=np.uint32))
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError):
         _read(r, [0], ns - 1)  # wrong buffer width
-    with pytest.raises(OSError):
+    with pytest.raises(RuntimeError):
         PgenReader(str(PGEN) + ".nope", ns)
     r.close()
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError):
         _read(r, [0], ns)
 
 

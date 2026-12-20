@@ -15,20 +15,19 @@
 use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1};
 use pgen_codec::PgenError;
 use pgen_codec::reader::{DecodedVariant, PgenFile, SampleMap, Want};
-use pyo3::exceptions::{PyIndexError, PyOSError, PyValueError};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
 
 /// Two requested variants closer than this share one decoder (decoding the variants between
 /// them is cheaper than re-priming LD state); farther apart start a fresh decoder.
-const MAX_GAP: u32 = 32;
+const MAX_GAP: u32 = 8;
 
+/// pgenlib raises `RuntimeError` for every failure (missing file, bad header, bad index);
+/// keep that.
 fn to_py(e: PgenError) -> PyErr {
-    match e {
-        PgenError::Io(e) => PyOSError::new_err(e.to_string()),
-        e => PyValueError::new_err(e.to_string()),
-    }
+    PyRuntimeError::new_err(e.to_string())
 }
 
 /// Output buffers for one read. Row `i` of each is the `i`-th requested variant.
@@ -78,8 +77,8 @@ fn read_list(file: &PgenFile, samples: &SampleMap, idxs: &[u32], mut out: Out<'_
     };
     let n_vars = file.header().n_variants();
     if let Some(&bad) = idxs.iter().find(|&&v| v >= n_vars) {
-        return Err(PyIndexError::new_err(format!(
-            "variant index {bad} out of range for a file with {n_vars} variants"
+        return Err(PyRuntimeError::new_err(format!(
+            "variant index too large ({bad}; only {n_vars} in file)"
         )));
     }
     // Rows in ascending variant order; ties keep request order so repeats are adjacent.
@@ -97,11 +96,14 @@ fn read_list(file: &PgenFile, samples: &SampleMap, idxs: &[u32], mut out: Out<'_
             end += 1;
         }
         let hi = idxs[order[end - 1]] + 1;
-        let mut dec = file.decoder(lo, hi, samples, want).map_err(to_py)?;
+        let mut dec = file
+            .decoder(lo, hi, samples, want)
+            .map_err(to_py)?
+            .skip_calls(out.genos.is_none() && out.phase.is_none());
         let mut v = lo;
         while k < end {
             if !dec.next_variant(None, &mut dv).map_err(to_py)? {
-                return Err(PyValueError::new_err("PGEN decoder ended early"));
+                return Err(PyRuntimeError::new_err("PGEN decoder ended early"));
             }
             while k < end && idxs[order[k]] == v {
                 write_row(&dv, n_out, order[k], &mut out);
@@ -125,7 +127,7 @@ impl PyPgenReader {
         let f = self
             .file
             .as_ref()
-            .ok_or_else(|| PyValueError::new_err("PgenReader is closed"))?;
+            .ok_or_else(|| PyRuntimeError::new_err("PgenReader is closed"))?;
         Ok((Arc::clone(f), Arc::clone(&self.samples)))
     }
 }
@@ -136,6 +138,15 @@ impl PyPgenReader {
     #[new]
     fn new(path: &str, n_samples: u32) -> PyResult<Self> {
         let file = PgenFile::open(Path::new(path), None, n_samples).map_err(to_py)?;
+        if file
+            .header()
+            .needs_external_allele_counts()
+            .map_err(to_py)?
+        {
+            return Err(PyRuntimeError::new_err(
+                "PgenReader: multiallelic variants present, but allele_idx_offsets not provided",
+            ));
+        }
         Ok(Self {
             file: Some(Arc::new(file)),
             n_file_samples: n_samples,
@@ -246,6 +257,50 @@ impl PyPgenReader {
         })
     }
 
+    /// One pass for any combination of outputs: `genos` `(n, 2 * n_samples)` int32,
+    /// `phasepresent` `(n, n_samples)` bool, `dosages` `(n, n_samples)` float32. Each may be
+    /// `None`; they are all filled from a single decode of the file.
+    #[pyo3(signature = (var_idxs, genos=None, phasepresent=None, dosages=None))]
+    fn read_list<'py>(
+        &self,
+        py: Python<'py>,
+        var_idxs: PyReadonlyArray1<'py, u32>,
+        genos: Option<&Bound<'py, PyArray2<i32>>>,
+        phasepresent: Option<&Bound<'py, PyArray2<bool>>>,
+        dosages: Option<&Bound<'py, PyArray2<f32>>>,
+    ) -> PyResult<()> {
+        let (file, samples) = self.parts()?;
+        let n_out = samples.n_out() as usize;
+        let idxs = var_idxs.as_slice()?;
+        let mut g = genos.map(|a| a.try_readwrite()).transpose()?;
+        let mut p = phasepresent.map(|a| a.try_readwrite()).transpose()?;
+        let mut d = dosages.map(|a| a.try_readwrite()).transpose()?;
+        let g = g.as_mut().map(|a| a.as_slice_mut()).transpose()?;
+        let p = p.as_mut().map(|a| a.as_slice_mut()).transpose()?;
+        let d = d.as_mut().map(|a| a.as_slice_mut()).transpose()?;
+        if let Some(g) = &g {
+            check_len(g.len(), idxs.len(), 2 * n_out)?;
+        }
+        if let Some(p) = &p {
+            check_len(p.len(), idxs.len(), n_out)?;
+        }
+        if let Some(d) = &d {
+            check_len(d.len(), idxs.len(), n_out)?;
+        }
+        py.detach(|| {
+            read_list(
+                &file,
+                &samples,
+                idxs,
+                Out {
+                    genos: g,
+                    phase: p,
+                    dosage: d,
+                },
+            )
+        })
+    }
+
     /// Release the file mapping. Further reads raise.
     fn close(&mut self) {
         self.file = None;
@@ -254,7 +309,7 @@ impl PyPgenReader {
 
 fn check_len(got: usize, n: usize, width: usize) -> PyResult<()> {
     if got != n * width {
-        return Err(PyValueError::new_err(format!(
+        return Err(PyRuntimeError::new_err(format!(
             "output buffer has {got} elements, expected {n} x {width}"
         )));
     }
