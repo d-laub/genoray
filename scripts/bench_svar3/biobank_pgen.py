@@ -17,8 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
 import resource
 import subprocess
 import sys
@@ -26,16 +24,11 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-_TRAILING_INDEX = re.compile(r"[-_]\d+$")
-_CONTIG_SUFFIX = re.compile(r"^(read|lw3|exec|cw|samp|chrom|svar3-contig)-.*$")
-
-
-def thread_group(comm: str) -> str:
-    """Collapse a thread name to its group, e.g. ``svar3-enc-17`` -> ``svar3-enc``."""
-    m = _CONTIG_SUFFIX.match(comm)
-    if m:
-        return m.group(1)
-    return _TRAILING_INDEX.sub("", comm)
+from scripts.bench_svar3.biobank_convert import (
+    _dir_bytes,
+    _read_threads,
+    thread_group,
+)
 
 
 def _child(a: argparse.Namespace) -> None:
@@ -52,31 +45,6 @@ def _child(a: argparse.Namespace) -> None:
         chunk_size=a.chunk_size,
         log_level="info",
     )
-
-
-def _read_threads(pid: int) -> dict[int, tuple[str, float]]:
-    """Map tid -> (comm, cpu seconds) for every live thread of `pid`."""
-    tick = os.sysconf("SC_CLK_TCK")
-    out: dict[int, tuple[str, float]] = {}
-    base = Path(f"/proc/{pid}/task")
-    try:
-        tids = [int(p.name) for p in base.iterdir()]
-    except OSError:
-        return out
-    for tid in tids:
-        try:
-            stat = (base / str(tid) / "stat").read_text()
-            comm = (base / str(tid) / "comm").read_text().strip()
-        except OSError:
-            continue  # thread exited
-        # fields after the ')' closing comm: state is [0]; utime/stime are [11]/[12]
-        rest = stat.rsplit(")", 1)[1].split()
-        out[tid] = (comm, (int(rest[11]) + int(rest[12])) / tick)
-    return out
-
-
-def _dir_bytes(path: Path) -> int:
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
 def main(argv: list[str] | None = None) -> dict:
@@ -105,7 +73,15 @@ def main(argv: list[str] | None = None) -> dict:
     cpu: dict[int, tuple[str, float]] = {}
     with open(log_path, "w") as log:
         proc = subprocess.Popen(
-            [sys.executable, __file__, *args, "--child"], stdout=log, stderr=log
+            [
+                sys.executable,
+                "-m",
+                "scripts.bench_svar3.biobank_pgen",
+                *args,
+                "--child",
+            ],
+            stdout=log,
+            stderr=log,
         )
         while proc.poll() is None:
             cpu.update(_read_threads(proc.pid))
