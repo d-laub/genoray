@@ -45,3 +45,15 @@ what differed.
 
 `FINDINGS.md` records the black-box answers (allele order, phase track, dosage semantics,
 half-calls, plink2 limits) with the fixture that demonstrates each.
+
+## Extra flags
+
+- `--write-params`: (re)write `manifests/params.json` (exactly the arguments each store write used: sample
+  subsets, regions, dosage fields, `no_reference`/`reference`, `overwrite`, `threads`, `max_mem`) without
+  writing stores. `--write-manifests` writes it too.
+- `--check-determinism` (one-off, not in the default run): for `two_contigs`, `multiallelic`, `dosage_ds`
+  rewrites the SVAR2 and SVAR3 `full` stores with `threads=1`, `threads=4`, `threads=1 chunk_size=64` and
+  `threads=4 chunk_size=64 max_mem=4GiB` and compares to the committed manifests. **Result: all 24 writes
+  matched the committed manifests byte-for-byte**, i.e. output is independent of thread count and chunking.
+- plink2 is pinned to `==2.0.0a.6.9` in `pixi.toml`; `fixtures.sha256.json` records the version under
+  `_plink2`. The default run warns (and skips the drift failure) if a different plink2 is running.

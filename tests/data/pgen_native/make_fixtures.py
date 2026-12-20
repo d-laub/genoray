@@ -37,6 +37,7 @@ HERE = Path(__file__).parent
 OUT = HERE / "out"
 MANIFESTS = HERE / "manifests"  # committed: the parity oracle
 FIXTURE_SHA = HERE / "fixtures.sha256.json"  # committed
+PARAMS = MANIFESTS / "params.json"  # committed
 FIXTURE_SUFFIXES = (".pgen", ".pvar", ".zst", ".psam", ".bed", ".bim", ".fam")
 SEED = 20261219
 BASES = "ACGT"
@@ -871,16 +872,35 @@ def drop_key(obj, dotted: str):
         cur.pop(last, None)
 
 
-def write_store(kind: str, src: Path, out: Path, kw: dict) -> None:
+def write_store(
+    kind: str, src: Path, out: Path, kw: dict, *, threads=None, max_mem=None, **extra
+) -> None:
+    """The pgenlib-path store write. Keep STORE_FIXED (recorded in params.json) in sync."""
     import genoray
 
     if kind == "svar2":
         genoray.SparseVar2.from_pgen(
-            out, src, no_reference=True, overwrite=True, log_level="error", **kw
+            out,
+            src,
+            no_reference=True,
+            overwrite=True,
+            threads=threads,
+            max_mem=max_mem,
+            log_level="error",
+            **kw,
+            **extra,
         )
     else:
         genoray.SparseVar3.from_pgen(
-            out, src, None, overwrite=True, log_level="error", **kw
+            out,
+            src,
+            None,
+            overwrite=True,
+            threads=threads,
+            max_mem=max_mem,
+            log_level="error",
+            **kw,
+            **extra,
         )
 
 
@@ -959,21 +979,101 @@ def run_stores(fx, d, src, psam_ids, pos, chrom, report, dose_pgen) -> dict:
     return {"vol": vols, "done": done, "skipped": skipped}
 
 
+def manifest_of(root: Path, volatile: dict) -> dict[str, str]:
+    man = {}
+    for rel, p in tree_files(root).items():
+        if rel in volatile["files"]:
+            continue
+        raw = p.read_bytes()
+        if rel in volatile["json_keys"]:
+            obj = json.loads(raw)
+            for k in volatile["json_keys"][rel]:
+                drop_key(obj, k)
+            raw = json.dumps(obj, sort_keys=True).encode()
+        man[rel] = sha256(raw)
+    return man
+
+
+# What write_store passes besides store_variants()'s kwargs (recorded in params.json).
+STORE_FIXED = {
+    "overwrite": True,
+    "threads": None,
+    "max_mem": None,
+    "log_level": "error",
+}
+DETERMINISM_FIXTURES = ("two_contigs", "multiallelic", "dosage_ds")
+
+
+def store_params(fx: Fixture, variants: dict[str, dict]) -> dict:
+    """JSON-able record of exactly what each store write was called with."""
+    out: dict = {}
+    for kind in ("svar2", "svar3"):
+        for vname, kw in variants.items():
+            rec: dict = {
+                "samples": kw.get("samples"),
+                "regions": list(kw["regions"]) if "regions" in kw else None,
+                "dosages": [
+                    {
+                        "name": df.name,
+                        "source": "self"
+                        if df.source == "self"
+                        else Path(df.source).name,
+                        "dtype": df.dtype,
+                        "default": df.default,
+                    }
+                    for df in kw.get("dosages", [])
+                ]
+                or None,
+                "no_reference": kind == "svar2",
+                "reference": None,
+                **STORE_FIXED,
+            }
+            out[f"{kind}.{vname}"] = rec
+    return out
+
+
+def check_determinism(
+    fx: Fixture, src: Path, variants: dict, volatile: dict
+) -> list[str]:
+    """Full stores under other thread counts / chunkings must match the committed manifest."""
+    bad: list[str] = []
+    configs = [
+        {"threads": 1},
+        {"threads": 4},
+        {"threads": 1, "chunk_size": 64},
+        {"threads": 4, "chunk_size": 64, "max_mem": "4GiB"},
+    ]
+    for kind in ("svar2", "svar3"):
+        committed = json.loads(
+            (MANIFESTS / f"{fx.name}.{kind}.full.manifest.json").read_text()
+        )
+        for cfg in configs:
+            tmp = OUT / "scratch" / f"det_{fx.name}_{kind}"
+            try:
+                write_store(kind, src, tmp, variants["full"], **cfg)
+            except Exception as e:
+                bad.append(
+                    f"{fx.name} {kind} {cfg}: REJECTED {type(e).__name__}: {str(e)[:150]}"
+                )
+                continue
+            got = manifest_of(tmp, volatile)
+            diff = sorted(
+                k for k in set(got) | set(committed) if got.get(k) != committed.get(k)
+            )
+            print(
+                f"   determinism {kind} {cfg}: {'OK' if not diff else 'DIFF ' + str(diff)}"
+            )
+            if diff:
+                bad.append(f"{fx.name} {kind} {cfg}: DIFF {diff}")
+            shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
 def write_manifests(fx: Fixture, done, volatile: dict) -> None:
     sdir = OUT / "stores" / fx.name
     for kind, vname in done:
         root = sdir / f"{kind}.{vname}"
-        man = {}
-        for rel, p in tree_files(root).items():
-            if rel in volatile["files"]:
-                continue
-            raw = p.read_bytes()
-            if rel in volatile["json_keys"]:
-                obj = json.loads(raw)
-                for k in volatile["json_keys"][rel]:
-                    drop_key(obj, k)
-                raw = json.dumps(obj, sort_keys=True).encode()
-            man[rel] = sha256(raw)
+        man = manifest_of(root, volatile)
         (MANIFESTS / f"{fx.name}.{kind}.{vname}.manifest.json").write_text(
             json.dumps(man, indent=1, sort_keys=True) + "\n"
         )
@@ -1000,8 +1100,24 @@ def main() -> int:
         help="ALSO write the SVAR2/SVAR3 stores and re-bless manifests/, volatile.json "
         "and fixtures.sha256.json. Only on a commit that still has the pgenlib path.",
     )
+    ap.add_argument(
+        "--write-params",
+        action="store_true",
+        help="write manifests/params.json (store call arguments) without writing stores",
+    )
+    ap.add_argument(
+        "--check-determinism",
+        action="store_true",
+        help="one-off: re-write full stores of a few fixtures with other threads/chunk_size/"
+        "max_mem and compare to the committed manifests",
+    )
     args = ap.parse_args()
     write_man = args.write_manifests
+    plink_ver = subprocess.run(
+        ["plink2", "--version"], capture_output=True, text=True
+    ).stdout.strip()
+    all_params: dict = {}
+    det_bad: list[str] = []
     sel = set(args.fixtures)
     OUT.mkdir(exist_ok=True)
     committed_sha = json.loads(FIXTURE_SHA.read_text()) if FIXTURE_SHA.exists() else {}
@@ -1095,7 +1211,7 @@ def main() -> int:
             )
         if fx.dosage:
             findings += probe_dosage(fx.name, d, g)
-        if not write_man:
+        if not (write_man or args.write_params or args.check_determinism):
             continue
         if fx.mode == "bed":
             report.append(
@@ -1114,6 +1230,14 @@ def main() -> int:
             ln.split("\t")[iid_col]
             for ln in prefix.with_suffix(".psam").read_text().splitlines()[1:]
         ]
+        variants = store_variants(fx, d, psam_ids, pos_p, chrom_p, dose_pgen)
+        if write_man or args.write_params:
+            all_params[fx.name] = store_params(fx, variants)
+        if args.check_determinism and fx.name in DETERMINISM_FIXTURES:
+            det_vol = json.loads((MANIFESTS / "volatile.json").read_text())
+            det_bad += check_determinism(fx, pgen, variants, det_vol)
+        if not write_man:
+            continue
         res = run_stores(fx, d, pgen, psam_ids, pos_p, chrom_p, report, dose_pgen)
         skipped_all += res["skipped"]
         vol_all["files"] |= res["vol"]["files"]
@@ -1132,12 +1256,14 @@ def main() -> int:
         MANIFESTS.mkdir(exist_ok=True)
         if sel:  # partial re-bless: keep the other fixtures' entries
             new_sha = {**committed_sha, **new_sha}
+            all_params = {**json.loads(PARAMS.read_text()), **all_params}
         else:
             for old in MANIFESTS.glob("*.manifest.json"):
                 old.unlink()
             (MANIFESTS / "volatile.json").write_text(
                 json.dumps(volatile, indent=1) + "\n"
             )
+        new_sha["_plink2"] = plink_ver
         FIXTURE_SHA.write_text(json.dumps(new_sha, indent=1, sort_keys=True) + "\n")
         for fx in FIXTURES:
             if fx.name in done_all:
@@ -1147,6 +1273,22 @@ def main() -> int:
         print("\n".join(report + skipped_all))
     (OUT / "findings_tables.txt").write_text("\n".join(findings) + "\n")
     shutil.rmtree(OUT / "scratch", ignore_errors=True)
+    if args.write_params or write_man:
+        MANIFESTS.mkdir(exist_ok=True)
+        PARAMS.write_text(json.dumps(all_params, indent=1, sort_keys=True) + "\n")
+    if det_bad:
+        print("DETERMINISM FAILURES:\n" + "\n".join(det_bad), file=sys.stderr)
+        return 2
+    if args.check_determinism:
+        print("determinism: all configurations match the committed manifests")
+    committed_ver = committed_sha.get("_plink2")
+    if drift and committed_ver and committed_ver != plink_ver:
+        print(
+            f"WARNING: plink2 version differs (committed fixtures: {committed_ver!r}; "
+            f"running: {plink_ver!r}); fixture drift check skipped for: {', '.join(drift)}",
+            file=sys.stderr,
+        )
+        drift = []
     if drift:
         print(
             "FIXTURE DRIFT: plink2 output differs from fixtures.sha256.json for: "
