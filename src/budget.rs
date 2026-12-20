@@ -525,19 +525,14 @@ impl RamLaw {
     /// functional form remains a separate, still-open research question
     /// (see `RamLaw::VCF`'s doc comment).
     ///
-    /// Validity domain of `base_mb` / `per_sample_mb` / `per_contig_mb` (the
-    /// pgenlib-era fit, kept because it only ever over-predicts): S in
+    /// Validity domain of the 2026-08-08 fit above (`per_contig_mb`, and the
+    /// pgenlib-era `base_mb`/`per_sample_mb` it replaced below): S in
     /// {4,000, 32,000, 128,000}, chunk_bytes 3.125-250 MB, `cc` in
     /// {1,4,8,16}, 22 contigs, one node (carter-cn-04), `multiallelic_rate`
-    /// 0.0, no FORMAT/dosage fields (see issue #156). Those rows ran the
-    /// retired pgenlib reader (`reader_workers == 1`, `pending == 0`); the
-    /// native decoder's per-reader and working-chunk terms are separate
-    /// (`reader_mb`, `reader_per_sample_mb`, `kappa`, below). Validated
-    /// against the native path at S = 1,000,000 (Task 13): measured peak RSS
-    /// is 5.75-9.95 GB for w in {10, 22, 46, 88}, against 22.9-62.3 GB
-    /// predicted -- the law over-predicts 4x or more there, because
-    /// `per_sample_mb` (0.0158 MB/sample) is ~3x the native intercept
-    /// (~5 KB/sample, 5.3 GB at S = 1M).
+    /// 0.0, no FORMAT/dosage fields (see issue #156), retired pgenlib reader
+    /// (`reader_workers == 1`, `pending == 0`). The native decoder's baseline
+    /// and per-reader terms are refitted separately -- see the coefficient
+    /// comments on `PGEN` below.
     ///
     /// `cc <= 8` is enforced in code, not just documented: `src/lib.rs` clamps
     /// every planned `concurrent_chroms` to the (since removed) PGEN knee, so
@@ -556,48 +551,57 @@ impl RamLaw {
     /// identical, but the realized draws are not, so the two corpora are not
     /// byte-comparable and neither are the two laws' coefficients.
     pub const PGEN: RamLaw = RamLaw {
-        base_mb: 2696.785976670047,
-        per_sample_mb: 0.01575147162905773,
+        base_mb: 161.0,
+        per_sample_mb: 7.47e-3,
         per_contig_mb: 209.8696589690541,
-        // Native-decoder terms (Tasks 12 and 13). The old `kappa` priced
-        // pgenlib's GIL-serialised readers against a fully-resident chunk
-        // (2.38 x 134 MB x 88 readers = 28 GB predicted at N = 100k, against
-        // 0.5 GB measured), so Task 12 zeroed it. That left each reader's
-        // working chunk priced nowhere: the native readers decode carriers
-        // sparsely, so hardcall-only runs never show a chunk-sized RSS
-        // (measured at N = 1M, w = 88: chunk_size 268 / 536 / 1072 gave peak
-        // RSS 9.91 / 9.95 / 9.89 GB -- flat), but a run with dosage fields
-        // emits `Calls::Dense` and its working chunk really is
-        // `chunk_bytes` big. `kappa = 1.0` charges exactly one chunk per
-        // reader, the floor that holds in that case; it over-prices the
-        // sparse case, which is the safe direction. (Chunk-shaped bytes are
-        // additionally charged by `in_flight_budget_bytes`: backlog + 2w
-        // channel slots.)
+        // Native-decoder terms (Tasks 12-13, refit in Task 13 fix round 1),
+        // fitted to SVAR3 `from_pgen` runs on the n1M (143,220 variants) and
+        // n100k (71,751 variants) corpora, one contig, `threads` in
+        // {4, 8, 16, 32, 64, 120} -> w in {1, 4, 10, 22, 46, 88}. Peak RSS
+        // (GB): N = 1M: w=1 5.49, 10 5.75, 22 6.48, 46 7.37, 88 9.95;
+        // N = 100k: w=1 0.78, 4 0.89, 22 1.20, 88 2.15 (see `PGEN_MEASURED`
+        // in the tests; the planner's chunk geometry is the SVAR3 one,
+        // `svar3::py::per_variant_bytes`, ~500 KB/variant at N = 1M).
         //
-        // `reader_mb` / `reader_per_sample_mb` per reader:
-        // N <= 100k (Task 12): n100k corpus (71,755 variants, one contig),
-        // `threads = 120`, over `reader_workers` w in {1, 44, 88} at N in
-        // {25k, 50k, 100k}, RSS grew linearly in w at 2.15 / 3.63 / 5.60 MB
-        // per reader. Per reader, `a * N/4 + b * carriers + c`; carriers per
-        // variant scale with N, so a and b are folded into a:
-        // a ~= 200 B per byte of N/4 (= 5.0e-5 MB per sample), c = 1.2 MB.
+        // `kappa`: the native readers decode carriers sparsely, so
+        // hardcall-only runs never show a chunk-sized RSS (N = 1M, w = 88:
+        // chunk_size 268 / 536 / 1072 gave 9.91 / 9.95 / 9.89 GB -- flat). A
+        // run with dosage fields emits `Calls::Dense`, whose working chunk
+        // really is `chunk_bytes` big. `kappa = 1.0` charges exactly one chunk
+        // per reader, the floor that holds then; it over-prices the sparse
+        // case, the safe direction. Chunk-shaped bytes are additionally
+        // charged by `in_flight_budget_bytes` (backlog + 2w channel slots).
+        // Pricing those slots by sparse vs dense output is a follow-up.
         //
-        // N = 1M (Task 13): n1M corpus (143,220 variants, one contig),
-        // `threads` in {16, 32, 64, 120} -> w in {10, 22, 46, 88}, peak RSS
-        // 5.75 / 6.48 / 7.37 / 9.95 GB, i.e. 37-61 MB per reader (mean 54)
-        // against 51.2 MB from `5.0e-5`: no margin on the per-reader term
-        // itself (the total was saved only by the over-predicting baseline).
-        // Refit to `8.0e-5` (81.2 MB per reader at N = 1M, 1.5x the mean
-        // measured slope, 1.33x the worst; 9.2 MB at N = 100k, 1.64x the
-        // measured 5.6).
+        // `base_mb`, `per_sample_mb`: OLS of RSS on w at each N gives
+        // w -> 0 intercepts 5,294 MB (N = 1M) and 815 MB (N = 100k). Less
+        // `per_contig_mb` (210) that is 5,084 / 605 MB, i.e. 4.98e-3 MB per
+        // sample and 107 MB flat. Both x 1.5 margin: `7.47e-3` and `161`.
+        // (The pgenlib-era 0.01575 / 2,697 over-predicted this intercept 3.5x
+        // at N = 1M: 18.4 GB, which refused a 16 GiB box for a job measured
+        // at 5.75 GB.)
         //
-        // Validity domain of the per-reader terms: N in [25k, 1M], w in
-        // [1, 88], one contig, no dosage fields (the dosage case is covered
-        // by `kappa` by design, not by measurement -- no dosage PGEN corpus
-        // exists at N = 1M). Beyond N = 1M, re-measure.
+        // `reader_mb`, `reader_per_sample_mb`: OLS slope of RSS on w is
+        // 15.3 MB per reader at N = 100k and 51.3 MB at N = 1M (it includes
+        // the encoder-pool growth that scales with `threads`, so it is an
+        // upper bound on the readers' own cost). Two-point line through
+        // 1.5 x those slopes (23.0 and 77.0 MB): `6.0e-5` MB per sample and
+        // 17.0 MB flat. The earlier 5.0e-5 / 1.2 (fitted to N <= 100k
+        // sweeps) under-covered the N = 100k slope.
+        //
+        // Margin: the whole plan (these terms + per_contig + kappa + in-flight)
+        // is >= 1.5x measured RSS at all 9 points, by the real planner
+        // (`pgen_law_over_predicts_measured_svar3_rss_by_1_5x`): 22 / 39 / 66
+        // / 103 GB needed at N = 1M, w = 10 / 22 / 46 / 88 against
+        // 5.75-9.95 GB measured, tightest 1.98x at w = 1.
+        //
+        // Validity domain: N in [100k, 1M] (interpolated; no point between),
+        // w in [1, 88], one contig, hardcalls + phase only (dosage covered by
+        // `kappa` by design, not by measurement), one node. Re-measure beyond
+        // N = 1M.
         kappa: 1.0,
-        reader_mb: 1.2,
-        reader_per_sample_mb: 8.0e-5,
+        reader_mb: 17.0,
+        reader_per_sample_mb: 6.0e-5,
     };
 }
 
@@ -1652,55 +1656,146 @@ mod tests {
         );
     }
 
-    /// Peak RSS measured at N = 1,000,000 on the n1M corpus (Task 13), native
-    /// path, `chunk_size = 536`: `(reader_workers, peak_rss_gb)`.
-    const PGEN_N1M_MEASURED: [(usize, f64); 4] = [(10, 5.75), (22, 6.48), (46, 7.37), (88, 9.95)];
+    /// Native SVAR3 `from_pgen` peak RSS (Task 13 + fix round 1), one contig:
+    /// `(n_samples, reader_workers, peak_rss_gb)`. n1M: 143,220 variants,
+    /// `chunk_size = 536`; n100k: 71,751 variants, `chunk_size = 5368`.
+    /// Saved as `results/pgen_native_{n1M,n100k}_t*.json`; `w` is the planner's
+    /// `reader_workers` for `threads = 4, 8, 16, 32, 64, 120`.
+    const PGEN_MEASURED: [(usize, usize, f64); 9] = [
+        (1_000_000, 1, 5.49),
+        (1_000_000, 10, 5.75),
+        (1_000_000, 22, 6.48),
+        (1_000_000, 46, 7.37),
+        (1_000_000, 88, 9.95),
+        (100_000, 1, 0.78),
+        (100_000, 4, 0.89),
+        (100_000, 22, 1.20),
+        (100_000, 88, 2.15),
+    ];
 
-    /// The PGEN law's prediction for one contig at `n` samples, `w` readers.
-    fn pgen_predicted_mb(n: usize, w: usize, chunk_bytes: u64) -> f64 {
-        let law = RamLaw::PGEN;
-        law.base_mb
-            + law.per_sample_mb * n as f64
-            + law.per_contig_mb
-            + w as f64 * (law.kappa * chunk_bytes as f64 / 1e6 + law.reader_cost_mb(n))
-            + in_flight_budget_bytes(chunk_bytes, w) as f64 / 1e6
+    /// What the planner is given on the SVAR3 `from_pgen` path
+    /// (`svar3::py::plan_chunk_and_workers`): `per_variant_bytes` of
+    /// `svar3::py`, ploidy 2, no FORMAT fields, byte-sized units, one contig
+    /// of `contig_records` records. `chunk` is the chunk size in variants
+    /// (`None`: derived against `mem`, capped at `max_chunk`).
+    fn svar3_pgen_plan(
+        n: usize,
+        cores: usize,
+        mem: Option<u64>,
+        w: Option<usize>,
+        chunk: Option<usize>,
+        max_chunk: usize,
+        contig_records: usize,
+    ) -> (usize, PlanInputs, Result<ShardedPlan, PlanError>) {
+        let per_variant_bytes = ((2 * n * 2 / 8) as u64 + 2 * crate::types::HAPSET_FIXED_BYTES)
+            .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT);
+        let mut inp = PlanInputs {
+            usable_cores: cores,
+            n_contigs: 1,
+            n_samples: n,
+            chunk_bytes: 0,
+            max_mem_bytes: mem,
+            concurrent_chroms: None,
+            reader_workers: w,
+            ram: RamLaw::PGEN,
+            units: None,
+        };
+        let chunk_size =
+            chunk.unwrap_or_else(|| derive_chunk_size(&inp, per_variant_bytes, max_chunk, true));
+        inp.chunk_bytes = per_variant_bytes * chunk_size.min(contig_records) as u64;
+        inp.units = Some(UnitSizing {
+            per_variant_bytes,
+            chunk_size,
+            max_contig_records: contig_records as u64,
+        });
+        (chunk_size, inp, plan_sharded(inp))
+    }
+
+    /// OLS slope of RSS (MB) on `w` over the measured points at `n` samples.
+    fn pgen_measured_slope_mb_per_reader(n: usize) -> f64 {
+        let pts: Vec<(f64, f64)> = PGEN_MEASURED
+            .iter()
+            .filter(|p| p.0 == n)
+            .map(|p| (p.1 as f64, p.2 * 1e3))
+            .collect();
+        let m = pts.len() as f64;
+        let (mx, my) = (
+            pts.iter().map(|p| p.0).sum::<f64>() / m,
+            pts.iter().map(|p| p.1).sum::<f64>() / m,
+        );
+        let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+        let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        sxy / sxx
     }
 
     #[test]
-    fn pgen_law_over_predicts_n1m_measurements_by_1_5x() {
-        let chunk_bytes = 536 * (1_000_000 / 4);
-        for (w, gb) in PGEN_N1M_MEASURED {
-            let pred = pgen_predicted_mb(1_000_000, w, chunk_bytes);
-            assert!(pred >= 1.5 * gb * 1e3, "w={w}: {pred} MB < 1.5 x {gb} GB");
+    fn pgen_law_over_predicts_measured_svar3_rss_by_1_5x() {
+        // Through the real planner (`memory_fits` via `plan_sharded`), on the
+        // geometry the SVAR3 path uses: a 1 MB budget is refused with the
+        // `needed_mb` of the cheapest shape at this explicit `w`.
+        for (n, w, gb) in PGEN_MEASURED {
+            let (chunk, max_chunk) = if n == 1_000_000 {
+                (536, 536)
+            } else {
+                (5368, 5368)
+            };
+            let records = if n == 1_000_000 { 143_220 } else { 71_751 };
+            let (_, _, plan) = svar3_pgen_plan(
+                n,
+                120,
+                Some(1_000_000),
+                Some(w),
+                Some(chunk),
+                max_chunk,
+                records,
+            );
+            let Err(PlanError::InsufficientMemory { needed_mb, .. }) = plan else {
+                panic!("a 1 MB budget must be refused (n={n}, w={w})");
+            };
+            assert!(
+                needed_mb >= 1.5 * gb * 1e3,
+                "n={n} w={w}: plan needs {needed_mb:.0} MB < 1.5 x {gb} GB"
+            );
         }
-        // The per-reader term alone must also clear the measured slope
-        // (54 MB/reader at N = 1M) by 1.5x.
-        let per_reader_mb = RamLaw::PGEN.reader_cost_mb(1_000_000);
-        assert!(per_reader_mb >= 1.5 * 54.0, "{per_reader_mb}");
+    }
+
+    #[test]
+    fn pgen_per_reader_term_covers_measured_slope_by_1_5x() {
+        for n in [100_000, 1_000_000] {
+            let slope = pgen_measured_slope_mb_per_reader(n);
+            let term = RamLaw::PGEN.reader_cost_mb(n);
+            assert!(term >= 1.5 * slope, "n={n}: {term} MB < 1.5 x {slope} MB");
+        }
     }
 
     #[test]
     fn pgen_n1m_plan_is_not_throttled_below_the_core_bound() {
-        // 120 cores at N = 1M: with ample memory (200 GB, well under the box's
-        // 1 TB) the readers must equal the core-bound plan -- the 2w in-flight
-        // chunks and kappa working chunks must not bind.
-        let inp = |max_mem_bytes| PlanInputs {
-            concurrent_chroms: None,
-            usable_cores: 120,
-            n_contigs: 1,
-            n_samples: 1_000_000,
-            chunk_bytes: 536 * (1_000_000 / 4),
-            max_mem_bytes,
-            reader_workers: None,
-            ram: RamLaw::PGEN,
-            units: None,
+        // 120 cores at N = 1M, 200 GB (well under the box's 1 TB): the
+        // derived chunk must leave the core-bound reader count affordable.
+        let plan = |mem| {
+            svar3_pgen_plan(1_000_000, 119, mem, None, None, 536, 143_220)
+                .2
+                .unwrap()
         };
-        let core_bound = plan_sharded(inp(None)).unwrap().reader_workers;
-        let planned = plan_sharded(inp(Some(200_000_000_000)))
-            .unwrap()
-            .reader_workers;
-        assert_eq!(planned, core_bound);
-        assert!(planned >= 88);
+        let planned = plan(Some(200_000_000_000));
+        assert_eq!(planned.reader_workers, plan(None).reader_workers);
+        assert!(planned.reader_workers >= 88);
+    }
+
+    #[test]
+    fn pgen_n1m_small_boxes_plan_what_was_measured() {
+        // 32 usable cores (core bound w = 23), N = 1M. The pgenlib-era
+        // baseline (18.4 GB) refused 16 GiB and gave 32 GiB w = 21, for a job
+        // measured at 5.75 GB (w = 10).
+        let plan = |gib: u64| {
+            svar3_pgen_plan(1_000_000, 32, Some(gib << 30), None, None, 536, 143_220)
+                .2
+                .unwrap()
+                .reader_workers
+        };
+        assert!(plan(16) >= 10, "16 GiB: w = {}", plan(16));
+        assert_eq!(plan(32), 23);
+        assert_eq!(plan(64), 23);
     }
 
     #[test]
@@ -1744,7 +1839,7 @@ mod tests {
         // to protect, and would do it after writing a partial store.
         //
         // This budget (1 MB) is far below even the cohort baseline
-        // (base_mb + per_sample_mb*1_000_000 ~= 18,448 MB under RamLaw::PGEN),
+        // (base_mb + per_sample_mb*1_000_000 ~= 7,631 MB under RamLaw::PGEN),
         // so this exercises the baseline-dominated branch: `chunk_size`
         // cannot help here, only `max_mem` (or a smaller cohort) can.
         let err = plan_sharded(PlanInputs {
