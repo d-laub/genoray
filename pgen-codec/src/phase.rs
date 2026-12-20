@@ -48,12 +48,11 @@ impl Phase {
                 return HetPhase::Unphased;
             }
             let (full, rem) = (j / 64, j % 64);
-            let below: usize = self.present[..full]
+            self.present[..full]
                 .iter()
                 .map(|w| w.count_ones() as usize)
                 .sum::<usize>()
-                + (self.present[full] & ((1u64 << rem) - 1)).count_ones() as usize;
-            below
+                + (self.present[full] & ((1u64 << rem) - 1)).count_ones() as usize
         };
         Self::classify(bit(&self.swapped, rank))
     }
@@ -81,20 +80,30 @@ impl Phase {
 }
 
 /// Bits `start..start + n` of `bytes` (LSB-first) as u64 words, bit `start` → bit 0.
+/// `start` must be 0 or 1 (a sub-word shift).
 fn extract(bytes: &[u8], start: usize, n: usize, out: &mut Vec<u64>) {
+    debug_assert!(start < 64);
     out.clear();
-    out.resize(n.div_ceil(64), 0);
-    for (i, &b) in bytes.iter().enumerate() {
-        // Byte i covers bits 8i..8i+8; shift down by `start`.
-        let lo = i * 8;
-        for k in 0..8 {
-            if (b >> k) & 1 != 0 {
-                let pos = lo + k;
-                if pos >= start && pos - start < n {
-                    let t = pos - start;
-                    out[t / 64] |= 1 << (t % 64);
-                }
-            }
+    let raw = |k: usize| -> u64 {
+        let mut buf = [0u8; 8];
+        if let Some(chunk) = bytes.get(k * 8..) {
+            let m = chunk.len().min(8);
+            buf[..m].copy_from_slice(&chunk[..m]);
+        }
+        u64::from_le_bytes(buf)
+    };
+    let n_words = n.div_ceil(64);
+    for k in 0..n_words {
+        let w = if start == 0 {
+            raw(k)
+        } else {
+            (raw(k) >> start) | (raw(k + 1) << (64 - start))
+        };
+        out.push(w);
+    }
+    if n % 64 != 0 {
+        if let Some(last) = out.last_mut() {
+            *last &= (1u64 << (n % 64)) - 1;
         }
     }
 }
@@ -219,6 +228,18 @@ mod tests {
         parse_phase(&mut cur, 5, &mut ph).unwrap();
         assert_eq!(ph.n_het(), 5);
         assert_eq!(ph.het(1), Unphased);
+    }
+
+    #[test]
+    fn present_all_set() {
+        // H=9, all present (P == H): byte0 = 1 | bits1..7, byte1 = bits 8,9 -> 0b11; info 9 bits
+        let (r, ph, pos) = parse(&[0xff, 0x03, 0b0101_0101, 0x01], 9);
+        r.unwrap();
+        assert_eq!(pos, 4);
+        for j in 0..9u32 {
+            assert_eq!(ph.het(j), if j % 2 == 0 { Swapped } else { Unswapped });
+        }
+        assert_eq!(ph.iter().filter(|p| *p == Swapped).count(), 5);
     }
 
     #[test]
