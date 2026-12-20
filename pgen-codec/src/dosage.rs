@@ -32,6 +32,9 @@ pub struct Dosages {
     pub dphase: Vec<(u32, i16)>,
     /// Tracks 9/10.
     pub rare_dphase: Vec<(u64, i16)>,
+    /// Reused deltalist scratch (tracks 5 and 9).
+    keys5: Vec<u64>,
+    keys9: Vec<u64>,
 }
 
 /// `b = ceil(log2(A-2))` for `A >= 3` (0 when `A == 3`).
@@ -39,23 +42,22 @@ fn rare_bits(n_alleles: u32) -> u32 {
     32 - (n_alleles - 3).leading_zeros()
 }
 
-/// Indexes of the set bits of `packed` (little-endian bit order), appended to `out`.
-fn set_bits(packed: &[u8], out: &mut Vec<u32>) {
-    for (bi, &byte) in packed.iter().enumerate() {
+/// Indexes of the set bits of `packed` (little-endian bit order).
+fn set_bits(packed: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    packed.iter().enumerate().flat_map(|(bi, &byte)| {
         let mut m = byte;
-        while m != 0 {
-            out.push((bi * 8) as u32 + m.trailing_zeros());
-            m &= m - 1;
-        }
-    }
+        std::iter::from_fn(move || {
+            (m != 0).then(|| {
+                let i = (bi * 8) as u32 + m.trailing_zeros();
+                m &= m - 1;
+                i
+            })
+        })
+    })
 }
 
-fn read_i16s(cur: &mut Cursor, count: usize, what: &'static str) -> Result<Vec<i16>> {
-    let raw = cur.take(count.saturating_mul(2), what)?;
-    Ok(raw
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect())
+fn i16_at(c: &[u8]) -> i16 {
+    i16::from_le_bytes([c[0], c[1]])
 }
 
 /// Parses tracks 3..=10 per rtype bits 5–7. No-op (clears `out`) when bits 5,6,7 are all zero.
@@ -123,7 +125,7 @@ pub fn parse_dosage_tracks(
         // Take the values first so `cnt` is bounded by the input before ids are materialised.
         let raw = cur.take(cnt.saturating_mul(2), "dosage values")?;
         out.ids.reserve(cnt);
-        set_bits(packed, &mut out.ids);
+        out.ids.extend(set_bits(packed));
         out.values.extend(
             raw.chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]])),
@@ -139,12 +141,12 @@ pub fn parse_dosage_tracks(
     let multi = variable_width && n_alleles > 2;
     let b = if multi { rare_bits(n_alleles) } else { 0 };
     let bound = u64::from(n) << b;
-    let mut keys = Vec::new();
     if multi {
-        parse_deltalist64(cur, bound, &mut keys)?;
-        check_rare_keys(&keys, b, n_alleles, &out.ids, &out.values)?;
-        let raw = cur.take(keys.len().saturating_mul(2), "rare dosage values")?;
-        for (&k, c) in keys.iter().zip(raw.chunks_exact(2)) {
+        parse_deltalist64(cur, bound, &mut out.keys5)?;
+        check_rare_keys(&out.keys5, b, n_alleles, &out.ids, &out.values)?;
+        let raw = cur.take(out.keys5.len().saturating_mul(2), "rare dosage values")?;
+        out.rare.reserve(out.keys5.len());
+        for (&k, c) in out.keys5.iter().zip(raw.chunks_exact(2)) {
             let v = u16::from_le_bytes([c[0], c[1]]);
             if !(1..=MAX_DOSAGE).contains(&v) {
                 return Err(invalid(
@@ -158,11 +160,17 @@ pub fn parse_dosage_tracks(
 
     // Tracks 7-8.
     if bit7 {
-        let vals = if fixed {
+        let bad_phase = |x: i16| !(fixed && x == MISSING_PHASE) && i32::from(x).abs() > MAX_PHASE;
+        if fixed {
+            let raw = cur.take((n as usize).saturating_mul(2), "dosage-phase values")?;
             out.dphase.reserve(out.ids.len());
-            let v = read_i16s(cur, n as usize, "dosage-phase values")?;
-            out.dphase.extend((0..n).zip(v.iter().copied()));
-            v
+            for (s, c) in (0..n).zip(raw.chunks_exact(2)) {
+                let x = i16_at(c);
+                if bad_phase(x) {
+                    return Err(invalid("dosage-phase value", format!("|{x}| > 2^14")));
+                }
+                out.dphase.push((s, x));
+            }
         } else {
             let d = out.ids.len();
             let packed = cur.take(d.div_ceil(8), "dosage-phase existence")?;
@@ -174,24 +182,27 @@ pub fn parse_dosage_tracks(
                     "no bit set (bit 7 of the record type must be clear)",
                 ));
             }
-            let v = read_i16s(cur, cnt, "dosage-phase values")?;
-            let mut idx = Vec::with_capacity(cnt);
-            set_bits(packed, &mut idx);
-            out.dphase.extend(idx.into_iter().zip(v.iter().copied()));
-            v
-        };
-        for &x in &vals {
-            if !(fixed && x == MISSING_PHASE) && i32::from(x).abs() > MAX_PHASE {
-                return Err(invalid("dosage-phase value", format!("|{x}| > 2^14")));
+            let raw = cur.take(cnt.saturating_mul(2), "dosage-phase values")?;
+            out.dphase.reserve(cnt);
+            for (i, c) in set_bits(packed).zip(raw.chunks_exact(2)) {
+                let x = i16_at(c);
+                if bad_phase(x) {
+                    return Err(invalid("dosage-phase value", format!("|{x}| > 2^14")));
+                }
+                out.dphase.push((i, x));
             }
         }
 
         // Tracks 9-10.
         if multi {
-            let mut keys9 = Vec::new();
-            parse_deltalist64(cur, bound, &mut keys9)?;
-            let vals10 = read_i16s(cur, keys9.len(), "rare dosage-phase values")?;
-            for (&k, &x) in keys9.iter().zip(&vals10) {
+            parse_deltalist64(cur, bound, &mut out.keys9)?;
+            let raw = cur.take(
+                out.keys9.len().saturating_mul(2),
+                "rare dosage-phase values",
+            )?;
+            out.rare_dphase.reserve(out.keys9.len());
+            for (&k, c) in out.keys9.iter().zip(raw.chunks_exact(2)) {
+                let x = i16_at(c);
                 if out.rare.binary_search_by_key(&k, |&(k5, _)| k5).is_err() {
                     return Err(invalid("rare dosage-phase", "pair not in track 5"));
                 }
@@ -286,23 +297,22 @@ fn validate_all(
     b: u32,
     fixed: bool,
 ) -> Result<()> {
-    // §2.3.6 hard-call consistency (biallelic only; see `parse_dosage_tracks`).
-    if n_alleles <= 2 {
-        for (&s, &v) in out.ids.iter().zip(&out.values) {
-            let c = cats.get(s);
-            if v == MISSING_DOSAGE {
-                if c != 3 {
-                    return Err(invalid(
-                        "dosage",
-                        format!("sample {s}: missing dosage with non-missing hard-call"),
-                    ));
-                }
-            } else if c != 3 && (16384 * i32::from(c) - i32::from(v)).abs() > 8192 {
+    // §2.3.6 hard-call consistency. A missing dosage requires a missing hard-call at any A;
+    // the |16384c − v| rule is biallelic only (see `parse_dosage_tracks`).
+    for (&s, &v) in out.ids.iter().zip(&out.values) {
+        let c = cats.get(s);
+        if v == MISSING_DOSAGE {
+            if c != 3 {
                 return Err(invalid(
                     "dosage",
-                    format!("sample {s}: dosage {v} inconsistent with hard-call {c}"),
+                    format!("sample {s}: missing dosage with non-missing hard-call"),
                 ));
             }
+        } else if n_alleles <= 2 && c != 3 && (16384 * i32::from(c) - i32::from(v)).abs() > 8192 {
+            return Err(invalid(
+                "dosage",
+                format!("sample {s}: dosage {v} inconsistent with hard-call {c}"),
+            ));
         }
     }
     if !multi {
@@ -624,6 +634,63 @@ mod tests {
                 "cut {cut}"
             );
         }
+    }
+
+    #[test]
+    fn fixed_width_multiallelic_with_phase() {
+        let (n, a) = (3u32, 3u32); // b = 0
+        let mut bytes = vec![];
+        for v in [20000u16, 65535, 20000] {
+            bytes.extend(v.to_le_bytes());
+        }
+        // Track 5: samples 0 and 2, ua = 4000.
+        bytes.extend([2, 0, 2]);
+        for _ in 0..2 {
+            bytes.extend(4000u16.to_le_bytes());
+        }
+        // Track 8 (fixed width, no track 7): δ for every sample.
+        for d in [1000i16, -32768, 0] {
+            bytes.extend(d.to_le_bytes());
+        }
+        // Tracks 9/10: sample 0, δa = 500.
+        let mut t = bytes.clone();
+        t.extend([1, 0]);
+        t.extend(500i16.to_le_bytes());
+        let cats = Cats::Sparse {
+            n,
+            base: 1,
+            ids: vec![1],
+            cats: vec![3],
+        };
+        let d = run(&t, 0xc0, n, a, true, &cats, true).unwrap();
+        assert_eq!(d.rare, [(0, 4000), (2, 4000)]);
+        assert_eq!(d.rare_dphase, [(0, 500)]);
+        assert_eq!(d.dphase.len(), 3);
+        // Track 9 on the sample with a missing δ is rejected.
+        let mut m = bytes.clone();
+        m.extend([1, 1]);
+        m.extend(500i16.to_le_bytes());
+        assert!(run(&m, 0xc0, n, a, true, &cats_all(n, 1), false).is_err());
+        // Missing dosage with a non-missing hard-call fails validation at A>2 too.
+        assert!(run(&t, 0xc0, n, a, true, &cats_all(n, 1), true).is_err());
+    }
+
+    #[test]
+    fn deltalist_key_above_u32() {
+        // N = 2^31, A = 6 → b = 2, bound = 2^33; key = (N-1)·4 + 3 > u32::MAX.
+        let n = 1u32 << 31;
+        let key = (u64::from(n - 1) << 2) | 3;
+        assert!(key > u64::from(u32::MAX));
+        // Track 3: difflist L=1 for sample n-1 (4-byte start); N/8 ≥ 1.
+        let mut bytes = vec![1];
+        bytes.extend((n - 1).to_le_bytes());
+        bytes.extend(10000u16.to_le_bytes());
+        // Track 5: L=1, start as 5 bytes (bytes_to_represent(2^33) = 5).
+        bytes.push(1);
+        bytes.extend(&key.to_le_bytes()[..5]);
+        bytes.extend(5000u16.to_le_bytes());
+        let d = run(&bytes, 0x20, n, 6, true, &cats_all(n, 0), true).unwrap();
+        assert_eq!(d.rare, [(key, 5000)]);
     }
 
     #[test]
