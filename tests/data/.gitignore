@@ -4,3 +4,6 @@
 !*.py
 !*.txt
 !README.md
+!pgen_native/
+!pgen_native/*.md
+pgen_native/out/

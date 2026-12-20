@@ -67,7 +67,7 @@ pooch = "*"
 vcfixture = ">=0.6.0,<0.7"
 
 [tasks]
-gen = "sh tests/data/gen_from_vcf.sh"
+gen = "sh tests/data/gen_from_vcf.sh && python tests/data/pgen_native/make_fixtures.py"
 test = { cmd = "pytest tests", depends-on = "gen" }
 typecheck = "pyrefly check python/genoray"
 prek-install = "prek install -t pre-commit -t pre-push -t commit-msg"
