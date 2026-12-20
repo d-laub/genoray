@@ -2530,6 +2530,32 @@ def _vcf_list_job(
     return _Job(samples, flds, contigs, lambda: _vcf_ploidy(paths[0]), run)
 
 
+def _max_tile_records(pvar: Path, contigs: list[str], tile_size: int) -> int | None:
+    """Most `.pvar` records in any single `tile_size` tile of `contigs`.
+
+    The SVAR3 Tiler keeps one open tile's site data resident (dosage runs make
+    that dense), so the PGEN RAM law charges this, not the contig's record
+    count (`None` when no record matches, so the planner falls back to the
+    contig record count rather than charging nothing). Tile = 0-based
+    position // `tile_size`, as the Tiler keys it. Region restriction is
+    ignored, which only over-counts.
+    """
+    import polars as pl
+
+    from genoray._pgen import _scan_pvar
+
+    counts = (
+        _scan_pvar(pvar)
+        .filter(pl.col("#CHROM").is_in(contigs))
+        .group_by("#CHROM", ((pl.col("POS") - 1) // tile_size).alias("tile"))
+        .len()
+        .select(pl.col("len").max())
+        .collect()
+    )
+    top = counts.item()
+    return None if top is None else int(top)
+
+
 def _pgen_job(
     source: str | Path,
     reference: str | Path | None = None,
@@ -2633,6 +2659,11 @@ def _pgen_job(
                 ilen_prefix=bool(ilen_prefix),
                 tuning=tuning,
                 chunk_size_request=chunk_size,
+                max_tile_records=(
+                    _max_tile_records(pvar, contigs, tile_size)
+                    if dosage_specs
+                    else None
+                ),
             )
 
     return _Job(selected, list(dosage_tuples), contigs, lambda: 2, run)

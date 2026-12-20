@@ -33,6 +33,7 @@ from scripts.bench_svar3.biobank_convert import (
 
 def _child(a: argparse.Namespace) -> None:
     from genoray import SparseVar3
+    from genoray._svar2_fields import DosageField
 
     SparseVar3.from_pgen(
         a.out,
@@ -43,6 +44,7 @@ def _child(a: argparse.Namespace) -> None:
         overwrite=True,
         max_mem=a.max_mem,
         chunk_size=a.chunk_size,
+        dosages=[DosageField(name="DS", source="self")] if a.dosage else None,
         log_level="info",
     )
 
@@ -57,6 +59,9 @@ def main(argv: list[str] | None = None) -> dict:
     p.add_argument("--max-mem", default=None, help='e.g. "64GiB"; None = detect')
     p.add_argument(
         "--chunk-size", type=int, default=None, help="variants/chunk; None = planned"
+    )
+    p.add_argument(
+        "--dosage", action="store_true", help="also store the .pgen's dosage track"
     )
     p.add_argument("--sample-s", type=float, default=2.0)
     p.add_argument("--log", type=Path, default=None, help="keep child stdout/stderr")
@@ -112,6 +117,7 @@ def main(argv: list[str] | None = None) -> dict:
         "tile_size": a.tile_size,
         "block_size": a.block_size,
         "chunk_size": a.chunk_size,
+        "dosage": a.dosage,
         "wall_s": round(wall, 2),
         "cpu_s_total": round(ru.ru_utime + ru.ru_stime, 1),
         "cpu_cores_avg": round((ru.ru_utime + ru.ru_stime) / wall, 1),

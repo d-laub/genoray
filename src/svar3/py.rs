@@ -144,7 +144,7 @@ fn cores(max_threads: Option<usize>) -> (usize, usize) {
 /// the same -- the grid terms are still an upper bound on the payload -- plus
 /// `HAPSET_FIXED_BYTES` per set, which dominates only at toy widths (charged
 /// for both sets, ignoring the missing-set sharing, to stay conservative).
-fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
+pub(crate) fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
     ((2 * n_samples * ploidy / 8
         + 2 * crate::types::HAPSET_FIXED_BYTES as usize
         + n_format * n_samples * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT) as u64)
@@ -159,7 +159,7 @@ fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
 /// capped at `max_chunk`. `max_contig_records` (exact counts only) narrows the
 /// resident chunk the RAM law is charged for.
 #[allow(clippy::too_many_arguments)]
-fn plan_chunk_and_workers(
+pub(crate) fn plan_chunk_and_workers(
     usable_cores: usize,
     n_contigs: usize,
     n_samples: usize,
@@ -521,7 +521,7 @@ pub fn run_svar3_vcf_list_conversion(
 /// Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, dosage_paths, n_file_samples, sample_idx, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, dosage_paths, n_file_samples, sample_idx, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None, max_tile_records=None))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -546,6 +546,7 @@ pub fn run_svar3_pgen_conversion(
     ilen_prefix: bool,
     tuning: Option<crate::tuning::TuningIn>,
     chunk_size_request: Option<usize>,
+    max_tile_records: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -615,7 +616,13 @@ pub fn run_svar3_pgen_conversion(
                 chunk_size_request,
                 chunk_size,
                 max_records,
-                crate::budget::RamLaw::PGEN,
+                crate::budget::RamLaw::pgen(
+                    n_format,
+                    samples.len(),
+                    // The open tile's records (exact, from Python); the whole
+                    // contig when unknown -- an upper bound.
+                    max_tile_records.or(max_records).map_or(0, |r| r as u64),
+                ),
                 true,
             )?;
             let concurrent = sharded.concurrent_chroms;

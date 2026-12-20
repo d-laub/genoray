@@ -336,6 +336,54 @@ pub struct RamLaw {
 }
 
 impl RamLaw {
+    /// The PGEN law for a run storing `n_dosage_fields` dosage tracks over
+    /// `n_samples` samples, whose busiest tile holds `max_tile_records` records
+    /// (the exact per-tile maximum from the `.pvar` positions and `tile_size`;
+    /// pass the contig's record count when positions are not known -- an upper
+    /// bound).
+    ///
+    /// Dosage fields make every record `Calls::Dense`, which the hardcall-only
+    /// base [`RamLaw::PGEN`] was never fitted to. Two terms, both measured on
+    /// the dummy dosage corpora (see `PGEN_MEASURED` in the tests):
+    ///
+    /// * per reader: the `ChunkAssembler` raw + mask staging (`RAW_STAGE_BYTES`
+    ///   + `MASK_STAGE_BYTES`, 64 MiB each, `chunk_assembler.rs`) plus the
+    ///     decoder's dosage rows; charged in `reader_mb`. The dense working
+    ///     chunk itself is already priced by `per_variant_bytes` (`n_format`).
+    /// * per open tile: the Tiler's open tile keeps every record's site data
+    ///   (`TileSite` holds an `Arc<SiteFormat>`) until the tile completes, then
+    ///   it is written and dropped, so residency scales with the records of ONE
+    ///   tile, not of the contig. Per carrier sample per record that is the
+    ///   4 B sample id (one vector, shared by all fields) plus 4 B per dosage
+    ///   field. RSS grew 0.73 MB per record at N = 100,000 (one field, one tile:
+    ///   3,500 -> 7,000 records, 3.12 -> 5.68 GB) = 7.3 B per sample per record,
+    ///   inside the 8 B modelled; x1.5 margin. This is dense-worst-case
+    ///   (`dosage-freq=0.5`); sparser dosages cost less but the planner has no
+    ///   density to go on. Not modelled: multiallelic per-ALT atoms (summed
+    ///   carriers per record up to 2N) and a completed tile overlapping the next
+    ///   open tile by up to one chunk; both fit inside the 1.5 x 8 -> 12 B margin
+    ///   for realistic data, only the worst case (every sample carrying two ALTs
+    ///   of one record) would exceed it.
+    pub fn pgen(n_dosage_fields: usize, n_samples: usize, max_tile_records: u64) -> RamLaw {
+        let mut law = RamLaw::PGEN;
+        if n_dosage_fields > 0 {
+            law.reader_mb += Self::PGEN_DENSE_STAGING_MB;
+            let bytes_per_sample_record = 4.0 + 4.0 * n_dosage_fields as f64;
+            law.per_contig_mb += Self::PGEN_DOSAGE_MARGIN
+                * bytes_per_sample_record
+                * 1e-6
+                * max_tile_records as f64
+                * n_samples as f64;
+        }
+        law
+    }
+
+    /// `RAW_STAGE_BYTES + MASK_STAGE_BYTES` (2 x 64 MiB), the per-reader
+    /// staging bound of `ChunkAssembler`, in MB.
+    const PGEN_DENSE_STAGING_MB: f64 = 134.217728;
+    /// Safety margin on the measured tile-residency bytes.
+    const PGEN_DOSAGE_MARGIN: f64 = 1.5;
+
     /// MB one reader holds: `reader_mb + reader_per_sample_mb * samples`.
     fn reader_cost_mb(&self, n_samples: usize) -> f64 {
         self.reader_mb + self.reader_per_sample_mb * n_samples as f64
@@ -596,9 +644,17 @@ impl RamLaw {
         // 5.75-9.95 GB measured, tightest 1.98x at w = 1.
         //
         // Validity domain: N in [100k, 1M] (interpolated; no point between),
-        // w in [1, 88], one contig, hardcalls + phase only (dosage covered by
-        // `kappa` by design, not by measurement), one node. Re-measure beyond
-        // N = 1M.
+        // w in [1, 88], ONE contig (cc = 1; cc > 1 is EXTRAPOLATED through
+        // `cc * (per_contig + ...)`, never measured), one node. This base law
+        // is hardcalls + phase only; runs with dosage fields use
+        // `RamLaw::pgen`, which adds measured dense-call terms, validated at
+        // N = 100k only (w = 1 / 22 / 88, one dosage field, `dosage-freq=0.5`
+        // worst-case density; N = 1M dosage was not run). Tile residency is
+        // measured at 3,509 and 7,000 records per tile (one and two 1 Mb
+        // tiles) and extrapolated to ~20,000 records per tile and to N = 500k+
+        // (roughly 6x in records, 5-10x in N); more than one dosage field is
+        // extrapolated from the model (4 B ids + 4 B per field), not measured.
+        // Re-measure beyond N = 1M.
         kappa: 1.0,
         reader_mb: 17.0,
         reader_per_sample_mb: 6.0e-5,
@@ -1656,67 +1712,106 @@ mod tests {
         );
     }
 
-    /// Native SVAR3 `from_pgen` peak RSS (Task 13 + fix round 1), one contig:
-    /// `(n_samples, reader_workers, peak_rss_gb)`. n1M: 143,220 variants,
-    /// `chunk_size = 536`; n100k: 71,751 variants, `chunk_size = 5368`.
-    /// Saved as `results/pgen_native_{n1M,n100k}_t*.json`; `w` is the planner's
-    /// `reader_workers` for `threads = 4, 8, 16, 32, 64, 120`.
-    const PGEN_MEASURED: [(usize, usize, f64); 9] = [
-        (1_000_000, 1, 5.49),
-        (1_000_000, 10, 5.75),
-        (1_000_000, 22, 6.48),
-        (1_000_000, 46, 7.37),
-        (1_000_000, 88, 9.95),
-        (100_000, 1, 0.78),
-        (100_000, 4, 0.89),
-        (100_000, 22, 1.20),
-        (100_000, 88, 2.15),
+    /// Native SVAR3 `from_pgen` peak RSS, one contig:
+    /// `(n_samples, n_dosage_fields, max_tile_records, reader_workers,
+    /// peak_rss_gb)`. n1M: 143,220 variants, `chunk_size = 536`, one tile at
+    /// 1 Mb; n100k: 71,751 variants, `chunk_size = 5368`. Dummy dosage corpora
+    /// (`plink2 --dummy 100000 7000 acgt dosage-freq=0.5`, one `self` dosage
+    /// field, planned `chunk_size = 214`): 7,000 variants in ONE tile, and the
+    /// same 7,000 variants spread over two 1 Mb tiles (3,509 in the busiest).
+    /// Saved as `results/pgen_*.json`; `w` is the planner's `reader_workers`
+    /// for `threads = 4, 8, 16, 32, 64, 120`.
+    const PGEN_MEASURED: [(usize, usize, usize, usize, f64); 15] = [
+        (1_000_000, 0, 143_220, 1, 5.49),
+        (1_000_000, 0, 143_220, 10, 5.75),
+        (1_000_000, 0, 143_220, 22, 6.48),
+        (1_000_000, 0, 143_220, 46, 7.37),
+        (1_000_000, 0, 143_220, 88, 9.95),
+        (100_000, 0, 71_751, 1, 0.78),
+        (100_000, 0, 71_751, 4, 0.89),
+        (100_000, 0, 71_751, 22, 1.20),
+        (100_000, 0, 71_751, 88, 2.15),
+        (100_000, 1, 7_000, 1, 5.64),
+        (100_000, 1, 7_000, 22, 10.67),
+        (100_000, 1, 7_000, 88, 24.56),
+        (100_000, 1, 3_509, 1, 4.07),
+        (100_000, 1, 3_509, 22, 6.99),
+        (100_000, 1, 3_509, 88, 11.21),
     ];
 
-    /// What the planner is given on the SVAR3 `from_pgen` path
-    /// (`svar3::py::plan_chunk_and_workers`): `per_variant_bytes` of
-    /// `svar3::py`, ploidy 2, no FORMAT fields, byte-sized units, one contig
-    /// of `contig_records` records. `chunk` is the chunk size in variants
-    /// (`None`: derived against `mem`, capped at `max_chunk`).
+    /// What the planner is given on the SVAR3 `from_pgen` path: the real
+    /// `plan_chunk_and_workers`, `per_variant_bytes` and `RamLaw::pgen`, ploidy
+    /// 2, byte-sized units, one contig of `contig_records` records of which
+    /// `tile_records` are in the busiest tile. `chunk` is the chunk size in
+    /// variants (`None`: derived against `mem`, capped at `max_chunk`).
+    #[allow(clippy::too_many_arguments)]
     fn svar3_pgen_plan(
         n: usize,
+        n_format: usize,
         cores: usize,
         mem: Option<u64>,
         w: Option<usize>,
         chunk: Option<usize>,
         max_chunk: usize,
         contig_records: usize,
-    ) -> (usize, PlanInputs, Result<ShardedPlan, PlanError>) {
-        let per_variant_bytes = ((2 * n * 2 / 8) as u64 + 2 * crate::types::HAPSET_FIXED_BYTES)
-            .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT);
-        let mut inp = PlanInputs {
-            usable_cores: cores,
-            n_contigs: 1,
-            n_samples: n,
-            chunk_bytes: 0,
-            max_mem_bytes: mem,
-            concurrent_chroms: None,
+        tile_records: usize,
+    ) -> Result<(usize, ShardedPlan), PlanError> {
+        let requested = crate::tuning::TuningIn {
             reader_workers: w,
-            ram: RamLaw::PGEN,
-            units: None,
+            ..Default::default()
         };
-        let chunk_size =
-            chunk.unwrap_or_else(|| derive_chunk_size(&inp, per_variant_bytes, max_chunk, true));
-        inp.chunk_bytes = per_variant_bytes * chunk_size.min(contig_records) as u64;
-        inp.units = Some(UnitSizing {
-            per_variant_bytes,
-            chunk_size,
-            max_contig_records: contig_records as u64,
-        });
-        (chunk_size, inp, plan_sharded(inp))
+        crate::svar3::py::plan_chunk_and_workers(
+            cores,
+            1,
+            n,
+            crate::svar3::py::per_variant_bytes(n, 2, n_format),
+            mem,
+            &requested,
+            chunk,
+            max_chunk,
+            Some(contig_records),
+            RamLaw::pgen(n_format, n, tile_records as u64),
+            true,
+        )
+        .map(|(chunk, _, plan)| (chunk, plan))
     }
 
-    /// OLS slope of RSS (MB) on `w` over the measured points at `n` samples.
-    fn pgen_measured_slope_mb_per_reader(n: usize) -> f64 {
+    /// `(chunk_size, max_chunk, contig_records)` of the corpus with `n` samples.
+    fn pgen_corpus(n: usize, n_format: usize) -> (usize, usize, usize) {
+        match (n, n_format) {
+            (1_000_000, 0) => (536, 536, 143_220),
+            (100_000, 0) => (5368, 5368, 71_751),
+            (100_000, 1) => (214, 214, 7_000),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `needed_mb` of the real planner for a point, refusing a 1 MB budget.
+    fn pgen_needed_mb(n: usize, nf: usize, tile: usize, w: usize) -> f64 {
+        let (chunk, max_chunk, records) = pgen_corpus(n, nf);
+        let plan = svar3_pgen_plan(
+            n,
+            nf,
+            120,
+            Some(1_000_000),
+            Some(w),
+            Some(chunk),
+            max_chunk,
+            records,
+            tile,
+        );
+        let Err(PlanError::InsufficientMemory { needed_mb, .. }) = plan else {
+            panic!("a 1 MB budget must be refused (n={n}, w={w})");
+        };
+        needed_mb
+    }
+
+    /// OLS slope of RSS (MB) on `w` over the measured points of one corpus.
+    fn pgen_measured_slope_mb_per_reader(n: usize, n_format: usize, tile: usize) -> f64 {
         let pts: Vec<(f64, f64)> = PGEN_MEASURED
             .iter()
-            .filter(|p| p.0 == n)
-            .map(|p| (p.1 as f64, p.2 * 1e3))
+            .filter(|p| p.0 == n && p.1 == n_format && p.2 == tile)
+            .map(|p| (p.3 as f64, p.4 * 1e3))
             .collect();
         let m = pts.len() as f64;
         let (mx, my) = (
@@ -1730,42 +1825,68 @@ mod tests {
 
     #[test]
     fn pgen_law_over_predicts_measured_svar3_rss_by_1_5x() {
-        // Through the real planner (`memory_fits` via `plan_sharded`), on the
-        // geometry the SVAR3 path uses: a 1 MB budget is refused with the
-        // `needed_mb` of the cheapest shape at this explicit `w`.
-        for (n, w, gb) in PGEN_MEASURED {
-            let (chunk, max_chunk) = if n == 1_000_000 {
-                (536, 536)
-            } else {
-                (5368, 5368)
-            };
-            let records = if n == 1_000_000 { 143_220 } else { 71_751 };
-            let (_, _, plan) = svar3_pgen_plan(
-                n,
-                120,
-                Some(1_000_000),
-                Some(w),
-                Some(chunk),
-                max_chunk,
-                records,
-            );
-            let Err(PlanError::InsufficientMemory { needed_mb, .. }) = plan else {
-                panic!("a 1 MB budget must be refused (n={n}, w={w})");
-            };
+        // Through the real planner (`memory_fits` via `plan_sharded`): a 1 MB
+        // budget is refused with the `needed_mb` of the cheapest shape at this
+        // explicit `w`.
+        for (n, nf, tile, w, gb) in PGEN_MEASURED {
+            let needed_mb = pgen_needed_mb(n, nf, tile, w);
             assert!(
                 needed_mb >= 1.5 * gb * 1e3,
-                "n={n} w={w}: plan needs {needed_mb:.0} MB < 1.5 x {gb} GB"
+                "n={n} dosage_fields={nf} tile={tile} w={w}: plan needs {needed_mb:.0} MB < 1.5 x {gb} GB"
             );
         }
     }
 
     #[test]
     fn pgen_per_reader_term_covers_measured_slope_by_1_5x() {
-        for n in [100_000, 1_000_000] {
-            let slope = pgen_measured_slope_mb_per_reader(n);
-            let term = RamLaw::PGEN.reader_cost_mb(n);
-            assert!(term >= 1.5 * slope, "n={n}: {term} MB < 1.5 x {slope} MB");
+        for (n, nf, tile) in [(100_000, 0, 71_751), (1_000_000, 0, 143_220)] {
+            let slope = pgen_measured_slope_mb_per_reader(n, nf, tile);
+            let term = RamLaw::pgen(nf, n, 0).reader_cost_mb(n);
+            assert!(
+                term >= 1.5 * slope,
+                "n={n} nf={nf}: {term} MB < 1.5 x {slope} MB"
+            );
         }
+    }
+
+    #[test]
+    fn pgen_dosage_plan_per_reader_delta_covers_measured_slope_by_1_5x() {
+        // Dense chunks are priced per reader slot too, so the dosage per-reader
+        // cost is the full plan's per-`w` delta, not `reader_cost_mb` alone.
+        for tile in [7_000, 3_509] {
+            let slope = pgen_measured_slope_mb_per_reader(100_000, 1, tile);
+            let delta =
+                (pgen_needed_mb(100_000, 1, tile, 88) - pgen_needed_mb(100_000, 1, tile, 1)) / 87.0;
+            assert!(
+                delta >= 1.5 * slope,
+                "tile={tile}: plan {delta:.0} MB/reader < 1.5 x {slope:.0} MB"
+            );
+        }
+    }
+
+    #[test]
+    fn pgen_dosage_residency_is_priced_per_tile_not_per_contig() {
+        // Same contig, same records, but spread over more tiles: cheaper.
+        let one = pgen_needed_mb(100_000, 1, 7_000, 1);
+        let two = pgen_needed_mb(100_000, 1, 3_509, 1);
+        assert!(two < one, "{two} !< {one}");
+        // A chr22-scale dosage run (1M records, ~20k per 1 Mb tile, N = 500k)
+        // must plan on a 1 TB box (0.8 budget), not be refused: priced per
+        // contig it needed ~5.5 TB.
+        let budget = (0.8 * 1e12) as u64;
+        let plan = svar3_pgen_plan(
+            500_000,
+            1,
+            120,
+            Some(budget),
+            None,
+            None,
+            214,
+            1_000_000,
+            20_000,
+        );
+        let (_, plan) = plan.expect("1M-record dosage chromosome must fit 1 TB");
+        assert!(plan.reader_workers >= 1);
     }
 
     #[test]
@@ -1773,9 +1894,9 @@ mod tests {
         // 120 cores at N = 1M, 200 GB (well under the box's 1 TB): the
         // derived chunk must leave the core-bound reader count affordable.
         let plan = |mem| {
-            svar3_pgen_plan(1_000_000, 119, mem, None, None, 536, 143_220)
-                .2
+            svar3_pgen_plan(1_000_000, 0, 119, mem, None, None, 536, 143_220, 143_220)
                 .unwrap()
+                .1
         };
         let planned = plan(Some(200_000_000_000));
         assert_eq!(planned.reader_workers, plan(None).reader_workers);
@@ -1784,16 +1905,31 @@ mod tests {
 
     #[test]
     fn pgen_n1m_small_boxes_plan_what_was_measured() {
-        // 32 usable cores (core bound w = 23), N = 1M. The pgenlib-era
-        // baseline (18.4 GB) refused 16 GiB and gave 32 GiB w = 21, for a job
-        // measured at 5.75 GB (w = 10).
+        // Production budgets `MEM_BUDGET_FRACTION` (0.8) of RAM, so a "16 GiB"
+        // box is a 0.8 x 16 GiB budget. 32 usable cores (core bound w = 23),
+        // N = 1M. The pgenlib-era baseline (18.4 GB) refused it and gave 32 GiB
+        // w = 21, for a job measured at 5.75 GB (w = 10).
+        // Mirrors `MEM_BUDGET_FRACTION` in python/genoray/_utils.py (line ~170);
+        // tests/test_mem_budget_fraction.py pins the Python value at 0.8.
+        const MEM_BUDGET_FRACTION: f64 = 0.8;
         let plan = |gib: u64| {
-            svar3_pgen_plan(1_000_000, 32, Some(gib << 30), None, None, 536, 143_220)
-                .2
-                .unwrap()
-                .reader_workers
+            let budget = (MEM_BUDGET_FRACTION * (gib << 30) as f64) as u64;
+            svar3_pgen_plan(
+                1_000_000,
+                0,
+                32,
+                Some(budget),
+                None,
+                None,
+                536,
+                143_220,
+                143_220,
+            )
+            .unwrap()
+            .1
+            .reader_workers
         };
-        assert!(plan(16) >= 10, "16 GiB: w = {}", plan(16));
+        assert_eq!(plan(16), 8, "16 GiB box");
         assert_eq!(plan(32), 23);
         assert_eq!(plan(64), 23);
     }
