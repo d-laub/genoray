@@ -120,7 +120,7 @@ Like VCF, methods for PGENs accept a `mode` argument to change the return type t
 genos, phasing, dosages = pgen.read("1", mode=PGEN.GenosPhasingDosages)
 ```
 
-The PGEN reader adheres to pgenlib's API, so the phasing information is in a separate boolean array instead of using an extra column like VCF/cyvcf2. The phasing information is a boolean array of shape `(samples, variants)` where `True` indicates that the genotype is phased and `False` indicates that it is unphased.
+The PGEN reader is backed by the native, GIL-free `pgen-codec` decoder (no `pgenlib` runtime dependency). Like pgenlib's API, the phasing information is in a separate boolean array instead of using an extra column like VCF/cyvcf2. The phasing information is a boolean array of shape `(samples, variants)` where `True` indicates that the genotype is phased and `False` indicates that it is unphased.
 
 :::{important}
 PGEN files either store hardcalls (genotypes) or dosages, not both, and dosage PGENs infer hardcalls based on a [hardcall threshold](https://www.cog-genomics.org/plink/2.0/input#dosage_import_settings). Thus, if you want to read hardcalls that do not correspond to inferred hardcalls from a dosage PGEN, you can provide two different PGEN files to the constructor:

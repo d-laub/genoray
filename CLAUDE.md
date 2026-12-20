@@ -53,7 +53,7 @@ and must be kept in sync.
 ### Core modules
 
 - **`genoray/_vcf.py`** — `VCF` class. Wraps `cyvcf2` and `oxbow` for VCF/BCF access. Defines Phantom-typed NumPy array wrappers (`Genos8`, `Genos16`) with shape `(samples, ploidy[+phasing], variants)`. Dosages have shape `(samples, variants)`.
-- **`genoray/_pgen.py`** — `PGEN` class. Wraps `pgenlib` for PLINK2 PGEN access. Auto-creates a `.gvi` index on construction. Phantom types: `Genos` (int32), `Dosages` (float32), `Phasing` (bool). Both hardcall and dosage PGEN paths can be passed separately.
+- **`genoray/_pgen.py`** — `PGEN` class. Reads PLINK2 PGEN through the native `pgen-codec`-backed `genoray._core.PgenReader` (GIL released; `pgenlib` is test-only, the oracle in `tests/test_pgen_vs_pgenlib.py`). Auto-creates a `.gvi` index on construction. Phantom types: `Genos` (int32), `Dosages` (float32), `Phasing` (bool). Both hardcall and dosage PGEN paths can be passed separately.
 - **`genoray/_svar.py`** — `SparseVar` class. Converts dense genotype data to sparse representation using `seqpro.rag.Ragged`. Wraps both VCF and PGEN as backends.
 - **`genoray/_var_ranges.py`** — Low-level utilities (`var_ranges`, `var_counts`, `var_indices`) that map genomic coordinate ranges to variant index slices, using `polars-bio` for interval overlap queries.
 - **`genoray/_utils.py`** — Shared utilities: `ContigNormalizer` (handles `chr`-prefixed vs. unprefixed contig names), memory parsing, haplotype indel length calculations.

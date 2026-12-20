@@ -11,7 +11,6 @@ dependencies = [
     "numpy>=1.26",
     "pandas>=2.2.3",
     "hirola>=0.3.0",
-    "pgenlib>=0.91.0",
     "cyvcf2>=0.31.1",
     "pysam>=0.22",
     "polars>=1.37.1",
@@ -91,11 +90,10 @@ bindings = "pyo3"
 [tool.pyrefly]
 preset = "strict"
 project-includes = ["python/genoray"]
-# pgenlib and the _core Rust extension are compiled with no type stubs; treat
-# them as untyped. `genoray._core` only matches when imported as a submodule
+# The _core Rust extension is compiled with no type stubs; treat it as untyped. `genoray._core` only matches when imported as a submodule
 # (`import genoray._core`), not `from genoray import _core` (which resolves via
 # the package __getattr__), so importers must use the submodule form.
-replace-imports-with-any = ["pgenlib", "genoray._core"]
+replace-imports-with-any = ["genoray._core"]
 
 [tool.pyrefly.errors]
 # Mostly numpy-scalar noise (np.integer -> np.integer[Any]) and the Phantom
