@@ -642,16 +642,39 @@ pub(crate) fn spawn_reader(
                         // shards into contiguous, gap-free position ranges. Every
                         // variant (including co-located multiallelic groups sharing a
                         // position) is then owned by exactly one shard.
-                        let mut positions: Vec<u32> = Vec::with_capacity(var_end - var_start);
-                        {
-                            let mut pvar = crate::pvar::PvarReader::open(&pvar_path, var_start)?;
-                            for _ in var_start..var_end {
-                                match pvar.next_variant()? {
-                                    Some(rec) => positions.push(rec.pos),
-                                    None => break,
-                                }
-                            }
-                        }
+                        // The same pass indexes where each row starts, so shards open
+                        // their reader at their own first row rather than re-scanning
+                        // the file from the top.
+                        // Units per contig as a function of its row count; shared by the
+                        // pre-scan sharding estimate and the real plan below.
+                        let unit_count = |n: usize| -> usize {
+                            crate::shard::plan_unit_count(
+                                Some(n as u64),
+                                reader_workers,
+                                chunk_size,
+                                overshard,
+                            )
+                            .max(if unit_records > 0 {
+                                usize::try_from(
+                                    ((n as u64).div_ceil(unit_records))
+                                        .min(crate::shard::MAX_UNITS_PER_CONTIG as u64),
+                                )
+                                .unwrap_or(crate::shard::MAX_UNITS_PER_CONTIG)
+                            } else {
+                                0
+                            })
+                        };
+                        // A `.pvar.zst` cannot seek, so only a contig that will be sharded
+                        // pays for a decompressed copy (priced by the planner); an
+                        // unsharded one streams like a single reader.
+                        let rows_upper = var_end - var_start;
+                        let will_shard = overlap == crate::svar2_view::OverlapMode::Pos
+                            && rows_upper > 1
+                            && unit_count(rows_upper) > 1;
+                        let (pvar_contig, positions) = crate::pvar::PvarContig::scan(
+                            &pvar_path, var_start, var_end, will_shard,
+                        )?;
+                        let pvar_contig = Arc::new(pvar_contig);
                         let n = positions.len();
                         // Intra-contig sharding is restricted to `Pos` overlap: like
                         // the VCF path, POS-ownership dedup only reproduces
@@ -663,20 +686,7 @@ pub(crate) fn spawn_reader(
                         // is even and one dense stretch cannot stall the reorder
                         // frontier. Same unit count as the VCF path.
                         let punits = if overlap == crate::svar2_view::OverlapMode::Pos && n > 1 {
-                            let n_units = crate::shard::plan_unit_count(
-                                Some(n as u64),
-                                reader_workers,
-                                chunk_size,
-                                overshard,
-                            )
-                            .max(if unit_records > 0 {
-                                usize::try_from(((n as u64).div_ceil(unit_records)).min(
-                                    crate::shard::MAX_UNITS_PER_CONTIG as u64,
-                                ))
-                                .unwrap_or(crate::shard::MAX_UNITS_PER_CONTIG)
-                            } else {
-                                0
-                            });
+                            let n_units = unit_count(n);
                             if n_units > 1 {
                                 // One `records` call per contig touches each 2^16 block
                                 // once (it revalidates a block per call).
@@ -729,7 +739,7 @@ pub(crate) fn spawn_reader(
                                 dosage_files,
                                 sample_map,
                                 src_paths,
-                                &pvar_path,
+                                pvar_contig.reader_at(var_start)?,
                                 var_start,
                                 var_end,
                                 regions,
@@ -774,7 +784,7 @@ pub(crate) fn spawn_reader(
                                         dosage_files.clone(),
                                         Arc::clone(&sample_map),
                                         src_paths.clone(),
-                                        &pvar_path,
+                                        pvar_contig.reader_at(unit.fetch_start as usize)?,
                                         unit.fetch_start as usize,
                                         unit.fetch_end as usize,
                                         // Sharding is `Pos`-only, so each shard applies the

@@ -589,17 +589,22 @@ pub fn run_svar3_pgen_conversion(
         ilen_prefix,
     )?;
     let ranges_by_chrom = group_ranges(region_ranges);
-    let crate::pgen_native::PgenInputs {
-        file,
-        dosage_files,
-        samples: sample_map,
-    } = crate::pgen_native::open_inputs(&pgen_path, &dosage_paths, n_file_samples, &sample_idx)
-        .map_err(PyErr::from)?;
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
 
     let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &level, log_filter.as_deref(), || {
+            // mmap + header parse run off the GIL; errors map as any conversion error.
+            let crate::pgen_native::PgenInputs {
+                file,
+                dosage_files,
+                samples: sample_map,
+            } = crate::pgen_native::open_inputs(
+                &pgen_path,
+                &dosage_paths,
+                n_file_samples,
+                &sample_idx,
+            )?;
             let (_, usable_cores) = cores(max_threads);
             // A contig's `.pvar` index range is its exact record count.
             let max_records = contig_ranges.iter().map(|&(lo, hi)| hi - lo).max();
@@ -622,7 +627,12 @@ pub fn run_svar3_pgen_conversion(
                     // The open tile's records (exact, from Python); the whole
                     // contig when unknown -- an upper bound.
                     max_tile_records.or(max_records).map_or(0, |r| r as u64),
-                ),
+                )
+                .with_pvar_buffer(crate::pvar::buffer_bytes(
+                    &pvar_path,
+                    overlap == crate::svar2_view::OverlapMode::Pos,
+                    max_records.map_or(0, |r| r as u64),
+                )?),
                 true,
             )?;
             let concurrent = sharded.concurrent_chroms;

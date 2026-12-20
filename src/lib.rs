@@ -591,13 +591,6 @@ fn run_pgen_conversion_pipeline(
     // before any output byte is written -- mirrors `run_conversion_pipeline`.
     let overlap_mode = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
 
-    let pgen_native::PgenInputs {
-        file,
-        dosage_files,
-        samples: sample_map,
-    } = pgen_native::open_inputs(&pgen_path, &dosage_paths, n_file_samples, &sample_idx)
-        .map_err(PyErr::from)?;
-
     let mut ranges_by_chrom: std::collections::HashMap<String, Vec<(u32, u32)>> =
         std::collections::HashMap::new();
     for (chrom, start, end) in region_ranges {
@@ -622,6 +615,21 @@ fn run_pgen_conversion_pipeline(
 
     let results: Vec<Result<u64, crate::error::ConversionError>> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &level, log_filter.as_deref(), || {
+            // mmap + header parse run off the GIL; a failure surfaces through the
+            // same `ConversionError` -> `PyErr` mapping as any per-contig error.
+            let pgen_native::PgenInputs {
+                file,
+                dosage_files,
+                samples: sample_map,
+            } = match pgen_native::open_inputs(
+                &pgen_path,
+                &dosage_paths,
+                n_file_samples,
+                &sample_idx,
+            ) {
+                Ok(i) => i,
+                Err(e) => return vec![Err(e)],
+            };
             let available_cores = match max_threads {
                 Some(t) if t > 0 => t,
                 _ => std::thread::available_parallelism().unwrap().get(),
@@ -664,6 +672,14 @@ fn run_pgen_conversion_pipeline(
             // native decoder holds no GIL, so there is no concurrency knee.
             let max_contig_records = costs.values.values().copied().max();
             let requested = tuning.unwrap_or_default();
+            let pvar_buffer = match crate::pvar::buffer_bytes(
+                &pvar_path,
+                overlap_mode == crate::svar2_view::OverlapMode::Pos,
+                max_contig_records.unwrap_or(0),
+            ) {
+                Ok(b) => b,
+                Err(e) => return vec![Err(e)],
+            };
             let plan_inputs = crate::budget::PlanInputs {
                 usable_cores: available_cores.saturating_sub(1).max(1),
                 n_contigs: jobs.len(),
@@ -672,7 +688,11 @@ fn run_pgen_conversion_pipeline(
                 max_mem_bytes,
                 concurrent_chroms: requested.concurrent_chroms,
                 reader_workers: requested.reader_workers,
-                ram: crate::budget::RamLaw::PGEN,
+                // The dosage-aware PGEN law (per-reader dense staging). SVAR2 has no
+                // Tiler, so there is NO open-tile residency term (0 tile records);
+                // plus the decompressed `.pvar.zst` contig buffer when units seek.
+                ram: crate::budget::RamLaw::pgen(fields.len(), samples.len(), 0)
+                    .with_pvar_buffer(pvar_buffer),
                 // A contig now has `reader_workers` producers, so the reorder
                 // backlog is real and `shard_exec::run` is handed its ceiling.
                 units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
@@ -719,8 +739,9 @@ fn run_pgen_conversion_pipeline(
 
             // Longest-first DISPATCH order. Sort the jobs themselves, not a
             // separate name list: each tuple carries that contig's own
-            // PGEN reader pool and dosage-reader pool, so reordering names
-            // alone would pair contigs with the wrong readers.
+            // `(lo, hi)` `.pvar` row range, which the sharded native path turns
+            // into this contig's byte-balanced shard units, so reordering names
+            // alone would pair contigs with the wrong ranges.
             //
             // `chroms` keeps its original order for finalize_fields/write_meta
             // below -- the store's on-disk contig order is part of its layout.

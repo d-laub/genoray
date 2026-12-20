@@ -20,6 +20,15 @@ The sole format reference is the PGEN specification:
 - Where the spec is silent, behaviour was decided by black-box differential testing
   against pgenlib/plink2 outputs and recorded below.
 
+## Naming and lint notes
+
+- **"Genovec"** is a name this project's own design coined for the spec's 2-bit
+  packed genotype vector (two bits per sample, 32 samples per `u64` word). It is
+  not a term taken from the spec or from any other implementation's source.
+- The crate uses `#![deny(unsafe_code)]`, not `forbid`, because exactly one scoped
+  `#[allow(unsafe_code)]` is needed: the read-only memory map of the `.pgen` in
+  `map_file` (`src/reader.rs`). Everything else is safe code.
+
 ## Semantics: spec versus black-box runs
 
 Taken from the spec: the header layout (including the record-type and length
