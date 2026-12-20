@@ -150,18 +150,21 @@ fn range_cum(ix: &ContigIndex, s: u32, e: u32) -> RangeCum {
         // No data in the range: a flat curve, nothing to balance.
         return vec![(s, 0), (e, 0)];
     };
-    // First-chunk block per window; windows with no chunk of their own take
-    // the next window's (data starts later), the range end past the last.
+    // First-chunk block per window. A window with no leaf data returns `None`
+    // (or, worse, a chunk of a coarse ancestor bin holding a long record that
+    // straddles a bin boundary), and that chunk lies far *ahead* in the file:
+    // it would spike the curve forward and flatten it across everything up to
+    // that offset. A reverse running minimum clamps each window to the earliest
+    // block any later window starts at, i.e. the true next leaf data; seeding
+    // it with `end_blk` also fills the `None` windows.
     let mut blk: Vec<u64> = pos
         .iter()
         .map(|&p| ix.span(p, p + 1).map_or(u64::MAX, |(b, _)| b))
         .collect();
     let mut next = end_blk;
     for b in blk.iter_mut().rev() {
-        if *b == u64::MAX {
-            *b = next;
-        }
-        next = *b;
+        next = next.min(*b);
+        *b = next;
     }
     let mut run = first;
     let mut out: RangeCum = pos
@@ -436,6 +439,120 @@ mod tests {
             assert!(
                 (*c as f64 - mean).abs() / mean < 0.15,
                 "unit record counts {counts:?} (mean {mean})"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (#256): an SV straddling a level-2 bin boundary lives in a
+    /// coarse ancestor bin; htslib returns its far-ahead chunk for queries in
+    /// an empty gap, which must not make the byte curve jump forward.
+    #[test]
+    fn real_index_coarse_bin_spike_does_not_stall_curve() {
+        use rust_htslib::bcf::record::GenotypeAllele;
+        use rust_htslib::bcf::{Format, Header, Writer};
+        let dir = std::env::temp_dir().join(format!("w4_gap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gap.bcf");
+        let n_samples = 40usize;
+        // Data runs to the contig end: an empty tail would itself return the SV's
+        // coarse chunk and (legitimately, indistinguishably) clamp earlier windows.
+        let len = 20_500_000u32;
+        let (gap_s, gap_e) = (3_000_000u32, 9_000_000u32);
+        let (sv_pos, sv_end) = (16_500_000u32, 17_000_000u32); // crosses 2^24
+        let mut header = Header::new();
+        header.push_record(format!("##contig=<ID=chrG,length={len}>").as_bytes());
+        header.push_record(b"##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">");
+        header.push_record(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">");
+        for i in 0..n_samples {
+            header.push_sample(format!("s{i}").as_bytes());
+        }
+        let mut positions = Vec::new();
+        {
+            let mut w = Writer::from_path(&path, &header, false, Format::Bcf).unwrap();
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut pos = 100_000u32;
+            let mut sv_done = false;
+            while pos < len - 1000 {
+                pos += 1 + (next() % 800) as u32;
+                if (gap_s..gap_e).contains(&pos) {
+                    pos = gap_e;
+                }
+                let is_sv = !sv_done && pos >= sv_pos;
+                if is_sv {
+                    sv_done = true;
+                }
+                let mut r = w.empty_record();
+                r.set_rid(Some(0));
+                r.set_pos(i64::from(pos));
+                r.set_alleles(&[b"A", b"G"]).unwrap();
+                if is_sv {
+                    r.push_info_integer(b"END", &[sv_end as i32]).unwrap();
+                }
+                let gts: Vec<GenotypeAllele> = (0..n_samples)
+                    .flat_map(|_| {
+                        let x = next();
+                        [
+                            GenotypeAllele::Unphased((x & 1) as i32),
+                            GenotypeAllele::Unphased(((x >> 9) & 1) as i32),
+                        ]
+                    })
+                    .collect();
+                r.push_genotypes(&gts).unwrap();
+                w.write(&r).unwrap();
+                positions.push(pos);
+            }
+        }
+        rust_htslib::bcf::index::build(&path, None, 0, rust_htslib::bcf::index::Type::Csi(14))
+            .unwrap();
+        let p = path.to_str().unwrap();
+
+        // Precondition: the gap query really returns the SV's coarse chunk,
+        // ahead of the first leaf record at 9 Mb.
+        let ix = ContigIndex::open(p, "chrG").unwrap();
+        let (b9, _) = ix.span(gap_e, gap_e + 1).unwrap();
+        let (bgap, _) = ix.span(5_000_000, 5_000_001).unwrap();
+        assert!(bgap > b9, "no coarse-bin spike: gap {bgap} vs 9Mb {b9}");
+
+        let curve = range_cum(&ix, 0, len);
+        assert!(curve.windows(2).all(|w| w[0].1 <= w[1].1), "non-monotone");
+        let at9 = curve.iter().find(|&&(q, _)| q >= gap_e).unwrap().1;
+        // The gap holds no data: the curve must stay flat across it (within
+        // one BGZF block of slack), not jump to the SV's far-ahead offset.
+        let at3 = curve.iter().rev().find(|&&(q, _)| q < gap_s).unwrap().1;
+        for &(q, c) in curve.iter().filter(|&&(q, _)| (gap_s..=gap_e).contains(&q)) {
+            assert!(c <= at9, "curve jumped at {q}: {c} > {at9}");
+            assert!(
+                c <= at3 + (1 << 18),
+                "curve not flat in gap at {q}: {c} vs {at3}"
+            );
+        }
+
+        let n_units = 12;
+        let shards = plan_byte_balanced_shards_with(p, "chrG", &[(0, len)], n_units, WINDOW_BP)
+            .unwrap()
+            .unwrap();
+        let dense: Vec<usize> = shards
+            .iter()
+            .map(|s| {
+                positions
+                    .iter()
+                    .filter(|&&q| q >= s.own_start && q < s.own_end)
+                    .count()
+            })
+            .collect();
+        assert!(dense.len() >= n_units - 2, "too few units: {dense:?}");
+        let mean = dense.iter().sum::<usize>() as f64 / dense.len() as f64;
+        for c in &dense {
+            assert!(
+                (*c as f64) < 2.0 * mean,
+                "straggler unit: counts {dense:?} (mean {mean})"
             );
         }
         std::fs::remove_dir_all(&dir).ok();
