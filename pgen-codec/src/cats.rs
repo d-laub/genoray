@@ -1,30 +1,110 @@
 //! One record's genotype categories (0 hom-ref, 1 het, 2 hom-alt, 3 missing), sparse or dense.
-use crate::genovec::Genovec;
+use crate::{PgenError, Result, genovec::Genovec};
 
 pub enum Cats {
-    /// Every sample is `base` except `ids` (strictly ascending), whose categories are `cats[i] != base`.
-    Sparse {
-        n: u32,
-        base: u8,
-        ids: Vec<u32>,
-        cats: Vec<u8>,
-    },
+    /// Every sample is `base` except the listed ones; see [`SparseCats`].
+    Sparse(SparseCats),
     Dense(Genovec),
+}
+
+/// Sparse genotype categories: every sample is `base` except `ids` (strictly ascending, all
+/// `< n`), whose categories are `cats[i] != base`.
+///
+/// The fields are private so the invariants cannot be broken from outside the crate:
+/// [`SparseCats::new`] validates, and the in-crate decoders use [`SparseCats::from_parts`]
+/// after validating while parsing.
+pub struct SparseCats {
+    n: u32,
+    base: u8,
+    ids: Vec<u32>,
+    cats: Vec<u8>,
+}
+
+impl SparseCats {
+    /// Checked constructor: `base < 4`, `ids.len() == cats.len()`, `ids` strictly ascending and
+    /// `< n`, every `cats[i] < 4` and `!= base`.
+    pub fn new(n: u32, base: u8, ids: Vec<u32>, cats: Vec<u8>) -> Result<Self> {
+        let bad = |detail: String| PgenError::Invalid {
+            what: "sparse categories",
+            detail,
+        };
+        if base > 3 {
+            return Err(bad(format!("base {base} > 3")));
+        }
+        if ids.len() != cats.len() {
+            return Err(bad(format!(
+                "{} ids but {} categories",
+                ids.len(),
+                cats.len()
+            )));
+        }
+        if let Some(&last) = ids.last()
+            && last >= n
+        {
+            return Err(bad(format!("sample id {last} >= N={n}")));
+        }
+        if !ids.windows(2).all(|w| w[0] < w[1]) {
+            return Err(bad("sample ids not strictly increasing".into()));
+        }
+        if let Some(&c) = cats.iter().find(|&&c| c > 3 || c == base) {
+            return Err(bad(format!("category {c} is invalid or equals the base")));
+        }
+        Ok(Self { n, base, ids, cats })
+    }
+
+    /// For decoders that have already validated the invariants of [`SparseCats::new`] while
+    /// parsing; re-checked in debug builds.
+    pub(crate) fn from_parts(n: u32, base: u8, ids: Vec<u32>, cats: Vec<u8>) -> Self {
+        debug_assert!(
+            Self::new(n, base, ids.clone(), cats.clone()).is_ok(),
+            "decoder produced invalid sparse categories"
+        );
+        Self { n, base, ids, cats }
+    }
+
+    pub fn n(&self) -> u32 {
+        self.n
+    }
+
+    pub fn base(&self) -> u8 {
+        self.base
+    }
+
+    /// Samples that differ from `base`, strictly ascending.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    /// Categories of [`Self::ids`], parallel and never equal to `base`.
+    pub fn cats(&self) -> &[u8] {
+        &self.cats
+    }
+
+    /// Empties the buffers (keeping capacity) and returns them for reuse.
+    pub(crate) fn take_bufs(&mut self) -> (Vec<u32>, Vec<u8>) {
+        let (mut i, mut c) = (
+            std::mem::take(&mut self.ids),
+            std::mem::take(&mut self.cats),
+        );
+        i.clear();
+        c.clear();
+        (i, c)
+    }
 }
 
 impl Cats {
     pub fn n(&self) -> u32 {
         match self {
-            Cats::Sparse { n, .. } => *n,
+            Cats::Sparse(sp) => sp.n,
             Cats::Dense(g) => g.n(),
         }
     }
 
     pub fn get(&self, s: u32) -> u8 {
         match self {
-            Cats::Sparse {
+            Cats::Sparse(SparseCats {
                 base, ids, cats, ..
-            } => match ids.binary_search(&s) {
+            }) => match ids.binary_search(&s) {
                 Ok(i) => cats[i],
                 Err(_) => *base,
             },
@@ -34,7 +114,7 @@ impl Cats {
 
     pub fn count(&self, cat: u8) -> u32 {
         match self {
-            Cats::Sparse { n, base, ids, cats } => {
+            Cats::Sparse(SparseCats { n, base, ids, cats }) => {
                 if cat == *base {
                     n - ids.len() as u32
                 } else {
@@ -49,7 +129,7 @@ impl Cats {
     pub fn samples_in(&self, cat: u8, out: &mut Vec<u32>) {
         out.clear();
         match self {
-            Cats::Sparse { n, base, ids, cats } => {
+            Cats::Sparse(SparseCats { n, base, ids, cats }) => {
                 if cat == *base {
                     let mut next = 0u32;
                     for &id in ids {
@@ -73,7 +153,7 @@ impl Cats {
     /// Calls `f(sample, category)` ascending for every sample with category ≠ 0.
     pub fn for_each_nonref(&self, mut f: impl FnMut(u32, u8)) {
         match self {
-            Cats::Sparse { n, base, ids, cats } => {
+            Cats::Sparse(SparseCats { n, base, ids, cats }) => {
                 if *base == 0 {
                     ids.iter().zip(cats).for_each(|(&i, &c)| f(i, c));
                 } else {
@@ -94,7 +174,7 @@ impl Cats {
 
     pub fn to_genovec(&self) -> Genovec {
         match self {
-            Cats::Sparse { n, base, ids, cats } => {
+            Cats::Sparse(SparseCats { n, base, ids, cats }) => {
                 let mut g = Genovec::new_filled(*n, *base);
                 ids.iter().zip(cats).for_each(|(&i, &c)| g.set(i, c));
                 g
@@ -117,12 +197,7 @@ mod tests {
 
     fn sparse() -> Cats {
         // n=10, base 2, samples 1 and 4 differ.
-        Cats::Sparse {
-            n: 10,
-            base: 2,
-            ids: vec![1, 4],
-            cats: vec![0, 3],
-        }
+        Cats::Sparse(SparseCats::new(10, 2, vec![1, 4], vec![0, 3]).unwrap())
     }
 
     fn dense_of(c: &Cats) -> Cats {
@@ -159,16 +234,33 @@ mod tests {
 
     #[test]
     fn sparse_base_zero() {
-        let sp = Cats::Sparse {
-            n: 6,
-            base: 0,
-            ids: vec![2, 5],
-            cats: vec![1, 3],
-        };
+        let sp = Cats::Sparse(SparseCats::new(6, 0, vec![2, 5], vec![1, 3]).unwrap());
         let mut v = vec![];
         sp.for_each_nonref(|s, c| v.push((s, c)));
         assert_eq!(v, [(2, 1), (5, 3)]);
         assert_eq!(sp.count(0), 4);
         assert_eq!(sp.to_genovec().get(5), 3);
+    }
+
+    #[test]
+    fn checked_constructor_rejects_invalid_parts() {
+        let ok = |n, base, ids: &[u32], cats: &[u8]| {
+            SparseCats::new(n, base, ids.to_vec(), cats.to_vec()).is_ok()
+        };
+        assert!(ok(4, 0, &[0, 3], &[1, 2]));
+        assert!(ok(0, 0, &[], &[]));
+        assert!(!ok(4, 0, &[4], &[1]), "id == n");
+        assert!(!ok(4, 0, &[1000], &[1]), "id >> n");
+        assert!(!ok(4, 0, &[2, 1], &[1, 1]), "descending");
+        assert!(!ok(4, 0, &[1, 1], &[1, 1]), "duplicate");
+        assert!(!ok(4, 0, &[1], &[]), "length mismatch");
+        assert!(!ok(4, 0, &[1], &[0]), "category == base");
+        assert!(!ok(4, 0, &[1], &[4]), "category > 3");
+        assert!(!ok(4, 4, &[], &[]), "base > 3");
+        let sp = SparseCats::new(4, 1, vec![2], vec![3]).unwrap();
+        assert_eq!(
+            (sp.n(), sp.base(), sp.ids(), sp.cats()),
+            (4, 1, &[2][..], &[3][..])
+        );
     }
 }

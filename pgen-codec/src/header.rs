@@ -645,8 +645,14 @@ impl PgenHeader {
             Body::Var { .. } if lo == hi => {}
             Body::Var { .. } => {
                 let (b0, b1) = (u64::from(lo) / BLOCK, u64::from(hi - 1) / BLOCK);
-                out.reserve((hi - lo) as usize);
+                // Reserve one block at a time (<= 2^16 entries), never `hi - lo` up front: that
+                // count is header-controlled, and a file of `m` zero-length records is only
+                // `m / 8` bytes, so an up-front reserve over-allocates ~128x. This bounds the
+                // allocation by the blocks already validated plus one.
                 for b in b0..=b1 {
+                    let first = b * BLOCK;
+                    let end = u64::from(hi).min(first + BLOCK);
+                    out.reserve((end - u64::from(lo).max(first)) as usize);
                     self.walk_block(b as usize, lo, hi, |r| out.push(r))?;
                 }
             }
@@ -1101,6 +1107,19 @@ mod tests {
         g[start - 8] -= 1;
         let h = PgenHeader::parse(&g, None, 5).unwrap();
         assert!(recs(&h, 0, 3).is_err());
+    }
+
+    #[test]
+    fn get_bits_widths_are_closed_header() {
+        // Every format byte either errors or yields a width `get_bits` supports.
+        for fmt in 0..=255u8 {
+            if let Ok(l) = Layout::from_fmt(fmt, 1) {
+                assert!(matches!(l.type_bits(), 1 | 2 | 4 | 8), "fmt {fmt}");
+            }
+            if let Ok(l) = Layout::from_fmt(fmt & 0x0f, 7) {
+                assert!(matches!(l.type_bits(), 1 | 2 | 4 | 8), "fmt {fmt}");
+            }
+        }
     }
 
     #[test]
