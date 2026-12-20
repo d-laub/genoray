@@ -68,6 +68,103 @@ pub fn open_inputs(
     })
 }
 
+/// Windows sampled to price sparse chunk slots, and variants per window.
+pub const SLOT_SAMPLE_WINDOWS: usize = 16;
+pub const SLOT_SAMPLE_WINDOW_LEN: usize = 128;
+
+/// Up to `windows` evenly spaced windows of `len` consecutive variants across
+/// the concatenation of `ranges` (`[lo, hi)` variant indices). A window never
+/// crosses a range end. When the ranges hold at most `windows * len` variants
+/// in all, every variant is covered.
+pub fn sample_windows(
+    ranges: &[(usize, usize)],
+    windows: usize,
+    len: usize,
+) -> Vec<(usize, usize)> {
+    let total: usize = ranges.iter().map(|&(lo, hi)| hi.saturating_sub(lo)).sum();
+    if total == 0 || windows == 0 || len == 0 {
+        return Vec::new();
+    }
+    if total <= windows * len {
+        return ranges.iter().copied().filter(|&(lo, hi)| hi > lo).collect();
+    }
+    let span = total - len;
+    let mut out = Vec::with_capacity(windows);
+    for i in 0..windows {
+        let mut off = if windows == 1 {
+            0
+        } else {
+            i * span / (windows - 1)
+        };
+        for &(lo, hi) in ranges {
+            let n = hi.saturating_sub(lo);
+            if off < n {
+                out.push((lo + off, (lo + off + len).min(hi)));
+                break;
+            }
+            off -= n;
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// Mean sparse bytes per variant (atom) in each sampled window of the hardcall stream:
+/// per ALT atom, its carrier set plus the record's missing set, each the smaller of a
+/// 4 B-per-hap list and the `n_haps / 8`-byte bitset (the packer's rule), plus
+/// [`crate::types::HAPSET_FIXED_BYTES`] per set. One entry per non-empty window.
+pub fn sample_sparse_slot_bytes(
+    file: &PgenFile,
+    samples: &SampleMap,
+    windows: &[(usize, usize)],
+) -> Result<Vec<f64>, ConversionError> {
+    let n_haps = 2 * samples.n_out() as u64;
+    let bitset = n_haps.div_ceil(8);
+    let set_bytes = |count: u64| (4 * count).min(bitset) + crate::types::HAPSET_FIXED_BYTES;
+    let mut means = Vec::with_capacity(windows.len());
+    let mut dv = DecodedVariant::default();
+    for &(lo, hi) in windows {
+        let mut dec = file
+            .decoder(
+                to_u32(lo)?,
+                to_u32(hi)?,
+                samples,
+                Want {
+                    phase: false,
+                    dosage: false,
+                },
+            )
+            .map_err(|e| ConversionError::Input(format!("slot sampling [{lo}, {hi}): {e}")))?;
+        let (mut bytes, mut atoms) = (0u64, 0u64);
+        loop {
+            let more = dec.next_variant(None, &mut dv).map_err(|e| {
+                ConversionError::Input(format!("slot sampling variant {}: {e}", dv.vidx))
+            })?;
+            if !more {
+                break;
+            }
+            let n_alts = dv.n_alleles.saturating_sub(1).max(1) as usize;
+            let mut per_allele = vec![0u64; n_alts + 1];
+            let mut missing = 0u64;
+            for &a in &dv.alleles {
+                if a < 0 {
+                    missing += 1;
+                } else if (a as usize) <= n_alts {
+                    per_allele[a as usize] += 1;
+                }
+            }
+            for &c in &per_allele[1..] {
+                bytes += set_bytes(c) + set_bytes(missing);
+                atoms += 1;
+            }
+        }
+        if atoms > 0 {
+            means.push(bytes as f64 / atoms as f64);
+        }
+    }
+    Ok(means)
+}
+
 /// The shared, immutable inputs the decoders borrow from.
 struct Inputs {
     file: Arc<PgenFile>,
@@ -557,5 +654,112 @@ mod tests {
             .to_string();
         assert!(err.contains("outside"), "{err}");
         assert!(err.contains(&pgen), "{err}");
+    }
+
+    /// A biallelic `.pgen` of `n` samples whose variant `v` has ALT frequency
+    /// `af(v)` (deterministic LCG draws per hap).
+    fn af_pgen(
+        n: u32,
+        n_variants: usize,
+        af: impl Fn(usize) -> f64,
+    ) -> (tempfile::TempDir, String) {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut draw = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let vars: Vec<ModelVariant> = (0..n_variants)
+            .map(|v| {
+                let p = af(v);
+                let gts = (0..n)
+                    .map(|_| {
+                        let (a, b) = (u32::from(draw() < p), u32::from(draw() < p));
+                        Some((a.min(b), a.max(b)))
+                    })
+                    .collect();
+                ModelVariant {
+                    n_alleles: 2,
+                    gts,
+                    phase: vec![None; n as usize],
+                    dosage: None,
+                }
+            })
+            .collect();
+        let enc = encode(n, &vars, &EncodeOpts::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.pgen");
+        std::fs::write(&path, &enc.pgen).unwrap();
+        (dir, path.to_str().unwrap().to_string())
+    }
+
+    /// The planner's slot price for `af_pgen` data, through the real sampler.
+    fn sampled_price(n: u32, n_variants: usize, af: impl Fn(usize) -> f64) -> (u64, u64) {
+        let (_dir, path) = af_pgen(n, n_variants, af);
+        let idx: Vec<u32> = (0..n).collect();
+        let inp = open_inputs(&path, &[], n, &idx).unwrap();
+        let windows = sample_windows(
+            &[(0, n_variants)],
+            SLOT_SAMPLE_WINDOWS,
+            SLOT_SAMPLE_WINDOW_LEN,
+        );
+        let means = sample_sparse_slot_bytes(&inp.file, &inp.samples, &windows).unwrap();
+        let dense = crate::svar3::py::per_variant_bytes(n as usize, 2, 0);
+        (
+            crate::budget::pgen_slot_variant_bytes(n as usize, 2, 0, Some(&means)),
+            dense,
+        )
+    }
+
+    #[test]
+    fn all_common_pgen_prices_at_or_near_dense() {
+        let (price, dense) = sampled_price(4000, 300, |_| 0.3);
+        assert!(
+            price as f64 >= 0.6 * dense as f64,
+            "{price} vs dense {dense}"
+        );
+        assert!(price <= dense);
+    }
+
+    #[test]
+    fn all_rare_pgen_prices_far_below_dense() {
+        let (price, dense) = sampled_price(4000, 300, |_| 0.0005);
+        assert!(
+            (price as f64) < 0.2 * dense as f64,
+            "{price} vs dense {dense}"
+        );
+    }
+
+    #[test]
+    fn mixed_pgen_prices_by_its_one_common_window() {
+        let (common, _) = sampled_price(4000, 300, |_| 0.3);
+        let (rare, _) = sampled_price(4000, 300, |_| 0.0005);
+        // 4,000 variants > 16 x 128, so windows are evenly spaced and the first
+        // one is variants [0, 128): common there, rare everywhere else.
+        let (mixed, _) = sampled_price(4000, 4000, |v| if v < 128 { 0.3 } else { 0.0005 });
+        assert!(mixed as f64 >= 0.9 * common as f64, "{mixed} vs {common}");
+        assert!(mixed > 3 * rare, "{mixed} vs rare {rare}");
+    }
+
+    #[test]
+    fn sample_windows_spans_the_ranges_and_never_crosses_one() {
+        // Small ranges are covered whole.
+        assert_eq!(
+            sample_windows(&[(0, 100), (500, 600)], 16, 128),
+            [(0, 100), (500, 600)]
+        );
+        let w = sample_windows(&[(0, 5000), (10_000, 15_000)], 16, 128);
+        assert_eq!(w.len(), 16);
+        assert_eq!(w[0].0, 0);
+        assert_eq!(w[15].1, 15_000);
+        for &(lo, hi) in &w {
+            assert!(hi - lo <= 128 && hi > lo);
+            assert!(
+                (hi <= 5000) || (lo >= 10_000),
+                "crosses a range: {lo}..{hi}"
+            );
+        }
+        assert!(sample_windows(&[], 16, 128).is_empty());
     }
 }

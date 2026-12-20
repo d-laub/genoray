@@ -186,29 +186,39 @@ pub fn sized_backlog(inp: &PlanInputs, plan: ShardedPlan) -> (u64, u64) {
     )
 }
 
-/// Mean carrier payload of a sparse chunk variant, as a fraction of the dense
-/// `samples * ploidy / 8`-byte bitset. Measured on the n100k 1 Mb corpus
-/// (71,751 variants, 1kGP-shaped spectrum, `plink2 --freq`): each set is the
-/// smaller of a 4 B/carrier list and the bitset, which averages 741 B of
-/// 25,000 B = 0.0296 per variant. Priced at 0.05 (1.7x margin).
-pub const SPARSE_CARRIER_FRACTION: f64 = 0.05;
+/// Margin on the worst sampled window's mean sparse bytes per variant.
+pub const SPARSE_SLOT_MARGIN: f64 = 1.25;
 
 /// Bytes one chunk slot variant costs on the SVAR3 PGEN path.
 ///
-/// Without dosage fields the chunk carries `Presence::Sparse` sets only, so a
-/// variant costs its carriers (a [`SPARSE_CARRIER_FRACTION`] share of the
-/// bitset bound) plus [`crate::types::HAPSET_FIXED_BYTES`] for each of the two
-/// sets, never more than the dense figure. With dosage fields the chunk also
-/// holds O(samples) values per field per variant, so the dense price stands.
-pub fn pgen_slot_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
+/// With dosage fields the chunk also holds O(samples) values per field per
+/// variant, so the dense price stands. Without them it carries
+/// `Presence::Sparse` sets only, priced from `sampled`: the mean real sparse
+/// bytes per variant of each sampled window of consecutive variants (see
+/// `pgen_native::sample_sparse_slot_bytes`). A chunk is contiguous and common
+/// variants cluster, so the MAXIMUM window mean (x [`SPARSE_SLOT_MARGIN`]) is
+/// charged, never the overall mean, and never more than the dense price. No
+/// sample (`None`/empty) prices dense.
+pub fn pgen_slot_variant_bytes(
+    n_samples: usize,
+    ploidy: usize,
+    n_format: usize,
+    sampled: Option<&[f64]>,
+) -> u64 {
     let dense = crate::svar3::py::per_variant_bytes(n_samples, ploidy, n_format);
     if n_format > 0 {
         return dense;
     }
-    let bitset = (n_samples * ploidy / 8) as f64;
-    let sparse =
-        (SPARSE_CARRIER_FRACTION * bitset).ceil() as u64 + 2 * crate::types::HAPSET_FIXED_BYTES;
-    sparse
+    let Some(worst) = sampled
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .filter(|m| m.is_finite())
+        .reduce(f64::max)
+    else {
+        return dense;
+    };
+    ((worst * SPARSE_SLOT_MARGIN).ceil() as u64)
         .max(crate::types::DENSE_CHUNK_META_BYTES_PER_VARIANT)
         .min(dense)
 }
@@ -681,19 +691,20 @@ impl RamLaw {
         // chunk_size 268 / 536 / 1072 gave 9.91 / 9.95 / 9.89 GB -- flat). A
         // run with dosage fields emits `Calls::Dense`, whose working chunk
         // really is `chunk_bytes` big. `kappa = 1.0` charges exactly one chunk
-        // per reader, the floor that holds then; it over-prices the sparse
-        // case, the safe direction. Chunk-shaped bytes are additionally
-        // charged by `in_flight_budget_bytes` (backlog + 2w channel slots).
-        // Pricing those slots by sparse vs dense output is a follow-up.
+        // per reader, the floor that holds then. What a chunk's bytes ARE is
+        // the caller's `per_variant_bytes`: the dense price for dosage runs,
+        // the sampled sparse price for hardcall runs (`pgen_slot_variant_bytes`).
+        // Chunk-shaped bytes are additionally charged by
+        // `in_flight_budget_bytes` (backlog + 2w channel slots).
         //
         // `base_mb`, `per_sample_mb`: OLS of RSS on w at each N gives
         // w -> 0 intercepts 5,294 MB (N = 1M) and 815 MB (N = 100k). Less
         // `per_contig_mb` (210) that is 5,084 / 605 MB, i.e. 4.98e-3 MB per
         // sample and 107 MB flat. Both x 1.5 margin: `7.47e-3` and `161`.
-        // `per_sample_mb` was then raised to `7.75e-3` (#260): once slots are
-        // priced sparse (hardcall runs) the ~2.5 GB of dense-slot surplus that
-        // covered the w = 1 point is gone, and the bare baseline at N = 1M was
-        // only 1.46x the measured 5.49 GB; 7.75e-3 restores >= 1.5x there.
+        // `per_sample_mb` was then raised to `7.75e-3` (#260): with hardcall
+        // slots priced from the data (sampled sparse bytes, not dense chunks)
+        // the plan at N = 1M, w = 1 is 8,058 MB at 7.47e-3 = 1.47x the measured
+        // 5.49 GB, short of 1.5x; 7.75e-3 restores it.
         // (The pgenlib-era 0.01575 / 2,697 over-predicted this intercept 3.5x
         // at N = 1M: 18.4 GB, which refused a 16 GiB box for a job measured
         // at 5.75 GB.)
@@ -1821,6 +1832,14 @@ mod tests {
         (100_000, 1, 3_509, 88, 11.21),
     ];
 
+    /// Stand-in for `sample_sparse_slot_bytes` on the measured corpora (1kGP-shaped
+    /// spectrum): the worst of 16 windows of the real n100k_1Mb file has a mean of
+    /// 1,886 B of carrier payload per variant plus the two sets' fixed bytes at
+    /// N = 100k; payload scales with N at a fixed spectrum.
+    fn corpus_sample(n: usize) -> Vec<f64> {
+        vec![1_886.0 * n as f64 / 100_000.0 + 2.0 * crate::types::HAPSET_FIXED_BYTES as f64]
+    }
+
     /// What the planner is given on the SVAR3 `from_pgen` path: the real
     /// `plan_chunk_and_workers`, `per_variant_bytes` and `RamLaw::pgen`, ploidy
     /// 2, byte-sized units, one contig of `contig_records` records of which
@@ -1846,7 +1865,7 @@ mod tests {
             cores,
             1,
             n,
-            pgen_slot_variant_bytes(n, 2, n_format),
+            pgen_slot_variant_bytes(n, 2, n_format, Some(&corpus_sample(n))),
             mem,
             &requested,
             chunk,
@@ -2112,59 +2131,75 @@ mod tests {
             .1
             .reader_workers
         };
-        // Sparse-priced slots (#260): the 16 GiB box reaches the core bound
-        // (it was w = 8 when every slot was priced as a dense chunk).
+        // Sampled sparse-priced slots (#260): the 16 GiB box reaches the core
+        // bound (it was w = 8 when every slot was priced as a dense chunk).
         assert_eq!(plan(16), 23, "16 GiB box");
         assert_eq!(plan(32), 23);
         assert_eq!(plan(64), 23);
     }
 
     #[test]
-    fn pgen_hardcall_slots_are_priced_by_carriers_not_samples() {
-        // N = 1M diploid: the dense bitset bound is 250,000 B per set.
+    fn pgen_hardcall_slots_are_priced_from_the_worst_sampled_window() {
         let dense = crate::svar3::py::per_variant_bytes(1_000_000, 2, 0);
-        let sparse = pgen_slot_variant_bytes(1_000_000, 2, 0);
-        let floor = 2 * crate::types::HAPSET_FIXED_BYTES;
-        assert!(sparse < dense / 10, "{sparse} !< {dense}/10");
-        assert!(sparse >= floor, "{sparse} < fixed {floor}");
-        // >= 1.5x over the measured mean (741 B payload per variant at N = 100k,
-        // i.e. 0.0296 of the bitset) plus the fixed cost.
-        let measured_mean = 0.0296 * 250_000.0 + floor as f64;
-        assert!(sparse as f64 >= 1.5 * measured_mean, "{sparse}");
-        // Scales with N, and never exceeds the dense figure (narrow cohorts).
-        assert!(pgen_slot_variant_bytes(100_000, 2, 0) < sparse);
-        for n in [1usize, 8, 64, 1_000] {
-            assert!(
-                pgen_slot_variant_bytes(n, 2, 0) <= crate::svar3::py::per_variant_bytes(n, 2, 0)
-            );
-        }
+        let windows = [800.0, 19_000.0, 3_000.0];
+        let price = pgen_slot_variant_bytes(1_000_000, 2, 0, Some(&windows));
+        // The max window x margin, not the mean.
+        assert_eq!(price, (19_000.0 * SPARSE_SLOT_MARGIN) as u64);
+        assert!(price < dense / 10);
+        // Never above dense; an all-common sample is capped there.
+        assert_eq!(
+            pgen_slot_variant_bytes(1_000_000, 2, 0, Some(&[dense as f64 * 3.0])),
+            dense
+        );
+        // No sample: dense.
+        assert_eq!(pgen_slot_variant_bytes(1_000_000, 2, 0, None), dense);
+        assert_eq!(pgen_slot_variant_bytes(1_000_000, 2, 0, Some(&[])), dense);
     }
 
     #[test]
     fn pgen_dosage_slots_keep_the_dense_price() {
         for n in [1_000usize, 100_000, 1_000_000] {
+            // A sample is ignored: dosage chunks are O(N).
             assert_eq!(
-                pgen_slot_variant_bytes(n, 2, 1),
+                pgen_slot_variant_bytes(n, 2, 1, Some(&[10.0])),
                 crate::svar3::py::per_variant_bytes(n, 2, 1)
             );
-            assert!(pgen_slot_variant_bytes(n, 2, 1) > pgen_slot_variant_bytes(n, 2, 0));
         }
-        // O(N): doubling samples roughly doubles the dosage slot.
-        let r = pgen_slot_variant_bytes(200_000, 2, 1) as f64
-            / pgen_slot_variant_bytes(100_000, 2, 1) as f64;
+        let r = pgen_slot_variant_bytes(200_000, 2, 1, None) as f64
+            / pgen_slot_variant_bytes(100_000, 2, 1, None) as f64;
         assert!((1.9..=2.1).contains(&r), "{r}");
     }
 
     #[test]
-    fn sparse_slot_pricing_lets_a_small_box_keep_its_chunk_and_readers() {
-        // 32 usable cores, N = 1M, a 0.8 x 16 GiB budget: dosage-priced slots
-        // shrink the derived chunk to the floor and give readers back; sparse
-        // ones keep the full chunk at the core bound.
+    fn common_variant_corpus_does_not_plan_more_readers_than_dense_pricing() {
+        // An all-common cohort samples at the dense bound, so its plan must be
+        // exactly the dense-priced plan (w <= 8 on a 16 GiB box at N = 1M).
         let budget = Some((0.8 * (16u64 << 30) as f64) as u64);
-        let (chunk, plan) =
-            svar3_pgen_plan(1_000_000, 0, 32, budget, None, None, 536, 143_220, 143_220).unwrap();
-        assert_eq!(chunk, 536);
-        assert_eq!(plan.reader_workers, 23);
+        let dense = crate::svar3::py::per_variant_bytes(1_000_000, 2, 0);
+        let plan = |pv: u64| {
+            crate::svar3::py::plan_chunk_and_workers(
+                32,
+                1,
+                1_000_000,
+                pv,
+                budget,
+                &crate::tuning::TuningIn::default(),
+                None,
+                536,
+                Some(143_220),
+                RamLaw::pgen(0, 1_000_000, 143_220),
+                true,
+            )
+            .unwrap()
+            .2
+            .reader_workers
+        };
+        let common = pgen_slot_variant_bytes(1_000_000, 2, 0, Some(&[dense as f64]));
+        assert_eq!(common, dense);
+        assert_eq!(plan(common), plan(dense));
+        assert!(plan(common) <= 8, "{}", plan(common));
+        let rare = pgen_slot_variant_bytes(1_000_000, 2, 0, Some(&corpus_sample(1_000_000)));
+        assert_eq!(plan(rare), 23);
     }
 
     #[test]
