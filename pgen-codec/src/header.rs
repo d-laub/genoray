@@ -7,6 +7,7 @@
 
 use crate::bits::{Cursor, check_zero_tail, get_bits};
 use crate::{PgenError, Result};
+use std::sync::OnceLock;
 
 /// Variants per header block (spec §2.2.4).
 const BLOCK: u64 = 1 << 16;
@@ -214,7 +215,17 @@ enum Body {
         offsets: Vec<u64>,
         /// First byte past the last record (footer start, or file end).
         rec_end: u64,
+        /// Per-block record index, validated and built on first use (thread-safe).
+        cache: Vec<OnceLock<BlockIndex>>,
     },
+}
+
+/// Validated record types and offsets of one block (built once; see `PgenHeader::block_index`).
+struct BlockIndex {
+    rtypes: Vec<u8>,
+    last_end: u64,
+    /// `offsets[i]..offsets[i + 1]` is record `i`; `n + 1` entries.
+    offsets: Vec<u64>,
 }
 
 pub struct PgenHeader {
@@ -501,6 +512,7 @@ impl PgenHeader {
             body: Body::Var {
                 layout,
                 acw,
+                cache: (0..p.offsets.len()).map(|_| OnceLock::new()).collect(),
                 offsets: p.offsets,
                 rec_end,
             },
@@ -627,10 +639,57 @@ impl PgenHeader {
         Ok(())
     }
 
+    /// `true` if some record has the multiallelic bit (bit 3) while the header stores no
+    /// allele counts, so a reader would need external counts (e.g. from a `.pvar`).
+    ///
+    /// Validates and caches every block's record index; call once at open.
+    pub fn needs_external_allele_counts(&self) -> Result<bool> {
+        let Body::Var { acw, cache, .. } = &self.body else {
+            // Fixed-width modes carry one record type for every variant.
+            return Ok(match &self.body {
+                Body::Fixed { rtype, .. } => self.mode != StorageMode::Bed && rtype & 8 != 0,
+                Body::Var { .. } => unreachable!(),
+            });
+        };
+        if *acw > 0 {
+            return Ok(false);
+        }
+        for b in 0..cache.len() {
+            if self.block_index(b)?.rtypes.iter().any(|t| t & 8 != 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Record index of block `b`: validated once, then shared by every caller and thread.
+    fn block_index(&self, b: usize) -> Result<&BlockIndex> {
+        let Body::Var { cache, .. } = &self.body else {
+            unreachable!("block_index is only called on variable-width files")
+        };
+        let cell = &cache[b];
+        if let Some(c) = cell.get() {
+            return Ok(c);
+        }
+        let n = self.block_n(b);
+        let mut idx = BlockIndex {
+            rtypes: Vec::with_capacity(n),
+            last_end: 0,
+            offsets: Vec::with_capacity(n + 1),
+        };
+        self.walk_block(b, 0, u32::MAX, |r| {
+            idx.rtypes.push(r.rtype);
+            idx.offsets.push(r.offset);
+            idx.last_end = r.offset + u64::from(r.len);
+        })?;
+        idx.offsets.push(idx.last_end);
+        Ok(cell.get_or_init(|| idx))
+    }
+
     /// Touches only blocks overlapping `[lo, hi)`.
     ///
-    /// Cost: O(blocks touched × 2^16); each touched block is fully re-validated on every
-    /// call, so batch queries per block.
+    /// Cost: O(blocks touched × 2^16) the first time a block is touched, O(records returned)
+    /// afterwards (the block's index is cached).
     pub fn records(&self, lo: u32, hi: u32, out: &mut Vec<RecordInfo>) -> Result<()> {
         self.check_range(lo, hi)?;
         out.clear();
@@ -653,7 +712,14 @@ impl PgenHeader {
                     let first = b * BLOCK;
                     let end = u64::from(hi).min(first + BLOCK);
                     out.reserve((end - u64::from(lo).max(first)) as usize);
-                    self.walk_block(b as usize, lo, hi, |r| out.push(r))?;
+                    let idx = self.block_index(b as usize)?;
+                    let a = (u64::from(lo).max(first) - first) as usize;
+                    let z = (end - first) as usize;
+                    out.extend((a..z).map(|i| RecordInfo {
+                        rtype: idx.rtypes[i],
+                        offset: idx.offsets[i],
+                        len: (idx.offsets[i + 1] - idx.offsets[i]) as u32,
+                    }));
                 }
             }
         }
@@ -725,11 +791,10 @@ impl PgenHeader {
             return Ok(v);
         }
         let b = (u64::from(v) / BLOCK) as usize;
-        let view = self.block_view(b)?;
+        let idx = self.block_index(b)?;
         let first = b as u64 * BLOCK;
         for i in (0..=(u64::from(v) - first) as usize).rev() {
-            let (rtype, _) = self.entry(&view, i)?;
-            if !matches!(rtype & 7, 2 | 3) {
+            if !matches!(idx.rtypes[i] & 7, 2 | 3) {
                 return Ok((first + i as u64) as u32);
             }
         }
