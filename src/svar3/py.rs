@@ -517,14 +517,14 @@ pub fn run_svar3_vcf_list_conversion(
 /// Convert a PLINK2 PGEN (`SparseVar3.from_pgen`) into a new SVAR3 store.
 /// pgenlib's missing code is recorded as missing (spec §5.5). Diploid.
 ///
-/// Per contig `c`: `.pvar` variant index range `contig_ranges[c]`, one
-/// hardcall reader `readers[c]` and one dosage reader per dosage field
-/// `dosage_readers[c]` (as `SparseVar2.from_pgen`, P = 1: no sub-contig
-/// sharding). `sample_perm` maps output columns into the reader's sample
-/// subset. Returns the number of out-of-scope ALTs dropped.
+/// Per contig `c`: `.pvar` variant index range `contig_ranges[c]`. The `.pgen` (and one
+/// `.pgen` per dosage field, `dosage_paths` in field order) is memory-mapped and decoded
+/// natively; `n_file_samples` is its `.psam` row count and `sample_idx[o]` the `.psam` row
+/// of output sample `o` (as `SparseVar2.from_pgen`, P = 1: no sub-contig sharding).
+/// Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, dosage_paths, n_file_samples, sample_idx, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -535,9 +535,9 @@ pub fn run_svar3_pgen_conversion(
     plan: PlanSettings,
     contig_ranges: Vec<(usize, usize)>,
     dosage_fields: Vec<crate::pipeline_args::FieldTuple>,
-    readers: Vec<Py<PyAny>>,
-    dosage_readers: Vec<Vec<Py<PyAny>>>,
-    sample_perm: Vec<usize>,
+    dosage_paths: Vec<String>,
+    n_file_samples: u32,
+    sample_idx: Vec<u32>,
     tile_size: u32,
     block_size: u32,
     skip_out_of_scope: bool,
@@ -565,22 +565,19 @@ pub fn run_svar3_pgen_conversion(
     // PGEN is diploid-only.
     let ploidy = 2usize;
     let (fields, n_format) = parse_fields(dosage_fields)?;
-    if chroms.len() != contig_ranges.len()
-        || chroms.len() != readers.len()
-        || chroms.len() != dosage_readers.len()
-    {
+    if chroms.len() != contig_ranges.len() {
         return Err(PyValueError::new_err(
-            "chroms, contig_ranges, readers and dosage_readers must be the same length",
+            "chroms and contig_ranges must be the same length",
         ));
     }
-    if dosage_readers.iter().any(|d| d.len() != fields.len()) {
+    if dosage_paths.len() != fields.len() {
         return Err(PyValueError::new_err(
-            "dosage_readers must supply one reader per dosage field for every contig",
+            "dosage_paths must supply one path per dosage field",
         ));
     }
-    if sample_perm.len() != samples.len() {
+    if sample_idx.len() != samples.len() {
         return Err(PyValueError::new_err(
-            "sample_perm must have one entry per sample",
+            "sample_idx must have one entry per sample",
         ));
     }
     let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
@@ -594,22 +591,27 @@ pub fn run_svar3_pgen_conversion(
         ilen_prefix,
     )?;
     let ranges_by_chrom = group_ranges(region_ranges);
-    // Built before detaching so the `Py` handles move with the specs.
+    let crate::pgen_native::PgenInputs {
+        file,
+        dosage_files,
+        samples: sample_map,
+    } = crate::pgen_native::open_inputs(&pgen_path, &dosage_paths, n_file_samples, &sample_idx)
+        .map_err(PyErr::from)?;
     let sources: Vec<(String, SourceSpec)> = chroms
         .iter()
         .zip(&contig_ranges)
-        .zip(readers.into_iter().zip(dosage_readers))
-        .map(|((chrom, &(lo, hi)), (reader, dosage_readers))| {
+        .map(|(chrom, &(lo, hi))| {
             let src = SourceSpec::Pgen {
                 pgen_path: pgen_path.clone(),
                 pvar_path: pvar_path.clone(),
                 var_start: lo,
                 var_end: hi,
-                readers: vec![reader],
-                dosage_readers,
+                file: Arc::clone(&file),
+                dosage_files: dosage_files.clone(),
+                dosage_paths: dosage_paths.clone(),
                 regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
                 overlap,
-                sample_perm: sample_perm.clone(),
+                samples: Arc::clone(&sample_map),
             };
             (chrom.clone(), src)
         })
@@ -622,7 +624,7 @@ pub fn run_svar3_pgen_conversion(
             let (_, usable_cores) = cores(max_threads);
             // A contig's `.pvar` index range is its exact record count.
             let max_records = contig_ranges.iter().map(|&(lo, hi)| hi - lo).max();
-            // As SVAR2's PGEN pipeline: one pgenlib reader per contig, no
+            // As SVAR2's PGEN pipeline: one decoder per contig, no
             // reorder backlog (one producer per contig). `reader_workers` is
             // pinned to 1 and is not a `Tuning` knob here.
             let requested = crate::tuning::TuningIn {
