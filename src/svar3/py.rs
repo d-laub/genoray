@@ -627,7 +627,12 @@ pub fn run_svar3_pgen_conversion(
                     // The open tile's records (exact, from Python); the whole
                     // contig when unknown -- an upper bound.
                     max_tile_records.or(max_records).map_or(0, |r| r as u64),
-                ),
+                )
+                .with_pvar_buffer(crate::pvar::buffer_bytes(
+                    &pvar_path,
+                    overlap == crate::svar2_view::OverlapMode::Pos,
+                    max_records.map_or(0, |r| r as u64),
+                )?),
                 true,
             )?;
             let concurrent = sharded.concurrent_chroms;

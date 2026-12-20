@@ -672,6 +672,14 @@ fn run_pgen_conversion_pipeline(
             // native decoder holds no GIL, so there is no concurrency knee.
             let max_contig_records = costs.values.values().copied().max();
             let requested = tuning.unwrap_or_default();
+            let pvar_buffer = match crate::pvar::buffer_bytes(
+                &pvar_path,
+                overlap_mode == crate::svar2_view::OverlapMode::Pos,
+                max_contig_records.unwrap_or(0),
+            ) {
+                Ok(b) => b,
+                Err(e) => return vec![Err(e)],
+            };
             let plan_inputs = crate::budget::PlanInputs {
                 usable_cores: available_cores.saturating_sub(1).max(1),
                 n_contigs: jobs.len(),
@@ -680,15 +688,11 @@ fn run_pgen_conversion_pipeline(
                 max_mem_bytes,
                 concurrent_chroms: requested.concurrent_chroms,
                 reader_workers: requested.reader_workers,
-                // The dosage-aware PGEN law, as SVAR3 uses. SVAR2 has no tiles, so the
-                // busiest CONTIG's record count bounds the resident-site term (an upper
-                // bound on SVAR3's per-tile one); the per-reader dense staging is the
-                // same. With no dosage fields this is exactly `RamLaw::PGEN`.
-                ram: crate::budget::RamLaw::pgen(
-                    fields.len(),
-                    samples.len(),
-                    max_contig_records.unwrap_or(0),
-                ),
+                // The dosage-aware PGEN law (per-reader dense staging). SVAR2 has no
+                // Tiler, so there is NO open-tile residency term (0 tile records);
+                // plus the decompressed `.pvar.zst` contig buffer when units seek.
+                ram: crate::budget::RamLaw::pgen(fields.len(), samples.len(), 0)
+                    .with_pvar_buffer(pvar_buffer),
                 // A contig now has `reader_workers` producers, so the reorder
                 // backlog is real and `shard_exec::run` is handed its ceiling.
                 units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
