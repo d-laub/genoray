@@ -147,6 +147,21 @@ impl Carriers {
         self.alleles.push(allele);
     }
 
+    /// Adopt already-built parallel vectors. `cols` must be strictly ascending and
+    /// `alleles` must be parallel to it and contain no `0` (REF).
+    pub fn from_sorted_parts(cols: Vec<u32>, alleles: Vec<i32>) -> Self {
+        debug_assert_eq!(cols.len(), alleles.len(), "cols/alleles must be parallel");
+        debug_assert!(
+            cols.windows(2).all(|w| w[0] < w[1]),
+            "carrier columns must be strictly ascending"
+        );
+        debug_assert!(
+            alleles.iter().all(|&a| a != 0),
+            "REF is represented by absence, not a 0 entry"
+        );
+        Self { cols, alleles }
+    }
+
     pub fn len(&self) -> usize {
         self.cols.len()
     }

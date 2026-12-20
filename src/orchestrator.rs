@@ -45,15 +45,8 @@ parallel memory architecture.
 /// more shards than workers means an idle worker always has something to
 /// steal. 4 is a starting value to be tuned from benchmark imbalance data.
 ///
-/// VCF-only: PGEN is intentionally NOT over-decomposed here. `readers_pool`
-/// provisions exactly one `pgenlib.PgenReader` per potential shard
-/// (`max_shards` caps `readers.len()`), and pgenlib holds the GIL through its
-/// decode, so concurrent PGEN shard reads are GIL-serialized -- sharding adds
-/// pure overhead there rather than parallelism (see the convoy fix fa47530;
-/// reproducible chr21c benchmark: 44.9s sharded vs 32.6s serial -- PGEN
-/// conversion is already fast and executor/IO-bound, not decode-bound, so PGEN
-/// sub-contig sharding is disabled by default at the Python layer). See the
-/// `SourceSpec::Pgen` branch below for the unchanged `max_shards` calc.
+/// VCF-only: PGEN is intentionally NOT over-decomposed here (sub-contig PGEN
+/// sharding is pinned off; see the `SourceSpec::Pgen` branch below).
 pub(crate) const OVERSHARD_FACTOR: usize = 4;
 
 /// Which backend a contig's records come from. Everything downstream of
@@ -88,26 +81,18 @@ pub enum SourceSpec {
         pvar_path: String,
         var_start: usize,
         var_end: usize,
-        /// A pool of `pgenlib.PgenReader`s for THIS contig, one per potential
-        /// shard. Readers seek independently, so each concurrent shard needs
-        /// its own -- never share one. `readers.len()` upper-bounds how many
-        /// shards this contig can be split into. (Sub-contig PGEN sharding is
-        /// disabled at the Python layer -- `from_pgen` pins P=1 -- so at runtime
-        /// this pool holds exactly one reader and the sharded branch below is
-        /// dead; kept as intact infrastructure pending a pgenlib GIL fix.)
-        readers: Vec<pyo3::Py<pyo3::PyAny>>,
-        /// One `pgenlib.PgenReader` per dosage `FieldSpec`, in field order --
-        /// empty when no dosage fields were requested. Unlike `readers`, this
-        /// is NOT a per-shard pool: PGEN sub-contig sharding is dead at
-        /// runtime (see `readers`'s doc comment above), so the same flat
-        /// per-field set is reused at both `PgenRecordSource::new` call sites
-        /// in `process_chromosome` below.
-        dosage_readers: Vec<pyo3::Py<pyo3::PyAny>>,
+        /// The memory-mapped `.pgen`, shared by every contig (and shard) of the run.
+        file: Arc<pgen_codec::reader::PgenFile>,
+        /// One file per dosage `FieldSpec`, in field order -- empty when no dosage
+        /// fields were requested. Identical paths share one `Arc`.
+        dosage_files: Vec<Arc<pgen_codec::reader::PgenFile>>,
+        /// Paths of `dosage_files` (error context; permuted together with them).
+        dosage_paths: Vec<String>,
         regions: Vec<(u32, u32)>,
         overlap: crate::svar2_view::OverlapMode,
-        /// Same permutation for every contig -- one cohort-wide sample
-        /// selection, not per-contig. See `PgenRecordSource::sample_perm`.
-        sample_perm: Vec<usize>,
+        /// Output sample `o` is file sample `samples[o]`. One cohort-wide selection,
+        /// not per-contig.
+        samples: Arc<pgen_codec::reader::SampleMap>,
     },
     /// `SparseVar2.from_vcf_list`: N single-sample VCFs with possibly disjoint
     /// site lists, k-way merged into ONE record stream (`VcfListRecordSource`).
@@ -624,16 +609,20 @@ pub(crate) fn spawn_reader(
                         )?)
                     }
                     SourceSpec::Pgen {
-                        pgen_path: _,
+                        pgen_path,
                         pvar_path,
                         var_start,
                         var_end,
-                        readers,
-                        dosage_readers,
+                        file,
+                        dosage_files,
+                        dosage_paths,
                         regions,
                         overlap,
-                        sample_perm,
+                        samples: sample_map,
                     } => {
+                        let src_paths: Vec<String> = std::iter::once(pgen_path.clone())
+                            .chain(dosage_paths.iter().cloned())
+                            .collect();
                         // Ownership is by POSITION (see ChunkAssembler::with_reference),
                         // but the split is by INDEX (plan_pgen_units) -- so read this
                         // contig's .pvar positions up front to translate index-range
@@ -652,52 +641,32 @@ pub(crate) fn spawn_reader(
                         }
                         let n = positions.len();
                         // Deliberately NOT over-decomposed with `OVERSHARD_FACTOR`
-                        // (VCF-only, see its doc comment): pgenlib holds the GIL
-                        // through its decode, so concurrent PGEN shard reads are
-                        // GIL-serialized -- extra shards here would add pure
-                        // overhead to an already GIL-bound path rather than
-                        // improving stealing (fa47530 fixed a convoy from this;
-                        // full chr21c: 340s sharded vs 273s serial). This also
-                        // stays capped at `readers.len()` because each concurrent
-                        // shard needs its own dedicated `pgenlib.PgenReader` --
-                        // `readers_pool` provisions exactly one per potential
-                        // shard, indexed by ordinal.
+                        // (VCF-only, see its doc comment). Sub-contig PGEN sharding stays
+                        // pinned off (one shard per contig, byte-identical to the serial
+                        // path); the native decoder holds no GIL, so lifting the pin is a
+                        // planner decision (TODO(Task 12)), not a correctness one.
                         //
-                        // Sharding is additionally restricted to `Pos` overlap:
-                        // like the VCF path, POS-ownership dedup only reproduces
-                        // `Record`/`Variant` semantics for `Pos`, so those modes
-                        // (only set with an explicit user region) take the
-                        // single-reader fallback where `PgenRecordSource` applies
-                        // the exact per-record predicate. This is belt-and-braces
-                        // -- `from_pgen` pins P=1, so `readers.len() == 1` already
-                        // forces the fallback regardless of overlap mode.
-                        let max_shards = if overlap == crate::svar2_view::OverlapMode::Pos {
-                            processing_threads.min(readers.len()).max(1)
-                        } else {
-                            1
-                        };
+                        // Were it lifted, sharding would still be restricted to `Pos`
+                        // overlap: like the VCF path, POS-ownership dedup only reproduces
+                        // `Record`/`Variant` semantics for `Pos`.
+                        let max_shards = 1usize;
                         let punits = crate::pgen_shard::plan_pgen_units(
                             &positions,
                             max_shards,
                             crate::normalize::L_MAX,
                         );
                         if punits.len() <= 1 {
-                            // Single-reader fallback: identical to today's behavior.
-                            let reader = readers
-                                .into_iter()
-                                .next()
-                                .expect("caller provisions >= 1 PGEN reader per contig");
-                            Box::new(crate::pgen_reader::PgenRecordSource::new(
-                                reader,
+                            // Single-source fallback: identical to today's behavior.
+                            Box::new(crate::pgen_native::NativePgenRecordSource::new(
+                                file,
+                                dosage_files,
+                                sample_map,
+                                src_paths,
                                 &pvar_path,
                                 var_start,
                                 var_end,
-                                s_refs.len(),
-                                chunk_size,
                                 regions,
                                 overlap,
-                                sample_perm,
-                                dosage_readers,
                             )?)
                         } else {
                             let (ref_seq, has_reference) = match fasta.as_deref() {
@@ -729,46 +698,24 @@ pub(crate) fn spawn_reader(
                                     }
                                 })
                                 .collect();
-                            // Each shard needs a UNIQUE reader (readers seek
-                            // independently), but `make_assembler` below is `Fn + Sync`
-                            // and shared across worker threads -- a `Mutex<Option<_>>`
-                            // per ordinal lets each worker take its one reader exactly
-                            // once. `unit.ordinal < readers.len()` always holds because
-                            // `max_shards` (and therefore `punits.len()`) is capped at
-                            // `readers.len()` above.
-                            let readers_pool: Vec<Mutex<Option<pyo3::Py<pyo3::PyAny>>>> =
-                                readers.into_iter().map(|r| Mutex::new(Some(r))).collect();
                             let totals = crate::shard_exec::run(
                                 units,
                                 processing_threads,
                                 |unit| {
-                                    let reader = readers_pool[unit.ordinal]
-                                        .lock()
-                                        .unwrap()
-                                        .take()
-                                        .expect("pgen reader taken twice");
-                                    let source = crate::pgen_reader::PgenRecordSource::new(
-                                        reader,
+                                    let source = crate::pgen_native::NativePgenRecordSource::new(
+                                        Arc::clone(&file),
+                                        dosage_files.clone(),
+                                        Arc::clone(&sample_map),
+                                        src_paths.clone(),
                                         &pvar_path,
                                         unit.fetch_start as usize,
                                         unit.fetch_end as usize,
-                                        s_refs.len(),
-                                        chunk_size,
-                                        // Sharding is `Pos`-only (see `max_shards`),
-                                        // so each shard applies the plain half-open
-                                        // POS filter over its own region slice while
-                                        // `owned_range` dedups; cloned because the
-                                        // closure runs once per shard.
+                                        // Sharding is `Pos`-only, so each shard applies the
+                                        // plain half-open POS filter over its own region
+                                        // slice while `owned_range` dedups; cloned because
+                                        // the closure runs once per shard.
                                         regions.clone(),
                                         overlap,
-                                        sample_perm.clone(),
-                                        // Not a per-shard pool (see `SourceSpec::Pgen::dosage_readers`
-                                        // doc comment) -- this dead branch reuses the
-                                        // same flat per-field readers for every shard.
-                                        // `Py<PyAny>` needs the GIL to bump its refcount.
-                                        pyo3::Python::attach(|py| {
-                                            dosage_readers.iter().map(|r| r.clone_ref(py)).collect()
-                                        }),
                                     )?;
                                     Ok(crate::chunk_assembler::ChunkAssembler::with_reference(
                                         Box::new(source),
