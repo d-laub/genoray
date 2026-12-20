@@ -359,7 +359,11 @@ impl RamLaw {
     ///   3,500 -> 7,000 records, 3.12 -> 5.68 GB) = 7.3 B per sample per record,
     ///   inside the 8 B modelled; x1.5 margin. This is dense-worst-case
     ///   (`dosage-freq=0.5`); sparser dosages cost less but the planner has no
-    ///   density to go on.
+    ///   density to go on. Not modelled: multiallelic per-ALT atoms (summed
+    ///   carriers per record up to 2N) and a completed tile overlapping the next
+    ///   open tile by up to one chunk; both fit inside the 1.5 x 8 -> 12 B margin
+    ///   for realistic data, only the worst case (every sample carrying two ALTs
+    ///   of one record) would exceed it.
     pub fn pgen(n_dosage_fields: usize, n_samples: usize, max_tile_records: u64) -> RamLaw {
         let mut law = RamLaw::PGEN;
         if n_dosage_fields > 0 {

@@ -2530,13 +2530,15 @@ def _vcf_list_job(
     return _Job(samples, flds, contigs, lambda: _vcf_ploidy(paths[0]), run)
 
 
-def _max_tile_records(pvar: Path, contigs: list[str], tile_size: int) -> int:
+def _max_tile_records(pvar: Path, contigs: list[str], tile_size: int) -> int | None:
     """Most `.pvar` records in any single `tile_size` tile of `contigs`.
 
     The SVAR3 Tiler keeps one open tile's site data resident (dosage runs make
     that dense), so the PGEN RAM law charges this, not the contig's record
-    count. Tile = 0-based position // `tile_size`, as the Tiler keys it. Region
-    restriction is ignored, which only over-counts.
+    count (`None` when no record matches, so the planner falls back to the
+    contig record count rather than charging nothing). Tile = 0-based
+    position // `tile_size`, as the Tiler keys it. Region restriction is
+    ignored, which only over-counts.
     """
     import polars as pl
 
@@ -2550,7 +2552,8 @@ def _max_tile_records(pvar: Path, contigs: list[str], tile_size: int) -> int:
         .select(pl.col("len").max())
         .collect()
     )
-    return int(counts.item() or 0)
+    top = counts.item()
+    return None if top is None else int(top)
 
 
 def _pgen_job(
