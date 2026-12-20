@@ -720,6 +720,9 @@ pub enum PlanError {
         needed_mb: f64,
         budget_mb: f64,
         baseline_mb: f64,
+        /// The law carries the PGEN dosage per-tile residency term, so `tile_size`
+        /// (SVAR3) is a lever on `needed_mb` alongside `chunk_size`.
+        tile_resident: bool,
     },
 }
 
@@ -730,6 +733,7 @@ impl std::fmt::Display for PlanError {
                 needed_mb,
                 budget_mb,
                 baseline_mb,
+                tile_resident,
             } => {
                 if budget_mb < baseline_mb {
                     write!(
@@ -744,7 +748,13 @@ impl std::fmt::Display for PlanError {
                         f,
                         "max_mem is {budget_mb:.0} MB but converting this cohort needs \
                          at least {needed_mb:.0} MB for one concurrent contig; raise \
-                         max_mem or lower chunk_size"
+                         max_mem or lower chunk_size{}",
+                        if *tile_resident {
+                            " (or, for an SVAR3 dosage conversion, tile_size: \
+                             the open tile's records are held resident)"
+                        } else {
+                            ""
+                        }
                     )
                 }
             }
@@ -958,6 +968,7 @@ fn memory_fits_at(
             needed_mb,
             budget_mb,
             baseline_mb,
+            tile_resident: inp.ram.per_contig_mb > RamLaw::PGEN.per_contig_mb,
         });
     }
     Ok(())
@@ -1449,6 +1460,7 @@ mod tests {
                 needed_mb,
                 budget_mb,
                 baseline_mb,
+                ..
             } => {
                 assert!(needed_mb > budget_mb);
                 assert!((budget_mb - 5_000.0).abs() < 1.0);
@@ -1890,6 +1902,69 @@ mod tests {
     }
 
     #[test]
+    fn refusal_names_tile_size_only_when_tile_residency_drives_it() {
+        let refused = |ram: RamLaw| {
+            plan_sharded(PlanInputs {
+                concurrent_chroms: Some(1),
+                usable_cores: 8,
+                n_contigs: 1,
+                n_samples: 1000,
+                chunk_bytes: 1_000_000,
+                max_mem_bytes: Some(400_000_000),
+                reader_workers: Some(1),
+                ram,
+                units: None,
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        let dosage = refused(RamLaw::pgen(1, 100_000, 1_000_000));
+        assert!(dosage.contains("tile_size"), "{dosage}");
+        assert!(dosage.contains("chunk_size"), "{dosage}");
+        let hardcall = refused(RamLaw::pgen(0, 100_000, 1_000_000));
+        assert!(!hardcall.contains("tile_size"), "{hardcall}");
+    }
+
+    #[test]
+    fn svar2_dosage_pgen_plans_at_least_the_svar3_measured_staging() {
+        // SVAR2 `from_pgen` builds `RamLaw::pgen(n_format, n, max_contig_records)` (no
+        // tiles: the contig record count is the bound). At N = 100k, w = 88, one dosage
+        // field, it must be priced at least at what SVAR3 was MEASURED to take
+        // (24.56 GB over 7,000 records in one tile), and above the hardcall law
+        // `RamLaw::PGEN` it used before sharding made dosage readers concurrent.
+        let (chunk, max_chunk, records) = pgen_corpus(100_000, 1);
+        let needed = |ram: RamLaw| {
+            let plan = crate::svar3::py::plan_chunk_and_workers(
+                120,
+                1,
+                100_000,
+                crate::svar3::py::per_variant_bytes(100_000, 2, 1),
+                Some(1_000_000),
+                &crate::tuning::TuningIn {
+                    reader_workers: Some(88),
+                    ..Default::default()
+                },
+                Some(chunk),
+                max_chunk,
+                Some(records),
+                ram,
+                true,
+            );
+            let Err(PlanError::InsufficientMemory { needed_mb, .. }) = plan else {
+                panic!("a 1 MB budget must be refused");
+            };
+            needed_mb
+        };
+        let svar2 = needed(RamLaw::pgen(1, 100_000, records as u64));
+        let hardcall = needed(RamLaw::PGEN);
+        assert!(svar2 >= 24_560.0, "{svar2} MB < measured 24.56 GB");
+        assert!(
+            svar2 > hardcall + 20_000.0,
+            "{svar2} vs hardcall {hardcall}"
+        );
+    }
+
+    #[test]
     fn pgen_n1m_plan_is_not_throttled_below_the_core_bound() {
         // 120 cores at N = 1M, 200 GB (well under the box's 1 TB): the
         // derived chunk must leave the core-bound reader count affordable.
@@ -1995,6 +2070,7 @@ mod tests {
                 needed_mb,
                 budget_mb,
                 baseline_mb,
+                ..
             } => {
                 assert!(
                     needed_mb > budget_mb,
