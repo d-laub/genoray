@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import TypeVar, cast
 
 import numpy as np
-import pgenlib
 import polars as pl
 from hirola import HashTable
 from loguru import logger
@@ -15,6 +14,7 @@ from seqpro.rag import OFFSET_TYPE
 from typing_extensions import Self, assert_never
 
 from ._contigs import ContigNormalizer
+from ._core import PgenReader
 from ._genos import hap_ilens
 from ._io import atomic_write_path
 from ._pgen_meta import _read_psam, _scan_pvar
@@ -25,6 +25,12 @@ from ._var_ranges import var_counts, var_indices
 from .exprs import ILEN, _symbolic_ilen, is_biallelic
 
 V_IDX_TYPE = np.uint32
+
+
+def _u32(idxs: NDArray) -> NDArray[np.uint32]:
+    return np.ascontiguousarray(idxs, dtype=np.uint32)
+
+
 """Dtype for PGEN variant indices (uint32). This determines the maximum number of unique variants in a file."""
 
 
@@ -91,11 +97,9 @@ class PGEN:
     contigs: list[str] | None = None
     """Naturally sorted list of contig names in the PGEN file."""
     _index: pl.DataFrame | None = None
-    _geno_pgen: pgenlib.PgenReader
-    _dose_pgen: pgenlib.PgenReader
+    _geno_pgen: PgenReader
+    _dose_pgen: PgenReader
     _s_idx: NDArray[np.uint32] | slice
-    _s_unsorter: NDArray[np.intp] | slice
-    """pgenlib always returns samples in the order they exist in the file. This array re-orders them to the order specified by the user."""
     _geno_path: Path
     _dose_path: Path | None
     _sei: StartsEndsIlens | None = None  # unfiltered so that var_idxs map correctly
@@ -144,8 +148,7 @@ class PGEN:
         )
         self._s2i.add(samples)
         self._s_idx = slice(None)
-        self._s_unsorter = slice(None)
-        self._geno_pgen = pgenlib.PgenReader(bytes(geno_path), len(samples))
+        self._geno_pgen = PgenReader(str(geno_path), len(samples))
 
         if dosage_path is not None:
             dosage_path = Path(dosage_path)
@@ -154,7 +157,7 @@ class PGEN:
                 raise ValueError(
                     "Samples in dosage file do not match those in genotype file."
                 )
-            self._dose_pgen = pgenlib.PgenReader(bytes(Path(dosage_path)))
+            self._dose_pgen = PgenReader(str(dosage_path), len(samples))
         else:
             self._dose_pgen = self._geno_pgen
         self._dose_path = dosage_path
@@ -186,16 +189,16 @@ class PGEN:
     @property
     def current_samples(self) -> list[str]:
         """List of samples that are currently being used, in order."""
-        if isinstance(self._s_unsorter, slice):
+        if isinstance(self._s_idx, slice):
             return self.available_samples
         return cast(list[str], self._s2i.keys[self._s_idx].tolist())
 
     @property
     def n_samples(self) -> int:
         """Number of samples in the file."""
-        if isinstance(self._s_unsorter, slice):
+        if isinstance(self._s_idx, slice):
             return len(self.available_samples)
-        return len(self._s_unsorter)
+        return len(self._s_idx)
 
     @property
     def nbytes(self) -> int:
@@ -255,7 +258,9 @@ class PGEN:
             and (samples == np.asarray(self.available_samples)).all()
         ):
             self._s_idx = slice(None)
-            self._s_unsorter = slice(None)
+            self._geno_pgen.set_samples(None)
+            if self._dose_path is not None:
+                self._dose_pgen.set_samples(None)
             return self
 
         s_idx = self._s2i.get(samples)
@@ -267,14 +272,11 @@ class PGEN:
             raise ValueError("Samples must be unique.")
 
         self._s_idx = s_idx
-        sorter = np.argsort(s_idx, kind="stable")
-        sorted_s_idx = s_idx[sorter]
-        self._s_unsorter = np.argsort(sorter, kind="stable")
-        # if dose path is None, then dose pgen is just a reference to geno pgen so
-        # we're also (somewhat unsafely) mutating the dose pgen here
-        self._geno_pgen.change_sample_subset(sorted_s_idx)
+        # The native reader emits samples in the order given, so no re-sorting is needed.
+        # If dose path is None, the dose reader is the geno reader, which is set here.
+        self._geno_pgen.set_samples(s_idx)
         if self._dose_path is not None:
-            self._dose_pgen.change_sample_subset(sorted_s_idx)
+            self._dose_pgen.set_samples(s_idx)
         return self
 
     @property
@@ -297,7 +299,9 @@ class PGEN:
                 raise ValueError(
                     "Samples in dosage file do not match those in genotype file."
                 )
-            self._dose_pgen = pgenlib.PgenReader(bytes(Path(dosage_path)))
+            self._dose_pgen = PgenReader(str(dosage_path), len(self.available_samples))
+            if not isinstance(self._s_idx, slice):
+                self._dose_pgen.set_samples(self._s_idx)
         else:
             self._dose_pgen = self._geno_pgen
         self._dose_path = dosage_path
@@ -408,7 +412,7 @@ class PGEN:
         starts: ArrayLike = 0,
         ends: ArrayLike = POS_MAX,
     ) -> tuple[NDArray[V_IDX_TYPE], NDArray[OFFSET_TYPE]]:
-        """Map positional variant indices to physical PVAR row ids for pgenlib random access.
+        """Map positional variant indices to physical PVAR row ids for random access.
 
         Like :meth:`var_idxs`, but the ``_index["index"]`` column holds physical
         (file-global) ids; ``var_idxs`` returns positions into ``_index`` (issue #69),
@@ -794,27 +798,20 @@ class PGEN:
         Returns:
             int: Memory required per variant in bytes.
         """
-        mem = mode.nbytes_per_variant(self.n_samples, self.ploidy)
-        if isinstance(self._s_unsorter, np.ndarray):
-            mem *= 2  # a copy is made to reorder by samples
-        return mem
+        return mode.nbytes_per_variant(self.n_samples, self.ploidy)
 
     def _read_genos(self, var_idxs: NDArray[V_IDX_TYPE]) -> Genos:
         out = np.empty(
             (len(var_idxs), self.n_samples * self.ploidy), dtype=Genos._dtype
         )
-        self._geno_pgen.read_alleles_list(var_idxs, out)
-        out = out.reshape(len(var_idxs), self.n_samples, self.ploidy).transpose(
-            1, 2, 0
-        )[self._s_unsorter]
-        out[out == -9] = -1
+        self._geno_pgen.read_alleles_list(_u32(var_idxs), out)
+        out = out.reshape(len(var_idxs), self.n_samples, self.ploidy).transpose(1, 2, 0)
         return cast(Genos, out)
 
     def _read_dosages(self, var_idxs: NDArray[V_IDX_TYPE]) -> Dosages:
         out = np.empty((len(var_idxs), self.n_samples), dtype=Dosages._dtype)
-        self._dose_pgen.read_dosages_list(var_idxs, out)
-        out = out.transpose(1, 0)[self._s_unsorter]
-        out[out == -9] = np.nan
+        self._dose_pgen.read_dosages_list(_u32(var_idxs), out)
+        out = out.transpose(1, 0)
         return cast(Dosages, out)
 
     def _read_genos_dosages(self, var_idxs: NDArray[V_IDX_TYPE]) -> GenosDosages:
@@ -827,12 +824,13 @@ class PGEN:
             (len(var_idxs), self.n_samples * self.ploidy), dtype=Genos._dtype
         )
         phasing = np.empty((len(var_idxs), self.n_samples), dtype=Phasing._dtype)
-        self._geno_pgen.read_alleles_and_phasepresent_list(var_idxs, genos, phasing)
+        self._geno_pgen.read_alleles_and_phasepresent_list(
+            _u32(var_idxs), genos, phasing
+        )
         genos = genos.reshape(len(var_idxs), self.n_samples, self.ploidy).transpose(
             1, 2, 0
-        )[self._s_unsorter]
-        genos[genos == -9] = -1
-        phasing = phasing.transpose(1, 0)[self._s_unsorter]
+        )
+        phasing = phasing.transpose(1, 0)
 
         return cast(GenosPhasing, (genos, phasing))
 

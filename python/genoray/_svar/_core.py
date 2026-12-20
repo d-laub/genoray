@@ -782,7 +782,7 @@ class SparseVar(SparseVarAnnotateMixin, Generic[_SRT]):
         # physical keep ids per contig, in kept-row (= output var id) order.
         # Unlike from_vcf (which passes contig-LOCAL offsets for sequential VCF
         # streaming), here we pass PHYSICAL variant indices so _process_contig_pgen
-        # can call pgenlib's read_alleles_list for random access.
+        # can call the reader's read_alleles_list for random access.
         kept_chrom = working_df["CHROM"].to_numpy()[kept_rows]
         kept_phys = phys[kept_rows]
         keep_by_contig: dict[str, np.ndarray] = {}
@@ -835,7 +835,7 @@ class SparseVar(SparseVarAnnotateMixin, Generic[_SRT]):
             # Free parent-process memory after task construction but before the
             # parallel run (workers re-open the readers themselves).
             pgen._free_index()
-            # PgenReaders can be multi-GB allocations, close them to free memory
+            # PgenReaders hold large file mappings, close them to free memory
             pgen._geno_pgen.close()
             if pgen.dosage_path is not None:
                 pgen._dose_pgen.close()

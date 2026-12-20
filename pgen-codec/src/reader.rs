@@ -218,6 +218,9 @@ pub struct DecodedVariant {
     /// Over kept samples (only when `want.phase`).
     pub any_phased_het: bool,
     pub any_unphased_het: bool,
+    /// Output-sample indices of the unphased hets (only when `want.phase`), in file-sample
+    /// order of the kept samples.
+    pub unphased_hets: Vec<u32>,
     /// `want.dosage`: per output sample, NaN = missing, pgenlib `read_dosages_range` semantics.
     pub dosage: Vec<f32>,
 }
@@ -410,6 +413,7 @@ impl VariantDecoder<'_> {
         out.alleles.clear();
         out.any_phased_het = false;
         out.any_unphased_het = false;
+        out.unphased_hets.clear();
         let n_out = self.samples.n_out as usize;
         out.dosage.clear();
         if self.want.dosage {
@@ -437,6 +441,7 @@ impl VariantDecoder<'_> {
             alleles,
             any_phased_het,
             any_unphased_het,
+            unphased_hets,
             dosage,
             ..
         } = out;
@@ -497,6 +502,7 @@ impl VariantDecoder<'_> {
                     if a != b && want_phase {
                         if ph == HetPhase::Unphased {
                             *any_unphased_het = true;
+                            unphased_hets.push(so);
                         } else {
                             *any_phased_het = true;
                         }

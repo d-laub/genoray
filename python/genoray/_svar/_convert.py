@@ -12,7 +12,7 @@ import polars as pl
 from joblib_progress import joblib_progress
 from loguru import logger
 from numpy.typing import NDArray
-from pgenlib import PgenReader
+from .._core import PgenReader
 from rich.progress import MofNCompleteColumn, Progress
 from seqpro.rag import Ragged, lengths_to_offsets
 
@@ -262,21 +262,19 @@ def _process_contig_pgen(
     sample_subset: np.ndarray | None = None,
     haploid: bool = False,
 ) -> tuple[int, int]:
-    geno_reader = PgenReader(bytes(Path(geno_path)), n_samples)
+    geno_reader = PgenReader(str(Path(geno_path)), n_samples)
     dose_reader = (
-        PgenReader(bytes(Path(dosage_path))) if dosage_path is not None else None
+        PgenReader(str(Path(dosage_path)), n_samples)
+        if dosage_path is not None
+        else None
     )
 
-    # --- sample subset: pgenlib requires sorted ascending indices ---
-    unsorter: np.ndarray | None = None
+    # --- sample subset: the reader emits samples in the order given ---
     if sample_subset is not None:
         ss = np.ascontiguousarray(sample_subset, dtype=np.uint32)
-        sorter = np.argsort(ss, kind="stable")
-        sorted_ss = ss[sorter]
-        unsorter = np.argsort(sorter, kind="stable")
-        geno_reader.change_sample_subset(sorted_ss)
+        geno_reader.set_samples(ss)
         if dose_reader is not None:
-            dose_reader.change_sample_subset(sorted_ss)
+            dose_reader.set_samples(ss)
         n_out = len(ss)
     else:
         n_out = n_samples
@@ -307,20 +305,16 @@ def _process_contig_pgen(
         out_path.mkdir(parents=True, exist_ok=True)
 
         # Read genotypes for exactly the kept variant indices.
-        # pgenlib returns (v, n_out*p) where n_out samples are in sorted_ss order.
+        # The reader returns (v, n_out*p) with samples in caller order; missing = -1.
         genos = np.empty((n_vars, n_out * ploidy), dtype=np.int32)
         geno_reader.read_alleles_list(idxs, genos)
         genos = genos.astype(np.int8)
         # (v, s, p) -> (s, p, v)
         genos = genos.reshape(n_vars, n_out, ploidy).transpose(1, 2, 0)
-        genos[genos == -9] = -1
-        # Restore caller-order from sorted pgenlib order
-        if unsorter is not None:
-            genos = genos[unsorter]
 
         if haploid:
             # OR across haplotypes -> single haploid slot. `ploidy` above is the
-            # native read ploidy (needed to reshape pgenlib output); the collapse
+            # native read ploidy (needed to reshape the reader's output); the collapse
             # changes only the STORED ploidy. Dosages keep (s, v) and broadcast.
             genos = (genos == 1).any(axis=-2, keepdims=True).astype(np.int8)
 
@@ -330,9 +324,6 @@ def _process_contig_pgen(
             dose_reader.read_dosages_list(idxs, dosages)
             # (v, s) -> (s, v)
             dosages = dosages.transpose(1, 0)
-            dosages[dosages == -9] = np.nan
-            if unsorter is not None:
-                dosages = dosages[unsorter]
 
         # Convert to sparse
         var_idxs = np.arange(total_vars, total_vars + n_vars, dtype=np.int32)

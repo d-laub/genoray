@@ -67,6 +67,8 @@ pub mod pipeline_args;
 #[cfg(feature = "conversion")]
 pub mod pvar;
 #[cfg(feature = "conversion")]
+pub mod py_pgen_reader;
+#[cfg(feature = "conversion")]
 pub mod svar1_reader;
 // NOTE: `py_convert` is *not* conversion-only despite being in the original gate
 // list: query-core `py_query_batch.rs`/`py_query_decode.rs`/`py_query_ranges.rs`
@@ -1898,5 +1900,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<svar3::py::PyChunkCache3>()?;
     m.add_class::<crate::py_query_ranges::PyRangesQuery>()?;
     m.add_class::<crate::py_svar1_query::PySvar1Reader>()?;
+    #[cfg(feature = "conversion")]
+    m.add_class::<crate::py_pgen_reader::PyPgenReader>()?;
     Ok(())
 }
