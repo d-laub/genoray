@@ -119,7 +119,7 @@ Q10. Separate dosage file. `multiallelic_dosage` = multiallelic hard-call .pgen 
 - All `from_pgen` variants (`full`, `subset`, `region`, `dosage`) succeeded for both SVAR2 and SVAR3
   on every `.pgen` fixture; `bed_mode` has no stores (`from_pgen` takes a `.pgen` source).
 - Volatility: each store was written twice to one path and once to a different path; **all three were
-  byte-identical for every file**, so `volatile.json` is empty (nothing excluded). `.lock` is an empty
+  byte-identical for every file**, so `manifests/volatile.json` is empty (nothing excluded). `.lock` is an empty
   file and is hashed.
 - SVAR3 `from_pgen` has no `no_reference` flag (`reference=None` is used); SVAR2 uses
   `no_reference=True`. Both run with default `threads`/`max_mem`.

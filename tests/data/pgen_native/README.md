@@ -4,16 +4,26 @@
 Everything is generated into `out/` (gitignored) and is deterministic (seeded numpy, plink2
 with `--threads 1`).
 
+Two modes:
+
 ```bash
-pixi run python tests/data/pgen_native/make_fixtures.py            # all fixtures (~3 min)
-pixi run python tests/data/pgen_native/make_fixtures.py ld_blocks  # a subset
+# default (fast, what the pixi `gen` task runs): fixtures + golden .npz + findings tables
+pixi run python tests/data/pgen_native/make_fixtures.py [fixture ...]
+
+# re-bless (slow, ~4 min): ALSO writes SVAR2/SVAR3 stores and the committed oracle files
+pixi run python tests/data/pgen_native/make_fixtures.py --write-manifests [fixture ...]
 ```
 
-It is also appended to the pixi `gen` task.
+**The store manifests are the parity oracle and are committed**: `manifests/<name>.<svar2|svar3>.<variant>.manifest.json`,
+`manifests/volatile.json` and `fixtures.sha256.json` (sha256 of every plink2 output file). They record the
+pgenlib-backed `from_pgen`. Never regenerate them with the native decoder.
 
-**The golden outputs and store manifests record the pgenlib-backed code path.** Regenerate them
-only on a commit that still has the pgenlib path (the baseline commit of the native-decoder
-work); regenerating after the switch makes the oracle compare the new decoder with itself.
+The default run recomputes the fixture file hashes and **exits non-zero ("FIXTURE DRIFT")** if any differs from
+`fixtures.sha256.json` (e.g. a plink2 version change): the committed manifests would then describe different inputs.
+
+Re-bless procedure (only if the inputs must change): check out a commit that still has the pgenlib path,
+run with `--write-manifests`, review the diff of `manifests/` and `fixtures.sha256.json`, commit.
+The golden `.npz` files need no freezing (pgenlib stays installed for `genoray.PGEN`).
 
 ## Per fixture `<name>` (in `out/`)
 
@@ -22,10 +32,10 @@ work); regenerating after the switch makes the oracle compare the new decoder wi
 | `<name>.pgen/.pvar[.zst]/.psam` (or `.bed/.bim/.fam`) | plink2 output; `<name>.dose.pgen/...` for a separate dosage file |
 | `<name>.golden.npz` | `alleles (V,2N) int32` + `phasepresent (V,N) bool` from `read_alleles_and_phasepresent_range`; `dosages (V,N) float32` from `read_dosages_range` (stored dosages) or `dosages_probe` (file with no stored dosage); `allele_counts (V,) uint32` (REF + ALTs); `truth_*` = what the VCF said. pgenlib's raw `-9` missing sentinel is kept. |
 | `<name>.header.json` | storage mode, header format byte, per-record-type histograms (parsed from the header per spec 2.2, no pgenlib) |
-| `<name>.<svar2\|svar3>.<variant>.manifest.json` | `{store-relative path: sha256}` of the store written by `from_pgen`; variants `full`, `subset` (every 3rd psam sample, reversed), `region` (middle third of the first contig), `dosage` (dosage fixtures) |
-| `volatile.json` | fields excluded from manifests because they differ between runs/paths (currently none) |
+| `manifests/<name>.<svar2\|svar3>.<variant>.manifest.json` (committed) | `{store-relative path: sha256}` of the store written by `from_pgen`; variants `full`, `subset` (every 3rd psam sample, reversed), `region` (middle third of the first contig), `dosage` (dosage fixtures) |
+| `manifests/volatile.json` (committed) | fields excluded from manifests because they differ between runs/paths (currently none) |
 | `findings_tables.txt` | raw truth-vs-observed tables behind `FINDINGS.md` |
-| `skipped_stores.txt` | store variants the API rejected / fixtures with no stores |
+| `skipped_stores.txt` (`--write-manifests` only) | store variants the API rejected / fixtures with no stores |
 
 Manifest hashing: files listed in `volatile.json["files"]` are skipped; for JSON files in
 `volatile.json["json_keys"]` the dotted keys are removed from the parsed JSON, which is then
