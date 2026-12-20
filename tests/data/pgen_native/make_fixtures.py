@@ -35,6 +35,9 @@ import numpy as np
 
 HERE = Path(__file__).parent
 OUT = HERE / "out"
+MANIFESTS = HERE / "manifests"  # committed: the parity oracle
+FIXTURE_SHA = HERE / "fixtures.sha256.json"  # committed
+FIXTURE_SUFFIXES = (".pgen", ".pvar", ".zst", ".psam", ".bed", ".bim", ".fam")
 SEED = 20261219
 BASES = "ACGT"
 
@@ -971,15 +974,39 @@ def write_manifests(fx: Fixture, done, volatile: dict) -> None:
                     drop_key(obj, k)
                 raw = json.dumps(obj, sort_keys=True).encode()
             man[rel] = sha256(raw)
-        (OUT / f"{fx.name}.{kind}.{vname}.manifest.json").write_text(
+        (MANIFESTS / f"{fx.name}.{kind}.{vname}.manifest.json").write_text(
             json.dumps(man, indent=1, sort_keys=True) + "\n"
         )
 
 
 # --------------------------------------------------------------------------- main
+def fixture_hashes(name: str) -> dict[str, str]:
+    """sha256 of every plink2 output file of fixture ``name`` (incl. its .dose.* files)."""
+    return {
+        p.name: sha256(p.read_bytes())
+        for p in sorted(OUT.glob(f"{name}.*"))
+        if p.is_file() and p.name.endswith(FIXTURE_SUFFIXES)
+    }
+
+
 def main() -> int:
-    sel = set(sys.argv[1:])
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("fixtures", nargs="*", help="fixture names (default: all)")
+    ap.add_argument(
+        "--write-manifests",
+        action="store_true",
+        help="ALSO write the SVAR2/SVAR3 stores and re-bless manifests/, volatile.json "
+        "and fixtures.sha256.json. Only on a commit that still has the pgenlib path.",
+    )
+    args = ap.parse_args()
+    write_man = args.write_manifests
+    sel = set(args.fixtures)
     OUT.mkdir(exist_ok=True)
+    committed_sha = json.loads(FIXTURE_SHA.read_text()) if FIXTURE_SHA.exists() else {}
+    new_sha: dict[str, dict[str, str]] = {}
+    drift: list[str] = []
     rng_root = np.random.SeedSequence(SEED)
     seeds = rng_root.spawn(len(FIXTURES))
     report: list[str] = []
@@ -1027,6 +1054,9 @@ def main() -> int:
         vcf.unlink()
         for junk in OUT.glob(f"{fx.name}*.gvi"):
             junk.unlink()
+        new_sha[fx.name] = fixture_hashes(fx.name)
+        if not write_man and new_sha[fx.name] != committed_sha.get(fx.name):
+            drift.append(fx.name)
         pgen = prefix.with_suffix(".bed" if fx.mode == "bed" else ".pgen")
         info = parse_header(pgen)
         hist = histograms(info)
@@ -1065,6 +1095,8 @@ def main() -> int:
             )
         if fx.dosage:
             findings += probe_dosage(fx.name, d, g)
+        if not write_man:
+            continue
         if fx.mode == "bed":
             report.append(
                 f"{fx.name}: stores skipped (from_pgen requires a .pgen source)"
@@ -1089,22 +1121,41 @@ def main() -> int:
             vol_all["json_keys"].setdefault(k, set()).update(v)
         done_all[fx.name] = res["done"]
         print(f"   stores: {len(res['done'])} written, {len(res['skipped'])} skipped")
-    volatile = {
-        "files": sorted(vol_all["files"]),
-        "json_keys": {
-            k: sorted(v) for k, v in sorted(vol_all["json_keys"].items()) if v
-        },
-        "note": "Excluded from manifests: whole files in `files`; for `json_keys` the dotted keys are removed from the parsed JSON, which is re-serialized with sort_keys=True before hashing.",
-    }
-    (OUT / "volatile.json").write_text(json.dumps(volatile, indent=1) + "\n")
-    for fx in FIXTURES:
-        if fx.name in done_all:
-            write_manifests(fx, done_all[fx.name], volatile)
+    if write_man:
+        volatile = {
+            "files": sorted(vol_all["files"]),
+            "json_keys": {
+                k: sorted(v) for k, v in sorted(vol_all["json_keys"].items()) if v
+            },
+            "note": "Excluded from manifests: whole files in `files`; for `json_keys` the dotted keys are removed from the parsed JSON, which is re-serialized with sort_keys=True before hashing.",
+        }
+        MANIFESTS.mkdir(exist_ok=True)
+        if sel:  # partial re-bless: keep the other fixtures' entries
+            new_sha = {**committed_sha, **new_sha}
+        else:
+            for old in MANIFESTS.glob("*.manifest.json"):
+                old.unlink()
+            (MANIFESTS / "volatile.json").write_text(
+                json.dumps(volatile, indent=1) + "\n"
+            )
+        FIXTURE_SHA.write_text(json.dumps(new_sha, indent=1, sort_keys=True) + "\n")
+        for fx in FIXTURES:
+            if fx.name in done_all:
+                write_manifests(fx, done_all[fx.name], volatile)
+        print(f"volatile: {volatile}")
+        (OUT / "skipped_stores.txt").write_text("\n".join(skipped_all + report) + "\n")
+        print("\n".join(report + skipped_all))
     (OUT / "findings_tables.txt").write_text("\n".join(findings) + "\n")
-    (OUT / "skipped_stores.txt").write_text("\n".join(skipped_all + report) + "\n")
     shutil.rmtree(OUT / "scratch", ignore_errors=True)
-    print("\n".join(report + skipped_all))
-    print(f"volatile: {volatile}")
+    if drift:
+        print(
+            "FIXTURE DRIFT: plink2 output differs from fixtures.sha256.json for: "
+            + ", ".join(drift)
+            + "\n(plink2 version or generator change; the committed manifests no longer "
+            "describe these inputs. See README: re-bless procedure.)",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

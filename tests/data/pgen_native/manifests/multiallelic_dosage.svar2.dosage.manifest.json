@@ -1,0 +1,23 @@
+{
+ "1/dense/indel/alleles.bin": "75299fc1f7084ba59f9de8951f250d5896ae7765e69586b2fa3e0de94555839a",
+ "1/dense/indel/genotypes.bin": "1ba7a4ac48ddc817049804b711e5a196c13211c690528484edbfd3822a8767df",
+ "1/dense/indel/positions.bin": "3dc6354690e21f4610e5b1058ab7574f36a615c4c2774f89e005737e2be5db50",
+ "1/dense/max_del.npy": "3dd8fe4caeec836b247e59e8635c3adf4cc11f595825a15bd2723f9f7fbe26ee",
+ "1/dense/snp/alleles.bin": "d9d9d428d787fc3e2f7dd39504828208a4c4683c17fd8225906a9aa90b2884a5",
+ "1/dense/snp/genotypes.bin": "e13a16225154b70918c940e70b634fdaa8590ec4bb1511baf92178bc224065e7",
+ "1/dense/snp/positions.bin": "6bd867e9a499760101e6dda91cd17252c5093b8e2953c42a5e1ea598b29c14a0",
+ "1/fields/format/dosage/dense_indel/values.bin": "1a182e355b5d9819ceecdf0f14bef067daf053dff419d46541ceac21cefb7ace",
+ "1/fields/format/dosage/dense_snp/values.bin": "aa92c860498c2ce03f98dd58e2b13d54897ab681f6e017eccefd01813be1106d",
+ "1/fields/format/dosage/var_key_indel/values.bin": "3de30b1258fc2b78467c1926f9fbc06021b5fcc0fe5c1822ecc96b3c97c7a707",
+ "1/fields/format/dosage/var_key_snp/values.bin": "799ffa4f0cfc841b3736e6c9932124117f686188d841a6a9c9111bfbe04be74e",
+ "1/indel/long_allele_offsets.npy": "fd6521c486823fe8bacd853436ebcabbb01f6b13cfb62b5786d6f355c99d4928",
+ "1/indel/long_alleles.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/max_del.npy": "be29fbf367915a0b711103db1f5afd85db28ba577f5b48672553bf7d3ce0b0c4",
+ "1/var_key/indel/alleles.bin": "e633601b5379a957233ad968b85d887afa06fdc4c7f5aee913867066a050349f",
+ "1/var_key/indel/offsets.npy": "d1114f8a277bbb6d3becb144753b6a483a2c3e83c969f6a10d87dafcf520f94a",
+ "1/var_key/indel/positions.bin": "6fc5a01b6027f49bec8e6494d8b1be69d687154e50d944ada1b1aacf8c252ac9",
+ "1/var_key/snp/alleles.bin": "b060e743e1fc92d2c251973c897c08677b10a263be6d53564c699a7c45c6109e",
+ "1/var_key/snp/offsets.npy": "41ae8b89f9a6e8cf5cfa18d5576b5e9fc305acf6f5afe85a8d3f4102dbc92ca8",
+ "1/var_key/snp/positions.bin": "2de699f73ee7357ab69e80e4f39727301a5efad07427a44f445140416b628ba6",
+ "meta.json": "79ac60fd59dcea97e633397f55c3101baf11e4452e42fe52b7bfe72cd8019738"
+}

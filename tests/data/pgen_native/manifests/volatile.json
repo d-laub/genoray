@@ -1,0 +1,5 @@
+{
+ "files": [],
+ "json_keys": {},
+ "note": "Excluded from manifests: whole files in `files`; for `json_keys` the dotted keys are removed from the parsed JSON, which is re-serialized with sort_keys=True before hashing."
+}

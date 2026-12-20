@@ -1,0 +1,130 @@
+{
+ "bed_mode": {
+  "bed_mode.bed": "b8454ea2f033ba198e237cf4a709f3eeedb460bb94b0f5d46985e87af0d0501c",
+  "bed_mode.bim": "730c9c61ebd8052cca974eb9ef833cdad19b01cf638455ab2d57f8f379dbea53",
+  "bed_mode.fam": "75c203667ea0d3443f3e5e0069e731a133959080a81d447b90ab751b6f437f2b"
+ },
+ "biallelic_unphased": {
+  "biallelic_unphased.pgen": "4da62110f7ebeca4c66ebc2054cadf17690a2ccb14f10b2833f5d2043cf047fe",
+  "biallelic_unphased.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "biallelic_unphased.pvar": "6248ec4c21452c3523d87a9dc56ad27b33b0fed6ec8bbf354719e4e3ffc2bbba"
+ },
+ "dosage_ds": {
+  "dosage_ds.pgen": "4eabd6addce0287789c66fd811a287ef385381d76a6a04f5469b813544c1c4ce",
+  "dosage_ds.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "dosage_ds.pvar": "f0472bed664e6210d67e60110ee7fc518716a33521efb799aa173d25f4665846"
+ },
+ "dosage_hds": {
+  "dosage_hds.pgen": "120e6e6cf9781bc62f80f52ada608756e660d1ae99de640ebdd07369bd71273d",
+  "dosage_hds.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "dosage_hds.pvar": "5ee5e8a233a880a1a268c1472a4aa8599cbecdbf877871f30d8e717e832c2c0f"
+ },
+ "fixed_width": {
+  "fixed_width.pgen": "fdc7b7991f424984e6a232d8ed2afb265810e3e75f81a0be0d62a79789201c40",
+  "fixed_width.psam": "e9b4e833cbebda10f7f690a68bb14abc49b0255bc79bf6747c8f50cb78b4ee93",
+  "fixed_width.pvar": "fdbc3ba16880153a5fbe63ce8fa1dbde47b1a49de627532de685ea6815342621"
+ },
+ "half_call_h": {
+  "half_call_h.pgen": "8620d51b635a27ac638845a8c64547b0106078a89716b8e49017f6c42fb55b24",
+  "half_call_h.psam": "c8351dc23adb72dfdccc707757f43aa33298e832f5a782b7027dbc7e11ad488c",
+  "half_call_h.pvar": "ed5b773a8cc07eb96aac25cabe59f31e33c10f3beeb75a69b71cb8b52ff5c92a"
+ },
+ "half_call_m": {
+  "half_call_m.pgen": "07ee5fe822969a6567630f2f4fb75360b9e9311ed7fabccd362d6c7c012cf098",
+  "half_call_m.psam": "c8351dc23adb72dfdccc707757f43aa33298e832f5a782b7027dbc7e11ad488c",
+  "half_call_m.pvar": "a22618c949370c17aceef0a9c49d97b67813e254ad962e08bf0d0a4c43d9e507"
+ },
+ "half_call_r": {
+  "half_call_r.pgen": "cb7d425e59b6acb57a11016aae2a0b8db9db8c5379dee62e8cfa0b8cf30e5dbd",
+  "half_call_r.psam": "c8351dc23adb72dfdccc707757f43aa33298e832f5a782b7027dbc7e11ad488c",
+  "half_call_r.pvar": "54172bcfced28b0705ebb58eb0993d581e486ffa053957d3ea2415a9a08dae4d"
+ },
+ "ld_blocks": {
+  "ld_blocks.pgen": "363eb6f98eb06165390659f61e2fd167ca0e1f9b1abca39b0b26681d38d001ca",
+  "ld_blocks.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "ld_blocks.pvar": "afcf3f9911afaa201b0ef0a8dfb0ce623989c0237ad29a5e4836fa6e948800fe"
+ },
+ "many_alleles": {
+  "many_alleles.pgen": "e30438173c0289edc4e83c479a7ea8159784eaf4b40255bd576d51db55fca17b",
+  "many_alleles.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "many_alleles.pvar": "97437f0828a99d4213d09815ec15c4877fad5dcbb70169f4482c40ec42345356"
+ },
+ "missing": {
+  "missing.pgen": "2d932d688c02a8bd2e0df6263faeefb1e682d5bac6bd4a8c0b2613e2c764faea",
+  "missing.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "missing.pvar": "e6e798ee18c61e472c88d1dd6ca6ce0074d271d65e7198126e90d7be41935652"
+ },
+ "mixed_phase": {
+  "mixed_phase.pgen": "44d464239ca8f6dbd1797ffcb25748eaf3be8ada53d43d0d8224a01398b65308",
+  "mixed_phase.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "mixed_phase.pvar": "33ae866051fa8698a3693961be43ea50528a5b87770a58a0521f4dcfdf1632b1"
+ },
+ "monomorphic": {
+  "monomorphic.pgen": "c8fcfbf1febcac3ed61ba986dbf9aa73516f8da34737ad50e7525cd489cbee07",
+  "monomorphic.psam": "ebcd27ec1ef371908903a82b8b1a12a485aa90e944400930c704950d9adb8bb9",
+  "monomorphic.pvar": "99c359fcb9899b1feb2dff168a54fe769530a64938373e1c184af05b6f26bd18"
+ },
+ "multiallelic": {
+  "multiallelic.pgen": "6895dcb0b7e48d8b7cbf3a64c6cfaf2b4c1d946b1ae1759c770aa83d0a7e1d34",
+  "multiallelic.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "multiallelic.pvar": "668f05860f9cd4d24b0b53aaf26540155a53aa0e3490854ad60907950882a81b"
+ },
+ "multiallelic_dosage": {
+  "multiallelic_dosage.dose.pgen": "7c4d96375739533687ab68bb89f3728f5d8512dd7ecdd1a050c9b33559bccd14",
+  "multiallelic_dosage.dose.psam": "c8351dc23adb72dfdccc707757f43aa33298e832f5a782b7027dbc7e11ad488c",
+  "multiallelic_dosage.dose.pvar": "3502155a3631c298c61bb35c797972f178d30f70264229d012551303adfbe81a",
+  "multiallelic_dosage.pgen": "1bc5d94cb53764b04c79fc8fa07c6e8da8cef64f9360c48b8ada20c92f97d3a4",
+  "multiallelic_dosage.psam": "c8351dc23adb72dfdccc707757f43aa33298e832f5a782b7027dbc7e11ad488c",
+  "multiallelic_dosage.pvar": "dc4cafb8e1576a85ce9d6192904f3eff77b918aec9fbe098e4e24f2e787deb46"
+ },
+ "n_257": {
+  "n_257.pgen": "c1a701e66c75d0cd59ddad2be1f86e4d1ae6bb8f7674cfd8ac955f3fdeed9ca9",
+  "n_257.psam": "1ce39c5ee64095c7ef6b82d27eb778574bfec5e767666201c12f8e4a3776b65a",
+  "n_257.pvar": "d21ed99a93ed20db1e2f847a65923c21f1301236f1996e12262a301dfc5e8301"
+ },
+ "phased": {
+  "phased.pgen": "528c25ddbfdceef888a887dfc6c5c675f1d35e269517e78c4972d8943f8b412d",
+  "phased.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "phased.pvar": "eadb48cdf76b377caaf277df1fcb49ca4eeee4440758356b4e1cb69fdddf0dd9"
+ },
+ "provref": {
+  "provref.pgen": "024c00c051e4761d2499e18704198300bfafe54167ce8d4ed7af552e3ad9b92c",
+  "provref.psam": "c8351dc23adb72dfdccc707757f43aa33298e832f5a782b7027dbc7e11ad488c",
+  "provref.pvar": "4174a3826fa34e5894d1f681a0e220d1c1efec9cb8e6bd4bdc204299de2f5b33"
+ },
+ "single_sample": {
+  "single_sample.pgen": "c550b235e997902787997d4630efcfb265694f3f51c64161a48c888a98c53427",
+  "single_sample.psam": "4f2e9e7a48178e3eb22db568505cdccfd0f935145287495f9642a11db0f01a4d",
+  "single_sample.pvar": "564ba7afae2f50150e4ce41307fad74b060e7dd9bbd03260c55be4da0bec98e3"
+ },
+ "single_sample_dosage": {
+  "single_sample_dosage.pgen": "9e910afb99d3e9b39381a04bb9167a157e7d704255169b217201f5afb80c8a36",
+  "single_sample_dosage.psam": "4f2e9e7a48178e3eb22db568505cdccfd0f935145287495f9642a11db0f01a4d",
+  "single_sample_dosage.pvar": "6f5057904dc3ca3b6d0a6a7bc8d8b02fdde6738e0295cb35ed8356f249aa3b1b"
+ },
+ "single_sample_phased": {
+  "single_sample_phased.pgen": "8c18cef7b68774e60bb0de1bf78527df6e175c3a0b0f0d8997ba69156b00f3b8",
+  "single_sample_phased.psam": "4f2e9e7a48178e3eb22db568505cdccfd0f935145287495f9642a11db0f01a4d",
+  "single_sample_phased.pvar": "655b60c87007be8a8d0ac46d921ce62b715682540a654abdd5404de27c243d2d"
+ },
+ "tiny_n3": {
+  "tiny_n3.pgen": "b32153336711270d06808ab67e2a4a11fcf604cbe02022e00c692206c864ecff",
+  "tiny_n3.psam": "174651970566d0290cc4d9f068abfe5be6586179eaed76e4cd606923a087f07a",
+  "tiny_n3.pvar": "4592122c6edb7158ee9b427766a691280405ed7aa2b76f2e80406499c65c0b73"
+ },
+ "two_contigs": {
+  "two_contigs.pgen": "9b22cffff31300527ecfc2c809552ac0fcf464c4295e0c3e6b7234e1ffb417f8",
+  "two_contigs.psam": "e9b4e833cbebda10f7f690a68bb14abc49b0255bc79bf6747c8f50cb78b4ee93",
+  "two_contigs.pvar": "b109cee0b0c2abde1bec25d66eea9f3d2558a77284ce29fc832c721503b95c2e"
+ },
+ "vzs": {
+  "vzs.pgen": "ab517a308f4b6de22a822e43541180a5819ab7bdc00f6daccfdcafa412b8e69d",
+  "vzs.psam": "b47cb0a0f10eb88e4bfbc53e986ebde8228adac188c83df60d49ef9eade52ea2",
+  "vzs.pvar.zst": "85e22f81fc3096cb4d9ca9c6131f69101c576adc6e4bff26fb92de147ad8c581"
+ },
+ "writer_ver": {
+  "writer_ver.pgen": "0fb2706dd9bee67d9b57f50d5be4cf8732109a171dc42ee85fb8edda3660ee73",
+  "writer_ver.psam": "c8351dc23adb72dfdccc707757f43aa33298e832f5a782b7027dbc7e11ad488c",
+  "writer_ver.pvar": "6aa167c43f009f261afdae6152658ca5e82c3b372e898364dd44b5ef868297e5"
+ }
+}
