@@ -128,6 +128,7 @@ impl PgenFile {
             phase: Phase::default(),
             dosages: Dosages::default(),
             pairs: Vec::new(),
+            skip_calls: false,
         };
         if lo < hi {
             d.warm_up()?;
@@ -241,9 +242,19 @@ pub struct VariantDecoder<'a> {
     dosages: Dosages,
     /// Scratch for sorting non-monotone output.
     pairs: Vec<(u32, i32)>,
+    /// Dosage-only reads: leave `hap_cols`/`alleles` empty.
+    skip_calls: bool,
 }
 
 impl VariantDecoder<'_> {
+    /// Skip emitting `hap_cols`/`alleles` (and `unphased_hets`): for dosage-only reads, where
+    /// `want.dosage` is set and the calls are not wanted. Dosages are unaffected.
+    #[must_use]
+    pub fn skip_calls(mut self, on: bool) -> Self {
+        self.skip_calls = on;
+        self
+    }
+
     /// Loads the record infos of the block chunk starting at `v` (≤ `hi`).
     fn fetch(&mut self, v: u32) -> Result<()> {
         let end = (v / BLOCK)
@@ -432,6 +443,7 @@ impl VariantDecoder<'_> {
         let map = &self.samples.to_out;
         let want_dosage = self.want.dosage;
         let want_phase = self.want.phase;
+        let emit = !self.skip_calls;
         let (het_p, hom_p) = (&self.patches.het, &self.patches.hom);
         let (mut hi, mut oi) = (0usize, 0usize);
         let mut phases = use_phase.then(|| self.phase.iter());
@@ -483,8 +495,10 @@ impl VariantDecoder<'_> {
             let col = 2 * so;
             match call {
                 None => {
-                    hap_cols.extend([col, col + 1]);
-                    alleles.extend([-1, -1]);
+                    if emit {
+                        hap_cols.extend([col, col + 1]);
+                        alleles.extend([-1, -1]);
+                    }
                     if want_dosage {
                         dosage[so as usize] = f32::NAN;
                     }
@@ -498,7 +512,7 @@ impl VariantDecoder<'_> {
                             _ => (a, b),
                         }
                     };
-                    if a != b && want_phase {
+                    if a != b && want_phase && emit {
                         if ph == HetPhase::Unphased {
                             *any_unphased_het = true;
                             unphased_hets.push(so);
@@ -506,11 +520,11 @@ impl VariantDecoder<'_> {
                             *any_phased_het = true;
                         }
                     }
-                    if x != 0 {
+                    if emit && x != 0 {
                         hap_cols.push(col);
                         alleles.push(x as i32);
                     }
-                    if y != 0 {
+                    if emit && y != 0 {
                         hap_cols.push(col + 1);
                         alleles.push(y as i32);
                     }
@@ -524,7 +538,7 @@ impl VariantDecoder<'_> {
 
     /// Restores ascending column order when the sample map is not monotone.
     fn sort_output(&mut self, out: &mut DecodedVariant) {
-        if self.samples.monotone || out.hap_cols.len() < 2 {
+        if self.skip_calls || self.samples.monotone || out.hap_cols.len() < 2 {
             return;
         }
         self.pairs.clear();
