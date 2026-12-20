@@ -489,11 +489,17 @@ def replace_dosage(fx: Fixture) -> Fixture:
 
 
 # --------------------------------------------------------------------------- plink2
+# plink2's .pgen encoding depends on its workspace size (--memory, default: half of RAM), so a
+# 1 TB pod and a 16 GB CI runner produce different bytes. Pin it so fixture hashes reproduce.
+PLINK2_MEMORY_MB = "2000"
+
+
 def run_plink2(fx: Fixture, vcf: Path, prefix: Path) -> tuple[bool, str]:
     cmd = ["plink2", "--vcf", str(vcf)]
     if fx.dosage:
         cmd.append(f"dosage={fx.dosage}")
-    cmd += ["--vcf-half-call", fx.half_call, "--out", str(prefix), "--threads", "1"]
+    cmd += ["--vcf-half-call", fx.half_call, "--memory", PLINK2_MEMORY_MB]
+    cmd += ["--out", str(prefix), "--threads", "1"]
     cmd += fx.plink_args
     if fx.mode == "bed":
         cmd += ["--make-bed"]
@@ -523,6 +529,8 @@ def run_plink2(fx: Fixture, vcf: Path, prefix: Path) -> tuple[bool, str]:
             str(prefix),
             "--threads",
             "1",
+            "--memory",
+            PLINK2_MEMORY_MB,
         ]
         r = subprocess.run(cmd, capture_output=True, text=True)
         for ext in (".bed", ".bim", ".fam"):
