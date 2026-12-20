@@ -620,8 +620,9 @@ pub fn run_svar3_pgen_conversion(
                 &crate::tuning::TuningIn {
                     reader_workers: crate::budget::pgen_reader_request(
                         requested.reader_workers,
+                        requested.overshard,
                         n_format,
-                    ),
+                    )?,
                     ..requested
                 },
                 chunk_size_request,
@@ -2071,7 +2072,7 @@ mod tests {
         use crate::budget::{PlanInputs, RamLaw, pgen_reader_request, plan_sharded};
         let planned = |n_dosage: usize, workers: Option<usize>| {
             let requested = crate::tuning::TuningIn {
-                reader_workers: pgen_reader_request(workers, n_dosage),
+                reader_workers: pgen_reader_request(workers, None, n_dosage).unwrap(),
                 ..Default::default()
             };
             let pvb = per_variant_bytes(100_000, 2, n_dosage);
@@ -2109,13 +2110,24 @@ mod tests {
                 chunk_bytes: 1 << 30,
                 max_mem_bytes: Some(1_000_000_000_000),
                 concurrent_chroms: None,
-                reader_workers: pgen_reader_request(None, n_dosage),
+                reader_workers: pgen_reader_request(None, None, n_dosage).unwrap(),
                 ram: RamLaw::pgen(n_dosage, 100_000, 0),
                 units: None,
             })
             .expect("plan fits")
             .reader_workers
         };
+        // An explicit overshard that one reader would ignore is refused (both
+        // backends call this helper); with an explicit reader_workers it is fine.
+        let err = pgen_reader_request(None, Some(8), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("overshard") && err.contains("reader_workers"),
+            "{err}"
+        );
+        assert_eq!(pgen_reader_request(Some(4), Some(8), 1).unwrap(), Some(4));
+        assert_eq!(pgen_reader_request(None, Some(8), 0).unwrap(), None);
         assert_eq!(svar2(2), 1);
         assert!(svar2(0) > 1);
     }

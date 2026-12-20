@@ -288,7 +288,7 @@ explicit `reader_workers` that cannot fit `max_mem` raises
 `InsufficientMemory` rather than being downgraded to something that fits.
 For `from_pgen`, `reader_workers`/`overshard` apply to hardcall-only runs; a run
 that converts dosages plans one reader plus a processing pool unless you set
-`reader_workers` explicitly.
+`reader_workers` explicitly; there, `overshard` without `reader_workers` raises `ValueError`.
 This is the whole point of the object — the old environment variables could
 be silently ignored by a backend that never read them; `Tuning` cannot be.
 `tuning=` must be a `Tuning` instance or `None` — passing e.g. a `dict` raises

@@ -145,8 +145,23 @@ pub fn unit_backlog_bytes(chunk_bytes: u64, w: usize, unit_bytes: u64) -> u64 {
 /// and starve the `pack` pool of cores. Such a run therefore plans ONE reader and
 /// gives the cores to `processing_threads`. An explicit user request always
 /// wins; hardcall-only runs (sparse records) are unchanged.
-pub fn pgen_reader_request(requested: Option<usize>, n_dosage_fields: usize) -> Option<usize> {
-    requested.or((n_dosage_fields > 0).then_some(1))
+///
+/// An explicit `overshard` with dosage fields and no explicit `reader_workers` would
+/// be silently ignored (one reader never shards), so it is refused instead.
+pub fn pgen_reader_request(
+    requested: Option<usize>,
+    overshard: Option<usize>,
+    n_dosage_fields: usize,
+) -> Result<Option<usize>, crate::error::ConversionError> {
+    if n_dosage_fields > 0 && requested.is_none() && overshard.is_some() {
+        return Err(crate::error::ConversionError::Input(
+            "tuning.overshard has no effect on a PGEN run that converts dosages: such runs use \
+             one reader plus the pack pool and do not shard. Also set tuning.reader_workers \
+             (> 1) to shard, or leave overshard as None."
+                .into(),
+        ));
+    }
+    Ok(requested.or((n_dosage_fields > 0).then_some(1)))
 }
 
 /// The unit size ([`UnitSizing::unit_records_ladder`] rung) and backlog budget

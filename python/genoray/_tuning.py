@@ -71,6 +71,8 @@ class Tuning:
             For `from_pgen` this applies to hardcall-only runs; a run that
             converts dosages plans one reader plus a processing pool (dense
             dosage records pack on that pool), unless you set it explicitly.
+            On such a run, setting `overshard` without `reader_workers` raises
+            `ValueError` (it would be ignored).
         overshard: work units per reader, decoupling unit size from reader
             count. Only consulted when a contig has no exact record count.
         dense_cap: depth of the dense-chunk channel between reader and executor.
