@@ -1,0 +1,26 @@
+[package]
+name = "pgen-codec"
+version = "0.1.0"
+edition = "2024"
+description = "Clean-room, sparse-first decoder for the PLINK 2 PGEN format, written from the public format spec."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/d-laub/genoray"
+readme = "README.md"
+rust-version = "1.85"
+keywords = ["bioinformatics", "genomics", "plink", "pgen"]
+categories = ["science", "encoding"]
+
+[dependencies]
+thiserror = "2"
+memmap2 = "0.9.10"
+libc = "0.2"
+proptest = { version = "1.11.0", optional = true }
+
+[features]
+# Spec-derived PGEN encoder + proptest strategies (used by round-trip tests).
+testenc = ["dep:proptest"]
+
+[dev-dependencies]
+proptest = "1.11.0"
+ndarray = "0.17.2"
+ndarray-npy = "0.10.0"

@@ -83,7 +83,7 @@ abi3 = ["pyo3/abi3-py310"]
 dhat-heap = ["dep:dhat"]
 
 [workspace]
-members = ["svar2-codec"]
+members = ["svar2-codec", "pgen-codec"]
 
 # Profiling build: release optimizations + debuginfo so perf/flamegraph symbolize
 # the conversion hot path. Build with:
