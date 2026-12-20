@@ -53,7 +53,7 @@ LIBCLANG_PATH = "$CONDA_PREFIX/lib"
 
 [target.linux-64.dependencies]
 # needs to be installed manually for osx-arm64
-plink2 = "*"
+plink2 = "==2.0.0a.6.9"  # pinned: fixtures.sha256.json hashes plink2 output
 
 [pypi-dependencies]
 genoray = { path = ".", editable = true }
