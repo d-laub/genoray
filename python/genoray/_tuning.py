@@ -18,7 +18,9 @@ Backend = Literal["vcf", "pgen", "vcf_list", "svar1"]
 # ignoring is the failure mode this whole module exists to remove.
 #
 # `reader_workers`/`overshard` apply to the backends that shard within a contig
-# (`from_vcf`, and `from_pgen` with its native GIL-free decoder); neither
+# (`from_vcf`, and hardcall-only `from_pgen` with its native GIL-free decoder; a
+# `from_pgen` run that converts dosages plans one reader and a processing pool
+# instead, unless `reader_workers` is set explicitly); neither
 # `from_vcf_list` nor `from_svar1` does.
 # `concurrent_chroms` is unavailable on `from_vcf_list` because that pipeline
 # walks contigs sequentially by design (`orchestrator::run_vcf_list`).
@@ -66,6 +68,11 @@ class Tuning:
         concurrent_chroms: contigs converted concurrently. Honoured, or refused
             with `InsufficientMemory` when it does not fit `max_mem`.
         reader_workers: independent indexed shard readers per concurrent contig.
+            For `from_pgen` this applies to hardcall-only runs; a run that
+            converts dosages plans one reader plus a processing pool (dense
+            dosage records pack on that pool), unless you set it explicitly.
+            On such a run, setting `overshard` without `reader_workers` raises
+            `ValueError` (it would be ignored).
         overshard: work units per reader, decoupling unit size from reader
             count. Only consulted when a contig has no exact record count.
         dense_cap: depth of the dense-chunk channel between reader and executor.

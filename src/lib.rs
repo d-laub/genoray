@@ -687,7 +687,14 @@ fn run_pgen_conversion_pipeline(
                 chunk_bytes,
                 max_mem_bytes,
                 concurrent_chroms: requested.concurrent_chroms,
-                reader_workers: requested.reader_workers,
+                reader_workers: match crate::budget::pgen_reader_request(
+                    requested.reader_workers,
+                    requested.overshard,
+                    fields.len(),
+                ) {
+                    Ok(w) => w,
+                    Err(e) => return vec![Err(e)],
+                },
                 // The dosage-aware PGEN law (per-reader dense staging). SVAR2 has no
                 // Tiler, so there is NO open-tile residency term (0 tile records);
                 // plus the decompressed `.pvar.zst` contig buffer when units seek.

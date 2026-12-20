@@ -33,16 +33,19 @@ pub fn open_inputs(
     n_file_samples: u32,
     sample_idx: &[u32],
 ) -> Result<PgenInputs, ConversionError> {
-    let mut cache: HashMap<String, Arc<PgenFile>> = HashMap::new();
+    // Keyed by canonical path, so `./a.pgen` and `a.pgen` (or a symlink to it) share one
+    // `Arc` and a `source="self"` dosage field is recognised as the main file.
+    let mut cache: HashMap<std::path::PathBuf, Arc<PgenFile>> = HashMap::new();
     let mut get = |p: &str| -> Result<Arc<PgenFile>, ConversionError> {
-        if let Some(f) = cache.get(p) {
+        let key = std::fs::canonicalize(p).unwrap_or_else(|_| Path::new(p).to_path_buf());
+        if let Some(f) = cache.get(&key) {
             return Ok(Arc::clone(f));
         }
         let f = Arc::new(
             PgenFile::open(Path::new(p), None, n_file_samples)
                 .map_err(|e| ConversionError::Input(format!("cannot open {p}: {e}")))?,
         );
-        cache.insert(p.to_string(), Arc::clone(&f));
+        cache.insert(key, Arc::clone(&f));
         Ok(f)
     };
     let file = get(pgen_path)?;
@@ -72,10 +75,13 @@ struct Inputs {
     samples: Arc<SampleMap>,
 }
 
-/// One decoder over the hardcalls (+phase) and one per dosage field, all advancing in lockstep.
+/// One decoder over the hardcalls (+phase), plus one per dosage field that lives in a
+/// different file; all advance in lockstep. A dosage field that is the main file itself is
+/// `None` here: the main decoder also decodes its dosage track (`dv.dosage`), so the file
+/// is decoded once.
 struct Decoders<'a> {
     main: VariantDecoder<'a>,
-    dosage: Vec<VariantDecoder<'a>>,
+    dosage: Vec<Option<VariantDecoder<'a>>>,
 }
 
 self_cell!(
@@ -88,7 +94,8 @@ self_cell!(
 
 pub struct NativePgenRecordSource {
     cell: Cell,
-    /// Reused decode scratch (hardcalls) and per-dosage-field scratch.
+    /// Reused decode scratch (hardcalls) and per-dosage-field scratch (unused for a field
+    /// served by the main decoder).
     dv: DecodedVariant,
     dosage_dv: Vec<DecodedVariant>,
     /// Paths for error context: `[main, dosage fields...]`.
@@ -124,8 +131,10 @@ impl NativePgenRecordSource {
     ) -> Result<Self, ConversionError> {
         let n_out = samples.n_out() as usize;
         let pvar_path = pvar.path().to_string();
-        let dosage_shares_pvar = dosage_files.iter().map(|d| Arc::ptr_eq(d, &file)).collect();
+        let dosage_shares_pvar: Vec<bool> =
+            dosage_files.iter().map(|d| Arc::ptr_eq(d, &file)).collect();
         let n_dosage = dosage_files.len();
+        let any_self_dosage = dosage_shares_pvar.iter().any(|&b| b);
         let (lo, hi) = (to_u32(var_start)?, to_u32(var_end)?);
         let wrap = |what: &str, i: usize, e: pgen_codec::PgenError| {
             ConversionError::Input(format!(
@@ -148,7 +157,7 @@ impl NativePgenRecordSource {
                         &inp.samples,
                         Want {
                             phase: true,
-                            dosage: false,
+                            dosage: any_self_dosage,
                         },
                     )
                     .map_err(|e| wrap("hardcall", 0, e))?;
@@ -157,6 +166,9 @@ impl NativePgenRecordSource {
                     .iter()
                     .enumerate()
                     .map(|(i, f)| {
+                        if dosage_shares_pvar[i] {
+                            return Ok(None);
+                        }
                         f.decoder(
                             lo,
                             hi,
@@ -166,6 +178,7 @@ impl NativePgenRecordSource {
                                 dosage: true,
                             },
                         )
+                        .map(Some)
                         .map_err(|e| wrap("dosage", i + 1, e))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -193,6 +206,16 @@ impl NativePgenRecordSource {
 fn to_u32(v: usize) -> Result<u32, ConversionError> {
     u32::try_from(v)
         .map_err(|_| ConversionError::Input(format!("variant index {v} exceeds u32::MAX")))
+}
+
+impl NativePgenRecordSource {
+    /// Number of `pgen-codec` decoders this source holds open: the main one plus one per
+    /// dosage field that lives in a different file. A dosage field that is the main
+    /// file costs none (test seam for the one-decoder guarantee).
+    pub fn decoder_count(&self) -> usize {
+        self.cell
+            .with_dependent(|_, dec| 1 + dec.dosage.iter().flatten().count())
+    }
 }
 
 impl RecordSource for NativePgenRecordSource {
@@ -241,6 +264,7 @@ impl RecordSource for NativePgenRecordSource {
                     )));
                 }
                 for (i, (d, out)) in dec.dosage.iter_mut().zip(dosage_dv.iter_mut()).enumerate() {
+                    let Some(d) = d else { continue };
                     // A separate dosage file has its own allele layout; only the main
                     // file is known to match the `.pvar`.
                     let h = if dosage_shares_pvar[i] { hint } else { None };
@@ -332,7 +356,10 @@ impl RecordSource for NativePgenRecordSource {
             let format_raw: Vec<Option<DenseField>> = self
                 .dosage_dv
                 .iter()
-                .map(|d| {
+                .zip(&self.dosage_shares_pvar)
+                .map(|(d, &shared)| {
+                    // A field that is the main file was decoded by the main decoder.
+                    let d = if shared { &self.dv } else { d };
                     Some(DenseField::scalars(
                         d.dosage.iter().map(|&x| f64::from(x)).collect(),
                     ))
@@ -403,6 +430,101 @@ mod tests {
             vec![],
             OverlapMode::Pos,
         )
+    }
+
+    /// Two-sample `.pgen` with ALT dosages 1.0 and 2.0 (consistent with the hardcalls).
+    fn dosage_fixture() -> (tempfile::TempDir, String, String) {
+        use pgen_codec::testenc::ModelDosage;
+        let mk = |gt: (u32, u32), d: u16| ModelVariant {
+            n_alleles: 2,
+            gts: vec![Some(gt), Some(gt)],
+            phase: vec![None, None],
+            dosage: Some(vec![
+                Some(ModelDosage {
+                    per_allele: vec![d],
+                    dphase: None,
+                }),
+                Some(ModelDosage {
+                    per_allele: vec![d],
+                    dphase: None,
+                }),
+            ]),
+        };
+        let enc = encode(
+            N,
+            &[mk((0, 1), 16384), mk((1, 1), 32768)],
+            &EncodeOpts::default(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pgen = dir.path().join("d.pgen");
+        std::fs::write(&pgen, &enc.pgen).unwrap();
+        // A byte-identical copy at another path is a genuinely separate dosage file.
+        std::fs::write(dir.path().join("copy.pgen"), &enc.pgen).unwrap();
+        let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\n");
+        for i in 0..2 {
+            pvar += &format!("1\t{}\tv{i}\tA\tG\n", 10 + i);
+        }
+        let pvar_path = dir.path().join("d.pvar");
+        std::fs::write(&pvar_path, pvar).unwrap();
+        (
+            dir,
+            pgen.to_str().unwrap().to_string(),
+            pvar_path.to_str().unwrap().to_string(),
+        )
+    }
+
+    fn dosage_source(pgen: &str, pvar: &str, dosage_path: &str) -> NativePgenRecordSource {
+        let inp = open_inputs(pgen, &[dosage_path.to_string()], N, &[0, 1]).unwrap();
+        NativePgenRecordSource::new(
+            inp.file,
+            inp.dosage_files,
+            inp.samples,
+            vec![pgen.to_string(), dosage_path.to_string()],
+            PvarReader::open(pvar, 0).unwrap(),
+            0,
+            2,
+            vec![],
+            OverlapMode::Pos,
+        )
+        .unwrap()
+    }
+
+    fn all_dosages(s: &mut NativePgenRecordSource) -> Vec<Vec<f64>> {
+        let mut out = vec![];
+        while let Some(r) = s.next_record().unwrap() {
+            let FormatVals::Dense(f) = r.format_vals else {
+                panic!("dosage records are dense")
+            };
+            let f = f[0].as_ref().unwrap();
+            out.push((0..f.num_samples()).map(|s| f.sample(s)[0]).collect());
+        }
+        out
+    }
+
+    #[test]
+    fn self_dosage_opens_one_decoder_and_matches_a_separate_file() {
+        let (d, pgen, pvar) = dosage_fixture();
+        let mut own = dosage_source(&pgen, &pvar, &pgen);
+        assert_eq!(
+            own.decoder_count(),
+            1,
+            "source=self must not open a second decoder"
+        );
+        // Same file through a non-canonical spelling is still the same file.
+        let dotted = format!("{}/./d.pgen", d.path().display());
+        let mut alias = dosage_source(&pgen, &pvar, &dotted);
+        assert_eq!(alias.decoder_count(), 1);
+        let copy = d.path().join("copy.pgen").to_str().unwrap().to_string();
+        let mut sep = dosage_source(&pgen, &pvar, &copy);
+        assert_eq!(
+            sep.decoder_count(),
+            2,
+            "a different file keeps its own decoder"
+        );
+        let want = all_dosages(&mut sep);
+        assert_eq!(want, vec![vec![1.0, 1.0], vec![2.0, 2.0]]);
+        assert_eq!(all_dosages(&mut own), want);
+        assert_eq!(all_dosages(&mut alias), want);
     }
 
     #[test]
