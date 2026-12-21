@@ -6,7 +6,7 @@ description: Use when writing or modifying Python code that imports `genoray` to
 # genoray public API
 
 `genoray` is a NumPy-first range-query layer over VCF/BCF (cyvcf2), PGEN
-(pgenlib for reads; `from_pgen` conversion decodes natively), and a sparse memmap format (`SparseVar` / `.svar`).
+(native `pgen-codec` decoder, GIL released during reads; no pgenlib dependency), and a sparse memmap format (`SparseVar` / `.svar`).
 
 ## Public surface
 

@@ -2,6 +2,7 @@
 use crate::{PgenError, Result};
 
 /// Forward-only reader over a byte slice. A failed read never advances the position.
+#[derive(Clone, Copy)]
 pub struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -50,7 +51,20 @@ impl<'a> Cursor<'a> {
 
     /// Base-128 varint (little-endian groups of 7 bits, high bit = continue), at most 10
     /// bytes and at most 64 bits.
+    #[inline]
     pub fn varint(&mut self, what: &'static str) -> Result<u64> {
+        // One-byte fast path (most difflist deltas).
+        if let Some(&b) = self.buf.get(self.pos)
+            && b < 0x80
+        {
+            self.pos += 1;
+            return Ok(u64::from(b));
+        }
+        self.varint_slow(what)
+    }
+
+    #[inline(never)]
+    fn varint_slow(&mut self, what: &'static str) -> Result<u64> {
         let start = self.pos;
         let mut value = 0u64;
         for i in 0..10u32 {

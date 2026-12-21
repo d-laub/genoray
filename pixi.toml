@@ -43,7 +43,7 @@ cxx-compiler = "*"
 # Pin libclang: newer majors (e.g. 22) make bindgen 0.69 emit struct layouts that
 # rust-htslib 1.0 doesn't match (nested anon fields). 18 generates compatible bindings.
 libclang = "18.*"
-# The conda compiler uses the conda sysroot, so source-built pypi deps (e.g. pgenlib)
+# The conda compiler uses the conda sysroot, so source-built pypi deps (e.g. the pgenlib test oracle)
 # need dev headers from conda rather than the system: zlib provides zlib.h.
 zlib = "*"
 
@@ -62,6 +62,9 @@ genoray = { path = ".", editable = true }
 # conda tool) still builds the SVAR2 test reference .fai independently.
 pysam = ">=0.24.0,<0.25"
 # dev deps
+# test-only oracle for the native PGEN reader (tests/test_pgen_vs_pgenlib.py); genoray
+# itself no longer depends on it at runtime.
+pgenlib = ">=0.91.0"
 seaborn = "*"
 pooch = "*"
 vcfixture = ">=0.6.0,<0.7"

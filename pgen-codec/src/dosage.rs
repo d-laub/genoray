@@ -35,6 +35,8 @@ pub struct Dosages {
     /// Reused deltalist scratch (tracks 5 and 9).
     keys5: Vec<u64>,
     keys9: Vec<u64>,
+    /// Reused set-bit scratch (track 7 existence).
+    bits: Vec<u32>,
 }
 
 /// `b = ceil(log2(A-2))` for `A >= 3` (0 when `A == 3`).
@@ -42,18 +44,41 @@ fn rare_bits(n_alleles: u32) -> u32 {
     32 - (n_alleles - 3).leading_zeros()
 }
 
-/// Indexes of the set bits of `packed` (little-endian bit order).
-fn set_bits(packed: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    packed.iter().enumerate().flat_map(|(bi, &byte)| {
-        let mut m = byte;
-        std::iter::from_fn(move || {
-            (m != 0).then(|| {
-                let i = (bi * 8) as u32 + m.trailing_zeros();
-                m &= m - 1;
-                i
-            })
-        })
-    })
+/// `BIT_POS[b][..b.count_ones()]` are the set-bit positions of byte `b`, ascending.
+static BIT_POS: [[u8; 8]; 256] = {
+    let mut t = [[0u8; 8]; 256];
+    let mut b = 0;
+    while b < 256 {
+        let (mut k, mut j) = (0, 0);
+        while j < 8 {
+            if b >> j & 1 != 0 {
+                t[b][k] = j as u8;
+                k += 1;
+            }
+            j += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// Appends the indexes of the set bits of `packed` (little-endian bit order) to `out`.
+/// Branch-free per byte: writes 8 candidate positions and advances by the popcount, so
+/// the data-dependent trip counts of a `trailing_zeros` loop (mispredicted exits) vanish.
+fn push_set_bits(packed: &[u8], out: &mut Vec<u32>) {
+    let cnt: usize = packed.iter().map(|b| b.count_ones() as usize).sum();
+    let start = out.len();
+    out.resize(start + cnt + 8, 0);
+    let mut k = start;
+    for (bi, &byte) in packed.iter().enumerate() {
+        let base = (bi * 8) as u32;
+        let pos = &BIT_POS[usize::from(byte)];
+        for (slot, &p) in out[k..k + 8].iter_mut().zip(pos) {
+            *slot = base + u32::from(p);
+        }
+        k += byte.count_ones() as usize;
+    }
+    out.truncate(start + cnt);
 }
 
 fn i16_at(c: &[u8]) -> i16 {
@@ -80,6 +105,57 @@ pub fn parse_dosage_tracks(
     variable_width: bool,
     cats: &Cats,
     validate: bool,
+    out: &mut Dosages,
+) -> Result<()> {
+    parse_dosage_tracks_impl(
+        cur,
+        rtype,
+        n,
+        n_alleles,
+        variable_width,
+        cats,
+        validate,
+        true,
+        out,
+    )
+}
+
+/// [`parse_dosage_tracks`] with full validation except the §2.3.6 hard-call consistency
+/// check, which the caller must perform with [`check_hardcalls`] (the dense decoder folds it
+/// into the pass that applies the stored dosages).
+#[allow(clippy::too_many_arguments)]
+pub fn parse_dosage_tracks_deferred(
+    cur: &mut Cursor,
+    rtype: u8,
+    n: u32,
+    n_alleles: u32,
+    variable_width: bool,
+    cats: &Cats,
+    out: &mut Dosages,
+) -> Result<()> {
+    parse_dosage_tracks_impl(
+        cur,
+        rtype,
+        n,
+        n_alleles,
+        variable_width,
+        cats,
+        true,
+        false,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_dosage_tracks_impl(
+    cur: &mut Cursor,
+    rtype: u8,
+    n: u32,
+    n_alleles: u32,
+    variable_width: bool,
+    cats: &Cats,
+    validate: bool,
+    hardcall: bool,
     out: &mut Dosages,
 ) -> Result<()> {
     out.ids.clear();
@@ -125,17 +201,21 @@ pub fn parse_dosage_tracks(
         let cnt: usize = packed.iter().map(|b| b.count_ones() as usize).sum();
         // Take the values first so `cnt` is bounded by the input before ids are materialised.
         let raw = cur.take(cnt.saturating_mul(2), "dosage values")?;
-        out.ids.reserve(cnt);
-        out.ids.extend(set_bits(packed));
+        push_set_bits(packed, &mut out.ids);
         out.values.extend(
             raw.chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]])),
         );
     }
-    for (&s, &v) in out.ids.iter().zip(&out.values) {
-        if v > MAX_DOSAGE && !(fixed && v == MISSING_DOSAGE) {
-            return Err(invalid("dosage value", format!("sample {s}: {v} > 2^15")));
-        }
+    let out_of_range = |&v: &u16| v > MAX_DOSAGE && !(fixed && v == MISSING_DOSAGE);
+    // Branch-free scan first (vectorises); locate the offender only on failure.
+    if out.values.iter().fold(false, |a, v| a | out_of_range(v))
+        && let Some(i) = out.values.iter().position(out_of_range)
+    {
+        return Err(invalid(
+            "dosage value",
+            format!("sample {}: {} > 2^15", out.ids[i], out.values[i]),
+        ));
     }
 
     // Tracks 5-6.
@@ -164,14 +244,14 @@ pub fn parse_dosage_tracks(
         let bad_phase = |x: i16| !(fixed && x == MISSING_PHASE) && i32::from(x).abs() > MAX_PHASE;
         if fixed {
             let raw = cur.take((n as usize).saturating_mul(2), "dosage-phase values")?;
-            out.dphase.reserve(out.ids.len());
-            for (s, c) in (0..n).zip(raw.chunks_exact(2)) {
-                let x = i16_at(c);
-                if bad_phase(x) {
-                    return Err(invalid("dosage-phase value", format!("|{x}| > 2^14")));
-                }
-                out.dphase.push((s, x));
+            let xs = raw.chunks_exact(2).map(i16_at);
+            if xs.clone().fold(false, |a, x| a | bad_phase(x))
+                && let Some(x) = xs.clone().find(|&x| bad_phase(x))
+            {
+                return Err(invalid("dosage-phase value", format!("|{x}| > 2^14")));
             }
+            out.dphase.reserve(out.ids.len());
+            out.dphase.extend((0..n).zip(xs));
         } else {
             let d = out.ids.len();
             let packed = cur.take(d.div_ceil(8), "dosage-phase existence")?;
@@ -185,7 +265,9 @@ pub fn parse_dosage_tracks(
             }
             let raw = cur.take(cnt.saturating_mul(2), "dosage-phase values")?;
             out.dphase.reserve(cnt);
-            for (i, c) in set_bits(packed).zip(raw.chunks_exact(2)) {
+            out.bits.clear();
+            push_set_bits(packed, &mut out.bits);
+            for (&i, c) in out.bits.iter().zip(raw.chunks_exact(2)) {
                 let x = i16_at(c);
                 if bad_phase(x) {
                     return Err(invalid("dosage-phase value", format!("|{x}| > 2^14")));
@@ -233,7 +315,7 @@ pub fn parse_dosage_tracks(
     }
 
     if validate {
-        validate_all(out, cats, n_alleles, multi, b, fixed)?;
+        validate_all(out, cats, n_alleles, multi, b, fixed, hardcall)?;
     }
     Ok(())
 }
@@ -297,11 +379,42 @@ fn validate_all(
     multi: bool,
     b: u32,
     fixed: bool,
+    hardcall: bool,
 ) -> Result<()> {
-    // §2.3.6 hard-call consistency. A missing dosage requires a missing hard-call at any A;
-    // the |16384c − v| rule is biallelic only (see `parse_dosage_tracks`).
-    for (&s, &v) in out.ids.iter().zip(&out.values) {
-        let c = cats.get(s);
+    if hardcall {
+        check_hardcalls(out, cats, n_alleles)?;
+    }
+    validate_rest(out, multi, b, fixed)
+}
+
+/// True when stored dosage `v` contradicts hard-call category `c` (§2.3.6).
+#[inline(always)]
+pub(crate) fn hardcall_bad(c: u8, v: u16, biallelic: bool) -> bool {
+    // Non-short-circuit operators: branch-free, so callers can accumulate it in a hot loop.
+    (c != 3)
+        & ((v == MISSING_DOSAGE)
+            | (biallelic & ((16384 * i32::from(c) - i32::from(v)).abs() > 8192)))
+}
+
+/// §2.3.6 hard-call consistency over every stored dosage. A missing dosage requires a
+/// missing hard-call at any A; the |16384c − v| rule is biallelic only (see
+/// `parse_dosage_tracks`).
+pub fn check_hardcalls(out: &Dosages, cats: &Cats, n_alleles: u32) -> Result<()> {
+    let biallelic = n_alleles <= 2;
+    let mut walk = cats.ascending();
+    let any_bad = out
+        .ids
+        .iter()
+        .zip(&out.values)
+        .any(|(&s, &v)| hardcall_bad(walk.get(s), v, biallelic));
+    let mut walk = cats.ascending();
+    for (&s, &v) in out
+        .ids
+        .iter()
+        .zip(&out.values)
+        .take(if any_bad { usize::MAX } else { 0 })
+    {
+        let c = walk.get(s);
         if v == MISSING_DOSAGE {
             if c != 3 {
                 return Err(invalid(
@@ -316,6 +429,10 @@ fn validate_all(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_rest(out: &Dosages, multi: bool, b: u32, fixed: bool) -> Result<()> {
     if !multi {
         return Ok(());
     }
@@ -340,7 +457,17 @@ fn validate_all(
             ));
         }
     }
-    // §2.3.9 inequalities per explicit dosage-phase entry.
+    // §2.3.9 inequalities per explicit dosage-phase entry. Without rare alleles the sums
+    // are zero and the rule reduces to |δ| ≤ v: scan that branch-free and only run the
+    // detailed loop (which produces the error) when it fails or rare alleles exist.
+    if out.rare.is_empty()
+        && !out.dphase.iter().fold(false, |a, &(idx, delta)| {
+            let skip = fixed && delta == MISSING_PHASE;
+            a | (!skip & (i32::from(delta).abs() > i32::from(out.values[idx as usize])))
+        })
+    {
+        return Ok(());
+    }
     let (mut pr, mut pd) = (0usize, 0usize);
     for &(idx, delta) in &out.dphase {
         if fixed && delta == MISSING_PHASE {

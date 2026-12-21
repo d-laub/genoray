@@ -81,6 +81,11 @@ impl SparseCats {
         &self.cats
     }
 
+    /// Consumes the categories, returning the (non-empty) buffers for reuse.
+    pub(crate) fn into_bufs(self) -> (Vec<u32>, Vec<u8>) {
+        (self.ids, self.cats)
+    }
+
     /// Empties the buffers (keeping capacity) and returns them for reuse.
     #[inline]
     pub(crate) fn take_bufs(&mut self) -> (Vec<u32>, Vec<u8>) {
@@ -91,6 +96,32 @@ impl SparseCats {
         i.clear();
         c.clear();
         (i, c)
+    }
+}
+
+/// See [`Cats::ascending`].
+pub struct AscCats<'a> {
+    cats: &'a Cats,
+    j: usize,
+}
+
+impl AscCats<'_> {
+    /// Category of `s`; successive calls must pass non-decreasing `s`.
+    #[inline]
+    pub fn get(&mut self, s: u32) -> u8 {
+        match self.cats {
+            Cats::Sparse(sp) => {
+                while self.j < sp.ids.len() && sp.ids[self.j] < s {
+                    self.j += 1;
+                }
+                if self.j < sp.ids.len() && sp.ids[self.j] == s {
+                    sp.cats[self.j]
+                } else {
+                    sp.base
+                }
+            }
+            Cats::Dense(g) => g.get(s),
+        }
     }
 }
 
@@ -112,6 +143,12 @@ impl Cats {
             },
             Cats::Dense(g) => g.get(s),
         }
+    }
+
+    /// Cursor for [`AscCats::get`] over ascending sample ids: O(1) amortised instead of a
+    /// binary search per lookup.
+    pub fn ascending(&self) -> AscCats<'_> {
+        AscCats { cats: self, j: 0 }
     }
 
     pub fn count(&self, cat: u8) -> u32 {
