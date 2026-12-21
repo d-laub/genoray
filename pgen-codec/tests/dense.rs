@@ -322,31 +322,143 @@ fn skip_variant_keeps_ld_state() {
             phase: true,
             dosage: true,
         };
-        let map = SampleMap::identity(n);
         let v = f.header().n_variants();
-        let all = sparse_rows(&f, &map, want, 0, v, counts.as_slice().unwrap());
-        let mut d = f.decoder(0, v, &map, want).unwrap();
-        let no = n as usize;
-        for i in 0..v as usize {
-            let hint = counts.get(i).copied();
-            if i % 3 != 0 {
-                assert!(d.skip_variant(hint).unwrap());
-                continue;
+        let mut rng = Rng(0x5eed + u64::from(n));
+        let mut shuffled: Vec<u32> = (0..n).collect();
+        shuffle(&mut shuffled, &mut rng);
+        shuffled.truncate((n as usize / 2).max(1));
+        let maps = [
+            SampleMap::identity(n),
+            SampleMap::new(n, &shuffled).unwrap(),
+            SampleMap::new(n, &[n - 1]).unwrap(),
+        ];
+        for map in &maps {
+            let all = sparse_rows(&f, map, want, 0, v, counts.as_slice().unwrap());
+            let mut d = f.decoder(0, v, map, want).unwrap();
+            let no = map.n_out() as usize;
+            for (i, exp) in all.iter().enumerate() {
+                let hint = counts.get(i).copied();
+                if i % 3 != 0 {
+                    assert!(d.skip_variant(hint).unwrap());
+                    continue;
+                }
+                let (mut g, mut p, mut dos) = (vec![0; 2 * no], vec![false; no], vec![0f32; no]);
+                let mut row = DenseRow {
+                    genos: Some(&mut g),
+                    phase: Some(&mut p),
+                    dosage: Some(&mut dos),
+                };
+                assert!(d.next_dense(hint, &mut row).unwrap());
+                assert_eq!(g, exp.0, "{name} variant {i}");
+                assert_eq!(p, exp.1, "{name} variant {i}");
+                assert_eq!(dos.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), exp.2);
             }
-            let (mut g, mut p, mut dos) = (vec![0; 2 * no], vec![false; no], vec![0f32; no]);
-            let mut row = DenseRow {
-                genos: Some(&mut g),
-                phase: Some(&mut p),
-                dosage: Some(&mut dos),
-            };
-            assert!(d.next_dense(hint, &mut row).unwrap());
-            assert_eq!(g, all[i].0, "{name} variant {i}");
-            assert_eq!(p, all[i].1, "{name} variant {i}");
-            assert_eq!(
-                dos.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                all[i].2
-            );
+            assert!(!d.skip_variant(None).unwrap());
         }
-        assert!(!d.skip_variant(None).unwrap());
     }
+}
+
+/// A stored dosage that contradicts its hard-call (spec §2.3.6) must still be rejected by
+/// every decode path, though the dense path checks it while applying the dosages: with and
+/// without a dosage buffer, for any sample map (kept or not), and for every layout.
+#[cfg(feature = "testenc")]
+#[test]
+fn dosage_hardcall_mismatch_is_rejected_on_every_path() {
+    use pgen_codec::testenc::{DosageLayout, EncodeOpts, ModelDosage, ModelVariant, encode};
+    let n = 40u32;
+    let cats: Vec<u8> = (0..n).map(|s| (s % 3) as u8).collect();
+    let dose = |c: u8| ModelDosage {
+        per_allele: vec![16384 * u16::from(c)],
+        dphase: None,
+    };
+    let mut ok = ModelVariant::from_cats(&cats);
+    ok.dosage = Some(cats.iter().map(|&c| Some(dose(c))).collect());
+    // Sample 5 (hard-call 2) gets a unique, still-consistent value that is patched in the
+    // encoded bytes (the encoder refuses to emit an inconsistent file).
+    assert_eq!(cats[5], 2);
+    const MARK: u16 = 32000;
+    ok.dosage.as_mut().unwrap()[5] = Some(ModelDosage {
+        per_allele: vec![MARK],
+        dphase: None,
+    });
+    let dir = std::env::temp_dir().join(format!("pgen_dense_hc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // (label, replacement for sample 5's value, layouts)
+    for (label, patch, layouts) in [
+        ("ok", MARK, vec![DosageLayout::Auto]),
+        // |32768 - 0| > 8192.
+        (
+            "bad",
+            0u16,
+            vec![
+                DosageLayout::Auto,
+                DosageLayout::Difflist,
+                DosageLayout::Bitarray,
+                DosageLayout::Full,
+            ],
+        ),
+        // Missing dosage (fixed width only) with a non-missing hard-call.
+        ("missing", 65535u16, vec![DosageLayout::Full]),
+    ] {
+        for layout in layouts {
+            let opts = EncodeOpts {
+                dosage_layout: layout,
+                ..EncodeOpts::default()
+            };
+            let mut enc = encode(n, std::slice::from_ref(&ok), &opts);
+            let needle = MARK.to_le_bytes();
+            let hits: Vec<usize> = (0..enc.pgen.len() - 1)
+                .filter(|&i| enc.pgen[i..i + 2] == needle)
+                .collect();
+            assert_eq!(hits.len(), 1, "{layout:?}: marker not unique");
+            enc.pgen[hits[0]..hits[0] + 2].copy_from_slice(&patch.to_le_bytes());
+            let path = dir.join(format!("{label}_{layout:?}.pgen"));
+            std::fs::write(&path, &enc.pgen).unwrap();
+            let f = PgenFile::open(&path, None, n).unwrap();
+            let kept: Vec<u32> = vec![0, 1, 2, 3, 4, 6]; // excludes samples 5 and 7
+            for map in [
+                SampleMap::identity(n),
+                SampleMap::new(n, &kept).unwrap(),
+                SampleMap::new(n, &[5]).unwrap(),
+            ] {
+                let no = map.n_out() as usize;
+                let want = Want {
+                    phase: false,
+                    dosage: true,
+                };
+                // Dense, with and without a dosage buffer; sparse.
+                let mut dos = vec![0f32; no];
+                let mut d = f.decoder(0, 1, &map, want).unwrap();
+                let r1 = d.next_dense(
+                    Some(2),
+                    &mut DenseRow {
+                        genos: None,
+                        phase: None,
+                        dosage: Some(&mut dos),
+                    },
+                );
+                let mut g = vec![0i32; 2 * no];
+                let mut d = f.decoder(0, 1, &map, want).unwrap();
+                let r2 = d.next_dense(
+                    Some(2),
+                    &mut DenseRow {
+                        genos: Some(&mut g),
+                        phase: None,
+                        dosage: None,
+                    },
+                );
+                let mut d = f.decoder(0, 1, &map, want).unwrap();
+                let r3 = d.next_variant(Some(2), &mut DecodedVariant::default());
+                let expect_err = label != "ok";
+                for (which, r) in [
+                    ("dense+dosage", r1),
+                    ("dense no buffer", r2),
+                    ("sparse", r3),
+                ] {
+                    assert_eq!(r.is_err(), expect_err, "{label} {layout:?} {which}: {r:?}");
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
