@@ -13,7 +13,9 @@ use crate::{
     PgenError, Result,
     bits::Cursor,
     cats::{Cats, SparseCats},
-    dosage::{Dosages, parse_dosage_tracks},
+    dosage::{
+        Dosages, check_hardcalls, hardcall_bad, parse_dosage_tracks, parse_dosage_tracks_deferred,
+    },
     header::{PgenHeader, RecordInfo, StorageMode},
     main_track::{LdRef, decode_main},
     multiallelic::{Patches, parse_patches},
@@ -465,7 +467,7 @@ impl VariantDecoder<'_> {
 
     /// Decodes one record's tracks into the decoder's scratch state (categories, patches, phase,
     /// stored dosages). Returns `(variant, n_alleles, use_phase)`.
-    fn parse_record(&mut self, hint: Option<u32>) -> Result<(u32, u32, bool)> {
+    fn parse_record(&mut self, hint: Option<u32>, dense: bool) -> Result<(u32, u32, bool)> {
         let v = self.next;
         let rec = self.rec(v)?;
         let file = self.file;
@@ -526,16 +528,29 @@ impl VariantDecoder<'_> {
 
         let variable = h.is_variable_width();
         if self.want.dosage {
-            parse_dosage_tracks(
-                &mut cur,
-                rtype,
-                n,
-                n_alleles,
-                variable,
-                &self.cats,
-                true,
-                &mut self.dosages,
-            )?;
+            // The dense path folds the §2.3.6 hard-call check into `apply_stored_dense`.
+            if dense {
+                parse_dosage_tracks_deferred(
+                    &mut cur,
+                    rtype,
+                    n,
+                    n_alleles,
+                    variable,
+                    &self.cats,
+                    &mut self.dosages,
+                )?;
+            } else {
+                parse_dosage_tracks(
+                    &mut cur,
+                    rtype,
+                    n,
+                    n_alleles,
+                    variable,
+                    &self.cats,
+                    true,
+                    &mut self.dosages,
+                )?;
+            }
             if (parse_ph || !has_phase) && cur.remaining() != 0 {
                 return Err(invalid(
                     "variant record",
@@ -551,7 +566,7 @@ impl VariantDecoder<'_> {
     }
 
     fn decode_one(&mut self, hint: Option<u32>, out: &mut DecodedVariant) -> Result<()> {
-        let (v, n_alleles, use_phase) = self.parse_record(hint)?;
+        let (v, n_alleles, use_phase) = self.parse_record(hint, false)?;
         out.vidx = v;
         out.n_alleles = n_alleles;
         out.hap_cols.clear();
@@ -595,7 +610,7 @@ impl VariantDecoder<'_> {
             return Err(invalid("dense row", "buffer length or `Want` mismatch"));
         }
         let r = self
-            .parse_record(n_alleles_hint)
+            .parse_record(n_alleles_hint, true)
             .and_then(|(_, n_alleles, use_phase)| self.emit_dense(n_alleles, use_phase, row));
         match r {
             Ok(()) => {
@@ -618,7 +633,7 @@ impl VariantDecoder<'_> {
         if self.next >= self.hi {
             return Ok(false);
         }
-        match self.parse_record(n_alleles_hint) {
+        match self.parse_record(n_alleles_hint, false) {
             Ok(_) => {
                 self.next += 1;
                 Ok(true)
@@ -678,10 +693,15 @@ impl VariantDecoder<'_> {
         use_phase: bool,
         row: &mut DenseRow<'_>,
     ) -> Result<()> {
+        let want_calls = row.genos.is_some() || row.phase.is_some();
+        if !want_calls && self.dosages.ids.len() == self.samples.n_file as usize {
+            // Dosage-only and stored dosages cover every file sample: each kept sample is
+            // overwritten below, so the hard-call defaults and patches are not needed.
+            return self.apply_stored_dense(n_alleles, row.dosage.as_deref_mut());
+        }
         self.gather_cats(row);
         let to = &self.samples.to_out;
         let (het_p, hom_p) = (&self.patches.het, &self.patches.hom);
-        let want_calls = row.genos.is_some() || row.phase.is_some();
 
         // Multiallelic patches (unphased orientation; phase is applied below).
         for &(s, k) in het_p {
@@ -750,21 +770,28 @@ impl VariantDecoder<'_> {
             }
         }
 
-        if let Some(d) = row.dosage.as_deref_mut() {
-            self.apply_stored_dense(n_alleles, d)?;
+        if self.want.dosage {
+            self.apply_stored_dense(n_alleles, row.dosage.as_deref_mut())?;
         }
         Ok(())
     }
 
-    /// [`Self::apply_stored_dosages`] into a dense row.
-    fn apply_stored_dense(&self, n_alleles: u32, out: &mut [f32]) -> Result<()> {
+    /// [`Self::apply_stored_dosages`] into a dense row, also performing the §2.3.6
+    /// hard-call consistency check that `parse_record` defers on the dense path. Every
+    /// stored dosage is checked, kept or not; `out == None` only checks.
+    fn apply_stored_dense(&self, n_alleles: u32, out: Option<&mut [f32]>) -> Result<()> {
         let d = &self.dosages;
-        let n_out = out.len();
         if d.ids.is_empty() {
             return Ok(());
         }
+        let Some(out) = out else {
+            return check_hardcalls(d, &self.cats, n_alleles);
+        };
+        let n_out = out.len();
+        let biallelic = n_alleles <= 2;
         if d.rare.is_empty() && d.ids.len() > 4 * n_out && !self.samples.identity {
             // Few kept samples: look each up instead of scanning every stored dosage.
+            check_hardcalls(d, &self.cats, n_alleles)?;
             for (o, &f) in self.samples.from_out.iter().enumerate() {
                 if let Ok(i) = d.ids.binary_search(&f) {
                     out[o] = stored_to_f32(d.values[i]);
@@ -772,19 +799,70 @@ impl VariantDecoder<'_> {
             }
             return Ok(());
         }
+        if let Cats::Dense(g) = &self.cats
+            && self.samples.identity
+            && d.rare.is_empty()
+            && d.ids.len() == n_out
+        {
+            // Every sample kept and stored: ids are 0..n, so go word by word, branch-free.
+            let mut bad = false;
+            for ((w, o), v) in g
+                .words()
+                .iter()
+                .zip(out.chunks_mut(32))
+                .zip(d.values.chunks(32))
+            {
+                for (j, (o, &v)) in o.iter_mut().zip(v).enumerate() {
+                    bad |= hardcall_bad(((w >> (2 * j)) & 3) as u8, v, biallelic);
+                    *o = stored_to_f32(v);
+                }
+            }
+            return if bad {
+                check_hardcalls(d, &self.cats, n_alleles)
+            } else {
+                Ok(())
+            };
+        }
+        match &self.cats {
+            Cats::Dense(g) => self.apply_stored_scan(n_alleles, out, |s| g.get(s)),
+            cats => {
+                let mut walk = cats.ascending();
+                self.apply_stored_scan(n_alleles, out, |s| walk.get(s))
+            }
+        }
+    }
+
+    /// One pass over the stored dosages: checks each against its hard-call category `cat(s)`
+    /// (ascending `s`) and writes the kept ones.
+    #[inline(always)]
+    fn apply_stored_scan(
+        &self,
+        n_alleles: u32,
+        out: &mut [f32],
+        mut cat: impl FnMut(u32) -> u8,
+    ) -> Result<()> {
+        let d = &self.dosages;
+        let biallelic = n_alleles <= 2;
         let map = &self.samples.to_out;
+        let mut bad = false;
         if d.rare.is_empty() {
             for (&s, &v) in d.ids.iter().zip(&d.values) {
+                bad |= hardcall_bad(cat(s), v, biallelic);
                 let so = map[s as usize];
                 if so != u32::MAX {
                     out[so as usize] = stored_to_f32(v);
                 }
             }
-            return Ok(());
+            return if bad {
+                check_hardcalls(d, &self.cats, n_alleles)
+            } else {
+                Ok(())
+            };
         }
         let b = 32 - n_alleles.saturating_sub(3).leading_zeros();
         let mut j = 0usize;
         for (&s, &v) in d.ids.iter().zip(&d.values) {
+            bad |= hardcall_bad(cat(s), v, biallelic);
             let mut rare_sum = 0u32;
             while j < d.rare.len() && (d.rare[j].0 >> b) < u64::from(s) {
                 j += 1;
@@ -809,7 +887,11 @@ impl VariantDecoder<'_> {
                 alt1 as f32 / DOSAGE_SCALE
             };
         }
-        Ok(())
+        if bad {
+            check_hardcalls(d, &self.cats, n_alleles)
+        } else {
+            Ok(())
+        }
     }
 
     /// One ascending pass over the non-REF calls in file-sample order.
