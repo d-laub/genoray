@@ -90,7 +90,15 @@ pub fn bytes_to_represent(x: u64) -> usize {
 }
 
 /// Element `i` of a little-endian packed array with `width` ∈ {1, 2, 4, 8, 16, 24} bits.
+///
 /// Panics if `i` is out of range of `packed` (callers size-check via [`check_zero_tail`]).
+///
+/// An unsupported `width` is a programmer error, never a file-content error: every caller
+/// passes a width derived from a closed set, proven by the `get_bits_widths_are_closed_*`
+/// tests. Those are the header type-array widths (`Layout::type_bits`: 1, 2, 4, 8), the
+/// constant 2 and 1 for difflist categories and bit flags, and the multiallelic
+/// patch widths (`cat1_width` ∈ {0 (guarded), 1, 2, 4, 8, 16, 24}, `cat2_width` ∈ {2, 4, 8, 16, 24}).
+/// So it is a `debug_assert!`, with no `Result` on the hot path.
 pub fn get_bits(packed: &[u8], i: usize, width: u8) -> u64 {
     match width {
         1 | 2 | 4 => {
@@ -105,7 +113,10 @@ pub fn get_bits(packed: &[u8], i: usize, width: u8) -> u64 {
                 .rev()
                 .fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
         }
-        _ => panic!("unsupported packed width {width}"),
+        _ => {
+            debug_assert!(false, "unsupported packed width {width}");
+            0
+        }
     }
 }
 
