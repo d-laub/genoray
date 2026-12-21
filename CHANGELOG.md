@@ -1,3 +1,62 @@
+## 6.6.0 (2026-12-21)
+
+### Feat
+
+- **pgen**: read PGEN through the pgen-codec reader instead of pgenlib
+- native PGEN record source for from_pgen (no pgenlib, no GIL)
+- **pgen-codec**: sparse VariantDecoder matching pgenlib on all fixtures
+- **pgen-codec**: parse PGEN headers for all storage modes
+- **pgen-codec**: decode main data track incl. LD compression
+- **pgen-codec**: decode dosage and phased-dosage tracks
+- **pgen-codec**: decode multiallelic hard-call patch sets
+- **pgen-codec**: decode hardcall phase track
+- **pgen-codec**: scaffold crate with bit/difflist primitives
+
+### Fix
+
+- **pvar**: size the zst contig buffer once instead of by doubling
+- **shard**: build the shared dosage pack pool only when it is >= workers
+- **pvar**: add a 1.5x margin to the .pvar.zst buffer price
+- **svar3/vcf**: derive byte-split curve from the index's linear offsets
+- **svar3/vcf**: clamp coarse-bin spikes in byte-split curve across empty gaps
+- **pgen**: pgenlib error parity, one-pass dosage reads, cheaper sparse reads
+- **pgen-codec**: harden header allocation, Sparse cats, get_bits width (#261)
+- **pgen**: refuse overshard without reader_workers on dosage runs
+- **budget**: drop tile residency from SVAR2 PGEN, price the .pvar.zst buffer
+- **budget**: price SVAR2 PGEN dosage staging
+- **budget**: fall back to contig records when no tile matches
+- **budget**: price PGEN dosage residency per tile
+- **budget**: price dense-call staging for PGEN dosage; measured
+- **budget**: refit native PGEN baseline; validate law on the SVAR3 path
+- **budget**: price PGEN working chunks; n1M-validated reader law
+- gate pgen-codec deps behind conversion; document sparse FORMAT contract
+- **pgen-codec**: reader dosage-only mode, ALT1 multiallelic dosage, scratch reuse
+- **pgen-codec**: testenc dphase missing sentinel, fused N==1 gate
+
+### Refactor
+
+- drop pgenlib from the from_pgen conversion path
+- **pgen-codec**: tidy fixed-mode prov-ref check
+
+### Perf
+
+- **budget**: price PGEN hardcall slots from a decoded sample, not a constant
+- **shard**: route sharded PGEN dosage units onto a shared pack pool
+- **budget**: price SVAR3 PGEN hardcall chunk slots by carriers
+- **pgen-codec**: single-pass dosage apply, branch-free set-bit extraction
+- **pgen-codec**: dense output path and sample-subset decode
+- **pgen-codec**: VariantDecoder::skip_calls for dosage-only reads
+- **pgen-codec**: cache each block's validated record index
+- **pgen-codec**: inline SparseCats constructors; tidy hardening tests
+- **pgen**: plan one reader for dosage runs, no sharding with dosage
+- **pgen**: decode source=self dosage with the main decoder
+- **pgen**: checkpoint .pvar rows and buffer .zst only when sharded
+- **pgen**: seek PGEN shards to their .pvar rows
+- byte-balanced intra-contig PGEN sharding
+- **pgen-codec**: reuse dosage scratch, extend validation
+- **pgen-codec**: reuse genovec buffers on dense records
+- **pgen-codec**: word-wise phase bit extraction
+
 ## 6.5.2 (2026-12-19)
 
 ### Fix
