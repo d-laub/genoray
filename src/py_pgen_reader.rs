@@ -14,7 +14,7 @@
 
 use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1};
 use pgen_codec::PgenError;
-use pgen_codec::reader::{DecodedVariant, PgenFile, SampleMap, Want};
+use pgen_codec::reader::{DenseRow, PgenFile, SampleMap, Want};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use std::path::Path;
@@ -40,29 +40,37 @@ struct Out<'a> {
     dosage: Option<&'a mut [f32]>,
 }
 
-fn write_row(dv: &DecodedVariant, n_out: usize, row: usize, out: &mut Out<'_>) {
+/// Row `row` of each buffer, as the dense decode target.
+fn row_of<'b>(out: &'b mut Out<'_>, n_out: usize, row: usize) -> DenseRow<'b> {
+    DenseRow {
+        genos: out
+            .genos
+            .as_deref_mut()
+            .map(|g| &mut g[row * 2 * n_out..(row + 1) * 2 * n_out]),
+        phase: out
+            .phase
+            .as_deref_mut()
+            .map(|p| &mut p[row * n_out..(row + 1) * n_out]),
+        dosage: out
+            .dosage
+            .as_deref_mut()
+            .map(|d| &mut d[row * n_out..(row + 1) * n_out]),
+    }
+}
+
+/// Copies row `from` over row `to` (a repeated variant index).
+fn copy_row(out: &mut Out<'_>, n_out: usize, from: usize, to: usize) {
+    fn cp<T: Copy>(b: &mut [T], w: usize, from: usize, to: usize) {
+        b.copy_within(from * w..(from + 1) * w, to * w);
+    }
     if let Some(g) = out.genos.as_deref_mut() {
-        let r = &mut g[row * 2 * n_out..(row + 1) * 2 * n_out];
-        r.fill(0);
-        for (&c, &a) in dv.hap_cols.iter().zip(&dv.alleles) {
-            r[c as usize] = a;
-        }
+        cp(g, 2 * n_out, from, to);
     }
     if let Some(p) = out.phase.as_deref_mut() {
-        let r = &mut p[row * n_out..(row + 1) * n_out];
-        r.fill(true);
-        // Missing calls are emitted as a `-1` pair on the sample's two columns.
-        for (&c, &a) in dv.hap_cols.iter().zip(&dv.alleles) {
-            if a < 0 {
-                r[c as usize / 2] = false;
-            }
-        }
-        for &s in &dv.unphased_hets {
-            r[s as usize] = false;
-        }
+        cp(p, n_out, from, to);
     }
     if let Some(d) = out.dosage.as_deref_mut() {
-        d[row * n_out..(row + 1) * n_out].copy_from_slice(&dv.dosage);
+        cp(d, n_out, from, to);
     }
 }
 
@@ -86,7 +94,6 @@ fn read_list(file: &PgenFile, samples: &SampleMap, idxs: &[u32], mut out: Out<'_
     if !idxs.windows(2).all(|w| w[0] < w[1]) {
         order.sort_by_key(|&i| idxs[i]);
     }
-    let mut dv = DecodedVariant::default();
     let mut k = 0;
     while k < order.len() {
         // One run: sorted variants whose consecutive gaps are <= MAX_GAP.
@@ -96,17 +103,25 @@ fn read_list(file: &PgenFile, samples: &SampleMap, idxs: &[u32], mut out: Out<'_
             end += 1;
         }
         let hi = idxs[order[end - 1]] + 1;
-        let mut dec = file
-            .decoder(lo, hi, samples, want)
-            .map_err(to_py)?
-            .skip_calls(out.genos.is_none() && out.phase.is_none());
+        let mut dec = file.decoder(lo, hi, samples, want).map_err(to_py)?;
         let mut v = lo;
         while k < end {
-            if !dec.next_variant(None, &mut dv).map_err(to_py)? {
+            if idxs[order[k]] != v {
+                // Gap variant inside a run: decode only to advance LD state.
+                if !dec.skip_variant(None).map_err(to_py)? {
+                    return Err(PyRuntimeError::new_err("PGEN decoder ended early"));
+                }
+                v += 1;
+                continue;
+            }
+            let first = order[k];
+            let mut row = row_of(&mut out, n_out, first);
+            if !dec.next_dense(None, &mut row).map_err(to_py)? {
                 return Err(PyRuntimeError::new_err("PGEN decoder ended early"));
             }
+            k += 1;
             while k < end && idxs[order[k]] == v {
-                write_row(&dv, n_out, order[k], &mut out);
+                copy_row(&mut out, n_out, first, order[k]);
                 k += 1;
             }
             v += 1;

@@ -6,6 +6,16 @@ use crate::{PgenError, Result};
 /// Low bit of every 2-bit lane.
 const LO: u64 = 0x5555_5555_5555_5555;
 
+/// Spreads bit `i` of `x` to bit `2i` of the result.
+fn spread(x: u32) -> u64 {
+    let mut x = u64::from(x);
+    x = (x | (x << 16)) & 0x0000_ffff_0000_ffff;
+    x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff;
+    x = (x | (x << 4)) & 0x0f0f_0f0f_0f0f_0f0f;
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333;
+    (x | (x << 1)) & LO
+}
+
 pub struct Genovec {
     words: Vec<u64>,
     n: u32,
@@ -64,11 +74,18 @@ impl Genovec {
                 detail: format!("{} bytes for {n} samples", bytes.len()),
             });
         }
-        self.words.extend(bytes.chunks(8).map(|chunk| {
+        let mut chunks = bytes.chunks_exact(8);
+        self.words.extend(
+            chunks
+                .by_ref()
+                .map(|c| u64::from_le_bytes(c.try_into().expect("chunk of 8"))),
+        );
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
             let mut w = [0u8; 8];
-            w[..chunk.len()].copy_from_slice(chunk);
-            u64::from_le_bytes(w)
-        }));
+            w[..rem.len()].copy_from_slice(rem);
+            self.words.push(u64::from_le_bytes(w));
+        }
         self.n = n;
         if let Some(last) = self.words.len().checked_sub(1)
             && self.words[last] & !self.valid_bits(last) != 0
@@ -85,6 +102,38 @@ impl Genovec {
 
     pub fn n(&self) -> u32 {
         self.n
+    }
+
+    /// Becomes a copy of `o`, reusing this vector's buffer.
+    pub(crate) fn copy_from(&mut self, o: &Genovec) {
+        self.words.clear();
+        self.words.extend_from_slice(&o.words);
+        self.n = o.n;
+    }
+
+    /// 1-bit representation (spec 2.3.3): sample `i` is `hi` where bit `i` of `bits` is set,
+    /// else `lo`. `bits` holds `ceil(n/8)` bytes whose unused tail bits are zero.
+    pub(crate) fn fill_one_bit(&mut self, n: u32, bits: &[u8], lo: u8, hi: u8) {
+        let (flo, fhi) = (LO * u64::from(lo & 3), LO * u64::from(hi & 3));
+        self.words.clear();
+        self.n = n;
+        let spread_word = |x: u32| {
+            let m = spread(x) * 3;
+            (flo & !m) | (fhi & m)
+        };
+        let mut chunks = bits.chunks_exact(4);
+        self.words.extend(
+            chunks
+                .by_ref()
+                .map(|c| spread_word(u32::from_le_bytes(c.try_into().expect("chunk of 4")))),
+        );
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut w = [0u8; 4];
+            w[..rem.len()].copy_from_slice(rem);
+            self.words.push(spread_word(u32::from_le_bytes(w)));
+        }
+        self.clean_tail();
     }
 
     pub fn get(&self, s: u32) -> u8 {

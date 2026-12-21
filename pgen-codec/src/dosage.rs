@@ -126,16 +126,24 @@ pub fn parse_dosage_tracks(
         // Take the values first so `cnt` is bounded by the input before ids are materialised.
         let raw = cur.take(cnt.saturating_mul(2), "dosage values")?;
         out.ids.reserve(cnt);
-        out.ids.extend(set_bits(packed));
+        for (bi, &byte) in packed.iter().enumerate() {
+            let mut m = byte;
+            while m != 0 {
+                out.ids.push((bi * 8) as u32 + m.trailing_zeros());
+                m &= m - 1;
+            }
+        }
         out.values.extend(
             raw.chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]])),
         );
     }
-    for (&s, &v) in out.ids.iter().zip(&out.values) {
-        if v > MAX_DOSAGE && !(fixed && v == MISSING_DOSAGE) {
-            return Err(invalid("dosage value", format!("sample {s}: {v} > 2^15")));
-        }
+    let out_of_range = |&v: &u16| v > MAX_DOSAGE && !(fixed && v == MISSING_DOSAGE);
+    if let Some(i) = out.values.iter().position(out_of_range) {
+        return Err(invalid(
+            "dosage value",
+            format!("sample {}: {} > 2^15", out.ids[i], out.values[i]),
+        ));
     }
 
     // Tracks 5-6.
@@ -300,8 +308,22 @@ fn validate_all(
 ) -> Result<()> {
     // §2.3.6 hard-call consistency. A missing dosage requires a missing hard-call at any A;
     // the |16384c − v| rule is biallelic only (see `parse_dosage_tracks`).
-    for (&s, &v) in out.ids.iter().zip(&out.values) {
-        let c = cats.get(s);
+    let biallelic = n_alleles <= 2;
+    let mut walk = cats.ascending();
+    let any_bad = out.ids.iter().zip(&out.values).any(|(&s, &v)| {
+        let c = walk.get(s);
+        c != 3
+            && (v == MISSING_DOSAGE
+                || (biallelic && (16384 * i32::from(c) - i32::from(v)).abs() > 8192))
+    });
+    let mut walk = cats.ascending();
+    for (&s, &v) in out
+        .ids
+        .iter()
+        .zip(&out.values)
+        .take(if any_bad { usize::MAX } else { 0 })
+    {
+        let c = walk.get(s);
         if v == MISSING_DOSAGE {
             if c != 3 {
                 return Err(invalid(

@@ -29,6 +29,15 @@ const MISSING_DOSAGE: u16 = u16::MAX;
 /// Stored dosages are in units of 2^-14.
 const DOSAGE_SCALE: f32 = 16384.0;
 
+#[inline]
+fn stored_to_f32(v: u16) -> f32 {
+    if v == MISSING_DOSAGE {
+        f32::NAN
+    } else {
+        f32::from(v) / DOSAGE_SCALE
+    }
+}
+
 fn invalid(what: &'static str, detail: impl Into<String>) -> PgenError {
     PgenError::Invalid {
         what,
@@ -129,6 +138,7 @@ impl PgenFile {
             dosages: Dosages::default(),
             pairs: Vec::new(),
             skip_calls: false,
+            hets: Vec::new(),
         };
         if lo < hi {
             d.warm_up()?;
@@ -149,13 +159,27 @@ impl PgenFile {
     }
 }
 
+fn kept_bits(files: &[u32], n_file: u32) -> Vec<u64> {
+    let mut k = vec![0u64; (n_file as usize).div_ceil(64)];
+    for &f in files {
+        k[(f / 64) as usize] |= 1 << (f % 64);
+    }
+    k
+}
+
 /// File sample → output sample (`u32::MAX` = dropped), plus a monotone flag.
 pub struct SampleMap {
     n_file: u32,
     n_out: u32,
     to_out: Vec<u32>,
+    /// Output sample `o` is file sample `from_out[o]`.
+    from_out: Vec<u32>,
     /// Kept samples keep their relative order, so per-variant output is already sorted.
     monotone: bool,
+    /// Every file sample is kept, in file order.
+    identity: bool,
+    /// Bitset of the kept file samples: small enough to stay in L1 where `to_out` is not.
+    kept: Vec<u64>,
 }
 
 impl SampleMap {
@@ -164,7 +188,10 @@ impl SampleMap {
             n_file: n,
             n_out: n,
             to_out: (0..n).collect(),
+            from_out: (0..n).collect(),
             monotone: true,
+            identity: true,
+            kept: kept_bits(&(0..n).collect::<Vec<_>>(), n),
         }
     }
 
@@ -188,7 +215,10 @@ impl SampleMap {
             n_file,
             n_out,
             to_out,
+            from_out: out_to_file.to_vec(),
             monotone: out_to_file.windows(2).all(|w| w[0] < w[1]),
+            identity: n_out == n_file && out_to_file.iter().zip(0u32..).all(|(&f, i)| f == i),
+            kept: kept_bits(out_to_file, n_file),
         })
     }
 
@@ -244,6 +274,104 @@ pub struct VariantDecoder<'a> {
     pairs: Vec<(u32, i32)>,
     /// Dosage-only reads: leave `hap_cols`/`alleles` empty.
     skip_calls: bool,
+    /// Dense-path scratch: the het samples (file order).
+    hets: Vec<u32>,
+}
+
+/// Caller-provided dense output for one variant ([`VariantDecoder::next_dense`]). Each buffer
+/// is overwritten in full. The decoder's [`Want`] must cover every buffer given: `dosage`
+/// needs `want.dosage`; `genos`/`phase` need `want.phase` for pgenlib's hap order.
+#[derive(Default)]
+pub struct DenseRow<'b> {
+    /// `2 * n_out` allele codes, output-sample-major, hap-minor; REF 0, missing −1.
+    pub genos: Option<&'b mut [i32]>,
+    /// `n_out`: `true` for every non-missing hom call and every phased het.
+    pub phase: Option<&'b mut [bool]>,
+    /// `n_out`: dosage, NaN = missing (same semantics as [`DecodedVariant::dosage`]).
+    pub dosage: Option<&'b mut [f32]>,
+}
+
+/// Category → (hap0, hap1) for an unpatched call.
+const GENO_TAB: [[i32; 2]; 4] = [[0, 0], [0, 1], [1, 1], [-1, -1]];
+const PHASE_TAB: [bool; 4] = [true, false, true, false];
+const DOSAGE_TAB: [f32; 4] = [0.0, 1.0, 2.0, f32::NAN];
+
+/// One packed genovec byte (4 samples) → 8 allele codes / 4 phase flags / 4 dosages.
+type ByteTabs = ([[i32; 8]; 256], [[bool; 4]; 256], [[f32; 4]; 256]);
+const fn byte_tabs() -> ByteTabs {
+    let (mut g, mut p, mut d) = ([[0i32; 8]; 256], [[false; 4]; 256], [[0f32; 4]; 256]);
+    let mut b = 0;
+    while b < 256 {
+        let mut l = 0;
+        while l < 4 {
+            let c = (b >> (2 * l)) & 3;
+            g[b][2 * l] = GENO_TAB[c][0];
+            g[b][2 * l + 1] = GENO_TAB[c][1];
+            p[b][l] = PHASE_TAB[c];
+            d[b][l] = DOSAGE_TAB[c];
+            l += 1;
+        }
+        b += 1;
+    }
+    (g, p, d)
+}
+static BYTE_TABS: ByteTabs = byte_tabs();
+
+impl DenseRow<'_> {
+    #[inline]
+    fn put(&mut self, o: usize, c: u8) {
+        let c = usize::from(c);
+        if let Some(g) = self.genos.as_deref_mut() {
+            g[2 * o..2 * o + 2].copy_from_slice(&GENO_TAB[c]);
+        }
+        if let Some(p) = self.phase.as_deref_mut() {
+            p[o] = PHASE_TAB[c];
+        }
+        if let Some(d) = self.dosage.as_deref_mut() {
+            d[o] = DOSAGE_TAB[c];
+        }
+    }
+
+    fn fill(&mut self, c: u8) {
+        let c = usize::from(c);
+        if let Some(g) = self.genos.as_deref_mut() {
+            g.chunks_exact_mut(2)
+                .for_each(|o| o.copy_from_slice(&GENO_TAB[c]));
+        }
+        if let Some(p) = self.phase.as_deref_mut() {
+            p.fill(PHASE_TAB[c]);
+        }
+        if let Some(d) = self.dosage.as_deref_mut() {
+            d.fill(DOSAGE_TAB[c]);
+        }
+    }
+
+    /// Identity map over a packed genovec: 4 samples per table lookup.
+    fn unpack(&mut self, words: &[u64], n_out: usize) {
+        /// `K` output elements per genovec byte; partial trailing bytes are left to the caller.
+        #[inline]
+        fn run<T: Copy, const K: usize>(words: &[u64], out: &mut [T], tab: &[[T; K]; 256]) {
+            for (w, chunk) in words.iter().zip(out.chunks_mut(8 * K)) {
+                for (&b, o) in w.to_le_bytes().iter().zip(chunk.chunks_exact_mut(K)) {
+                    o.copy_from_slice(&tab[usize::from(b)]);
+                }
+            }
+        }
+        let full = n_out / 4;
+        if let Some(g) = self.genos.as_deref_mut() {
+            run(words, &mut g[..8 * full], &BYTE_TABS.0);
+        }
+        if let Some(p) = self.phase.as_deref_mut() {
+            run(words, &mut p[..4 * full], &BYTE_TABS.1);
+        }
+        if let Some(d) = self.dosage.as_deref_mut() {
+            run(words, &mut d[..4 * full], &BYTE_TABS.2);
+        }
+        let w = |s: usize| ((words[s / 32] >> (2 * (s % 32))) & 3) as u8;
+        for o in 4 * full..n_out {
+            self.put(o, w(o));
+        }
+    }
 }
 
 impl VariantDecoder<'_> {
@@ -335,7 +463,9 @@ impl VariantDecoder<'_> {
         }
     }
 
-    fn decode_one(&mut self, hint: Option<u32>, out: &mut DecodedVariant) -> Result<()> {
+    /// Decodes one record's tracks into the decoder's scratch state (categories, patches, phase,
+    /// stored dosages). Returns `(variant, n_alleles, use_phase)`.
+    fn parse_record(&mut self, hint: Option<u32>) -> Result<(u32, u32, bool)> {
         let v = self.next;
         let rec = self.rec(v)?;
         let file = self.file;
@@ -386,7 +516,7 @@ impl VariantDecoder<'_> {
         }
 
         // Phase track: needed for hap order (want.phase) and to locate the dosage tracks.
-        let parse_ph = has_phase && (self.want.phase || self.want.dosage);
+        let parse_ph = has_phase && (self.want.phase || (self.want.dosage && rtype & 0xe0 != 0));
         if parse_ph {
             let hets = self.cats.count(1)
                 + self.patches.hom.iter().filter(|&&(_, a, b)| a != b).count() as u32;
@@ -406,7 +536,7 @@ impl VariantDecoder<'_> {
                 true,
                 &mut self.dosages,
             )?;
-            if cur.remaining() != 0 {
+            if (parse_ph || !has_phase) && cur.remaining() != 0 {
                 return Err(invalid(
                     "variant record",
                     format!("variant {v}: {} trailing bytes", cur.remaining()),
@@ -417,6 +547,11 @@ impl VariantDecoder<'_> {
             self.dosages.values.clear();
         }
 
+        Ok((v, n_alleles, use_phase))
+    }
+
+    fn decode_one(&mut self, hint: Option<u32>, out: &mut DecodedVariant) -> Result<()> {
+        let (v, n_alleles, use_phase) = self.parse_record(hint)?;
         out.vidx = v;
         out.n_alleles = n_alleles;
         out.hap_cols.clear();
@@ -434,6 +569,245 @@ impl VariantDecoder<'_> {
         self.sort_output(out);
         if self.want.dosage {
             self.apply_stored_dosages(n_alleles, out)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes the next variant of `[lo, hi)` straight into dense per-output-sample buffers
+    /// (no sparse emission). Semantics match [`Self::next_variant`] + a scatter: see
+    /// [`DenseRow`]. Returns `false` after `hi`. After an error the decoder is poisoned.
+    pub fn next_dense(
+        &mut self,
+        n_alleles_hint: Option<u32>,
+        row: &mut DenseRow<'_>,
+    ) -> Result<bool> {
+        if self.poisoned {
+            return Err(invalid("decoder", "poisoned by an earlier error"));
+        }
+        if self.next >= self.hi {
+            return Ok(false);
+        }
+        let n_out = self.samples.n_out as usize;
+        let ok = row.genos.as_deref().is_none_or(|g| g.len() == 2 * n_out)
+            && row.phase.as_deref().is_none_or(|p| p.len() == n_out)
+            && row.dosage.as_deref().is_none_or(|d| d.len() == n_out);
+        if !ok || (row.dosage.is_some() && !self.want.dosage) {
+            return Err(invalid("dense row", "buffer length or `Want` mismatch"));
+        }
+        let r = self
+            .parse_record(n_alleles_hint)
+            .and_then(|(_, n_alleles, use_phase)| self.emit_dense(n_alleles, use_phase, row));
+        match r {
+            Ok(()) => {
+                self.next += 1;
+                Ok(true)
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Decodes (and validates) the next variant without producing output: advances LD state
+    /// past a variant the caller does not want. Returns `false` after `hi`.
+    pub fn skip_variant(&mut self, n_alleles_hint: Option<u32>) -> Result<bool> {
+        if self.poisoned {
+            return Err(invalid("decoder", "poisoned by an earlier error"));
+        }
+        if self.next >= self.hi {
+            return Ok(false);
+        }
+        match self.parse_record(n_alleles_hint) {
+            Ok(_) => {
+                self.next += 1;
+                Ok(true)
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes the per-category defaults for every output sample.
+    fn gather_cats(&self, row: &mut DenseRow<'_>) {
+        let n_out = self.samples.n_out as usize;
+        let (from, to) = (&self.samples.from_out, &self.samples.to_out);
+        let identity = self.samples.identity;
+        match &self.cats {
+            Cats::Dense(g) if identity => row.unpack(g.words(), n_out),
+            Cats::Dense(g) => {
+                for (o, &f) in from.iter().enumerate() {
+                    row.put(o, g.get(f));
+                }
+            }
+            Cats::Sparse(sp) => {
+                let (ids, cats) = (sp.ids(), sp.cats());
+                if ids.len() > 4 * n_out && !identity {
+                    // Few kept samples, many differing ones: look the kept ones up.
+                    for (o, &f) in from.iter().enumerate() {
+                        let c = match ids.binary_search(&f) {
+                            Ok(i) => cats[i],
+                            Err(_) => sp.base(),
+                        };
+                        row.put(o, c);
+                    }
+                } else {
+                    row.fill(sp.base());
+                    if identity {
+                        for (&i, &c) in ids.iter().zip(cats) {
+                            row.put(i as usize, c);
+                        }
+                    } else {
+                        let kept = &self.samples.kept;
+                        for (&i, &c) in ids.iter().zip(cats) {
+                            if kept[(i / 64) as usize] >> (i % 64) & 1 != 0 {
+                                row.put(to[i as usize] as usize, c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_dense(
+        &mut self,
+        n_alleles: u32,
+        use_phase: bool,
+        row: &mut DenseRow<'_>,
+    ) -> Result<()> {
+        self.gather_cats(row);
+        let to = &self.samples.to_out;
+        let (het_p, hom_p) = (&self.patches.het, &self.patches.hom);
+        let want_calls = row.genos.is_some() || row.phase.is_some();
+
+        // Multiallelic patches (unphased orientation; phase is applied below).
+        for &(s, k) in het_p {
+            let o = to[s as usize];
+            if o == u32::MAX {
+                continue;
+            }
+            let o = o as usize;
+            if let Some(g) = row.genos.as_deref_mut() {
+                g[2 * o + 1] = k as i32;
+            }
+            if let Some(d) = row.dosage.as_deref_mut() {
+                d[o] = 0.0;
+            }
+        }
+        for &(s, a, b) in hom_p {
+            let o = to[s as usize];
+            if o == u32::MAX {
+                continue;
+            }
+            let o = o as usize;
+            if let Some(g) = row.genos.as_deref_mut() {
+                g[2 * o] = a as i32;
+                g[2 * o + 1] = b as i32;
+            }
+            if let Some(p) = row.phase.as_deref_mut() {
+                p[o] = a == b;
+            }
+            if let Some(d) = row.dosage.as_deref_mut() {
+                d[o] = f32::from(u8::from(a == 1) + u8::from(b == 1));
+            }
+        }
+
+        // Phased hets: walk all hets in file order (the phase iterator advances for every
+        // het, kept or not) and apply the swap bit / phased flag to the kept ones.
+        if use_phase && want_calls && self.phase.n_het() > 0 {
+            self.hets.clear();
+            self.cats.samples_in(1, &mut self.hets);
+            let any_hom_het = hom_p.iter().any(|&(_, a, b)| a != b);
+            if any_hom_het {
+                self.hets.extend(
+                    hom_p
+                        .iter()
+                        .filter(|&&(_, a, b)| a != b)
+                        .map(|&(s, _, _)| s),
+                );
+                self.hets.sort_unstable();
+            }
+            for (&s, ph) in self.hets.iter().zip(self.phase.iter()) {
+                if ph == HetPhase::Unphased {
+                    continue;
+                }
+                let o = to[s as usize];
+                if o == u32::MAX {
+                    continue;
+                }
+                let o = o as usize;
+                if let Some(g) = row.genos.as_deref_mut()
+                    && ph == HetPhase::Swapped
+                {
+                    g.swap(2 * o, 2 * o + 1);
+                }
+                if let Some(p) = row.phase.as_deref_mut() {
+                    p[o] = true;
+                }
+            }
+        }
+
+        if let Some(d) = row.dosage.as_deref_mut() {
+            self.apply_stored_dense(n_alleles, d)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::apply_stored_dosages`] into a dense row.
+    fn apply_stored_dense(&self, n_alleles: u32, out: &mut [f32]) -> Result<()> {
+        let d = &self.dosages;
+        let n_out = out.len();
+        if d.ids.is_empty() {
+            return Ok(());
+        }
+        if d.rare.is_empty() && d.ids.len() > 4 * n_out && !self.samples.identity {
+            // Few kept samples: look each up instead of scanning every stored dosage.
+            for (o, &f) in self.samples.from_out.iter().enumerate() {
+                if let Ok(i) = d.ids.binary_search(&f) {
+                    out[o] = stored_to_f32(d.values[i]);
+                }
+            }
+            return Ok(());
+        }
+        let map = &self.samples.to_out;
+        if d.rare.is_empty() {
+            for (&s, &v) in d.ids.iter().zip(&d.values) {
+                let so = map[s as usize];
+                if so != u32::MAX {
+                    out[so as usize] = stored_to_f32(v);
+                }
+            }
+            return Ok(());
+        }
+        let b = 32 - n_alleles.saturating_sub(3).leading_zeros();
+        let mut j = 0usize;
+        for (&s, &v) in d.ids.iter().zip(&d.values) {
+            let mut rare_sum = 0u32;
+            while j < d.rare.len() && (d.rare[j].0 >> b) < u64::from(s) {
+                j += 1;
+            }
+            while j < d.rare.len() && (d.rare[j].0 >> b) == u64::from(s) {
+                rare_sum += u32::from(d.rare[j].1);
+                j += 1;
+            }
+            let so = map[s as usize];
+            if so == u32::MAX {
+                continue;
+            }
+            out[so as usize] = if v == MISSING_DOSAGE {
+                f32::NAN
+            } else {
+                let alt1 = u32::from(v).checked_sub(rare_sum).ok_or_else(|| {
+                    invalid(
+                        "dosage",
+                        format!("sample {s}: rare ALT dosages {rare_sum} exceed total {v}"),
+                    )
+                })?;
+                alt1 as f32 / DOSAGE_SCALE
+            };
         }
         Ok(())
     }

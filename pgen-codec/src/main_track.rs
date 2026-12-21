@@ -26,7 +26,7 @@ enum RefKind {
     Empty,
     /// `ids`/`cats` hold the sparse reference with this base category.
     Sparse(u8),
-    /// `packed` holds the dense reference (spec byte packing).
+    /// `dense` holds the dense reference.
     Dense,
 }
 
@@ -35,7 +35,10 @@ pub struct LdRef {
     kind: RefKind,
     ids: Vec<u32>,
     cats: Vec<u8>,
-    packed: Vec<u8>,
+    dense: Genovec,
+    /// Spare buffers kept across a switch between sparse and dense output.
+    spare_dense: Option<Genovec>,
+    spare_sparse: (Vec<u32>, Vec<u8>),
     /// Scratch for the record's difflist.
     diff: Difflist,
     /// Scratch for dense construction.
@@ -48,7 +51,9 @@ impl Default for LdRef {
             kind: RefKind::Empty,
             ids: Vec::new(),
             cats: Vec::new(),
-            packed: Vec::new(),
+            dense: Genovec::new_filled(0, 0),
+            spare_dense: None,
+            spare_sparse: (Vec::new(), Vec::new()),
             diff: Difflist::default(),
             scratch: Vec::new(),
         }
@@ -68,10 +73,9 @@ impl LdRef {
         self.cats.extend_from_slice(cats);
     }
 
-    fn set_dense(&mut self, packed: &[u8]) {
+    fn set_dense(&mut self, g: &Genovec) {
         self.kind = RefKind::Dense;
-        self.packed.clear();
-        self.packed.extend_from_slice(packed);
+        self.dense.copy_from(g);
     }
 }
 
@@ -92,47 +96,38 @@ fn clear_tail(bytes: &mut [u8], n: u32) {
     }
 }
 
-/// Swaps categories 0 and 2 in every lane (tail lanes then need `clear_tail`).
-fn swap_0_2_bytes(bytes: &mut [u8]) {
-    for b in bytes {
-        *b ^= (!*b & 0x55) << 1;
-    }
-}
-
-/// Spreads bit `i` of `x` to bit `2i` of the result.
-fn spread(x: u32) -> u64 {
-    let mut x = u64::from(x);
-    x = (x | (x << 16)) & 0x0000_ffff_0000_ffff;
-    x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff;
-    x = (x | (x << 4)) & 0x0f0f_0f0f_0f0f_0f0f;
-    x = (x | (x << 2)) & 0x3333_3333_3333_3333;
-    (x | (x << 1)) & LO
-}
-
-fn get2(bytes: &[u8], s: u32) -> u8 {
-    (bytes[(s / 4) as usize] >> (2 * (s % 4))) & 3
-}
-
-fn set2(bytes: &mut [u8], s: u32, c: u8) {
-    let sh = 2 * (s % 4);
-    let b = &mut bytes[(s / 4) as usize];
-    *b = (*b & !(3 << sh)) | (c << sh);
-}
-
-/// Takes `out`'s sparse buffers (empty), leaving a placeholder.
-fn take_sparse_bufs(out: &mut Cats) -> (Vec<u32>, Vec<u8>) {
+/// Takes `out`'s sparse buffers (empty), leaving a placeholder. When `out` is dense, its
+/// genovec is parked in `ld` and spare sparse buffers are handed out instead.
+fn take_sparse_bufs(out: &mut Cats, ld: &mut LdRef) -> (Vec<u32>, Vec<u8>) {
     match out {
         Cats::Sparse(sp) => sp.take_bufs(),
-        Cats::Dense(_) => (Vec::new(), Vec::new()),
+        Cats::Dense(_) => {
+            if let Cats::Dense(g) = std::mem::replace(out, Cats::Dense(Genovec::new_filled(0, 0))) {
+                ld.spare_dense = Some(g);
+            }
+            let (mut i, mut c) = std::mem::take(&mut ld.spare_sparse);
+            i.clear();
+            c.clear();
+            (i, c)
+        }
     }
 }
 
-fn dense_from(bytes: &[u8], n: u32, out: &mut Cats) -> Result<()> {
-    if let Cats::Dense(g) = out {
-        return g.refill_from_packed(bytes, n);
+/// `out` as a dense genovec (contents unspecified), reusing parked buffers.
+fn dense_mut<'o>(out: &'o mut Cats, ld: &mut LdRef) -> &'o mut Genovec {
+    if !matches!(out, Cats::Dense(_)) {
+        let g = ld
+            .spare_dense
+            .take()
+            .unwrap_or_else(|| Genovec::new_filled(0, 0));
+        if let Cats::Sparse(sp) = std::mem::replace(out, Cats::Dense(g)) {
+            ld.spare_sparse = sp.into_bufs();
+        }
     }
-    *out = Cats::Dense(Genovec::from_packed(bytes, n)?);
-    Ok(())
+    match out {
+        Cats::Dense(g) => g,
+        Cats::Sparse(_) => unreachable!("just made dense"),
+    }
 }
 
 /// Decodes the main track starting at `cur` (record start). Leaves `cur` at the first aux track.
@@ -160,13 +155,14 @@ pub fn decode_main(
             y.to_le_bytes().into_iter().take(c.len())
         }));
         clear_tail(s, n);
-        return dense_from(&ld.scratch, n, out);
+        return dense_mut(out, ld).refill_from_packed(&ld.scratch, n);
     }
     match rtype & 7 {
         0 => {
             let raw = cur.take(n_bytes, "genotype vector")?;
-            dense_from(raw, n, out)?;
-            ld.set_dense(raw);
+            let g = dense_mut(out, ld);
+            g.refill_from_packed(raw, n)?;
+            ld.set_dense(g);
         }
         1 => decode_one_bit(cur, n, ld, out)?,
         t @ (2 | 3) => decode_ld(cur, t == 3, n, ld, out)?,
@@ -183,7 +179,7 @@ pub fn decode_main(
                     format!("entry in the base category {base}"),
                 ));
             }
-            let (mut ids, mut cats) = take_sparse_bufs(out);
+            let (mut ids, mut cats) = take_sparse_bufs(out, ld);
             std::mem::swap(&mut ids, &mut ld.diff.ids);
             std::mem::swap(&mut cats, &mut ld.diff.cats);
             ld.set_sparse(base, &ids, &cats);
@@ -191,7 +187,7 @@ pub fn decode_main(
         }
         _ => {
             // 5: every genotype is category 0, no bytes.
-            let (ids, cats) = take_sparse_bufs(out);
+            let (ids, cats) = take_sparse_bufs(out, ld);
             ld.set_sparse(0, &[], &[]);
             *out = Cats::Sparse(SparseCats::from_parts(n, 0, ids, cats));
         }
@@ -214,7 +210,6 @@ fn decode_one_bit(cur: &mut Cursor, n: u32, ld: &mut LdRef, out: &mut Cats) -> R
             ));
         }
     };
-    let n_bytes = (n as usize).div_ceil(4);
     let bits = cur.take((n as usize).div_ceil(8), "1-bit representation bitarray")?;
     crate::bits::check_zero_tail(bits, n as usize, 1, "1-bit representation bitarray")?;
     parse_difflist(cur, n, true, &mut ld.diff)?;
@@ -226,32 +221,18 @@ fn decode_one_bit(cur: &mut Cursor, n: u32, ld: &mut LdRef, out: &mut Cats) -> R
         ));
     }
     // DENSE-ONLY (for now): a Sparse form could skip this when the higher category is rare.
-    let (flo, fhi) = (LO * u64::from(lo), LO * u64::from(hi));
-    let s = &mut ld.scratch;
-    s.clear();
-    for chunk in bits.chunks(4) {
-        let mut w = [0u8; 4];
-        w[..chunk.len()].copy_from_slice(chunk);
-        let m = spread(u32::from_le_bytes(w)) * 3;
-        let word = (flo & !m) | (fhi & m);
-        let k = (n_bytes - s.len()).min(8);
-        s.extend_from_slice(&word.to_le_bytes()[..k]);
+    if let Some(&c) = ld.diff.cats.iter().find(|&&c| c == lo || c == hi) {
+        return Err(invalid(
+            "1-bit representation difflist",
+            format!("entry in common category {c}"),
+        ));
     }
-    clear_tail(s, n);
+    let g = dense_mut(out, ld);
+    g.fill_one_bit(n, bits, lo, hi);
     for (&id, &c) in ld.diff.ids.iter().zip(&ld.diff.cats) {
-        if c == lo || c == hi {
-            return Err(invalid(
-                "1-bit representation difflist",
-                format!("entry in common category {c}"),
-            ));
-        }
-        set2(s, id, c);
+        g.set(id, c);
     }
-    dense_from(&ld.scratch, n, out)?;
-    let (packed, scratch) = (&mut ld.packed, &ld.scratch);
-    packed.clear();
-    packed.extend_from_slice(scratch);
-    ld.kind = RefKind::Dense;
+    ld.set_dense(g);
     Ok(())
 }
 
@@ -272,7 +253,7 @@ fn decode_ld(
     match ld.kind {
         RefKind::Empty => unreachable!("checked above"),
         RefKind::Sparse(base) => {
-            let (mut ids, mut cats) = take_sparse_bufs(out);
+            let (mut ids, mut cats) = take_sparse_bufs(out, ld);
             merge_sparse(base, ld, &mut ids, &mut cats)?;
             let base = if inverted {
                 cats.iter_mut().for_each(|c| *c = inv(*c));
@@ -283,29 +264,26 @@ fn decode_ld(
             *out = Cats::Sparse(SparseCats::from_parts(n, base, ids, cats));
         }
         RefKind::Dense => {
-            if ld.packed.len() != (n as usize).div_ceil(4) {
+            if ld.dense.n() != n {
                 return Err(invalid(
                     "LD-compressed record",
                     "reference has a different N",
                 ));
             }
-            let s = &mut ld.scratch;
-            s.clear();
-            s.extend_from_slice(&ld.packed);
+            let g = dense_mut(out, ld);
+            g.copy_from(&ld.dense);
             for (&id, &c) in ld.diff.ids.iter().zip(&ld.diff.cats) {
-                if get2(s, id) == c {
+                if g.get(id) == c {
                     return Err(invalid(
                         "LD-compressed difflist",
                         format!("entry for sample {id} does not change its category"),
                     ));
                 }
-                set2(s, id, c);
+                g.set(id, c);
             }
             if inverted {
-                swap_0_2_bytes(s);
-                clear_tail(s, n);
+                g.swap_0_2();
             }
-            dense_from(&ld.scratch, n, out)?;
         }
     }
     Ok(())

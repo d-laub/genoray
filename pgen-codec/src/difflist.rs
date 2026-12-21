@@ -1,7 +1,7 @@
 //! Difflists (spec 2.3.1) and 64-bit deltalists (2.3.2).
 use crate::{
     PgenError, Result,
-    bits::{Cursor, bytes_to_represent, check_zero_tail, get_bits},
+    bits::{Cursor, bytes_to_represent, check_zero_tail},
 };
 
 /// Increasing sample ids and, when requested, their 2-bit categories.
@@ -60,31 +60,46 @@ pub fn parse_difflist(
     };
     out.ids.reserve(l.min(cur.remaining() + g));
     let n = u64::from(n_samples);
-    let mut group_start = cur.pos();
+    // Work on a local copy of the cursor: the hot loop then keeps position and buffer in
+    // registers. Written back on success; any error poisons the caller's decoder anyway.
+    let mut c = *cur;
     let mut prev = 0u64;
-    for k in 0..l {
-        let id = if k % 64 == 0 {
-            if k > 0 {
-                check_group(cur.pos() - group_start, sizes[k / 64 - 1])?;
-            }
-            group_start = cur.pos();
-            le(&firsts[(k / 64) * w..(k / 64 + 1) * w])
-        } else {
-            let d = cur.varint("difflist delta")?;
-            prev.checked_add(d)
-                .ok_or_else(|| invalid("difflist", "id overflow"))?
-        };
-        if id >= n {
-            return Err(invalid("difflist", format!("sample id {id} >= N={n}")));
-        }
-        if k > 0 && id <= prev {
+    for gi in 0..g {
+        let first = le(&firsts[gi * w..(gi + 1) * w]);
+        if gi > 0 && first <= prev {
             return Err(invalid("difflist", "sample ids not strictly increasing"));
         }
-        prev = id;
+        if first >= n {
+            return Err(invalid("difflist", format!("sample id {first} >= N={n}")));
+        }
+        let group_start = c.pos();
+        let mut id = first;
         out.ids.push(id as u32);
+        for _ in 1..(l - gi * 64).min(64) {
+            let d = c.varint("difflist delta")?;
+            id = id
+                .checked_add(d)
+                .ok_or_else(|| invalid("difflist", "id overflow"))?;
+            if d == 0 {
+                return Err(invalid("difflist", "sample ids not strictly increasing"));
+            }
+            if id >= n {
+                return Err(invalid("difflist", format!("sample id {id} >= N={n}")));
+            }
+            out.ids.push(id as u32);
+        }
+        if gi + 1 < g {
+            check_group(c.pos() - group_start, sizes[gi])?;
+        }
+        prev = id;
     }
+    *cur = c;
     if let Some(p) = packed {
-        out.cats.extend((0..l).map(|i| get_bits(p, i, 2) as u8));
+        out.cats.extend(
+            p.iter()
+                .flat_map(|&b| [b & 3, (b >> 2) & 3, (b >> 4) & 3, b >> 6])
+                .take(l),
+        );
     }
     Ok(())
 }
