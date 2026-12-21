@@ -405,6 +405,7 @@ pub fn total_alt_dosage(d: &Dosages, cats: &Cats, s: u32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cats::SparseCats;
 
     fn varint(mut x: u64, out: &mut Vec<u8>) {
         while x >= 0x80 {
@@ -415,12 +416,7 @@ mod tests {
     }
 
     fn cats_all(n: u32, c: u8) -> Cats {
-        Cats::Sparse {
-            n,
-            base: c,
-            ids: vec![],
-            cats: vec![],
-        }
+        Cats::Sparse(SparseCats::new(n, c, vec![], vec![]).unwrap())
     }
 
     fn run(
@@ -504,12 +500,7 @@ mod tests {
         let n = 4u32;
         let vals = [0u16, 65535, 16384, 32768];
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let cats = Cats::Sparse {
-            n,
-            base: 0,
-            ids: vec![1, 2, 3],
-            cats: vec![3, 1, 2],
-        };
+        let cats = Cats::Sparse(SparseCats::new(n, 0, vec![1, 2, 3], vec![3, 1, 2]).unwrap());
         let d = run(&bytes, 0x40, n, 2, true, &cats, true).unwrap();
         assert_eq!(d.ids, [0, 1, 2, 3]);
         assert_eq!(d.values, vals);
@@ -657,12 +648,7 @@ mod tests {
         let mut t = bytes.clone();
         t.extend([1, 0]);
         t.extend(500i16.to_le_bytes());
-        let cats = Cats::Sparse {
-            n,
-            base: 1,
-            ids: vec![1],
-            cats: vec![3],
-        };
+        let cats = Cats::Sparse(SparseCats::new(n, 1, vec![1], vec![3]).unwrap());
         let d = run(&t, 0xc0, n, a, true, &cats, true).unwrap();
         assert_eq!(d.rare, [(0, 4000), (2, 4000)]);
         assert_eq!(d.rare_dphase, [(0, 500)]);
@@ -706,5 +692,28 @@ mod tests {
         assert_eq!(cur.remaining(), 1);
         // Bit 7 alone is invalid.
         assert!(run(&[], 0x80, 4, 2, true, &cats_all(4, 0), false).is_err());
+    }
+
+    /// Strictness pins (#261): the validator refuses these even though a lenient reader could
+    /// still make sense of them. They are deliberate; `validate = false` is the lenient path.
+    #[test]
+    fn strict_validation_rules() {
+        let n = 4u32;
+        let fixed =
+            |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        // Dosage 32768 (2.0) against hom-ref hard-calls: inconsistent.
+        let b = fixed(&[32768, 0, 0, 0]);
+        assert!(run(&b, 0x40, n, 2, true, &cats_all(n, 0), true).is_err());
+        assert!(run(&b, 0x40, n, 2, true, &cats_all(n, 0), false).is_ok());
+        // Missing dosage with a non-missing hard-call.
+        let b = fixed(&[65535, 0, 0, 0]);
+        assert!(run(&b, 0x40, n, 2, true, &cats_all(n, 0), true).is_err());
+        // Dosage above 2^15 (also rejected without `validate`: structural).
+        let b = fixed(&[32769, 0, 0, 0]);
+        assert!(run(&b, 0x40, n, 2, true, &cats_all(n, 3), false).is_err());
+        // Missing (65535) is only legal in the fixed-width layout, not in a bitarray one.
+        let mut b = vec![0b0001];
+        b.extend(65535u16.to_le_bytes());
+        assert!(run(&b, 0x60, n, 2, true, &cats_all(n, 3), false).is_err());
     }
 }

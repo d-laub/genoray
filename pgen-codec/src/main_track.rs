@@ -5,7 +5,7 @@
 use crate::{
     PgenError, Result,
     bits::Cursor,
-    cats::Cats,
+    cats::{Cats, SparseCats},
     difflist::{Difflist, parse_difflist},
     genovec::Genovec,
     header::StorageMode,
@@ -122,12 +122,7 @@ fn set2(bytes: &mut [u8], s: u32, c: u8) {
 /// Takes `out`'s sparse buffers (empty), leaving a placeholder.
 fn take_sparse_bufs(out: &mut Cats) -> (Vec<u32>, Vec<u8>) {
     match out {
-        Cats::Sparse { ids, cats, .. } => {
-            let (mut i, mut c) = (std::mem::take(ids), std::mem::take(cats));
-            i.clear();
-            c.clear();
-            (i, c)
-        }
+        Cats::Sparse(sp) => sp.take_bufs(),
         Cats::Dense(_) => (Vec::new(), Vec::new()),
     }
 }
@@ -192,18 +187,13 @@ pub fn decode_main(
             std::mem::swap(&mut ids, &mut ld.diff.ids);
             std::mem::swap(&mut cats, &mut ld.diff.cats);
             ld.set_sparse(base, &ids, &cats);
-            *out = Cats::Sparse { n, base, ids, cats };
+            *out = Cats::Sparse(SparseCats::from_parts(n, base, ids, cats));
         }
         _ => {
             // 5: every genotype is category 0, no bytes.
             let (ids, cats) = take_sparse_bufs(out);
             ld.set_sparse(0, &[], &[]);
-            *out = Cats::Sparse {
-                n,
-                base: 0,
-                ids,
-                cats,
-            };
+            *out = Cats::Sparse(SparseCats::from_parts(n, 0, ids, cats));
         }
     }
     Ok(())
@@ -290,7 +280,7 @@ fn decode_ld(
             } else {
                 base
             };
-            *out = Cats::Sparse { n, base, ids, cats };
+            *out = Cats::Sparse(SparseCats::from_parts(n, base, ids, cats));
         }
         RefKind::Dense => {
             if ld.packed.len() != (n as usize).div_ceil(4) {
@@ -431,13 +421,9 @@ mod tests {
 
     fn check(out: &Cats, want: &[u8]) {
         assert_eq!(out.n() as usize, want.len());
-        if let Cats::Sparse {
-            ids, cats, base, ..
-        } = out
-        {
-            assert!(ids.windows(2).all(|w| w[0] < w[1]));
-            assert!(cats.iter().all(|c| c != base));
-            assert_eq!(ids.len(), cats.len());
+        if let Cats::Sparse(sp) = out {
+            // `new` re-checks every invariant.
+            SparseCats::new(sp.n(), sp.base(), sp.ids().to_vec(), sp.cats().to_vec()).unwrap();
         }
         let g = out.to_genovec();
         for (s, &c) in want.iter().enumerate() {
@@ -608,7 +594,7 @@ mod tests {
             bytes.push(0x77);
             assert_eq!(fixed(t, N, &bytes, &mut ld, &mut out).unwrap(), 1);
             check(&out, &want);
-            assert!(matches!(out, Cats::Sparse { .. }));
+            assert!(matches!(out, Cats::Sparse(_)));
             // entry in the base category is invalid
             let bad = sparse_rec(N, &[3], &[base]);
             assert!(matches!(

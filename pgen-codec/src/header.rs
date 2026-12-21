@@ -645,8 +645,14 @@ impl PgenHeader {
             Body::Var { .. } if lo == hi => {}
             Body::Var { .. } => {
                 let (b0, b1) = (u64::from(lo) / BLOCK, u64::from(hi - 1) / BLOCK);
-                out.reserve((hi - lo) as usize);
+                // Reserve one block at a time (<= 2^16 entries), never `hi - lo` up front: that
+                // count is header-controlled, and a file of `m` zero-length records is only
+                // `m / 8` bytes, so an up-front reserve over-allocates ~128x. This bounds the
+                // allocation by the blocks already validated plus one.
                 for b in b0..=b1 {
+                    let first = b * BLOCK;
+                    let end = u64::from(hi).min(first + BLOCK);
+                    out.reserve((end - u64::from(lo).max(first)) as usize);
                     self.walk_block(b as usize, lo, hi, |r| out.push(r))?;
                 }
             }
