@@ -271,6 +271,9 @@ pub struct PvarContig {
     mem: Option<Arc<Vec<u8>>>,
 }
 
+/// Rows decompressed before a `.zst` contig buffer is reserved to its estimated size.
+const RESERVE_AFTER_ROWS: usize = 4096;
+
 impl PvarContig {
     /// Scan rows `[var_start, var_end)` of `path`, returning the index and the 0-based
     /// POS of each row found (shorter than the range if the file ends early).
@@ -292,11 +295,19 @@ impl PvarContig {
             if i % CHECKPOINT_ROWS == 0 {
                 checkpoints.push(r.consumed - base);
             }
+            if keep && i == RESERVE_AFTER_ROWS {
+                // Size the buffer once from the rows seen so far (x1.1) rather than
+                // letting it double: spare capacity would eat the priced margin.
+                let total = var_end - var_start;
+                let est = (mem.len() as f64 / i as f64 * total as f64 * 1.1) as usize;
+                mem.reserve_exact(est.saturating_sub(mem.len()));
+            }
             match r.next_variant_capturing(if keep { Some(&mut mem) } else { None })? {
                 Some(rec) => positions.push(rec.pos),
                 None => break,
             }
         }
+        mem.shrink_to_fit();
         let n_rows = positions.len();
         if n_rows % CHECKPOINT_ROWS == 0 && checkpoints.len() == n_rows / CHECKPOINT_ROWS {
             checkpoints.push(r.consumed - base);
@@ -390,8 +401,14 @@ pub fn buffer_bytes(
     if !(pos_overlap && path.ends_with(".zst")) || max_records == 0 {
         return Ok(0);
     }
-    Ok(avg_row_bytes(path)?.saturating_mul(max_records))
+    let avg = avg_row_bytes(path)?;
+    Ok(((avg as f64 * PVAR_BUFFER_MARGIN).ceil() as u64).saturating_mul(max_records))
 }
+
+/// Safety margin on the sampled row length. A `.zst` cannot seek, so the price is
+/// taken from the file's first rows alone; contigs with longer lines further in
+/// (large INFO, long indels) would otherwise be under-priced by that ratio.
+pub const PVAR_BUFFER_MARGIN: f64 = 1.5;
 
 /// Average bytes per data row of `path`'s decompressed text, measured over its first
 /// rows (header excluded). Prices the `.pvar.zst` contig buffer. `0` for an empty file.
@@ -691,9 +708,46 @@ chr1\t7\t.\tC\tCAT
     }
 
     #[test]
+    fn zst_contig_buffer_carries_no_spare_capacity() {
+        let mut body = String::from("#CHROM\tPOS\tID\tREF\tALT\n");
+        for i in 0..20_000 {
+            body += &format!("1\t{}\t.\tA\tG\n", 1 + i);
+        }
+        let zdir = tempfile::tempdir().unwrap();
+        let p = zdir.path().join("u.pvar.zst");
+        let mut enc =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&p).unwrap(), 3).unwrap();
+        enc.write_all(body.as_bytes()).unwrap();
+        enc.finish().unwrap();
+        let (c, pos) = PvarContig::scan(p.to_str().unwrap(), 0, 20_000, true).unwrap();
+        assert_eq!(pos.len(), 20_000);
+        let mem = c.mem.as_ref().unwrap();
+        assert_eq!(mem.capacity(), mem.len());
+    }
+
+    #[test]
     fn avg_row_bytes_measures_data_rows() {
         let dir = write_tmp("a.pvar", &big_body());
         let avg = avg_row_bytes(dir.path().join("a.pvar").to_str().unwrap()).unwrap();
         assert!((10..=20).contains(&avg), "{avg}");
+    }
+
+    #[test]
+    fn buffer_bytes_carries_a_margin_over_the_sampled_average() {
+        let zdir = tempfile::tempdir().unwrap();
+        let p = zdir.path().join("big.pvar.zst");
+        let mut enc =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&p).unwrap(), 3).unwrap();
+        enc.write_all(big_body().as_bytes()).unwrap();
+        enc.finish().unwrap();
+        let path = p.to_str().unwrap();
+        let avg = avg_row_bytes(path).unwrap();
+        let priced = buffer_bytes(path, true, 1000).unwrap();
+        assert!(
+            priced as f64 >= 1.5 * avg as f64 * 1000.0,
+            "{priced} < 1.5 x {avg} x 1000"
+        );
+        // Not a `.zst` or not sharded: nothing is buffered, nothing is priced.
+        assert_eq!(buffer_bytes(path, false, 1000).unwrap(), 0);
     }
 }
