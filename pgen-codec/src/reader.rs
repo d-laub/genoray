@@ -518,6 +518,11 @@ impl VariantDecoder<'_> {
         }
 
         // Phase track: needed for hap order (want.phase) and to locate the dosage tracks.
+        // Deliberate validation change: a dosage-only read (no `want.phase`) of a record with
+        // no dosage tracks (`rtype & 0xe0 == 0`) never parses the phase track, so a corrupt
+        // phase track is not detected on that read (it is on any read that wants phase, and
+        // when dosage tracks follow it). Reviewed: bit-flipping every phase-track byte leaves
+        // dosage reads identical to pgenlib, with no panic or desync.
         let parse_ph = has_phase && (self.want.phase || (self.want.dosage && rtype & 0xe0 != 0));
         if parse_ph {
             let hets = self.cats.count(1)
