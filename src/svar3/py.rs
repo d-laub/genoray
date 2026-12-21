@@ -144,7 +144,7 @@ fn cores(max_threads: Option<usize>) -> (usize, usize) {
 /// the same -- the grid terms are still an upper bound on the payload -- plus
 /// `HAPSET_FIXED_BYTES` per set, which dominates only at toy widths (charged
 /// for both sets, ignoring the missing-set sharing, to stay conservative).
-fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
+pub(crate) fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
     ((2 * n_samples * ploidy / 8
         + 2 * crate::types::HAPSET_FIXED_BYTES as usize
         + n_format * n_samples * crate::types::FORMAT_BYTES_PER_SAMPLE_PER_VARIANT) as u64)
@@ -159,7 +159,7 @@ fn per_variant_bytes(n_samples: usize, ploidy: usize, n_format: usize) -> u64 {
 /// capped at `max_chunk`. `max_contig_records` (exact counts only) narrows the
 /// resident chunk the RAM law is charged for.
 #[allow(clippy::too_many_arguments)]
-fn plan_chunk_and_workers(
+pub(crate) fn plan_chunk_and_workers(
     usable_cores: usize,
     n_contigs: usize,
     n_samples: usize,
@@ -170,7 +170,6 @@ fn plan_chunk_and_workers(
     max_chunk: usize,
     max_contig_records: Option<usize>,
     ram: crate::budget::RamLaw,
-    backlog: crate::budget::BacklogGate,
     byte_units: bool,
 ) -> Result<(usize, crate::budget::PlanInputs, crate::budget::ShardedPlan), crate::budget::PlanError>
 {
@@ -183,7 +182,6 @@ fn plan_chunk_and_workers(
         concurrent_chroms: requested.concurrent_chroms,
         reader_workers: requested.reader_workers,
         ram,
-        backlog,
         units: None,
     };
     let chunk_size = requested_chunk.unwrap_or_else(|| {
@@ -298,7 +296,6 @@ pub fn run_svar3_conversion(
                 chunk_size,
                 max_contig_records,
                 crate::budget::RamLaw::VCF,
-                crate::budget::BacklogGate::Enforced,
                 true,
             )?;
             let tuning = requested.resolve(sharded.concurrent_chroms, sharded.reader_workers);
@@ -515,16 +512,16 @@ pub fn run_svar3_vcf_list_conversion(
 }
 
 /// Convert a PLINK2 PGEN (`SparseVar3.from_pgen`) into a new SVAR3 store.
-/// pgenlib's missing code is recorded as missing (spec §5.5). Diploid.
+/// A PGEN no-call is recorded as missing (spec §5.5). Diploid.
 ///
-/// Per contig `c`: `.pvar` variant index range `contig_ranges[c]`, one
-/// hardcall reader `readers[c]` and one dosage reader per dosage field
-/// `dosage_readers[c]` (as `SparseVar2.from_pgen`, P = 1: no sub-contig
-/// sharding). `sample_perm` maps output columns into the reader's sample
-/// subset. Returns the number of out-of-scope ALTs dropped.
+/// Per contig `c`: `.pvar` variant index range `contig_ranges[c]`. The `.pgen` (and one
+/// `.pgen` per dosage field, `dosage_paths` in field order) is memory-mapped and decoded
+/// natively; `n_file_samples` is its `.psam` row count and `sample_idx[o]` the `.psam` row
+/// of output sample `o` (as `SparseVar2.from_pgen`; a contig is sharded across `reader_workers` decoders).
+/// Returns the number of out-of-scope ALTs dropped.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, dosage_paths, n_file_samples, sample_idx, tile_size=1_000_000, block_size=1024, skip_out_of_scope=false, check_ref="e".to_string(), log_level="info".to_string(), log_filter=None, receiver=None, append=false, ilen_prefix=false, tuning=None, chunk_size_request=None, max_tile_records=None))]
 pub fn run_svar3_pgen_conversion(
     py: Python,
     pgen_path: String,
@@ -535,9 +532,9 @@ pub fn run_svar3_pgen_conversion(
     plan: PlanSettings,
     contig_ranges: Vec<(usize, usize)>,
     dosage_fields: Vec<crate::pipeline_args::FieldTuple>,
-    readers: Vec<Py<PyAny>>,
-    dosage_readers: Vec<Vec<Py<PyAny>>>,
-    sample_perm: Vec<usize>,
+    dosage_paths: Vec<String>,
+    n_file_samples: u32,
+    sample_idx: Vec<u32>,
     tile_size: u32,
     block_size: u32,
     skip_out_of_scope: bool,
@@ -549,6 +546,7 @@ pub fn run_svar3_pgen_conversion(
     ilen_prefix: bool,
     tuning: Option<crate::tuning::TuningIn>,
     chunk_size_request: Option<usize>,
+    max_tile_records: Option<usize>,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -565,22 +563,19 @@ pub fn run_svar3_pgen_conversion(
     // PGEN is diploid-only.
     let ploidy = 2usize;
     let (fields, n_format) = parse_fields(dosage_fields)?;
-    if chroms.len() != contig_ranges.len()
-        || chroms.len() != readers.len()
-        || chroms.len() != dosage_readers.len()
-    {
+    if chroms.len() != contig_ranges.len() {
         return Err(PyValueError::new_err(
-            "chroms, contig_ranges, readers and dosage_readers must be the same length",
+            "chroms and contig_ranges must be the same length",
         ));
     }
-    if dosage_readers.iter().any(|d| d.len() != fields.len()) {
+    if dosage_paths.len() != fields.len() {
         return Err(PyValueError::new_err(
-            "dosage_readers must supply one reader per dosage field for every contig",
+            "dosage_paths must supply one path per dosage field",
         ));
     }
-    if sample_perm.len() != samples.len() {
+    if sample_idx.len() != samples.len() {
         return Err(PyValueError::new_err(
-            "sample_perm must have one entry per sample",
+            "sample_idx must have one entry per sample",
         ));
     }
     let overlap = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
@@ -594,71 +589,100 @@ pub fn run_svar3_pgen_conversion(
         ilen_prefix,
     )?;
     let ranges_by_chrom = group_ranges(region_ranges);
-    // Built before detaching so the `Py` handles move with the specs.
-    let sources: Vec<(String, SourceSpec)> = chroms
-        .iter()
-        .zip(&contig_ranges)
-        .zip(readers.into_iter().zip(dosage_readers))
-        .map(|((chrom, &(lo, hi)), (reader, dosage_readers))| {
-            let src = SourceSpec::Pgen {
-                pgen_path: pgen_path.clone(),
-                pvar_path: pvar_path.clone(),
-                var_start: lo,
-                var_end: hi,
-                readers: vec![reader],
-                dosage_readers,
-                regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
-                overlap,
-                sample_perm: sample_perm.clone(),
-            };
-            (chrom.clone(), src)
-        })
-        .collect();
     let sink = event_sink(py, &receiver, chunk_size);
     let level = log_level.clone();
 
     let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &level, log_filter.as_deref(), || {
+            // mmap + header parse run off the GIL; errors map as any conversion error.
+            let crate::pgen_native::PgenInputs {
+                file,
+                dosage_files,
+                samples: sample_map,
+            } = crate::pgen_native::open_inputs(
+                &pgen_path,
+                &dosage_paths,
+                n_file_samples,
+                &sample_idx,
+            )?;
             let (_, usable_cores) = cores(max_threads);
             // A contig's `.pvar` index range is its exact record count.
             let max_records = contig_ranges.iter().map(|&(lo, hi)| hi - lo).max();
-            // As SVAR2's PGEN pipeline: one pgenlib reader per contig, no
-            // reorder backlog (one producer per contig). `reader_workers` is
-            // pinned to 1 and is not a `Tuning` knob here.
-            let requested = crate::tuning::TuningIn {
-                reader_workers: Some(1),
-                ..tuning.unwrap_or_default()
-            };
-            let (chunk_size, _, sharded) = plan_chunk_and_workers(
+            // As SVAR2's PGEN pipeline: byte-balanced shard units decoded by
+            // `reader_workers` native decoders, with a real reorder backlog.
+            let requested = tuning.unwrap_or_default();
+            let (chunk_size, plan_inputs, sharded) = plan_chunk_and_workers(
                 usable_cores,
                 chroms.len(),
                 samples.len(),
                 per_variant_bytes(samples.len(), ploidy, n_format),
                 max_mem_bytes,
-                &requested,
+                &crate::tuning::TuningIn {
+                    reader_workers: crate::budget::pgen_reader_request(
+                        requested.reader_workers,
+                        requested.overshard,
+                        n_format,
+                    )?,
+                    ..requested
+                },
                 chunk_size_request,
                 chunk_size,
                 max_records,
-                crate::budget::RamLaw::PGEN,
-                crate::budget::BacklogGate::Disabled,
-                false,
+                crate::budget::RamLaw::pgen(
+                    n_format,
+                    samples.len(),
+                    // The open tile's records (exact, from Python); the whole
+                    // contig when unknown -- an upper bound.
+                    max_tile_records.or(max_records).map_or(0, |r| r as u64),
+                )
+                .with_pvar_buffer(crate::pvar::buffer_bytes(
+                    &pvar_path,
+                    overlap == crate::svar2_view::OverlapMode::Pos,
+                    max_records.map_or(0, |r| r as u64),
+                )?),
+                true,
             )?;
-            let concurrent = sharded
-                .concurrent_chroms
-                .clamp(1, crate::budget::PGEN_MAX_CONCURRENT);
+            let concurrent = sharded.concurrent_chroms;
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
+            let partial = requested.resolve(concurrent, sharded.reader_workers);
+            let overshard = partial.overshard();
             let processing_threads = crate::budget::processing_threads_for(
                 usable_cores,
                 concurrent,
                 sharded.reader_workers,
             );
-            let resolved = tuning
-                .unwrap_or_default()
-                .resolve(concurrent, sharded.reader_workers)
-                .with_merge_threads(processing_threads);
+            let resolved = partial.with_merge_threads(processing_threads);
             let processing_threads = resolved.merge_threads;
+            let sources: Vec<(String, SourceSpec)> = chroms
+                .iter()
+                .zip(&contig_ranges)
+                .map(|(chrom, &(lo, hi))| {
+                    let src = SourceSpec::Pgen {
+                        pgen_path: pgen_path.clone(),
+                        pvar_path: pvar_path.clone(),
+                        var_start: lo,
+                        var_end: hi,
+                        file: Arc::clone(&file),
+                        dosage_files: dosage_files.clone(),
+                        dosage_paths: dosage_paths.clone(),
+                        regions: ranges_by_chrom.get(chrom).cloned().unwrap_or_default(),
+                        overlap,
+                        samples: Arc::clone(&sample_map),
+                        reader_workers: sharded.reader_workers,
+                        overshard,
+                        pending_budget_bytes,
+                        unit_records,
+                    };
+                    (chrom.clone(), src)
+                })
+                .collect();
             tracing::info!(
                 concurrent_chroms = concurrent,
                 concurrent_chroms_src = src_tag(requested.concurrent_chroms),
+                reader_workers = sharded.reader_workers,
+                reader_workers_src = src_tag(requested.reader_workers),
+                overshard,
                 chunk_size,
                 chunk_size_src = src_tag(chunk_size_request),
                 processing_threads,
@@ -2032,7 +2056,6 @@ mod tests {
                 25_000,
                 Some(15_000_000),
                 crate::budget::RamLaw::VCF,
-                crate::budget::BacklogGate::Enforced,
                 true,
             )
         };
@@ -2040,6 +2063,73 @@ mod tests {
         assert_eq!(derived.reader_workers, 88);
         let (_, _, explicit) = plan(Some(88)).expect("explicit w=88 is honoured");
         assert_eq!(explicit.reader_workers, 88);
+    }
+
+    /// PGEN plans one reader for dosage runs (the cores go to the pack pool) and
+    /// many for hardcall-only runs; an explicit `Tuning` request wins either way.
+    #[test]
+    fn pgen_dosage_runs_plan_one_reader() {
+        use crate::budget::{PlanInputs, RamLaw, pgen_reader_request, plan_sharded};
+        let planned = |n_dosage: usize, workers: Option<usize>| {
+            let requested = crate::tuning::TuningIn {
+                reader_workers: pgen_reader_request(workers, None, n_dosage).unwrap(),
+                ..Default::default()
+            };
+            let pvb = per_variant_bytes(100_000, 2, n_dosage);
+            plan_chunk_and_workers(
+                119,
+                1,
+                100_000,
+                pvb,
+                Some(1_000_000_000_000),
+                &requested,
+                None,
+                25_000,
+                Some(7_000),
+                RamLaw::pgen(n_dosage, 100_000, 7_000),
+                true,
+            )
+            .expect("plan fits")
+            .2
+            .reader_workers
+        };
+        assert_eq!(planned(1, None), 1, "dosage: one reader");
+        assert!(planned(0, None) > 1, "hardcall-only: sharded readers");
+        assert_eq!(planned(1, Some(8)), 8, "explicit Tuning wins with dosage");
+        assert_eq!(
+            planned(0, Some(1)),
+            1,
+            "explicit Tuning wins without dosage"
+        );
+        // SVAR2 builds its PlanInputs inline (src/lib.rs) from the same helper.
+        let svar2 = |n_dosage: usize| {
+            plan_sharded(PlanInputs {
+                usable_cores: 119,
+                n_contigs: 1,
+                n_samples: 100_000,
+                chunk_bytes: 1 << 30,
+                max_mem_bytes: Some(1_000_000_000_000),
+                concurrent_chroms: None,
+                reader_workers: pgen_reader_request(None, None, n_dosage).unwrap(),
+                ram: RamLaw::pgen(n_dosage, 100_000, 0),
+                units: None,
+            })
+            .expect("plan fits")
+            .reader_workers
+        };
+        // An explicit overshard that one reader would ignore is refused (both
+        // backends call this helper); with an explicit reader_workers it is fine.
+        let err = pgen_reader_request(None, Some(8), 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("overshard") && err.contains("reader_workers"),
+            "{err}"
+        );
+        assert_eq!(pgen_reader_request(Some(4), Some(8), 1).unwrap(), Some(4));
+        assert_eq!(pgen_reader_request(None, Some(8), 0).unwrap(), None);
+        assert_eq!(svar2(2), 1);
+        assert!(svar2(0) > 1);
     }
 
     thread_local! {

@@ -1,0 +1,13 @@
+{
+ ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/block_ntiles.bin": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+ "1/callsets/0/indel/sites.bin": "be21b4271302754e7804d692834cce073583e05415ffa4ddbb997d87b4407699",
+ "1/callsets/0/snp/sites.bin": "426d84bc24af1a3cecb2bc43cc094aa3fb32cf05a73d3d472e7d466f8cbed6f5",
+ "1/chunk_crc32.bin": "19290d40aaf3fe097419259bf5a8e61f887d3de1be9b440195620e5d92d8041a",
+ "1/chunk_len.bin": "2a04e9a486e31cf7eee30bd6c315a8ace581aa3897695f3e22aba63da96958e6",
+ "1/chunk_offset.bin": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+ "1/chunks.bin": "7ccf38b3e3eae527d1a3f178d3739f3642ea0a837bb40ced36089044f09aa639",
+ "1/indel/long_allele_offsets.bin": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+ "1/indel/long_alleles.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "meta.json": "91e17fb2ef944eb9a4e310f86eb78a804ebd798a7bd30c859326cfff3945e8ff"
+}

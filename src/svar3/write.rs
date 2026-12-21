@@ -1378,7 +1378,7 @@ fn write_absent_contig(
 /// (same names and categories; an explicit dtype or default must equal the
 /// store's, and INFO/FORMAT must stage in the store's numeric kind).
 ///
-/// Sources that read fields positionally (PGEN `dosage_readers`, one per
+/// Sources that read fields positionally (PGEN `dosage_files`, one per
 /// dosage field in `params.fields` order) are permuted with the fields, so a
 /// caller may list the store's fields in any order.
 pub fn check_append(
@@ -1497,18 +1497,22 @@ pub fn check_append(
         aligned.push(spec.clone());
     }
     for (contig, src) in sources.iter_mut() {
-        if let SourceSpec::Pgen { dosage_readers, .. } = src
-            && !dosage_readers.is_empty()
+        if let SourceSpec::Pgen {
+            dosage_files,
+            dosage_paths,
+            ..
+        } = src
+            && !dosage_files.is_empty()
         {
-            if dosage_readers.len() != perm.len() {
+            if dosage_files.len() != perm.len() {
                 return bad(format!(
-                    "contig {contig}: {} dosage readers for {} fields",
-                    dosage_readers.len(),
+                    "contig {contig}: {} dosage files for {} fields",
+                    dosage_files.len(),
                     perm.len()
                 ));
             }
-            let mut old: Vec<Option<_>> = dosage_readers.drain(..).map(Some).collect();
-            dosage_readers.extend(perm.iter().map(|&i| old[i].take().expect("permutation")));
+            *dosage_files = perm.iter().map(|&i| dosage_files[i].clone()).collect();
+            *dosage_paths = perm.iter().map(|&i| dosage_paths[i].clone()).collect();
         }
     }
     params.fields = aligned;

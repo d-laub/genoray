@@ -1,0 +1,22 @@
+{
+ ".lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/block_ntiles.bin": "2594b6a92ebfb1c3312deb7d01c015fb95e9fbe9bd7bc6b527af07813ec7b910",
+ "1/callsets/0/indel/sites.bin": "be21b4271302754e7804d692834cce073583e05415ffa4ddbb997d87b4407699",
+ "1/callsets/0/snp/sites.bin": "32ab5eb08dad9a9f415eaa29625421e719574c28d228bc8a39c52c4d7477c0c1",
+ "1/chunk_crc32.bin": "ed3a725b820d9a59e234384ad4d76cbe8dedd54227e7a6e22bc4e1264660fa55",
+ "1/chunk_len.bin": "be344363ab6c82337bb50d6233a23e1c34489c56699af3c03e8698abf5ae9024",
+ "1/chunk_offset.bin": "91de73c917e2378e9e509125355b7d004141d3fab0e236ccdd84ef96234f3fff",
+ "1/chunks.bin": "fe4d5deef062159ae386543c2a2beeca06ce55261972dcd6443d9e74dc114a99",
+ "1/indel/long_allele_offsets.bin": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+ "1/indel/long_alleles.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "2/block_ntiles.bin": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+ "2/callsets/0/indel/sites.bin": "be21b4271302754e7804d692834cce073583e05415ffa4ddbb997d87b4407699",
+ "2/callsets/0/snp/sites.bin": "3e2626120b5db7c671c020db802877278e53b7eaca90e0066ac5090636aad483",
+ "2/chunk_crc32.bin": "f54f20239b42469d3c6b635dd0abf01431f7359414e47c8967baf103f81ff768",
+ "2/chunk_len.bin": "cc113019c2f1c20e2859fa5875e2c61cea306ed55d35b2ce0b8d0621fed8063b",
+ "2/chunk_offset.bin": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+ "2/chunks.bin": "e09ed46b2b282d92fb09050782451af39bff022563781868cf8191db4a684162",
+ "2/indel/long_allele_offsets.bin": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+ "2/indel/long_alleles.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "meta.json": "9c925dade7841b36647c75f5f3847e2558aea05b087400da62e146c766c2d396"
+}

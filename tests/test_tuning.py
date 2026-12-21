@@ -52,8 +52,6 @@ def test_sample_interval_zero_allowed_negative_rejected():
 @pytest.mark.parametrize(
     ("backend", "field"),
     [
-        ("pgen", "reader_workers"),
-        ("pgen", "overshard"),
         ("vcf_list", "concurrent_chroms"),
         ("vcf_list", "reader_workers"),
         ("vcf_list", "overshard"),
@@ -77,6 +75,8 @@ def test_inapplicable_field_rejected_naming_field_and_backend(backend, field):
         ("vcf", "overshard"),
         ("vcf", "concurrent_chroms"),
         ("pgen", "concurrent_chroms"),
+        ("pgen", "reader_workers"),
+        ("pgen", "overshard"),
         ("svar1", "concurrent_chroms"),
         ("vcf_list", "dense_cap"),
         ("vcf_list", "merge_threads"),
@@ -136,11 +136,11 @@ def test_every_inapplicable_field_is_reported_at_once():
     # Fixing one knob per round-trip is the failure mode; both must be named.
     t = Tuning(reader_workers=2, overshard=3)
     with pytest.raises(ValueError) as excinfo:
-        t._check_backend("pgen")
+        t._check_backend("svar1")
     msg = str(excinfo.value)
     assert "reader_workers" in msg
     assert "overshard" in msg
-    assert "pgen" in msg
+    assert "svar1" in msg
 
 
 # The two converter tests below pass a source path that does not exist, and
@@ -162,16 +162,4 @@ def test_from_vcf_rejects_the_old_flat_reader_workers_kwarg(tmp_path):
             tmp_path / "absent.bcf",
             no_reference=True,
             reader_workers=2,
-        )
-
-
-def test_from_pgen_rejects_a_vcf_only_knob(tmp_path):
-    from genoray import SparseVar2, Tuning
-
-    with pytest.raises(ValueError, match="overshard"):
-        SparseVar2.from_pgen(
-            tmp_path / "x.svar",
-            tmp_path / "absent.pgen",
-            no_reference=True,
-            tuning=Tuning(overshard=4),
         )

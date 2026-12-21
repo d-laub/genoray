@@ -1,5 +1,5 @@
 //! The seam between "where variant records come from" (VCF via htslib, PGEN via
-//! pgenlib) and the source-agnostic conversion spine (`chunk_assembler`).
+//! the native `pgen-codec` decoder) and the source-agnostic conversion spine (`chunk_assembler`).
 //!
 //! `RawRecord` is deliberately OWNED rather than borrowed: the assembler mutates
 //! its heap while consuming a record, and the VCF path already allocates every one
@@ -32,7 +32,7 @@ pub struct RawRecord {
     pub format_vals: FormatVals,
     /// Dataset-global variant id, threaded verbatim onto every atom this record
     /// decomposes into. `-1` for sources that don't have one yet (everything but
-    /// PGEN, for now -- see `pgen_reader.rs`).
+    /// PGEN, for now -- see `pgen_native.rs`).
     pub global_idx: i32,
 }
 
@@ -147,6 +147,21 @@ impl Carriers {
         self.alleles.push(allele);
     }
 
+    /// Adopt already-built parallel vectors. `cols` must be strictly ascending and
+    /// `alleles` must be parallel to it and contain no `0` (REF).
+    pub fn from_sorted_parts(cols: Vec<u32>, alleles: Vec<i32>) -> Self {
+        debug_assert_eq!(cols.len(), alleles.len(), "cols/alleles must be parallel");
+        debug_assert!(
+            cols.windows(2).all(|w| w[0] < w[1]),
+            "carrier columns must be strictly ascending"
+        );
+        debug_assert!(
+            alleles.iter().all(|&a| a != 0),
+            "REF is represented by absence, not a 0 entry"
+        );
+        Self { cols, alleles }
+    }
+
     pub fn len(&self) -> usize {
         self.cols.len()
     }
@@ -168,6 +183,12 @@ impl Carriers {
 /// of single-sample files produces `Sparse`. Both must be indistinguishable through
 /// the accessors below, since they feed the same store.
 #[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// **Contract with `FormatVals`:** a `Sparse` record's FORMAT is resolved *per carrier*
+/// (the assembler routes it through `format_by_carrier`), so non-carriers read the field
+/// default. A source whose FORMAT covers the whole cohort (e.g. PGEN dosages) must therefore
+/// emit `Dense` calls; `ChunkAssembler` debug-asserts that a `Sparse` record carries no
+/// full-cohort `FormatVals::Dense` field.
 pub enum Calls {
     /// Allele index per haplotype column, length `num_samples * ploidy`, sample-major
     /// then ploidy-minor. `0` = REF, `k` = ALT k, `-1` = missing.

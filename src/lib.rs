@@ -59,7 +59,7 @@ pub mod nrvk;
 #[cfg(feature = "conversion")]
 pub mod orchestrator;
 #[cfg(feature = "conversion")]
-pub mod pgen_reader;
+pub mod pgen_native;
 #[cfg(feature = "conversion")]
 pub mod pgen_shard;
 #[cfg(feature = "conversion")]
@@ -314,7 +314,6 @@ fn run_conversion_pipeline(
                 ram: crate::budget::RamLaw::VCF,
                 // The sharded VCF path hands `shard_exec::run` a real
                 // `pending_budget_bytes`, so the plan must afford that ceiling.
-                backlog: crate::budget::BacklogGate::Enforced,
                 units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
                     per_variant_bytes,
                     chunk_size,
@@ -515,10 +514,10 @@ fn run_conversion_pipeline(
 /// Convert a PLINK2 PGEN to an SVAR2 store.
 ///
 /// `contig_ranges[i]` is the half-open `[var_start, var_end)` variant index range
-/// of `chroms[i]` within the `.pvar`. `readers[i]` is a pool of distinct
-/// `pgenlib.PgenReader`s for `chroms[i]` -- one per potential shard -- since
-/// readers seek independently and must never be shared, whether across contigs
-/// or across shards of the same contig.
+/// of `chroms[i]` within the `.pvar`. The `.pgen` (and one `.pgen` per dosage
+/// field, `dosage_paths` in field order) is memory-mapped and decoded natively;
+/// `n_file_samples` is its `.psam` row count and `sample_idx[o]` the `.psam`
+/// row of output sample `o`.
 ///
 /// Keyword-only (#200). `chroms`/`samples`/`region_ranges`/`regions_overlap`
 /// arrive grouped in `regions`, and `chunk_size`/`max_threads`/
@@ -528,7 +527,7 @@ fn run_conversion_pipeline(
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 #[pyfunction]
-#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, readers, dosage_readers, sample_perm, skip_out_of_scope=false, signatures=false, check_ref="e".to_string(), log_level="info".to_string(), tuning=None, log_filter=None, receiver=None))]
+#[pyo3(signature = (*, pgen_path, pvar_path, reference_path, output_dir, regions, plan, contig_ranges, dosage_fields, dosage_paths, n_file_samples, sample_idx, skip_out_of_scope=false, signatures=false, check_ref="e".to_string(), log_level="info".to_string(), tuning=None, log_filter=None, receiver=None))]
 fn run_pgen_conversion_pipeline(
     py: Python,
     pgen_path: String,
@@ -539,9 +538,9 @@ fn run_pgen_conversion_pipeline(
     plan: crate::pipeline_args::PlanSettings,
     contig_ranges: Vec<(usize, usize)>,
     dosage_fields: Vec<crate::pipeline_args::FieldTuple>,
-    readers: Vec<Vec<Py<PyAny>>>,
-    dosage_readers: Vec<Vec<Vec<Py<PyAny>>>>,
-    sample_perm: Vec<usize>,
+    dosage_paths: Vec<String>,
+    n_file_samples: u32,
+    sample_idx: Vec<u32>,
     skip_out_of_scope: bool,
     signatures: bool,
     check_ref: String,
@@ -565,17 +564,9 @@ fn run_pgen_conversion_pipeline(
         long_allele_capacity,
         max_mem_bytes,
     } = plan;
-    if chroms.len() != contig_ranges.len() || chroms.len() != readers.len() {
+    if chroms.len() != contig_ranges.len() {
         return Err(PyValueError::new_err(
-            "chroms, contig_ranges, and readers must be the same length",
-        ));
-    }
-    // Dosage readers mirror `readers`' per-contig shard pool, but with an extra
-    // per-field dimension: `dosage_readers[i][s]` must supply exactly one
-    // reader per parsed dosage `FieldSpec`, in order.
-    if dosage_readers.len() != chroms.len() {
-        return Err(PyValueError::new_err(
-            "dosage_readers must have the same length as chroms",
+            "chroms and contig_ranges must be the same length",
         ));
     }
     let check_ref: crate::normalize::CheckRef = check_ref.parse().map_err(PyValueError::new_err)?;
@@ -584,27 +575,18 @@ fn run_pgen_conversion_pipeline(
     let ploidy = 2usize;
     let fields = crate::field::parse_manifest(dosage_fields)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    for (i, per_contig) in dosage_readers.iter().enumerate() {
-        if per_contig.len() != readers[i].len() {
-            return Err(PyValueError::new_err(format!(
-                "dosage_readers[{i}] must have one shard per reader in readers[{i}] \
-                 ({} vs {})",
-                per_contig.len(),
-                readers[i].len()
-            )));
-        }
-        for (s, per_shard) in per_contig.iter().enumerate() {
-            if per_shard.len() != fields.len() {
-                return Err(PyValueError::new_err(format!(
-                    "dosage_readers[{i}][{s}] must supply exactly one reader per \
-                     dosage field ({} vs {})",
-                    per_shard.len(),
-                    fields.len()
-                )));
-            }
-        }
+    if dosage_paths.len() != fields.len() {
+        return Err(PyValueError::new_err(format!(
+            "dosage_paths must supply exactly one path per dosage field ({} vs {})",
+            dosage_paths.len(),
+            fields.len()
+        )));
     }
-
+    if sample_idx.len() != samples.len() {
+        return Err(PyValueError::new_err(
+            "sample_idx must have one entry per sample",
+        ));
+    }
     // Parse the region-overlap mode once, up front, so a bad value raises
     // before any output byte is written -- mirrors `run_conversion_pipeline`.
     let overlap_mode = crate::svar2_view::parse_overlap_mode(&regions_overlap)?;
@@ -615,15 +597,10 @@ fn run_pgen_conversion_pipeline(
         ranges_by_chrom.entry(chrom).or_default().push((start, end));
     }
 
-    // Pair each contig with its own reader pool BEFORE detaching, so the Py
-    // handles move into the worker threads (Py<PyAny> is Send; PyAny is not).
-    let jobs: Vec<(String, (usize, usize), Vec<Py<PyAny>>, Vec<Vec<Py<PyAny>>>)> = chroms
+    let jobs: Vec<(String, (usize, usize))> = chroms
         .iter()
         .cloned()
         .zip(contig_ranges.iter().copied())
-        .zip(readers)
-        .zip(dosage_readers)
-        .map(|(((c, r), rd), drd)| (c, r, rd, drd))
         .collect();
 
     // See `run_conversion_pipeline`'s sink-construction comment: `EventSink`'s
@@ -638,6 +615,21 @@ fn run_pgen_conversion_pipeline(
 
     let results: Vec<Result<u64, crate::error::ConversionError>> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &level, log_filter.as_deref(), || {
+            // mmap + header parse run off the GIL; a failure surfaces through the
+            // same `ConversionError` -> `PyErr` mapping as any per-contig error.
+            let pgen_native::PgenInputs {
+                file,
+                dosage_files,
+                samples: sample_map,
+            } = match pgen_native::open_inputs(
+                &pgen_path,
+                &dosage_paths,
+                n_file_samples,
+                &sample_idx,
+            ) {
+                Ok(i) => i,
+                Err(e) => return vec![Err(e)],
+            };
             let available_cores = match max_threads {
                 Some(t) if t > 0 => t,
                 _ => std::thread::available_parallelism().unwrap().get(),
@@ -648,7 +640,7 @@ fn run_pgen_conversion_pipeline(
             // reaches none of their FFI hazards.
             let costs = crate::contig_cost::ContigCosts::exact(
                 jobs.iter()
-                    .map(|(chrom, (lo, hi), _, _)| (chrom.clone(), (hi - lo) as u64))
+                    .map(|(chrom, (lo, hi))| (chrom.clone(), (hi - lo) as u64))
                     .collect(),
             );
 
@@ -675,70 +667,65 @@ fn run_pgen_conversion_pipeline(
                 });
             let chunk_bytes = per_variant_bytes * resident_chunk_size as u64;
 
-            // reader_workers = 1: from_pgen pins P = 1, so a contig's demand
-            // is exactly one executor plus one pgenlib reader -- which is
-            // what plan_sharded's `1 + reader_workers` already models.
+            // Intra-contig sharding: `reader_workers` is planner-derived (or
+            // the caller's explicit request), exactly as for sharded VCF. The
+            // native decoder holds no GIL, so there is no concurrency knee.
+            let max_contig_records = costs.values.values().copied().max();
             let requested = tuning.unwrap_or_default();
-            let sharded = crate::budget::plan_sharded(crate::budget::PlanInputs {
+            let pvar_buffer = match crate::pvar::buffer_bytes(
+                &pvar_path,
+                overlap_mode == crate::svar2_view::OverlapMode::Pos,
+                max_contig_records.unwrap_or(0),
+            ) {
+                Ok(b) => b,
+                Err(e) => return vec![Err(e)],
+            };
+            let plan_inputs = crate::budget::PlanInputs {
                 usable_cores: available_cores.saturating_sub(1).max(1),
                 n_contigs: jobs.len(),
                 n_samples: samples.len(),
                 chunk_bytes,
                 max_mem_bytes,
                 concurrent_chroms: requested.concurrent_chroms,
-                reader_workers: Some(1),
-                ram: crate::budget::RamLaw::PGEN,
-                // The PGEN path hands `shard_exec::run` `u64::MAX`
-                // (`orchestrator.rs`), so there is no backlog ceiling to
-                // afford -- and with `reader_workers = 1` there is one
-                // producer per contig, so nothing to reorder either (#173).
-                backlog: crate::budget::BacklogGate::Disabled,
-                units: None,
-            });
-            let sharded = match sharded {
+                reader_workers: match crate::budget::pgen_reader_request(
+                    requested.reader_workers,
+                    requested.overshard,
+                    fields.len(),
+                ) {
+                    Ok(w) => w,
+                    Err(e) => return vec![Err(e)],
+                },
+                // The dosage-aware PGEN law (per-reader dense staging). SVAR2 has no
+                // Tiler, so there is NO open-tile residency term (0 tile records);
+                // plus the decompressed `.pvar.zst` contig buffer when units seek.
+                ram: crate::budget::RamLaw::pgen(fields.len(), samples.len(), 0)
+                    .with_pvar_buffer(pvar_buffer),
+                // A contig now has `reader_workers` producers, so the reorder
+                // backlog is real and `shard_exec::run` is handed its ceiling.
+                units: max_contig_records.map(|max_contig_records| crate::budget::UnitSizing {
+                    per_variant_bytes,
+                    chunk_size,
+                    max_contig_records,
+                }),
+            };
+            let sharded = match crate::budget::plan_sharded(plan_inputs) {
                 Ok(p) => p,
                 Err(e) => return vec![Err(crate::error::ConversionError::from(e))],
             };
-            // `processing_threads_for` below consumes this final
-            // `concurrent_chroms`, so the merge tail stays sized against what
-            // is actually dispatched.
-            let concurrent_chroms = match requested.concurrent_chroms {
-                // An explicit `concurrent_chroms` is honoured PAST the measured
-                // knee (only warned about): clamping the escape hatch would
-                // make the constant unfalsifiable, which is why the env-var
-                // predecessor of this knob was also applied after the cap.
-                // `max_mem` is the one bound that still refuses it, in
-                // `plan_sharded` -- a hard ceiling, where the knee is a
-                // measured shape.
-                Some(_) => {
-                    let cc = sharded.concurrent_chroms;
-                    if cc > crate::budget::PGEN_MAX_CONCURRENT {
-                        tracing::warn!(
-                            concurrent_chroms = cc,
-                            measured_knee = crate::budget::PGEN_MAX_CONCURRENT,
-                            "explicit concurrent_chroms exceeds the measured \
-                             PGEN concurrency knee; honouring it so the knee \
-                             stays falsifiable, but peak RSS is unmodelled above it"
-                        );
-                    }
-                    cc
-                }
-                // Floored at 1 as well as capped:
-                // `ThreadPoolBuilder::num_threads(0)` means "use the global
-                // default", not "run serially", so a zero here would silently
-                // oversubscribe instead of serializing.
-                None => sharded
-                    .concurrent_chroms
-                    .clamp(1, crate::budget::PGEN_MAX_CONCURRENT),
-            };
+            let concurrent_chroms = sharded.concurrent_chroms;
+            let reader_workers = sharded.reader_workers;
+            let (unit_records, pending_budget_bytes) =
+                crate::budget::sized_backlog(&plan_inputs, sharded);
+            // `overshard` is read off the partial resolution so the banner and
+            // the shard planner agree on it.
+            let partial = requested.resolve(concurrent_chroms, reader_workers);
+            let overshard = partial.overshard();
             let processing_threads = crate::budget::processing_threads_for(
                 available_cores.saturating_sub(1).max(1),
                 concurrent_chroms,
                 sharded.reader_workers,
             );
-            let resolved = requested
-                .resolve(concurrent_chroms, sharded.reader_workers)
-                .with_merge_threads(processing_threads);
+            let resolved = partial.with_merge_threads(processing_threads);
             tracing::info!(cores = available_cores, "using cores");
             tracing::info!(
                 concurrent_chroms = resolved.concurrent_chroms,
@@ -749,17 +736,19 @@ fn run_pgen_conversion_pipeline(
                 merge_threads_src = resolved.merge_threads_src(),
                 sample_interval = resolved.sample_interval,
                 sample_interval_src = resolved.sample_interval_src(),
-                // No `overshard`/`reader_workers_src`: `from_pgen` pins P=1 and
-                // never shards within a contig, so those knobs are inert here.
                 reader_workers = sharded.reader_workers,
+                reader_workers_src = resolved.reader_workers_src(),
+                overshard = resolved.overshard,
+                overshard_src = resolved.overshard_src(),
                 processing_threads,
                 "pipeline config (PGEN)"
             );
 
             // Longest-first DISPATCH order. Sort the jobs themselves, not a
             // separate name list: each tuple carries that contig's own
-            // pgenlib reader pool and dosage-reader pool, so reordering names
-            // alone would pair contigs with the wrong readers.
+            // `(lo, hi)` `.pvar` row range, which the sharded native path turns
+            // into this contig's byte-balanced shard units, so reordering names
+            // alone would pair contigs with the wrong ranges.
             //
             // `chroms` keeps its original order for finalize_fields/write_meta
             // below -- the store's on-disk contig order is part of its layout.
@@ -774,7 +763,7 @@ fn run_pgen_conversion_pipeline(
                 .map(|(i, c)| (c.as_str(), i))
                 .collect();
             let mut jobs = jobs;
-            jobs.sort_by_key(|(chrom, _, _, _)| rank[chrom.as_str()]);
+            jobs.sort_by_key(|(chrom, _)| rank[chrom.as_str()]);
 
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(concurrent_chroms)
@@ -784,23 +773,23 @@ fn run_pgen_conversion_pipeline(
 
             pool.install(|| {
                 jobs.into_par_iter()
-                    .map(|(chrom, (lo, hi), readers, dosage_readers)| {
-                        // PGEN sub-contig sharding is dead at runtime (see
-                        // `SourceSpec::Pgen::readers` doc comment) -- collapse the
-                        // per-shard dosage-reader pool down to its one live shard's
-                        // per-field readers before handing off to `SourceSpec`.
-                        let dosage_readers = dosage_readers.into_iter().next().unwrap_or_default();
+                    .map(|(chrom, (lo, hi))| {
                         let result = orchestrator::process_chromosome(
                             orchestrator::SourceSpec::Pgen {
                                 pgen_path: pgen_path.clone(),
                                 pvar_path: pvar_path.clone(),
                                 var_start: lo,
                                 var_end: hi,
-                                readers,
-                                dosage_readers,
+                                file: std::sync::Arc::clone(&file),
+                                dosage_files: dosage_files.clone(),
+                                dosage_paths: dosage_paths.clone(),
                                 regions: ranges_by_chrom.get(&chrom).cloned().unwrap_or_default(),
                                 overlap: overlap_mode,
-                                sample_perm: sample_perm.clone(),
+                                samples: std::sync::Arc::clone(&sample_map),
+                                reader_workers,
+                                overshard,
+                                pending_budget_bytes,
+                                unit_records,
                             },
                             reference_path.as_deref(),
                             &chrom,

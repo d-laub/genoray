@@ -1,0 +1,19 @@
+{
+ "1/dense/indel/alleles.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/dense/indel/genotypes.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/dense/indel/positions.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/dense/max_del.npy": "3dd8fe4caeec836b247e59e8635c3adf4cc11f595825a15bd2723f9f7fbe26ee",
+ "1/dense/snp/alleles.bin": "68b8482ac53a5365508cc9187534e7ceb3aa6258201e3ceb6a96a80bc854de5a",
+ "1/dense/snp/genotypes.bin": "a559025d9aa2d75438d083c2cc3af2cd40fc931cd95039ec3c2fcb5c7dd97c16",
+ "1/dense/snp/positions.bin": "7ac85bacfc8dcf294fe0beab14ed62b9f7e9be77a716162669ec5be17ff4ad0b",
+ "1/indel/long_allele_offsets.npy": "fd6521c486823fe8bacd853436ebcabbb01f6b13cfb62b5786d6f355c99d4928",
+ "1/indel/long_alleles.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/max_del.npy": "d7bac7c65218e8ead7f8074fb0208231124d3c7c339559853ae11c45b2d188f0",
+ "1/var_key/indel/alleles.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/var_key/indel/offsets.npy": "c03bda3a017e93741c174a2a49e4c8cd38270a0822d4597be466fa4bf683e0a9",
+ "1/var_key/indel/positions.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "1/var_key/snp/alleles.bin": "d96428aa01bd8cd474785c5529594bbd691489110fea9134d1d293f9eac499fd",
+ "1/var_key/snp/offsets.npy": "b39069cce4553aea47f665aa466d3d703faf2ba61e7718f288fdf164eef77644",
+ "1/var_key/snp/positions.bin": "e04f49a96622283966a5bc4771a86b1f983ae214c90092f8a6301e9449570a29",
+ "meta.json": "efa4cba79556c44e791fc046545744d2f011db8e646d84ab4016663d38b4cc49"
+}
