@@ -611,11 +611,45 @@ pub fn run_svar3_pgen_conversion(
             // As SVAR2's PGEN pipeline: byte-balanced shard units decoded by
             // `reader_workers` native decoders, with a real reorder backlog.
             let requested = tuning.unwrap_or_default();
+            // Hardcall chunks are sparse, priced from a decoded sample of the
+            // data itself (windows of consecutive variants; the worst one
+            // sets the price). Only needed when a memory budget makes the
+            // price matter; any sampling failure prices dense.
+            let slot_bytes = if n_format == 0 && max_mem_bytes.is_some() {
+                let t = std::time::Instant::now();
+                let windows = crate::pgen_native::sample_windows(
+                    &contig_ranges,
+                    crate::pgen_native::SLOT_SAMPLE_WINDOWS,
+                    crate::pgen_native::SLOT_SAMPLE_WINDOW_LEN,
+                );
+                let sampled =
+                    crate::pgen_native::sample_sparse_slot_bytes(&file, &sample_map, &windows)
+                        .map_err(|e| {
+                            tracing::debug!(error = %e, "slot sampling failed; pricing dense");
+                        })
+                        .ok();
+                let price = crate::budget::pgen_slot_variant_bytes(
+                    samples.len(),
+                    ploidy,
+                    n_format,
+                    sampled.as_deref(),
+                );
+                tracing::info!(
+                    windows = windows.len(),
+                    slot_variant_bytes = price,
+                    dense_variant_bytes = per_variant_bytes(samples.len(), ploidy, n_format),
+                    sample_ms = t.elapsed().as_millis() as u64,
+                    "pgen slot price"
+                );
+                price
+            } else {
+                per_variant_bytes(samples.len(), ploidy, n_format)
+            };
             let (chunk_size, plan_inputs, sharded) = plan_chunk_and_workers(
                 usable_cores,
                 chroms.len(),
                 samples.len(),
-                per_variant_bytes(samples.len(), ploidy, n_format),
+                slot_bytes,
                 max_mem_bytes,
                 &crate::tuning::TuningIn {
                     reader_workers: crate::budget::pgen_reader_request(
