@@ -133,7 +133,10 @@ the band end, and advance the cursor. No per-tile search over 2M columns.
 
 **Dense rows.** For each class, scan the band's dense rows. A position is special
 if its rows are not strictly ascending by key. A row is *live* if some selected
-hap carries it: scan haps and stop at the first carrier. Dead rows are ignored.
+hap carries it: scan haps and stop at the first carrier. A dead
+row (no selected carrier) makes no record, but it still counts towards whether
+its position is special and takes part in the replay: it can hold back the rows
+behind it and so split a key into two records.
 Evaluate this for every in-region row.
 
 **Special positions.** Collect, from the gathered calls, every selected hap's
