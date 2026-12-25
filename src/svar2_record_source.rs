@@ -62,7 +62,7 @@ const INDEL: u8 = 1;
 
 /// Where one carrier's call lives in the SVAR2 store.
 #[derive(Debug, Clone, Copy)]
-enum Prov {
+pub(crate) enum Prov {
     /// Absolute call index into `var_key/{snp,indel}`.
     Vk(usize),
     /// Row of `dense/{snp,indel}`.
@@ -70,13 +70,13 @@ enum Prov {
 }
 
 /// One requested field's four sub-stream views.
-struct Field {
-    spec: FieldSpec,
+pub(crate) struct Field {
+    pub(crate) spec: FieldSpec,
     /// Indexed by [`sub_idx`].
-    views: Vec<FieldView>,
+    pub(crate) views: Vec<FieldView>,
 }
 
-fn sub_idx(class: u8, prov: Prov) -> usize {
+pub(crate) fn sub_idx(class: u8, prov: Prov) -> usize {
     match (class, prov) {
         (SNP, Prov::Vk(_)) => 0,
         (_, Prov::Vk(_)) => 1,
@@ -87,7 +87,7 @@ fn sub_idx(class: u8, prov: Prov) -> usize {
 
 /// `v` as a staged f64. A dtype sentinel (fields stored without a default)
 /// maps to the staged missing sentinel.
-fn to_f64(v: FieldValue, spec: &FieldSpec) -> f64 {
+pub(crate) fn to_f64(v: FieldValue, spec: &FieldSpec) -> f64 {
     let sentinel = spec.default.is_none()
         && match v {
             FieldValue::I8(x) => x == i8::MIN,
@@ -114,6 +114,57 @@ fn to_f64(v: FieldValue, spec: &FieldSpec) -> f64 {
         FieldValue::F16(x) => x.into(),
         FieldValue::F32(x) => x.into(),
     }
+}
+
+/// Whether `pos` lies in one of `regions` (sorted by start, non-overlapping,
+/// half-open). Empty = no filter.
+pub(crate) fn in_regions(regions: &[(u32, u32)], pos: u32) -> bool {
+    if regions.is_empty() {
+        return true;
+    }
+    let i = regions.partition_point(|&(s, _)| s <= pos);
+    i > 0 && pos < regions[i - 1].1
+}
+
+/// Open the sidecars of `fields` on `{store}/{chrom}`, matched by category and
+/// name. Returns `(info, format)`, each in spec order.
+pub(crate) fn open_fields(
+    store: &str,
+    chrom: &str,
+    n_samples: usize,
+    fields: &[FieldSpec],
+) -> Result<(Vec<Field>, Vec<Field>), ConversionError> {
+    let paths = ContigPaths::new(store, chrom);
+    let mut info = Vec::new();
+    let mut format = Vec::new();
+    for spec in fields {
+        let cat = match spec.category {
+            FieldCategory::Info => "info",
+            FieldCategory::Format => "format",
+        };
+        let views = [
+            FieldSub::VkSnp,
+            FieldSub::VkIndel,
+            FieldSub::DenseSnp,
+            FieldSub::DenseIndel,
+        ]
+        .into_iter()
+        .map(|sub| FieldView::open(&paths, cat, &spec.name, sub, spec.dtype, n_samples))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| ConversionError::Io {
+            context: format!("open SVAR2 field {cat}/{} on {chrom}", spec.name),
+            source: e,
+        })?;
+        let f = Field {
+            spec: spec.clone(),
+            views,
+        };
+        match spec.category {
+            FieldCategory::Info => info.push(f),
+            FieldCategory::Format => format.push(f),
+        }
+    }
+    Ok((info, format))
 }
 
 /// Per-stream cursor: `[next, end)` into the stream's absolute index space.
@@ -169,36 +220,7 @@ impl Svar2RecordSource {
                 source: e,
             }
         })?;
-        let paths = ContigPaths::new(store, chrom);
-        let mut info = Vec::new();
-        let mut format = Vec::new();
-        for spec in fields {
-            let cat = match spec.category {
-                FieldCategory::Info => "info",
-                FieldCategory::Format => "format",
-            };
-            let views = [
-                FieldSub::VkSnp,
-                FieldSub::VkIndel,
-                FieldSub::DenseSnp,
-                FieldSub::DenseIndel,
-            ]
-            .into_iter()
-            .map(|sub| FieldView::open(&paths, cat, &spec.name, sub, spec.dtype, n_samples))
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(|e| ConversionError::Io {
-                context: format!("open SVAR2 field {cat}/{} on {chrom}", spec.name),
-                source: e,
-            })?;
-            let f = Field {
-                spec: spec.clone(),
-                views,
-            };
-            match spec.category {
-                FieldCategory::Info => info.push(f),
-                FieldCategory::Format => format.push(f),
-            }
-        }
+        let (info, format) = open_fields(store, chrom, n_samples, fields)?;
 
         let orig_haps: Vec<usize> = sample_idx
             .iter()
@@ -276,14 +298,6 @@ impl Svar2RecordSource {
             let (pos, key) = self.entry(i, c.next);
             self.heap.push(Reverse((pos, c.class, key, i as u32)));
         }
-    }
-
-    fn in_regions(&self, pos: u32) -> bool {
-        if self.regions.is_empty() {
-            return true;
-        }
-        let i = self.regions.partition_point(|&(s, _)| s <= pos);
-        i > 0 && pos < self.regions[i - 1].1
     }
 
     fn value(&self, f: &Field, class: u8, prov: Prov, out_sample: Option<usize>) -> f64 {
@@ -394,10 +408,32 @@ impl RecordSource for Svar2RecordSource {
                 self.cursors[i].next += 1;
                 self.push_head(i);
             }
-            if self.carriers.is_empty() || !self.in_regions(pos) {
+            if self.carriers.is_empty() || !in_regions(&self.regions, pos) {
                 continue;
             }
             return Ok(Some(self.build(pos, class, key)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_regions_empty_keeps_everything() {
+        assert!(in_regions(&[], 0));
+        assert!(in_regions(&[], u32::MAX));
+    }
+
+    #[test]
+    fn in_regions_is_half_open() {
+        let r = [(10, 20), (20, 21), (30, 40)];
+        for pos in [10, 19, 20, 30, 39] {
+            assert!(in_regions(&r, pos), "{pos} should be kept");
+        }
+        for pos in [0, 9, 21, 29, 40, u32::MAX] {
+            assert!(!in_regions(&r, pos), "{pos} should be dropped");
         }
     }
 }
