@@ -173,39 +173,6 @@ fn replay_position(calls: &[SpecialCall], dense: &[DenseRow]) -> (Schedule, Vec<
     (schedule, firsts)
 }
 
-/// Replay the old heap at one `(class, pos)`; `key3 == key2` until LUT rows are
-/// assigned. `dense` must list every row of the class's table at `pos`,
-/// including rows no selected hap carries.
-pub(crate) fn replay(
-    src: &DirectSrc,
-    class: Class,
-    pos: u32,
-    runs: &[(u32, Vec<u32>)], // (output hap, key2 in column order), by hap
-    dense: &[(u32, u32)],     // (row, key2) in row order
-) -> Schedule {
-    let calls: Vec<SpecialCall> = runs
-        .iter()
-        .flat_map(|(hap, keys)| {
-            keys.iter().map(|&key2| SpecialCall {
-                at: 0,
-                hap: *hap,
-                key2,
-                prov: 0,
-            })
-        })
-        .collect();
-    let dense: Vec<DenseRow> = dense
-        .iter()
-        .map(|&(row, key2)| DenseRow {
-            row,
-            pos,
-            key2,
-            first: src.first_carrier(class, row as usize),
-        })
-        .collect();
-    replay_position(&calls, &dense).0
-}
-
 fn dense_key(table: &DenseView, class: usize, row: usize) -> u32 {
     if class == SNP {
         u32::from(svar2_codec::unpack_snp_key_at(as_bytes(&table.keys), row))
@@ -216,11 +183,7 @@ fn dense_key(table: &DenseView, class: usize, row: usize) -> u32 {
 
 /// The in-region dense rows of one class in `[start, end)`, in row order.
 ///
-/// Finding a row's first carrier walks the selected haps until one has the bit,
-/// each probe a stride of `n_rows` bits into the hap-major matrix. A common row
-/// stops after a few probes; a row no selected hap carries reads one bit per
-/// selected hap (about one cache line each, so millions of misses per such row
-/// in a large cohort). Rows are probed in parallel.
+/// First carriers come from one pass of [`DirectSrc::first_carriers`].
 fn dense_rows(src: &DirectSrc, class: usize, start: u64, end: u64) -> Vec<DenseRow> {
     let table = match CLASSES[class] {
         Class::Snp => src.reader.dense_snp.as_ref(),
@@ -232,14 +195,16 @@ fn dense_rows(src: &DirectSrc, class: usize, start: u64, end: u64) -> Vec<DenseR
     let positions = table.positions();
     let lo = positions.partition_point(|&p| u64::from(p) < start);
     let hi = positions.partition_point(|&p| u64::from(p) < end);
+    let kept = |row: usize| in_regions(&src.regions, positions[row]);
+    let first = src.first_carriers(CLASSES[class], lo, hi, kept);
     (lo..hi)
-        .into_par_iter()
-        .filter(|&row| in_regions(&src.regions, positions[row]))
-        .map(|row| DenseRow {
+        .zip(first)
+        .filter(|&(row, _)| kept(row))
+        .map(|(row, first)| DenseRow {
             row: row as u32,
             pos: positions[row],
             key2: dense_key(table, class, row),
-            first: src.first_carrier(CLASSES[class], row),
+            first,
         })
         .collect()
 }

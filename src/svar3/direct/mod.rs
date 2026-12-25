@@ -3,13 +3,8 @@
 //! and write. See
 //! `docs/superpowers/specs/2026-12-25-svar3-from-svar2-biobank-design.md`.
 
-// Unused outside tests: `Col::special`, `atoms::replay`, `columns::gather_block`
-// and `columns::seek`.
-#[allow(dead_code)]
 pub(crate) mod assemble;
-#[allow(dead_code)]
 pub(crate) mod atoms;
-#[allow(dead_code)]
 pub(crate) mod columns;
 pub(crate) mod types;
 
@@ -17,7 +12,6 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -25,7 +19,7 @@ use rayon::prelude::*;
 
 use self::assemble::{AsmOpts, AsmScratch, TileOut, carry_out, encode_run};
 use self::atoms::{LutState, resolve_band};
-use self::columns::{Cursors, TooBig, gather_band, release_block, sample_density};
+use self::columns::{Cursors, FAULT_AROUND, RELEASE_HAPS, gather_band, sample_density};
 use self::types::{Band, BlockCalls, CarryDel, DirectSrc, TileAtoms};
 use super::write::{
     ChunkWriter, ContigCtx, ContigOut, ContigStart, DirectCx, IlenPrefix, SiteSpool, begin_contig,
@@ -39,16 +33,15 @@ use crate::field::FieldCategory;
 use crate::field_finalize::ScanStats;
 use crate::orchestrator::SourceSpec;
 use crate::record_source::{PhaseFlags, resolve_scalar};
-use crate::svar2_record_source::to_f64;
+use crate::svar2_record_source::{in_regions, to_f64};
 
 /// Contigs with at least this many var_key calls convert one at a time.
 const BIG_CONTIG_CALLS: u64 = 64 << 20;
 /// Haps sampled to estimate a contig's calls per tile.
 const SAMPLE_HAPS: usize = 4096;
-/// Writer buffers and other bookkeeping of one contig.
-const CONTIG_SLACK: u64 = 32 << 20;
-/// Blocks gathered per pool thread before their mapped pages are released.
-const GATHER_BLOCKS_PER_THREAD: usize = 2;
+/// Writer buffers, other bookkeeping of one contig and freed memory the
+/// allocator keeps.
+const CONTIG_SLACK: u64 = 160 << 20;
 /// Encode tasks per pool thread, at least, when the tiles allow it.
 const TASKS_PER_THREAD: usize = 8;
 
@@ -72,6 +65,26 @@ struct Counts {
     dense: u64,
 }
 
+/// The most mapped bytes of hap-ordered `files` of `orig` haps resident at once
+/// while each thread reads [`RELEASE_HAPS`] of the `haps` selected ones and then
+/// releases them.
+fn mapped_pages(files: &[u64], orig: u64, haps: u64, threads: u64) -> u64 {
+    let window = 2 * FAULT_AROUND as u64;
+    let group = RELEASE_HAPS as u64;
+    let held = (threads * group).min(haps);
+    files
+        .iter()
+        .map(|&bytes| {
+            let per_hap = bytes.div_ceil(orig.max(1));
+            // Each hap on its own windows, or the whole span of a group
+            // (with a quarter more for uneven columns).
+            let apart = held * (per_hap + window);
+            let span = group * orig / haps.max(1) * per_hap;
+            apart.min(threads * (span + span / 4 + window)).min(bytes)
+        })
+        .sum()
+}
+
 /// The sizes the memory costs of one contig depend on.
 #[derive(Debug, Clone, Copy)]
 struct Shape {
@@ -85,8 +98,7 @@ struct Shape {
     info: bool,
     fields: bool,
     ilen: bool,
-    /// Mapped var_key and dense pages held while a few blocks per thread are
-    /// being gathered or encoded.
+    /// Mapped var_key and dense pages held at once.
     pages: u64,
 }
 
@@ -95,28 +107,27 @@ impl Shape {
         let orig = (src.reader.n_samples * src.ploidy) as u64;
         let haps = src.orig_haps.len() as u64;
         let blocks = cx.blocks.len() as u64;
-        // A band's slice of a hap's column or dense row is often under a page,
-        // so a group can map all of its haps' data, but no more than two pages
-        // per hap and file.
-        let rows: usize = [&src.reader.dense_snp, &src.reader.dense_indel]
-            .into_iter()
-            .flatten()
-            .map(|d| d.n_dense_variants)
-            .sum();
-        let columns = 5 * src.reader.vk_snp.positions().len() as u64
-            + 8 * src.reader.vk_indel.positions().len() as u64
-            + orig * rows as u64 / 8;
-        let group = (GATHER_BLOCKS_PER_THREAD * cx.encode_pool.current_num_threads()) as u64;
-        let group = group.min(blocks);
-        let pages = (columns * group / orig.max(1) * haps / blocks.max(1))
-            .min(group * haps.div_ceil(blocks.max(1)) * 6 * 4096);
+        let [dense_snp, dense_indel] = [&src.reader.dense_snp, &src.reader.dense_indel]
+            .map(|d| d.as_ref().map_or(0, |d| d.n_dense_variants) as u64);
+        let snp = src.reader.vk_snp.positions().len() as u64;
+        let indel = src.reader.vk_indel.positions().len() as u64;
+        let files = [
+            4 * snp,
+            snp / 4,
+            4 * indel,
+            4 * indel,
+            orig * dense_snp / 8,
+            orig * dense_indel / 8,
+        ];
+        let threads = cx.encode_pool.current_num_threads() as u64;
+        let pages = mapped_pages(&files, orig, haps, threads);
         Self {
             orig,
             haps,
             blocks,
             pages,
             tile_size: cx.tile_size as u64,
-            threads: cx.encode_pool.current_num_threads() as u64,
+            threads,
             format: src.format.len() as u64,
             info: !src.info.is_empty(),
             fields: !src.info.is_empty() || !src.format.is_empty(),
@@ -124,18 +135,16 @@ impl Shape {
         }
     }
 
-    /// Bytes of one tile's gathered calls, the pages they are read from and
-    /// its resolve state.
+    /// Bytes of one tile's gathered calls and its resolve state.
     fn gather(&self, c: Counts) -> u64 {
         let x = 4 * u64::from(self.fields);
         let calls = (4 + x) * c.snp + (8 + x) * c.indel;
-        let pages = 5 * c.snp + 8 * c.indel + self.orig * c.dense / 8;
         // Half a byte per base: `resolve_band`'s SNP bitmap.
         let mut state = self.tile_size / 2 + 24 * c.dense;
         if self.info {
             state += 8 * (c.snp + c.indel + c.dense).min(4 * self.tile_size);
         }
-        calls + pages + state
+        calls + state
     }
 
     /// Upper bound of one tile's encoded chunks (with FORMAT values) and
@@ -156,9 +165,10 @@ impl Shape {
     }
 
     /// Costs that do not grow with the band. `most` is the most calls of one
-    /// tile.
-    fn fixed(&self, most: u64) -> u64 {
-        let offsets = 20 * self.orig + 16 * self.haps;
+    /// tile, `tiles` the number of tiles.
+    fn fixed(&self, most: u64, tiles: u64) -> u64 {
+        // The offsets, and the chunk index of every (block, tile).
+        let offsets = 20 * self.orig + 16 * self.haps + 16 * self.blocks * tiles;
         let ilen = if self.ilen { 12 * self.haps } else { 0 };
         // Each thread's `AsmScratch` (with its `EncodeScratch`): position
         // bitmaps per base of a tile and arrays per call of a block-tile.
@@ -184,7 +194,9 @@ impl Density {
             .flatten()
         {
             for &pos in table.positions() {
-                if let Some(n) = dense.get_mut((pos / tile_size) as usize) {
+                if in_regions(&src.regions, pos)
+                    && let Some(n) = dense.get_mut((pos / tile_size) as usize)
+                {
                     *n += 1;
                 }
             }
@@ -221,7 +233,16 @@ impl Density {
             })
             .max()
             .unwrap_or(0);
-        shape.fixed(self.most_calls()) + tile
+        shape.fixed(self.most_calls(), self.calls.len() as u64) + tile
+    }
+}
+
+/// Give freed heap pages back to the kernel. Does nothing off glibc.
+fn trim_heap() {
+    // SAFETY: `malloc_trim` has no preconditions.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -241,6 +262,26 @@ fn available_bytes() -> Option<u64> {
     let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     let kb: u64 = line.split_ascii_whitespace().next()?.parse().ok()?;
     Some(kb * 1024)
+}
+
+/// The first of the sorted `positions` at or past `from` that lies in one of
+/// `regions` (sorted, non-overlapping; empty: everywhere). One step per region
+/// passed over, not per position.
+fn next_in_regions(positions: &[u32], regions: &[(u32, u32)], from: u64) -> Option<u32> {
+    let mut i = positions.partition_point(|&p| u64::from(p) < from);
+    let mut r = 0;
+    loop {
+        let &p = positions.get(i)?;
+        if regions.is_empty() {
+            return Some(p);
+        }
+        r += regions[r..].partition_point(|&(_, e)| e <= p);
+        let &(start, _) = regions.get(r)?;
+        if p >= start {
+            return Some(p);
+        }
+        i += positions[i..].partition_point(|&q| q < start);
+    }
 }
 
 /// The indices of the contigs that convert one at a time, largest first, and
@@ -387,50 +428,6 @@ pub(super) fn convert_contigs(
         .collect())
 }
 
-/// Drop the mapped var_key and dense pages of `blocks` from RSS.
-fn release_blocks(src: &DirectSrc, blocks: &[(u32, u32)]) {
-    blocks
-        .par_iter()
-        .for_each(|&(lo, hi)| release_block(src, lo, hi));
-}
-
-/// [`gather_band`] a few blocks at a time, releasing each group's mapped pages
-/// once its calls are copied, so RSS never holds the whole band's pages.
-/// `Err(TooBig)` if the calls take more than `cap` bytes, with the cursors as
-/// they were.
-fn gather_released(
-    src: &DirectSrc,
-    band: Band,
-    blocks: &[(u32, u32)],
-    cur: &mut Cursors,
-    want_idx: bool,
-    cap: u64,
-) -> Result<Vec<BlockCalls>, TooBig> {
-    let group = GATHER_BLOCKS_PER_THREAD * rayon::current_num_threads();
-    let idx = 4 * u64::from(want_idx);
-    let saved = (cap < u64::MAX).then(|| (cur.snp.clone(), cur.indel.clone()));
-    let mut calls: Vec<BlockCalls> = Vec::with_capacity(blocks.len());
-    let mut used = 0u64;
-    for group in blocks.chunks(group) {
-        let got = gather_band(src, band, group, cur, want_idx, cap - used.min(cap));
-        release_blocks(src, group);
-        match got {
-            Ok(got) => {
-                for b in &got {
-                    used += (4 + idx) * b.snp.len() as u64 + (8 + idx) * b.indel_pos.len() as u64;
-                }
-                calls.extend(got);
-            }
-            Err(e) => {
-                let (snp, indel) = saved.expect("an unbounded gather fits");
-                (cur.snp, cur.indel) = (snp, indel);
-                return Err(e);
-            }
-        }
-    }
-    Ok(calls)
-}
-
 /// Exact counts of each tile of a gathered band.
 fn band_counts(src: &DirectSrc, band: Band, calls: &[BlockCalls]) -> Vec<Counts> {
     let n = band.n_tiles as usize;
@@ -569,11 +566,7 @@ impl Output<'_> {
                         .map(move |t| (b, t..end.min(t + run_len)))
                 })
                 .collect();
-            // The last task of a block releases its mapped pages.
-            let left: Vec<AtomicUsize> = (lo..hi)
-                .map(|_| AtomicUsize::new(tiles.len().div_ceil(run_len as usize)))
-                .collect();
-            let (opt, blocks) = (&self.opt, self.cx.blocks);
+            let opt = &self.opt;
             let done: Vec<(usize, Vec<TileOut>)> = pool.install(|| {
                 tasks
                     .into_par_iter()
@@ -582,9 +575,6 @@ impl Output<'_> {
                         let mut s = SCRATCH.take().unwrap_or_default();
                         let out = encode_run(src, atoms, &calls[b], &carry[b], run, opt, &mut s);
                         SCRATCH.set(Some(s));
-                        if left[b - lo].fetch_sub(1, Relaxed) == 1 {
-                            release_block(src, blocks[b].0, blocks[b].1);
-                        }
                         (b, out)
                     })
                     .collect()
@@ -684,7 +674,7 @@ pub(super) fn write_contig_direct(
     };
     let mut sites = SiteSpool::create(&paths, cx.callset, info_idx.len())?;
     let density = pool.install(|| Density::new(&src, cx.tile_size));
-    let fixed = shape.fixed(density.most_calls());
+    let fixed = shape.fixed(density.most_calls(), density.calls.len() as u64);
     let room = d.band_budget.saturating_sub(fixed);
     // Observed over bounded chunk bytes; only a detected budget uses it.
     let mut ratio = 1.0;
@@ -697,7 +687,8 @@ pub(super) fn write_contig_direct(
     let ts = u64::from(cx.tile_size);
     let want_idx = shape.fields;
     let mut records = 0u64;
-    let mut next = Some(0u32);
+    // Nothing lies before the first region.
+    let mut next = Some(src.regions.first().map_or(0, |&(s, _)| s / cx.tile_size));
     while let Some(first) = next {
         let longest = ((1u64 << 30) / ts).clamp(1, SVAR2_MAX_BAND_TILES as u64) as u32;
         let mut n_tiles = d.band_tiles.map_or_else(
@@ -715,6 +706,8 @@ pub(super) fn write_contig_direct(
             },
             |n| n.clamp(1, longest),
         );
+        // The last band's buffers are free; glibc would keep them resident.
+        trim_heap();
         let (band, calls) = loop {
             let band = Band {
                 first_tile: first,
@@ -728,9 +721,17 @@ pub(super) fn write_contig_direct(
                 let first = density.tile(u64::from(first));
                 room.saturating_sub(shape.group_min(shape.encoded(first, ratio)))
             };
-            match pool.install(|| gather_released(&src, band, cx.blocks, &mut cur, want_idx, cap)) {
+            match pool.install(|| gather_band(&src, band, cx.blocks, &mut cur, want_idx, cap)) {
                 Ok(calls) => break (band, calls),
-                Err(_) => n_tiles /= 2,
+                Err(_) if n_tiles > 1 => n_tiles /= 2,
+                // One tile has no byte cap: a block's calls overflow `u32`.
+                Err(_) => {
+                    return Err(ConversionError::Input(format!(
+                        "{contig}: a haplotype block holds more than {} calls in one tile; \
+                         lower tile_size or block_size",
+                        u32::MAX
+                    )));
+                }
             }
         };
         let atoms =
@@ -790,7 +791,6 @@ pub(super) fn write_contig_direct(
                 .zip(&carry)
                 .map(|(calls, carry)| carry_out(&src, &atoms, calls, carry))
                 .collect();
-            release_blocks(&src, cx.blocks);
         });
         records += band_records;
         cx.sink.tick(contig, band_records);
@@ -803,11 +803,7 @@ pub(super) fn write_contig_direct(
             let dense = [&src.reader.dense_snp, &src.reader.dense_indel]
                 .into_iter()
                 .flatten()
-                .filter_map(|table| {
-                    let pos = table.positions();
-                    pos.get(pos.partition_point(|&p| u64::from(p) < end * ts))
-                        .copied()
-                });
+                .filter_map(|table| next_in_regions(table.positions(), &src.regions, end * ts));
             calls
                 .iter()
                 .filter_map(|c| c.next_pos)
@@ -1373,6 +1369,35 @@ mod tests {
         let e = convert_case(&case, tmp.path(), "out", engine, Run::default()).unwrap_err();
         assert!(e.to_string().contains("max_mem"), "{e}");
         assert!(!tmp.path().join("out").exists());
+    }
+
+    #[test]
+    fn mapped_pages_are_bounded_by_the_haps_held_and_the_file() {
+        let window = 2 * FAULT_AROUND as u64;
+        let group = RELEASE_HAPS as u64;
+        // Long columns: one group per thread, not the whole file.
+        let file = 40_000 * 160_000;
+        let held = mapped_pages(&[file], 40_000, 40_000, 8);
+        assert!(held >= 8 * group * 160_000 && held < file / 20, "{held}");
+        // Two samples of a million: at most their own windows.
+        assert_eq!(
+            mapped_pages(&[file], 2_000_000, 4, 8),
+            4 * (file / 2_000_000 + window)
+        );
+        // Never more than the file.
+        assert_eq!(mapped_pages(&[1000, 0], 10, 10, 8), 1000);
+    }
+
+    #[test]
+    fn next_in_regions_skips_what_the_regions_drop() {
+        let pos = [1, 5, 10, 11, 12, 30, 40, 41];
+        let regions = [(11, 12), (13, 20), (40, 41)];
+        assert_eq!(next_in_regions(&pos, &regions, 0), Some(11));
+        assert_eq!(next_in_regions(&pos, &regions, 12), Some(40));
+        assert_eq!(next_in_regions(&pos, &regions, 41), None);
+        assert_eq!(next_in_regions(&pos, &[], 6), Some(10));
+        assert_eq!(next_in_regions(&pos, &[(50, 60)], 0), None);
+        assert_eq!(next_in_regions(&[], &regions, 0), None);
     }
 
     #[test]

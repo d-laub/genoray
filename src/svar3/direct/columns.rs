@@ -12,14 +12,22 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use rayon::prelude::*;
 
-use crate::query::sidecar::{as_bytes, as_u32};
+use crate::query::sidecar::{DenseView, as_bytes, as_u32};
 use crate::rvk::unpack_snp_key_at;
 use crate::svar3::direct::types::{Band, BlockCalls, Class, DirectSrc};
 
 /// Haps gathered between two updates of the shared byte count.
 const BUDGET_STRIDE: usize = 64;
 
-/// A band's calls do not fit in the given number of bytes.
+/// Haps whose mapped pages are released together: what bounds the pages one
+/// thread holds mapped.
+pub(crate) const RELEASE_HAPS: usize = 128;
+
+/// The most the kernel maps around one touched page of a cached file.
+pub(crate) const FAULT_AROUND: usize = 64 << 10;
+
+/// A band's calls do not fit: in the given number of bytes, or a block's in
+/// `u32` offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TooBig;
 
@@ -102,11 +110,13 @@ struct Budget {
     cap: u64,
 }
 
-fn count(len: usize) -> u32 {
-    u32::try_from(len).expect("a block-band holds more than u32::MAX calls")
+/// `len` as a call offset of [`BlockCalls`]; `None` past `u32::MAX`.
+fn count(len: usize) -> Option<u32> {
+    u32::try_from(len).ok()
 }
 
-/// [`gather_block`], giving up (`None`) once `budget` is exceeded.
+/// [`gather_block`], giving up (`None`) once `budget` is exceeded or the block
+/// holds more than `u32::MAX` calls of a class.
 #[allow(clippy::too_many_arguments)]
 fn gather(
     src: &DirectSrc,
@@ -177,7 +187,7 @@ fn gather(
                     .push((Class::Snp, (start + u64::from(w[1] >> 2)) as u32));
             }
         }
-        out.snp_start.push(count(out.snp.len()));
+        out.snp_start.push(count(out.snp.len())?);
 
         let column = indel_view.column(hap);
         let base = column.start;
@@ -208,7 +218,12 @@ fn gather(
                 out.special.push((Class::Indel, out.indel_pos[i]));
             }
         }
-        out.indel_start.push(count(out.indel_pos.len()));
+        out.indel_start.push(count(out.indel_pos.len())?);
+
+        if (j + 1) % RELEASE_HAPS == 0 || j + 1 == n {
+            let from = lo as usize + j - j % RELEASE_HAPS;
+            release_columns(src, &src.orig_haps[from..=lo as usize + j]);
+        }
 
         if let Some(budget) = budget
             && ((j + 1) % BUDGET_STRIDE == 0 || j + 1 == n)
@@ -240,6 +255,7 @@ fn gather(
 
 /// Calls of haps `lo..hi` in `band`. Advances the block's cursor slices, which
 /// hold one cursor for each of those haps.
+#[cfg(test)]
 pub(crate) fn gather_block(
     src: &DirectSrc,
     band: Band,
@@ -303,6 +319,7 @@ pub(crate) fn gather_band(
 }
 
 /// Move every cursor to the first call at or after `pos`, forwards or back.
+#[cfg(test)]
 pub(crate) fn seek(src: &DirectSrc, cur: &mut Cursors, pos: u32) {
     for (view, cursors) in [
         (&src.reader.vk_snp, &mut cur.snp),
@@ -340,10 +357,12 @@ pub(crate) fn sample_density(src: &DirectSrc, tile_size: u32, n_haps: usize) -> 
     let last = (0..n)
         .into_par_iter()
         .filter_map(|k| {
-            columns
+            let last = columns
                 .iter()
                 .filter_map(|(v, pos)| pos[v.column(hap(k))].last().copied())
-                .max()
+                .max();
+            release_columns(src, &[hap(k) as u32]);
+            last
         })
         .max()
         .max(dense_last);
@@ -372,6 +391,7 @@ pub(crate) fn sample_density(src: &DirectSrc, tile_size: u32, n_haps: usize) -> 
                         .0;
                     }
                 }
+                release_columns(src, &[hap(k) as u32]);
                 acc
             },
         )
@@ -392,16 +412,16 @@ pub(crate) fn sample_density(src: &DirectSrc, tile_size: u32, n_haps: usize) -> 
     counts
 }
 
-/// Unmap the pages of `map` that overlap the byte `ranges`, joining ranges that
-/// touch. A hint: the mapping is a clean, read-only view of a finished file, so
+/// Unmap the [`FAULT_AROUND`] windows of `map` that overlap the byte `ranges`,
+/// which is all a read of them can have mapped, joining ranges that touch. A hint: the mapping is a clean, read-only view of a finished file, so
 /// a later read, a neighbouring block's included, faults the same bytes back.
 #[cfg(target_os = "linux")]
 fn drop_pages(map: &Option<memmap2::Mmap>, ranges: impl Iterator<Item = std::ops::Range<usize>>) {
     let Some(map) = map else {
         return;
     };
-    // SAFETY: sysconf has no preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    // The kernel aligns its windows by address, and `base` is page-aligned.
+    let base = map.as_ptr() as usize;
     let drop = |(s, e): (usize, usize)| {
         // SAFETY: a shared, read-only file mapping of a file nothing writes to;
         // MADV_DONTNEED cannot change what any borrow of it reads. Failure
@@ -410,8 +430,8 @@ fn drop_pages(map: &Option<memmap2::Mmap>, ranges: impl Iterator<Item = std::ops
     };
     let mut pending: Option<(usize, usize)> = None;
     for r in ranges.filter(|r| !r.is_empty()) {
-        let s = r.start / page * page;
-        let e = r.end.next_multiple_of(page).min(map.len());
+        let s = ((base + r.start) / FAULT_AROUND * FAULT_AROUND).saturating_sub(base);
+        let e = ((base + r.end).next_multiple_of(FAULT_AROUND) - base).min(map.len());
         pending = Some(match pending {
             Some((ps, pe)) if ps <= s && s <= pe => (ps, pe.max(e)),
             other => {
@@ -423,42 +443,52 @@ fn drop_pages(map: &Option<memmap2::Mmap>, ranges: impl Iterator<Item = std::ops
     pending.into_iter().for_each(drop);
 }
 
-/// Drop the mapped pages of haps `lo..hi` from RSS: their var_key columns and
-/// dense genotype rows. They stay in the page cache. Field sidecars are not
-/// touched. Does nothing off Linux.
-pub(crate) fn release_block(src: &DirectSrc, lo: u32, hi: u32) {
+/// Drop the mapped dense genotype rows of the store haps `haps` from RSS.
+pub(crate) fn release_dense_rows(table: &DenseView, haps: &[u32]) {
     #[cfg(target_os = "linux")]
     {
-        let haps = || {
-            src.orig_haps[lo as usize..hi as usize]
-                .iter()
-                .map(|&h| h as usize)
-        };
-        for (view, is_snp) in [(&src.reader.vk_snp, true), (&src.reader.vk_indel, false)] {
-            let columns = || haps().map(|h| view.column(h));
-            drop_pages(&view.positions, columns().map(|c| c.start * 4..c.end * 4));
-            drop_pages(
-                &view.keys,
-                columns().map(|c| match (c.is_empty(), is_snp) {
-                    (true, _) => 0..0,
-                    (false, true) => c.start / 4..c.end.div_ceil(4),
-                    (false, false) => c.start * 4..c.end * 4,
-                }),
-            );
-        }
-        for dense in [&src.reader.dense_snp, &src.reader.dense_indel]
-            .into_iter()
-            .flatten()
-        {
-            let rows = dense.n_dense_variants;
-            drop_pages(
-                &dense.genotypes,
-                haps().map(|h| h * rows / 8..((h + 1) * rows).div_ceil(8)),
-            );
-        }
+        let rows = table.n_dense_variants;
+        drop_pages(
+            &table.genotypes,
+            haps.iter()
+                .map(|&h| h as usize * rows / 8..((h as usize + 1) * rows).div_ceil(8)),
+        );
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (src, lo, hi);
+    let _ = (table, haps);
+}
+
+/// Drop the mapped var_key columns of the store haps `haps` from RSS. They stay
+/// in the page cache. Does nothing off Linux.
+fn release_columns(src: &DirectSrc, haps: &[u32]) {
+    #[cfg(target_os = "linux")]
+    for (view, is_snp) in [(&src.reader.vk_snp, true), (&src.reader.vk_indel, false)] {
+        let columns = || haps.iter().map(|&h| view.column(h as usize));
+        drop_pages(&view.positions, columns().map(|c| c.start * 4..c.end * 4));
+        drop_pages(
+            &view.keys,
+            columns().map(|c| match (c.is_empty(), is_snp) {
+                (true, _) => 0..0,
+                (false, true) => c.start / 4..c.end.div_ceil(4),
+                (false, false) => c.start * 4..c.end * 4,
+            }),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (src, haps);
+}
+
+/// Release everything mapped of output haps `lo..hi`.
+#[cfg(test)]
+fn release_block(src: &DirectSrc, lo: u32, hi: u32) {
+    let haps = &src.orig_haps[lo as usize..hi as usize];
+    release_columns(src, haps);
+    for table in [&src.reader.dense_snp, &src.reader.dense_indel]
+        .into_iter()
+        .flatten()
+    {
+        release_dense_rows(table, haps);
+    }
 }
 
 #[cfg(test)]

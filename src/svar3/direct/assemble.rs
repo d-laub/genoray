@@ -17,8 +17,9 @@ use crate::field_finalize::ScanStats;
 use crate::query::sidecar::{DenseView, as_bytes, as_u32};
 use crate::svar2_record_source::{Prov as FieldRow, sub_idx, to_f64};
 use crate::svar3::chunk::{EncodeScratch, HapCalls, HapCoding, SiteIn, encode_calls};
+use crate::svar3::direct::columns::{RELEASE_HAPS, release_dense_rows};
 use crate::svar3::direct::types::{
-    BandAtoms, BlockCalls, CarryDel, Class, DirectSrc, Prov, Schedule, TileAtoms,
+    BandAtoms, BlockCalls, CarryDel, Class, DirectSrc, Prov, Rec, Schedule, TileAtoms,
 };
 
 /// The [`Prov`] bit of a dense row.
@@ -34,7 +35,6 @@ struct Col {
     key2: u32,
     key3: u32,
     dup: u32,
-    special: bool,
 }
 
 /// One hap's deletion reaching past its start tile.
@@ -105,13 +105,16 @@ impl DenseBits {
         let genotypes = as_bytes(&table.genotypes);
         let n = table.n_dense_variants;
         self.rows.reserve((hi - lo) * nw);
-        for &hap in &src.orig_haps[lo..hi] {
-            let start = hap as usize * n + r0;
-            for (w, (&mask, any)) in self.mask.iter().zip(&mut self.any).enumerate() {
-                let x = read64(genotypes, start + 64 * w) & mask;
-                self.rows.push(x);
-                *any |= x;
+        for haps in src.orig_haps[lo..hi].chunks(RELEASE_HAPS) {
+            for &hap in haps {
+                let start = hap as usize * n + r0;
+                for (w, (&mask, any)) in self.mask.iter().zip(&mut self.any).enumerate() {
+                    let x = read64(genotypes, start + 64 * w) & mask;
+                    self.rows.push(x);
+                    *any |= x;
+                }
             }
+            release_dense_rows(table, haps);
         }
     }
 
@@ -241,7 +244,7 @@ impl DenseBits {
 
 /// The 64 bits from `bit` (LSB first), zero past the end of `bytes`.
 #[inline]
-fn read64(bytes: &[u8], bit: usize) -> u64 {
+pub(super) fn read64(bytes: &[u8], bit: usize) -> u64 {
     let (at, shift) = (bit >> 3, bit & 7);
     let word = |b: &[u8]| {
         let low = u64::from_le_bytes(b[..8].try_into().expect("8 bytes"));
@@ -529,7 +532,6 @@ fn dense_cols(
         },
         key3: d.key3,
         dup: 0,
-        special: false,
     }));
     for &(_, c, pos) in special {
         if c != class {
@@ -544,7 +546,6 @@ fn dense_cols(
                 key2: r.key2,
                 key3: r.key3,
                 dup: r.dup,
-                special: true,
             }
         }));
     }
@@ -794,6 +795,12 @@ fn encode_tile(
         }
         indel_at[h] = i as u32;
         event_start.push(events.len() as u32);
+        if ((h + 1) % RELEASE_HAPS == 0 || h + 1 == nh)
+            && !tile.dense_cont.is_empty()
+            && let Some(table) = &src.reader.dense_indel
+        {
+            release_dense_rows(table, &src.orig_haps[lo + h - h % RELEASE_HAPS..=lo + h]);
+        }
     }
     for (c, col) in indel_bits.cols.iter().enumerate() {
         if indel_bits.carried(col).0 {
@@ -1045,7 +1052,7 @@ fn encode_tile(
         .zip(vals.iter())
         .map(|(f, v)| (f.spec.stage_is_float(), v.as_slice()))
         .collect();
-    let (bytes, uses_dict) = encode_calls(
+    let (mut bytes, uses_dict) = encode_calls(
         snp_sites,
         indel_sites,
         nh as u32,
@@ -1058,6 +1065,9 @@ fn encode_tile(
         enc,
     )
     .expect("assembled calls satisfy the codec's input contract");
+    // A whole group of chunks is held until it is written, and `bytes` grew
+    // by appends: give back the spare capacity the memory model does not count.
+    bytes.shrink_to_fit();
     let crc = if opt.checksum {
         crc32fast::hash(&bytes)
     } else {
@@ -1127,22 +1137,32 @@ fn collect_crossing(
             push(h as u32, pos, key3, dup, prov);
         }
     }
-    if let Some(table) = src.reader.dense_indel.as_ref() {
-        for (&(class, pos), sched) in &atoms.schedules {
-            if class != Class::Indel {
-                continue;
-            }
-            for &(row, rec) in &sched.dense {
-                let r = sched.recs[rec as usize];
-                if svar2_codec::deletion_len(r.key3) == 0 || last_tile(pos, r.key3) < min_reach {
-                    continue;
-                }
-                for (h, &hap) in src.orig_haps[lo..hi].iter().enumerate() {
+    // The scheduled dense deletions that reach far enough: (pos, record, row).
+    let rows: Vec<(u32, Rec, u32)> = atoms
+        .schedules
+        .iter()
+        .filter(|&(&(class, _), _)| class == Class::Indel)
+        .flat_map(|(&(_, pos), sched)| {
+            sched
+                .dense
+                .iter()
+                .map(move |&(row, rec)| (pos, sched.recs[rec as usize], row))
+        })
+        .filter(|&(pos, r, _)| {
+            svar2_codec::deletion_len(r.key3) != 0 && last_tile(pos, r.key3) >= min_reach
+        })
+        .collect();
+    if let (false, Some(table)) = (rows.is_empty(), src.reader.dense_indel.as_ref()) {
+        for (c, haps) in src.orig_haps[lo..hi].chunks(RELEASE_HAPS).enumerate() {
+            for (j, &hap) in haps.iter().enumerate() {
+                let h = (c * RELEASE_HAPS + j) as u32;
+                for &(pos, r, row) in &rows {
                     if table.carried(hap as usize, row as usize) {
-                        push(h as u32, pos, r.key3, r.dup, DENSE | row);
+                        push(h, pos, r.key3, r.dup, DENSE | row);
                     }
                 }
             }
+            release_dense_rows(table, haps);
         }
     }
     out.sort_unstable_by_key(|c| (c.hap, c.pos, c.key3, c.dup, c.prov));
@@ -1212,21 +1232,26 @@ mod tests {
     // ------------------------------------------------------------- stores
 
     const CHR: &str = "chr1";
-    /// Long ALT alleles of the source LUT.
-    const LONG: [&[u8]; 3] = [b"ACGTACGTACGTACG", b"TTTTTTTTTTTTTTTTTTTT", b"AC"];
+    /// Long ALT alleles of the source LUT. Two rows hold the same bytes.
+    const LONG: [&[u8]; 4] = [
+        b"ACGTACGTACGTACG",
+        b"TTTTTTTTTTTTTTTTTTTT",
+        b"AC",
+        b"ACGTACGTACGTACG",
+    ];
     /// Deletion lengths in [`indel_key`]; the longest.
     const MAX_DEL: u32 = 25;
 
     /// The indel key pool: deletions of several lengths, inline and long
     /// insertions.
     fn indel_key(i: u32) -> u32 {
-        match i % 8 {
+        match i % 10 {
             0 => svar2_codec::encode_pure_del(-1),
             1 => svar2_codec::encode_pure_del(-3),
             2 => svar2_codec::encode_pure_del(-9),
             3 => svar2_codec::encode_pure_del(-(MAX_DEL as i32)),
             4 | 5 => {
-                let alt: &[u8] = if i % 8 == 4 { b"AC" } else { b"GTG" };
+                let alt: &[u8] = if i % 10 == 4 { b"AC" } else { b"GTG" };
                 let (tx, _rx) = crossbeam_channel::unbounded();
                 match classify_variant(
                     alt.len() as i32 - 1,
@@ -1269,7 +1294,7 @@ mod tests {
             }
         }
 
-        fn max_pos(&self) -> u32 {
+        fn positions(&self) -> impl Iterator<Item = u32> + '_ {
             let vk = self
                 .vk_snp
                 .iter()
@@ -1277,7 +1302,22 @@ mod tests {
                 .flatten()
                 .map(|c| c.0);
             let dense = self.dense_snp.iter().chain(&self.dense_indel).map(|c| c.0);
-            vk.chain(dense).max().unwrap_or(0)
+            vk.chain(dense)
+        }
+
+        fn min_pos(&self) -> u32 {
+            self.positions().min().unwrap_or(0)
+        }
+
+        fn shift(&mut self, by: u32) {
+            let vk = self.vk_snp.iter_mut().chain(&mut self.vk_indel);
+            vk.flatten().for_each(|c| c.0 += by);
+            let dense = self.dense_snp.iter_mut().chain(&mut self.dense_indel);
+            dense.for_each(|r| r.0 += by);
+        }
+
+        fn max_pos(&self) -> u32 {
+            self.positions().max().unwrap_or(0)
         }
 
         fn write(&self, dir: &Path, fields: &[FieldSpec]) {
@@ -1503,7 +1543,13 @@ mod tests {
         };
         // One scratch for everything, to catch state left behind.
         let mut s = AsmScratch::default();
-        let mut tile = 0;
+        // A store far along its contig starts there: nothing is before it.
+        let mut tile = c.min_pos() / cfg.tile_size;
+        for _ in 0..tile {
+            out.chunks.iter_mut().for_each(|b| b.push(None));
+            out.ilen.iter_mut().for_each(|b| b.push(None));
+            out.stats.push(vec![ScanStats::empty(); n_format]);
+        }
         while tile < n_tiles {
             let band = Band {
                 first_tile: tile,
@@ -2011,13 +2057,13 @@ mod tests {
     // ----------------------------------------------------------- proptest
 
     fn contig_strategy() -> impl Strategy<Value = Contig> {
-        (1usize..5, 1usize..4, any::<u64>(), any::<bool>()).prop_flat_map(
+        (1usize..5, 1usize..6, any::<u64>(), any::<bool>()).prop_flat_map(
             |(n_samples, ploidy, seed, ordered)| {
                 let n_haps = n_samples * ploidy;
                 const POS: u32 = 40;
                 // Sorted by position; in `ordered` stores also strictly by key.
                 let column = move |snp: bool, max: usize| {
-                    prop::collection::vec((0..POS, 0u32..8), 0..max).prop_map(move |mut c| {
+                    prop::collection::vec((0..POS, 0u32..10), 0..max).prop_map(move |mut c| {
                         for x in &mut c {
                             x.1 = if snp { x.1 % 4 } else { indel_key(x.1) };
                         }
@@ -2030,10 +2076,11 @@ mod tests {
                         c
                     })
                 };
+                // Now and then more rows than one 64-bit word holds.
                 let rows = move |snp: bool| {
                     (
-                        column(snp, 14),
-                        prop::collection::vec(prop::collection::vec(0..n_haps, 0..4), 14),
+                        prop_oneof![9 => column(snp, 14), 1 => column(snp, 160)],
+                        prop::collection::vec(prop::collection::vec(0..n_haps, 0..4), 160),
                     )
                         .prop_map(|(rows, haps)| {
                             rows.into_iter()
@@ -2084,8 +2131,24 @@ mod tests {
                 prop::sample::select(vec![0usize, 0, 0, 1, 2]),
                 any::<bool>(),
             );
-            (Just(c), samples, regions, layout).prop_map(
-                |(c, sample_idx, regions, (tile_size, block, band_len, run_len, coding, f))| {
+            // Sometimes the whole contig straddles 2^31.
+            let shift = prop_oneof![4 => Just(0u32), 1 => Just((1u32 << 31) - 20)];
+            (Just(c), samples, regions, layout, shift).prop_map(
+                |(
+                    mut c,
+                    sample_idx,
+                    mut regions,
+                    (mut tile_size, block, band_len, run_len, coding, f),
+                    shift,
+                )| {
+                    if shift > 0 {
+                        c.shift(shift);
+                        for r in &mut regions {
+                            *r = (r.0 + shift, r.1 + shift);
+                        }
+                        // The test walks every tile from the first call.
+                        tile_size = 1 << 20;
+                    }
                     let coding = match coding {
                         1 => Some(HapCoding::Legacy),
                         2 if !f => Some(HapCoding::Dict { log2_s: 6 }),
