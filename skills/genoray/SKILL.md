@@ -1517,11 +1517,17 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
   tile_size=1_000_000, block_size=1024, ilen_prefix=False, threads=None,
   overwrite=False,
   progress=False, log_level="info", max_mem=None, tuning=None) -> int` converts a finished SVAR2 store.
-  Contigs convert concurrently, one per two `threads`, as far as `max_mem`
-  (`None` = detected) allows; `tuning=Tuning(concurrent_chroms=...)` sets the
-  count explicitly (honoured or refused with `InsufficientMemory`;
-  `reader_workers`/`overshard` raise `ValueError`). Output bytes do not depend
-  on any of them.
+  `threads` are shared within and across contigs, so one large contig scales
+  too: contigs with at least 64M `var_key` calls convert one at a time, the
+  rest up to 8 at once. `max_mem` is a whole-process peak-memory budget
+  (`None` = at most 16 GiB and a quarter of the available memory, never
+  refused). It sets how many tiles are converted per pass; a value under what
+  one tile needs raises `ValueError` (`InsufficientMemory`) before anything is
+  written. Memory-mapped pages of SVAR2 field files are not counted.
+  `tuning=Tuning(concurrent_chroms=...)` sets the contig count explicitly
+  (honoured or refused); `reader_workers`/`overshard` raise `ValueError`;
+  `dense_cap`/`merge_threads` have no effect unless `tile_size > 2**30`.
+  Output bytes do not depend on `threads`, `max_mem` or `tuning`.
   No reference: atoms are copied as stored. `decode(missing=False)` returns
   the same calls as `SparseVar2.decode` (within a cell, a SNP and an indel at
   one position may come back in the other order). `regions=` keeps a call

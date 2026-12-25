@@ -85,6 +85,7 @@ use super::chunk::{
     ChunkIn, Class, FormatIn, HapCoding, SiteIn, chunk_uses_hap_dict, encode_chunk,
     encode_chunk_with,
 };
+use super::direct::{convert_contigs, open_source, write_contig_direct};
 use super::ilen_prefix;
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
@@ -127,15 +128,42 @@ pub struct WriteParams {
 }
 
 /// What one contig's write produced.
-struct ContigOut {
-    committed: CommittedLens,
-    dropped: u64,
+pub(super) struct ContigOut {
+    pub(super) committed: CommittedLens,
+    pub(super) dropped: u64,
     /// Per `WriteParams::fields` entry: stats over the stored values.
-    stats: Vec<ScanStats>,
+    pub(super) stats: Vec<ScanStats>,
     /// Phase states of the het calls the contig's reader served.
-    phase: PhaseFlags,
+    pub(super) phase: PhaseFlags,
     /// Some chunk written is a hap-dictionary chunk.
-    hap_dict: bool,
+    pub(super) hap_dict: bool,
+}
+
+/// How [`convert_svar2`] turns SVAR2 contigs into SVAR3 ones. Both write the
+/// same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Svar2Engine {
+    /// Block by block from the SVAR2 columns ([`super::direct`]). `budget`:
+    /// peak RSS bytes, the caller's own if `strict`, else a detected one.
+    /// `WriteParams::concurrent_contigs` 0 lets it choose.
+    Direct { budget: Option<u64>, strict: bool },
+    /// Through the record reader and the `Tiler`, as for every other source.
+    /// Also used for appends and for `tile_size > 2^30`.
+    Merge,
+}
+
+/// The largest tile the direct engine takes.
+pub(crate) const DIRECT_MAX_TILE: u32 = 1 << 30;
+
+/// Settings of the direct engine for the contigs sharing a [`ContigCtx`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DirectCx {
+    /// Bytes one contig may use.
+    pub(super) band_budget: u64,
+    /// The caller set the budget.
+    pub(super) strict: bool,
+    /// Test override of the band length in tiles.
+    pub(super) band_tiles: Option<u32>,
 }
 
 /// FORMAT layout every chunk of a callset shares.
@@ -163,7 +191,7 @@ impl FormatSpec {
 }
 
 /// Indices into `fields` of the given category, in order.
-fn field_idx(fields: &[FieldSpec], cat: FieldCategory) -> Vec<usize> {
+pub(super) fn field_idx(fields: &[FieldSpec], cat: FieldCategory) -> Vec<usize> {
     (0..fields.len())
         .filter(|&i| fields[i].category == cat)
         .collect()
@@ -334,7 +362,7 @@ pub(super) fn file_len(path: &Path) -> Result<u64, ConversionError> {
 
 /// Open `path` (created if absent) for writing at byte `base`: anything past
 /// `base` (an uncommitted write) is dropped, earlier bytes are kept.
-fn open_at(path: &Path, base: u64) -> Result<File, ConversionError> {
+pub(super) fn open_at(path: &Path, base: u64) -> Result<File, ConversionError> {
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
@@ -771,7 +799,6 @@ impl IlenPrefix {
     /// indel rows per hap, given per block as `(first hap, sums)`; an absent
     /// block adds nothing. Call it for every emitted tile, even with no
     /// sums; a tile may be split over several calls.
-    #[allow(dead_code)] // For the direct `from_svar2` driver.
     pub(super) fn push_sums(
         &mut self,
         tile: u32,
@@ -952,13 +979,11 @@ struct ClassSpool {
 /// no step holds all rows. The spools lie in the callset's class
 /// directories, so they go with an uncommitted callset
 /// (`recover_uncommitted`); [`Self::create`] truncates any a crash left.
-#[allow(dead_code)] // For the direct `from_svar2` driver.
 pub(super) struct SiteSpool {
     /// SNP, indel.
     classes: [ClassSpool; 2],
 }
 
-#[allow(dead_code)] // For the direct `from_svar2` driver.
 impl SiteSpool {
     pub(super) fn create(
         paths: &Paths3,
@@ -1112,21 +1137,22 @@ fn write_spooled_sites(
 }
 
 /// Everything a contig's write needs besides its source.
-struct ContigCtx<'a> {
-    store: &'a Path,
-    callset: usize,
-    tile_size: u32,
-    ploidy: usize,
-    blocks: &'a [(u32, u32)],
+#[derive(Clone, Copy)]
+pub(super) struct ContigCtx<'a> {
+    pub(super) store: &'a Path,
+    pub(super) callset: usize,
+    pub(super) tile_size: u32,
+    pub(super) ploidy: usize,
+    pub(super) blocks: &'a [(u32, u32)],
     /// Blocks the store had before this callset.
     old_blocks: usize,
     /// Write `ilen_prefix.bin` rows (`meta.ilen_prefix`).
-    ilen_prefix: bool,
+    pub(super) ilen_prefix: bool,
     /// Write `chunk_crc32.bin` rows (feature `chunk_checksum`).
-    checksum: bool,
+    pub(super) checksum: bool,
     /// Committed lengths before this callset (absent: a new contig).
     committed: &'a BTreeMap<String, CommittedLens>,
-    params: &'a WriteParams,
+    pub(super) params: &'a WriteParams,
     /// The store's `missingness` is `recorded`: the reader tracks no-calls
     /// and the Tiler requires them. `unknown` (SVAR1/SVAR2 sources) runs
     /// without missing tracking.
@@ -1134,8 +1160,10 @@ struct ContigCtx<'a> {
     /// How the readers carry presence (`Sparse` in production; tests force
     /// `Grid` to prove the stores byte-identical).
     presence: crate::types::Presence,
-    encode_pool: &'a rayon::ThreadPool,
-    sink: &'a EventSink,
+    pub(super) encode_pool: &'a rayon::ThreadPool,
+    pub(super) sink: &'a EventSink,
+    /// Set to convert the SVAR2 contigs with the direct engine.
+    pub(super) direct: Option<DirectCx>,
     /// Test probe counting live contigs.
     #[cfg(test)]
     live: Option<&'a LiveGauge>,
@@ -1195,31 +1223,22 @@ fn write_contig(
     let _live = cx.live.map(LiveGauge::enter);
     let started = std::time::Instant::now();
     cx.sink.contig_start(contig, None);
-    let paths = Paths3::new(cx.store, contig);
-    create_dir(paths.contig_dir())?;
-    create_dir(&paths.indel_dir())?;
-    for class in [Class::Snp, Class::Indel] {
-        create_dir(&paths.callset_class_dir(cx.callset, class))?;
+    if cx.direct.is_some() {
+        let src = open_source(&source, contig, cx)?;
+        return write_contig_direct(contig, src, cx);
     }
-    let n_haps = (cx.params.samples.len() * cx.ploidy) as u32;
-    let old = cx.committed.get(contig);
-    let base = old.cloned().unwrap_or_default();
-    // A contig new to the store: every earlier callset lists no site here,
-    // and every earlier block has no tile (its `block_ntiles` zeros are
-    // written by `ChunkWriter::finish`).
-    let old_blocks = if old.is_none() {
-        for j in 0..cx.callset {
-            write_empty_site_list(&paths, j, &cx.params.fields)?;
-        }
-        cx.old_blocks
-    } else {
-        0
-    };
+    let ContigStart {
+        paths,
+        n_haps,
+        base,
+        old,
+        old_blocks,
+    } = begin_contig(contig, cx)?;
     // Long insertions continue the committed LUT; ones already in it are
     // reused (one key per site across callsets).
     let lut_rows = u32::try_from((base.long_allele_offsets / 8).saturating_sub(1))
         .map_err(|_| ConversionError::Input("long-allele LUT exceeds u32 rows".into()))?;
-    let lut_known = match old {
+    let lut_known = match &old {
         Some(b) => lut_known(&paths, cx.callset, b)?,
         None => HashMap::new(),
     };
@@ -1342,10 +1361,6 @@ fn write_contig(
             });
         }
     }
-    let lut = paths.long_alleles_bin();
-    File::open(&lut)
-        .and_then(|f| f.sync_all())
-        .map_err(io_err(format!("fsync {}", lut.display())))?;
     // `lut_offsets` starts with the committed end; an existing contig's file
     // already holds it.
     let new_offsets = if old.is_some() {
@@ -1353,54 +1368,137 @@ fn write_contig(
     } else {
         &lut_offsets[..]
     };
+    let records = (atoms, dropped + ref_excluded);
+    let committed = finish_contig(
+        contig,
+        cx,
+        &paths,
+        &base,
+        new_offsets,
+        records,
+        started,
+        || {
+            // Callset site list (decision 12). Written once per callset, so not
+            // in `committed`.
+            let CallsetSites {
+                snp_pos,
+                snp_key,
+                indel_pos,
+                indel_key,
+                snp_info,
+                indel_info,
+            } = sites;
+            // INFO, staged (4 bytes per row); narrowed in `write_callset` once
+            // every contig's stats are in.
+            let info_dir = paths.callset_dir(cx.callset).join("info");
+            if !info_idx.is_empty() {
+                create_dir(&info_dir)?;
+            }
+            for ((&fi, s), i) in info_idx.iter().zip(&snp_info).zip(&indel_info) {
+                let f = &fields[fi];
+                for &x in s.iter().chain(i) {
+                    stats[fi].observe_staged(f, x);
+                }
+                let rows: Vec<u32> = s.iter().chain(i).copied().collect();
+                write_synced(
+                    &paths.callset_info_bin(cx.callset, &f.name),
+                    &u32s_le(&rows),
+                )?;
+            }
+            if !info_idx.is_empty() {
+                sync_dir(&info_dir).map_err(io_err(format!("fsync dir {}", info_dir.display())))?;
+            }
+            write_sites_bin(
+                &paths,
+                cx.callset,
+                Class::Snp,
+                &sitelist::encode(&snp_pos, &snp_key),
+            )?;
+            write_sites_bin(
+                &paths,
+                cx.callset,
+                Class::Indel,
+                &sitelist::encode(&indel_pos, &indel_key),
+            )
+        },
+    )?;
+    Ok(ContigOut {
+        committed,
+        dropped: dropped + ref_excluded,
+        stats,
+        phase: phase.flags(),
+        hap_dict,
+    })
+}
+
+/// What [`begin_contig`] found and prepared.
+pub(super) struct ContigStart {
+    pub(super) paths: Paths3,
+    pub(super) n_haps: u32,
+    /// Committed lengths before this callset (zero for a new contig).
+    pub(super) base: CommittedLens,
+    /// `base`, if the store already had the contig.
+    old: Option<CommittedLens>,
+    /// `block_ntiles` zeros to write before this callset's rows.
+    pub(super) old_blocks: usize,
+}
+
+/// Create `contig`'s directories for this callset.
+pub(super) fn begin_contig(contig: &str, cx: &ContigCtx) -> Result<ContigStart, ConversionError> {
+    let paths = Paths3::new(cx.store, contig);
+    create_dir(paths.contig_dir())?;
+    create_dir(&paths.indel_dir())?;
+    for class in [Class::Snp, Class::Indel] {
+        create_dir(&paths.callset_class_dir(cx.callset, class))?;
+    }
+    let n_haps = (cx.params.samples.len() * cx.ploidy) as u32;
+    let old = cx.committed.get(contig).cloned();
+    let base = old.clone().unwrap_or_default();
+    // A contig new to the store: every earlier callset lists no site here,
+    // and every earlier block has no tile (its `block_ntiles` zeros are
+    // written by `ChunkWriter::finish`).
+    let old_blocks = if old.is_none() {
+        for j in 0..cx.callset {
+            write_empty_site_list(&paths, j, &cx.params.fields)?;
+        }
+        cx.old_blocks
+    } else {
+        0
+    };
+    Ok(ContigStart {
+        paths,
+        n_haps,
+        base,
+        old,
+        old_blocks,
+    })
+}
+
+/// Make a contig's files durable, after its chunk index, `ilen_prefix` rows
+/// and long-allele bytes are written: fsync the long alleles and append
+/// `new_offsets`, write the site lists and INFO with `write_sites`, fsync the
+/// directories and report the contig done. `records` is `(kept, dropped)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_contig(
+    contig: &str,
+    cx: &ContigCtx,
+    paths: &Paths3,
+    base: &CommittedLens,
+    new_offsets: &[u64],
+    records: (u64, u64),
+    started: std::time::Instant,
+    write_sites: impl FnOnce() -> Result<(), ConversionError>,
+) -> Result<CommittedLens, ConversionError> {
+    let lut = paths.long_alleles_bin();
+    File::open(&lut)
+        .and_then(|f| f.sync_all())
+        .map_err(io_err(format!("fsync {}", lut.display())))?;
     append_synced(
         &paths.long_allele_offsets_bin(),
         base.long_allele_offsets,
         &u64s_le(new_offsets),
     )?;
-
-    // Callset site list (decision 12). Written once per callset, so not in
-    // `committed`.
-    let CallsetSites {
-        snp_pos,
-        snp_key,
-        indel_pos,
-        indel_key,
-        snp_info,
-        indel_info,
-    } = sites;
-    // INFO, staged (4 bytes per row); narrowed in `write_callset` once every
-    // contig's stats are in.
-    let info_dir = paths.callset_dir(cx.callset).join("info");
-    if !info_idx.is_empty() {
-        create_dir(&info_dir)?;
-    }
-    for ((&fi, s), i) in info_idx.iter().zip(&snp_info).zip(&indel_info) {
-        let f = &fields[fi];
-        for &x in s.iter().chain(i) {
-            stats[fi].observe_staged(f, x);
-        }
-        let rows: Vec<u32> = s.iter().chain(i).copied().collect();
-        write_synced(
-            &paths.callset_info_bin(cx.callset, &f.name),
-            &u32s_le(&rows),
-        )?;
-    }
-    if !info_idx.is_empty() {
-        sync_dir(&info_dir).map_err(io_err(format!("fsync dir {}", info_dir.display())))?;
-    }
-    write_sites_bin(
-        &paths,
-        cx.callset,
-        Class::Snp,
-        &sitelist::encode(&snp_pos, &snp_key),
-    )?;
-    write_sites_bin(
-        &paths,
-        cx.callset,
-        Class::Indel,
-        &sitelist::encode(&indel_pos, &indel_key),
-    )?;
+    write_sites()?;
     for dir in [
         paths.callset_class_dir(cx.callset, Class::Snp),
         paths.callset_class_dir(cx.callset, Class::Indel),
@@ -1412,21 +1510,15 @@ fn write_contig(
         sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
 
-    let committed = committed_lens(&paths, cx.ilen_prefix, cx.checksum)?;
+    let committed = committed_lens(paths, cx.ilen_prefix, cx.checksum)?;
     cx.sink.flush(contig);
     cx.sink.contig_done(
         contig,
-        atoms,
-        dropped + ref_excluded,
+        records.0,
+        records.1,
         started.elapsed().as_millis() as u64,
     );
-    Ok(ContigOut {
-        committed,
-        dropped,
-        stats,
-        phase: phase.flags(),
-        hap_dict,
-    })
+    Ok(committed)
 }
 
 /// Current lengths of a contig's append-only files (`ilen_prefix.bin` iff
@@ -2062,10 +2154,21 @@ fn finalize_fields3(
 /// [`check_append`] runs first, and the store's append-only files must
 /// already be at their committed lengths ([`append_callset`] ensures it).
 pub fn write_callset(
+    sources: Vec<(String, SourceSpec)>,
+    store: &Path,
+    meta: &mut Meta3,
+    params: WriteParams,
+    sink: &EventSink,
+) -> Result<u64, ConversionError> {
+    write_callset_with(sources, store, meta, params, Svar2Engine::Merge, sink)
+}
+
+fn write_callset_with(
     mut sources: Vec<(String, SourceSpec)>,
     store: &Path,
     meta: &mut Meta3,
     mut params: WriteParams,
+    engine: Svar2Engine,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
     check_append(meta, &mut params, &mut sources)?;
@@ -2132,10 +2235,28 @@ pub fn write_callset(
         presence: crate::types::Presence::Sparse,
         encode_pool: &encode_pool,
         sink,
+        direct: None,
         #[cfg(test)]
         live: probe.as_deref(),
     };
-    let results = run_contigs(sources, params.concurrent_contigs, &cx);
+    // The direct engine writes new stores only: it has no committed long
+    // alleles to reuse.
+    let direct = match engine {
+        Svar2Engine::Direct { budget, strict }
+            if callset == 0
+                && meta.tile_size <= DIRECT_MAX_TILE
+                && sources
+                    .iter()
+                    .all(|(_, s)| matches!(s, SourceSpec::Svar2 { .. })) =>
+        {
+            Some((budget, strict))
+        }
+        _ => None,
+    };
+    let results = match direct {
+        Some((budget, strict)) => convert_contigs(sources, budget, strict, &cx)?,
+        None => run_contigs(sources, params.concurrent_contigs, &cx),
+    };
 
     let mut dropped = 0u64;
     let mut outs = Vec::with_capacity(results.len());
@@ -2293,7 +2414,7 @@ pub fn append_callset(
 /// rayon pool: a rayon worker blocked in `encode_pool.install` steals from
 /// its own pool, so a contig pool would start extra contigs mid-tile and
 /// break both the `concurrent_contigs` and the memory bound.
-fn run_contigs(
+pub(super) fn run_contigs(
     sources: Vec<(String, SourceSpec)>,
     concurrent: usize,
     cx: &ContigCtx,
@@ -2354,7 +2475,40 @@ pub fn convert(
     params: WriteParams,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
-    convert_with_commit(sources, store, meta, params, sink, Meta3::commit)
+    convert_svar2(sources, store, meta, params, Svar2Engine::Merge, sink)
+}
+
+/// [`convert`] of a finished SVAR2 store's contigs with `engine`. A refusal
+/// made before anything was written (a `max_mem` under the direct engine's
+/// floor) leaves no store directory behind.
+pub fn convert_svar2(
+    sources: Vec<(String, SourceSpec)>,
+    store: &Path,
+    meta: &mut Meta3,
+    params: WriteParams,
+    engine: Svar2Engine,
+    sink: &EventSink,
+) -> Result<u64, ConversionError> {
+    let existed = store.exists();
+    let result = convert_with_commit(sources, store, meta, params, engine, sink, Meta3::commit);
+    if result.is_err() && !existed {
+        remove_if_only_lock(store);
+    }
+    result
+}
+
+/// Remove `store` if it holds nothing but its lock file. Best effort: this
+/// runs on a path that already has an error to report.
+fn remove_if_only_lock(store: &Path) {
+    let lock = super::layout::lock_file(store);
+    let only_lock = fs::read_dir(store).is_ok_and(|entries| {
+        entries
+            .into_iter()
+            .all(|e| e.is_ok_and(|e| e.path() == lock))
+    });
+    if only_lock && fs::remove_file(&lock).is_ok() {
+        let _ = fs::remove_dir(store);
+    }
 }
 
 /// [`convert`] with the commit step injectable (tests inject a failure).
@@ -2363,12 +2517,13 @@ fn convert_with_commit(
     store: &Path,
     meta: &mut Meta3,
     params: WriteParams,
+    engine: Svar2Engine,
     sink: &EventSink,
     commit: impl FnOnce(&Meta3, &Path) -> io::Result<()>,
 ) -> Result<u64, ConversionError> {
     create_dir(store)?;
     let _lock = StoreLock::acquire(store)?;
-    let dropped = write_callset(sources, store, meta, params, sink)?;
+    let dropped = write_callset_with(sources, store, meta, params, engine, sink)?;
     commit(meta, store).map_err(io_err(format!(
         "commit {}",
         super::layout::meta_json(store).display()
@@ -2742,6 +2897,7 @@ pub(crate) mod tests {
             &store,
             &mut meta,
             params(&SAMPLES),
+            Svar2Engine::Merge,
             &EventSink::disabled(),
             |_, s| {
                 // Every data file is in place before the commit runs.

@@ -1392,23 +1392,29 @@ class SparseVar3:
             block_size: Haplotypes per block; a positive multiple of ploidy.
             ilen_prefix: Also write the indel-length prefix sidecar, as in
                 `from_vcf`.
-            threads: Thread cap; `None` uses every available core. Contigs
-                convert concurrently, one per two threads, within `max_mem`.
-                Output is byte-identical for every value.
+            threads: Thread cap; `None` uses every available core. Threads are
+                shared within and across contigs: the haplotype blocks of a
+                contig are encoded in parallel, so a single large contig
+                scales too. Contigs with at least 64M `var_key` calls convert
+                one at a time and the rest up to 8 at once. Output is
+                byte-identical for every value.
             overwrite: Replace an existing `out` (deleted only after every
                 input check passed).
             progress: Render live progress.
             log_level: Minimum severity for write-time log lines.
-            max_mem: Whole-process byte budget (int or e.g. `"64GiB"`) that
-                caps how many contigs convert at once. A value too small for
-                one contig is refused with an `InsufficientMemory` error.
-                `None` detects a budget, and then always runs at least one
-                contig.
+            max_mem: Whole-process peak-memory budget (int or e.g. `"64GiB"`).
+                It sets how many tiles are converted in one pass (and, if
+                needed, how many contigs run at once). A value under what one
+                tile needs is refused with an `InsufficientMemory` error.
+                Memory-mapped pages of SVAR2 field files are not counted.
+                `None` uses at most 16 GiB and a quarter of the available
+                memory, and is never refused.
             tuning: Explicit scheduling knobs (see `Tuning`):
-                `concurrent_chroms`, `dense_cap`, `merge_threads` and
-                `sample_interval` apply. An explicit `concurrent_chroms` is
-                honoured, or refused with an `InsufficientMemory` error if it
-                does not fit `max_mem`.
+                `concurrent_chroms` and `sample_interval` apply. An explicit
+                `concurrent_chroms` forces that many contigs at once, or is
+                refused with an `InsufficientMemory` error if they do not fit
+                `max_mem`. `dense_cap` and `merge_threads` have no effect here
+                (they apply only when `tile_size > 2**30`).
         """
         from genoray._sample_select import _normalize_samples
 
