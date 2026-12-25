@@ -820,6 +820,102 @@ class SparseVar3:
         reader.dense_slab(pos, out, haps, al, layout)
         return out
 
+    def decode_pairs(
+        self,
+        contig: str,
+        regions: Iterable[tuple[int, int]] | np.ndarray,
+        samples: Sequence[str | int] | np.ndarray | None = None,
+        *,
+        haplotypes: Sequence[int] | np.ndarray | None = None,
+        missing: bool = False,
+        regions_overlap: Literal["variant", "pos"] = "variant",
+    ) -> Ragged | tuple[Ragged, Ragged]:
+        """`decode` for sparse `(region, sample)` pairs instead of `R x S`.
+
+        Region `i` is decoded for `samples[i]` only (or for the haplotypes
+        `haplotypes[i]`). Row `i` equals `decode(contig, [regions[i]],
+        samples=[samples[i]])[0, 0]`, so repeat a region to pair it with
+        several samples. Pairs may be in any order: they are read in file
+        order, each chunk once, and returned in the order given. Pass numpy
+        arrays for large queries; they are not converted to Python objects.
+
+        Args:
+            contig: Contig name; `chr1`/`1` spellings are interchangeable.
+            regions: `R` 0-based half-open `(start, end)` pairs, or an
+                `(R, 2)` integer array; bounds as in `decode`.
+            samples: `R` sample names or indices, one per region. Exactly one
+                of `samples` and `haplotypes` is required.
+            haplotypes: Flat haplotype indices `sample_index * ploidy +
+                ploid`, shape `(R,)` or `(R, H)`: `H` haplotypes for each
+                region. Unlike `decode`, `(sample, ploid)` pairs are not
+                accepted: an `(R, 2)` array is two haplotypes per region.
+            missing: As `decode`: also return the no-calls.
+            regions_overlap: As `decode`.
+
+        Returns:
+            A record `Ragged` with the fields of `decode`, shape
+            `(R, ploidy, None)` for `samples`, `(R, None)` or `(R, H, None)`
+            for `haplotypes`; with `missing=True`, `(calls, missing)`.
+
+        Raises:
+            MissingnessUnknownError: if `missing` and the store's
+                `missingness` is `"unknown"`.
+            ValueError: if a region has `end < start`, the lengths differ, a
+                contig, sample or haplotype is unknown, or not exactly one of
+                `samples` and `haplotypes` is given.
+        """
+        if missing:
+            self._require_recorded("decode_pairs(missing=True)")
+        _check_overlap(regions_overlap)
+        if (samples is None) == (haplotypes is None):
+            raise ValueError("pass exactly one of samples and haplotypes")
+        starts, ends = _region_arrays(regions)
+        if samples is not None:
+            idx = self._sample_index_array(samples)
+            haps = idx[:, None] * self.ploidy + np.arange(self.ploidy)
+        else:
+            haps = _int_array(haplotypes, "haplotypes", self.n_samples * self.ploidy)
+            if haps.ndim not in (1, 2):
+                raise ValueError(
+                    f"haplotypes must have shape (R,) or (R, H); got shape {haps.shape}"
+                )
+        if len(haps) != len(starts):
+            what = "samples" if samples is not None else "haplotypes"
+            raise ValueError(
+                f"{what} must have one entry per region: got {len(haps)} for "
+                f"{len(starts)} regions"
+            )
+        d = self._reader(contig).decode_cells(
+            starts,
+            ends,
+            haps.astype(np.uint32).reshape(-1),
+            1 if haps.ndim == 1 else haps.shape[1],
+            missing,
+            self._field_idx,
+            regions_overlap,
+        )
+        shape = (*haps.shape, None)
+        calls = self._to_ragged(d, "", shape)
+        if not missing:
+            return calls
+        return calls, self._to_ragged(d, "m_", shape)
+
+    def _sample_index_array(self, samples: Any) -> np.ndarray:
+        """`_sample_indices` as a 1-D int64 array; each distinct name is looked up once."""
+        a = samples if isinstance(samples, np.ndarray) else np.asarray(samples)
+        if a.ndim != 1:
+            raise ValueError(f"samples must be 1-D; got shape {a.shape}")
+        if a.dtype.kind in "iu":
+            return _int_array(a, "samples", self.n_samples)
+        if a.dtype.kind == "U" and (
+            isinstance(samples, np.ndarray) or all(isinstance(s, str) for s in samples)
+        ):
+            names, inverse = np.unique(a, return_inverse=True)
+            found = np.array(self._sample_indices(names.tolist()), dtype=np.int64)
+            return found[inverse.reshape(-1)]
+        # Mixed names and indices, object arrays, or empty.
+        return np.array(self._sample_indices(list(samples)), dtype=np.int64)
+
     def _decode_pairs(
         self,
         contig: str,
@@ -2260,6 +2356,38 @@ def _validate_regions(regions: Iterable[tuple[int, int]]) -> list[tuple[int, int
     than raising `OverflowError` at the Rust boundary.
     """
     return [(min(s, _U32_MAX), min(e, _U32_MAX)) for s, e in clamp_regions(regions)]
+
+
+def _int_array(x: Any, what: str, n: int) -> np.ndarray:
+    """`x` as an int64 array of indices in `[0, n)`."""
+    a = np.asarray(x)
+    if a.size == 0:
+        return a.astype(np.int64)
+    if a.dtype.kind not in "iu":
+        raise ValueError(f"{what} must be integers; got dtype {a.dtype}")
+    if a.min() < 0 or a.max() >= n:
+        bad = a[(a < 0) | (a >= n)][0]
+        raise ValueError(f"{what}: index {bad} out of range [0, {n})")
+    return a.astype(np.int64)
+
+
+def _region_arrays(regions: Any) -> tuple[np.ndarray, np.ndarray]:
+    """`_validate_regions` as `uint32` `(starts, ends)`; integer arrays are vectorized."""
+    if isinstance(regions, np.ndarray) and regions.dtype.kind in "iu":
+        if regions.ndim != 2 or regions.shape[1] != 2:
+            raise ValueError(f"regions must have shape (R, 2); got {regions.shape}")
+        reg = regions
+        bad = np.flatnonzero(reg[:, 1] < reg[:, 0])
+        if len(bad):
+            s, e = reg[bad[0]].tolist()
+            raise ValueError(f"Invalid region ({s}, {e}): end must be >= start.")
+        # Bounds first: clipping to 2**32 - 1 overflows narrower dtypes.
+        if reg.dtype.itemsize < 8:
+            reg = reg.astype(np.int64)
+        reg = np.clip(reg, 0, _U32_MAX)
+    else:
+        reg = np.array(_validate_regions(regions), dtype=np.int64).reshape(-1, 2)
+    return reg[:, 0].astype(np.uint32), reg[:, 1].astype(np.uint32)
 
 
 def _resolve_contigs(

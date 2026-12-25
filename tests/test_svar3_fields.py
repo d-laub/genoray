@@ -97,6 +97,24 @@ def test_fields_default_none_and_unknown_raises(tmp_path: Path, bial_vcf: Path):
     assert "DS" in plain.with_fields(["DS"]).decode("chr1", [(0, 10)]).fields
 
 
+def test_decode_pairs_carries_fields(tmp_path: Path, bial_vcf: Path):
+    SparseVar3.from_vcf(
+        tmp_path / "s.svar3", bial_vcf, tile_size=16, format_fields=["DS"]
+    )
+    sv3 = SparseVar3(tmp_path / "s.svar3", fields=["DS"])
+    # Later tile first, so the pairs are read in another order than given.
+    regions = [(81_262, 81_300), (81_000, 82_000), (81_000, 81_263)]
+    samples = [1, 0, 1]
+    got = _rows(sv3.decode_pairs("chr1", regions, samples), ["DS"])
+    want = [
+        cell
+        for r, s in zip(regions, samples)
+        for cell in _rows(sv3.decode("chr1", [r], samples=[s]), ["DS"])
+    ]
+    assert any(want)
+    assert got == want
+
+
 def test_missing_output_has_no_fields(tmp_path: Path, bial_vcf: Path):
     SparseVar3.from_vcf(
         tmp_path / "s.svar3", bial_vcf, tile_size=16, format_fields=["DS"]

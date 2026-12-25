@@ -744,7 +744,6 @@ impl CallsCsr {
     /// [`Self::concat`] into columns allocated once (zeroed lazily by the
     /// OS) and filled by every part in parallel, each into its own slices.
     fn concat_par(parts: Vec<CallsCsr>, n_cells: usize) -> Self {
-        let n_fields = parts.first().map_or(0, |p| p.fields.len());
         let sizes: Vec<usize> = parts
             .first()
             .map(|p| p.fields.iter().map(|&(w, _)| w).collect())
@@ -763,60 +762,11 @@ impl CallsCsr {
             parts.iter().map(|p| p.offsets.len() - 1).sum::<usize>(),
             n_cells
         );
-        // Each part's slices of every column, after the shared first entry
-        // of the offset columns.
-        struct Dst<'a> {
-            cell_base: i64,
-            byte_base: i64,
-            offsets: &'a mut [i64],
-            pos: &'a mut [i32],
-            ilen: &'a mut [i32],
-            allele_offsets: &'a mut [i64],
-            alleles: &'a mut [u8],
-            fields: Vec<&'a mut [u8]>,
-        }
-        let mut dsts: Vec<Dst> = Vec::with_capacity(parts.len());
-        {
-            let mut offsets = &mut out.offsets[1..];
-            let mut pos = &mut out.pos[..];
-            let mut ilen = &mut out.ilen[..];
-            let mut aoff = &mut out.allele_offsets[1..];
-            let mut alleles = &mut out.alleles[..];
-            let mut fields: Vec<&mut [u8]> =
-                out.fields.iter_mut().map(|(_, v)| &mut v[..]).collect();
-            let (mut cb, mut bb) = (0i64, 0i64);
-            for p in &parts {
-                let (nc, nb, ncell) = (p.pos.len(), p.alleles.len(), p.offsets.len() - 1);
-                let (o, r) = std::mem::take(&mut offsets).split_at_mut(ncell);
-                offsets = r;
-                let (ps, r) = std::mem::take(&mut pos).split_at_mut(nc);
-                pos = r;
-                let (il, r) = std::mem::take(&mut ilen).split_at_mut(nc);
-                ilen = r;
-                let (ao, r) = std::mem::take(&mut aoff).split_at_mut(nc);
-                aoff = r;
-                let (al, r) = std::mem::take(&mut alleles).split_at_mut(nb);
-                alleles = r;
-                let mut fs = Vec::with_capacity(n_fields);
-                for (f, w) in fields.iter_mut().zip(&sizes) {
-                    let (x, r) = std::mem::take(f).split_at_mut(nc * w);
-                    *f = r;
-                    fs.push(x);
-                }
-                dsts.push(Dst {
-                    cell_base: cb,
-                    byte_base: bb,
-                    offsets: o,
-                    pos: ps,
-                    ilen: il,
-                    allele_offsets: ao,
-                    alleles: al,
-                    fields: fs,
-                });
-                cb += nc as i64;
-                bb += nb as i64;
-            }
-        }
+        let dsts = out.split_mut(
+            parts
+                .iter()
+                .map(|p| (p.offsets.len() - 1, p.pos.len(), p.alleles.len())),
+        );
         let fill = |(d, p): (Dst, &CallsCsr)| {
             for (o, &x) in d.offsets.iter_mut().zip(&p.offsets[1..]) {
                 *o = x + d.cell_base;
@@ -832,6 +782,114 @@ impl CallsCsr {
             }
         };
         dsts.into_par_iter().zip(parts.par_iter()).for_each(fill);
+        out
+    }
+
+    /// Split pre-sized columns into consecutive runs of `(cells, calls,
+    /// allele bytes)`, each with its own slices of every column (after the
+    /// shared first entry of the offset columns).
+    fn split_mut(&mut self, runs: impl Iterator<Item = (usize, usize, usize)>) -> Vec<Dst<'_>> {
+        let mut offsets = &mut self.offsets[1..];
+        let mut pos = &mut self.pos[..];
+        let mut ilen = &mut self.ilen[..];
+        let mut aoff = &mut self.allele_offsets[1..];
+        let mut alleles = &mut self.alleles[..];
+        let mut fields: Vec<(usize, &mut [u8])> = self
+            .fields
+            .iter_mut()
+            .map(|(w, v)| (*w, &mut v[..]))
+            .collect();
+        let (mut cell_base, mut byte_base) = (0i64, 0i64);
+        runs.map(|(n_cells, n_calls, n_bytes)| {
+            let d = Dst {
+                cell_base,
+                byte_base,
+                offsets: take_front(&mut offsets, n_cells),
+                pos: take_front(&mut pos, n_calls),
+                ilen: take_front(&mut ilen, n_calls),
+                allele_offsets: take_front(&mut aoff, n_calls),
+                alleles: take_front(&mut alleles, n_bytes),
+                fields: fields
+                    .iter_mut()
+                    .map(|(w, f)| take_front(f, n_calls * *w))
+                    .collect(),
+            };
+            cell_base += n_calls as i64;
+            byte_base += n_bytes as i64;
+            d
+        })
+        .collect()
+    }
+
+    /// Reorder cells: `parts` hold `order.len()` cells, `per_part` each (the
+    /// last may be short), and their `k`-th cell overall becomes cell
+    /// `order[k]` of the result. `order` is a permutation.
+    fn gather(parts: &[CallsCsr], order: &[u32], per_part: usize) -> Self {
+        let n = order.len();
+        let mut rank = vec![0u32; n];
+        for (k, &i) in order.iter().enumerate() {
+            rank[i as usize] = k as u32;
+        }
+        // Where cell `i` lies: its part and its calls there.
+        let src = |i: usize| {
+            let k = rank[i] as usize;
+            let (p, c) = (&parts[k / per_part], k % per_part);
+            (p, p.offsets[c] as usize..p.offsets[c + 1] as usize)
+        };
+        let bytes = |p: &CallsCsr, r: &Range<usize>| {
+            p.allele_offsets[r.start] as usize..p.allele_offsets[r.end] as usize
+        };
+        let runs: Vec<(usize, usize, usize)> = (0..n.div_ceil(per_part))
+            .into_par_iter()
+            .map(|t| {
+                let cells = t * per_part..((t + 1) * per_part).min(n);
+                cells.fold((0, 0, 0), |(nc, calls, nb), i| {
+                    let (p, r) = src(i);
+                    (nc + 1, calls + r.len(), nb + bytes(p, &r).len())
+                })
+            })
+            .collect();
+        let n_calls: usize = runs.iter().map(|r| r.1).sum();
+        let mut out = CallsCsr {
+            offsets: vec![0; n + 1],
+            pos: vec![0; n_calls],
+            ilen: vec![0; n_calls],
+            allele_offsets: vec![0; n_calls + 1],
+            alleles: vec![0; runs.iter().map(|r| r.2).sum()],
+            fields: parts.first().map_or(Vec::new(), |p| {
+                p.fields
+                    .iter()
+                    .map(|&(w, _)| (w, vec![0; n_calls * w]))
+                    .collect()
+            }),
+        };
+        out.split_mut(runs.into_iter())
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(t, mut d)| {
+                let (mut at, mut byte_at) = (0usize, 0usize);
+                for c in 0..d.offsets.len() {
+                    let (p, r) = src(t * per_part + c);
+                    let b = bytes(p, &r);
+                    let to = at..at + r.len();
+                    d.pos[to.clone()].copy_from_slice(&p.pos[r.clone()]);
+                    d.ilen[to.clone()].copy_from_slice(&p.ilen[r.clone()]);
+                    let shift = d.byte_base + byte_at as i64 - b.start as i64;
+                    for (o, &x) in d.allele_offsets[to.clone()]
+                        .iter_mut()
+                        .zip(&p.allele_offsets[r.start + 1..r.end + 1])
+                    {
+                        *o = x + shift;
+                    }
+                    for (o, (w, v)) in d.fields.iter_mut().zip(&p.fields) {
+                        o[to.start * w..to.end * w].copy_from_slice(&v[r.start * w..r.end * w]);
+                    }
+                    d.alleles[byte_at..byte_at + b.len()].copy_from_slice(&p.alleles[b.clone()]);
+                    at = to.end;
+                    byte_at += b.len();
+                    d.offsets[c] = d.cell_base + at as i64;
+                }
+            });
         out
     }
 
@@ -866,6 +924,27 @@ impl CallsCsr {
         }
         out
     }
+}
+
+/// One task's slices of a [`CallsCsr`] being filled in parallel
+/// ([`CallsCsr::split_mut`]).
+struct Dst<'a> {
+    /// Calls and allele bytes before this run.
+    cell_base: i64,
+    byte_base: i64,
+    offsets: &'a mut [i64],
+    pos: &'a mut [i32],
+    ilen: &'a mut [i32],
+    allele_offsets: &'a mut [i64],
+    alleles: &'a mut [u8],
+    fields: Vec<&'a mut [u8]>,
+}
+
+/// Remove and return the first `n` elements of `s`.
+fn take_front<'a, T>(s: &mut &'a mut [T], n: usize) -> &'a mut [T] {
+    let (front, rest) = std::mem::take(s).split_at_mut(n);
+    *s = rest;
+    front
 }
 
 /// Output size from which [`CallsCsr::concat`] copies parts in parallel.
@@ -2657,6 +2736,70 @@ impl ContigReader3 {
         fields: &[usize],
         overlap: Overlap,
     ) -> Result<BatchOut3, ReadError> {
+        let (parts, _) = self.query_parts(cells, regions, want_missing, fields, overlap)?;
+        let (calls, missing): (Vec<CallsCsr>, Vec<CallsCsr>) =
+            parts.into_iter().map(|p| (p.calls, p.missing)).unzip();
+        Ok(BatchOut3 {
+            calls: CallsCsr::concat(calls, cells.len()),
+            missing: CallsCsr::concat(missing, cells.len()),
+        })
+    }
+
+    /// [`Self::query_batch_overlap`] for cells in any order: reads them in
+    /// [`Self::file_order`], so cells sharing a chunk are read together and
+    /// each chunk is visited once, then puts the results in `cells` order.
+    /// The output is identical to [`Self::query_batch_overlap`]'s.
+    pub fn query_batch_sorted(
+        &self,
+        cells: &[(u32, u32)],
+        regions: &[(u32, u32)],
+        want_missing: bool,
+        fields: &[usize],
+        overlap: Overlap,
+    ) -> Result<BatchOut3, ReadError> {
+        let order = self.file_order(cells, regions);
+        if order.is_sorted() {
+            return self.query_batch_overlap(cells, regions, want_missing, fields, overlap);
+        }
+        let sorted: Vec<(u32, u32)> = order.iter().map(|&i| cells[i as usize]).collect();
+        let (parts, per_part) =
+            self.query_parts(&sorted, regions, want_missing, fields, overlap)?;
+        let (calls, missing): (Vec<CallsCsr>, Vec<CallsCsr>) =
+            parts.into_iter().map(|p| (p.calls, p.missing)).unzip();
+        Ok(BatchOut3 {
+            calls: CallsCsr::gather(&calls, &order, per_part),
+            missing: CallsCsr::gather(&missing, &order, per_part),
+        })
+    }
+
+    /// Indices of `cells` in `chunks.bin` file order: chunk rows are
+    /// block-major (`row = block_row_start[b] + t`), so by (block, tile of
+    /// the region start, hap, index).
+    fn file_order(&self, cells: &[(u32, u32)], regions: &[(u32, u32)]) -> Vec<u32> {
+        let t_size = self.tile_size;
+        let mut keyed: Vec<(u64, u32, u32)> = cells
+            .par_iter()
+            .enumerate()
+            .map(|(i, &(r, h))| {
+                let t = regions[r as usize].0 / t_size;
+                let b = self.locate(h).0 as u64;
+                ((b << 32) | t as u64, h, i as u32)
+            })
+            .collect();
+        keyed.par_sort_unstable();
+        keyed.into_iter().map(|(_, _, i)| i).collect()
+    }
+
+    /// Query `cells` in order as consecutive parts of the returned number of
+    /// cells (the last may be short).
+    fn query_parts(
+        &self,
+        cells: &[(u32, u32)],
+        regions: &[(u32, u32)],
+        want_missing: bool,
+        fields: &[usize],
+        overlap: Overlap,
+    ) -> Result<(Vec<BatchOut3>, usize), ReadError> {
         let how = How {
             want_missing,
             overlap,
@@ -2687,12 +2830,7 @@ impl ContigReader3 {
                 Ok(part)
             })
             .collect::<Result<_, _>>()?;
-        let (calls, missing): (Vec<CallsCsr>, Vec<CallsCsr>) =
-            parts.into_iter().map(|p| (p.calls, p.missing)).unzip();
-        Ok(BatchOut3 {
-            calls: CallsCsr::concat(calls, cells.len()),
-            missing: CallsCsr::concat(missing, cells.len()),
-        })
+        Ok((parts, per_task))
     }
 }
 
@@ -3259,20 +3397,7 @@ impl ContigReader3 {
         let n = cells.len();
         self.prefetch_batch(cells, regions);
         let order: Vec<u32> = if q.sort_cells {
-            let t_size = self.tile_size;
-            // chunks.bin file order: chunk rows are block-major (`row =
-            // block_row_start[b] + t`), so sort by (block, tile, hap).
-            let mut keyed: Vec<(u64, u32, u32)> = cells
-                .par_iter()
-                .enumerate()
-                .map(|(i, &(r, h))| {
-                    let t = regions[r as usize].0 / t_size;
-                    let b = self.locate(h).0 as u64;
-                    ((b << 32) | t as u64, h, i as u32)
-                })
-                .collect();
-            keyed.par_sort_unstable();
-            keyed.into_iter().map(|(_, _, i)| i).collect()
+            self.file_order(cells, regions)
         } else {
             (0..n as u32).collect()
         };

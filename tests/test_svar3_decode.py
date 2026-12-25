@@ -192,6 +192,73 @@ def test_decode_pairs_matches_decode(sv3: SparseVar3):
     assert _cells(plain) == pc
 
 
+def test_public_decode_pairs_matches_decode(sv3: SparseVar3):
+    """Unsorted, repeated pairs come back in caller order, for every input form."""
+    regions = [(81_262, 81_263), (81_000, 82_000), (0, 81_300), (81_000, 82_000)]
+    names = ["sample2", "sample1", "sample2", "sample2"]
+    idx = [1, 0, 1, 1]
+    for ov in ("variant", "pos"):
+        want_c, want_m = [], []
+        for r, name in zip(regions, names):
+            c, m = sv3.decode(
+                "chr1", [r], samples=[name], missing=True, regions_overlap=ov
+            )
+            want_c += _cells(c)
+            want_m += _cells(m)
+        assert any(want_c)
+        for reg in (regions, np.array(regions), np.array(regions, np.int32)):
+            for s in (
+                names,
+                np.array(names),
+                np.array(names, object),
+                idx,
+                np.array(idx),
+            ):
+                c, m = sv3.decode_pairs(
+                    "chr1", reg, s, missing=True, regions_overlap=ov
+                )
+                assert c.shape == m.shape == (4, 2, None)
+                assert _cells(c) == want_c
+                assert _cells(m) == want_m
+        haps = np.array(idx)[:, None] * 2 + np.array([0, 1])
+        two = sv3.decode_pairs("chr1", regions, haplotypes=haps, regions_overlap=ov)
+        assert two.shape == (4, 2, None)
+        assert _cells(two) == want_c
+        one = sv3.decode_pairs(
+            "chr1", regions, haplotypes=haps[:, 1], regions_overlap=ov
+        )
+        assert one.shape == (4, None)
+        assert _cells(one) == want_c[1::2]
+
+
+def test_decode_pairs_empty(sv3: SparseVar3):
+    assert sv3.decode_pairs("chr1", [], []).shape == (0, 2, None)
+    none = sv3.decode_pairs(
+        "chr1", np.array([[0, 100_000]]), haplotypes=np.empty((1, 0), np.int64)
+    )
+    assert none.shape == (1, 0, None)
+
+
+@pytest.mark.parametrize(
+    ("regions", "kw", "match"),
+    [
+        ([(0, 1)], {}, "exactly one"),
+        ([(0, 1)], dict(samples=[0], haplotypes=[0]), "exactly one"),
+        ([(0, 1)], dict(samples=[0, 1]), "one entry per region"),
+        ([(0, 1)], dict(samples=[2]), "out of range"),
+        ([(0, 1)], dict(samples=["nope"]), "not found"),
+        ([(0, 1)], dict(haplotypes=[4]), "out of range"),
+        ([(0, 1)], dict(haplotypes=[-1]), "out of range"),
+        ([(0, 1)], dict(haplotypes=[0.5]), "integers"),
+        (np.array([[5, 1]]), dict(samples=[0]), "end must be >= start"),
+        (np.array([5, 1]), dict(samples=[0, 0]), "shape"),
+    ],
+)
+def test_decode_pairs_rejects(sv3: SparseVar3, regions, kw, match):
+    with pytest.raises(ValueError, match=match):
+        sv3.decode_pairs("chr1", regions, **kw)
+
+
 def test_unknown_contig_message(sv3: SparseVar3):
     with pytest.raises(ValueError, match="not found in store"):
         sv3.decode("chrZ", [(0, 10)])

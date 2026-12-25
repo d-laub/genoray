@@ -248,6 +248,21 @@ proptest! {
             prop_assert_eq!(&batch_cell(&batch, i, false), c);
             prop_assert_eq!(&batch_cell(&batch, i, true), m);
         }
+        // Reading in file order changes nothing, whatever the caller's order.
+        let shuffled: Vec<(u32, u32)> = (0..cells.len())
+            .rev()
+            .step_by(2)
+            .chain((0..cells.len()).step_by(3))
+            .map(|i| cells[i])
+            .collect();
+        for missing in [false, true] {
+            for overlap in [Overlap::Variant, Overlap::Pos] {
+                prop_assert_eq!(
+                    reader.query_batch_sorted(&shuffled, &regions, missing, &[], overlap).unwrap(),
+                    reader.query_batch_overlap(&shuffled, &regions, missing, &[], overlap).unwrap()
+                );
+            }
+        }
         // want_missing = false leaves the missing CSR empty.
         let batch = reader.query_batch(&cells, &regions, false).unwrap();
         prop_assert!(batch.missing.pos.is_empty());

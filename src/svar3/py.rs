@@ -1404,6 +1404,7 @@ fn csr_into_dict<'py>(
 }
 
 impl PyContigReader3 {
+    #[allow(clippy::too_many_arguments)]
     fn run<'py>(
         &self,
         py: Python<'py>,
@@ -1412,6 +1413,7 @@ impl PyContigReader3 {
         missing: bool,
         fields: Vec<usize>,
         overlap: Overlap,
+        sort_cells: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         if missing && self.missingness != Missingness::Recorded {
             return Err(missingness_unknown(
@@ -1429,8 +1431,13 @@ impl PyContigReader3 {
         let out = py
             .detach(|| {
                 guard(|| {
-                    self.inner
-                        .query_batch_overlap(&cells, &regions, missing, &fields, overlap)
+                    if sort_cells {
+                        self.inner
+                            .query_batch_sorted(&cells, &regions, missing, &fields, overlap)
+                    } else {
+                        self.inner
+                            .query_batch_overlap(&cells, &regions, missing, &fields, overlap)
+                    }
                 })
             })?
             .map_err(read_err)?;
@@ -1700,7 +1707,7 @@ impl PyContigReader3 {
     ) -> PyResult<Bound<'py, PyDict>> {
         let overlap = parse_overlap(overlap)?;
         let cells = self.cells(regions.len(), haps)?;
-        self.run(py, cells, regions, missing, fields, overlap)
+        self.run(py, cells, regions, missing, fields, overlap, false)
     }
 
     /// GVL-clipped length change (`ContigReader3::region_ilen`) of every
@@ -1893,7 +1900,48 @@ impl PyContigReader3 {
         fields: Vec<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (cells, regions) = self.pair_cells(starts, ends, samples)?;
-        self.run(py, cells, regions, missing, fields, Overlap::Variant)
+        self.run(py, cells, regions, missing, fields, Overlap::Variant, false)
+    }
+
+    /// Sparse `(region, hap)` cells: `haps` holds `width` haps per region,
+    /// row-major, and cell `i * width + j` is `haps[i * width + j]` against
+    /// region `i`. Cells are read in file order unless `sort_cells` is false;
+    /// the output is the same either way. `fields` as in `decode_batch`.
+    #[pyo3(signature = (starts, ends, haps, width, missing, fields, overlap="variant", sort_cells=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_cells<'py>(
+        &self,
+        py: Python<'py>,
+        starts: PyReadonlyArray1<'py, u32>,
+        ends: PyReadonlyArray1<'py, u32>,
+        haps: PyReadonlyArray1<'py, u32>,
+        width: usize,
+        missing: bool,
+        fields: Vec<usize>,
+        overlap: &str,
+        sort_cells: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let overlap = parse_overlap(overlap)?;
+        let (starts, ends, haps) = (starts.as_array(), ends.as_array(), haps.as_array());
+        if starts.len() != ends.len() || Some(haps.len()) != starts.len().checked_mul(width) {
+            return Err(PyValueError::new_err(
+                "starts and ends must have the same length R, and haps R * width",
+            ));
+        }
+        if u32::try_from(haps.len()).is_err() {
+            return Err(PyValueError::new_err(format!(
+                "{} (region, haplotype) cells exceed the 2**32 - 1 of one call; \
+                 split the query",
+                haps.len()
+            )));
+        }
+        let mut cells = Vec::with_capacity(haps.len());
+        for (i, &h) in haps.iter().enumerate() {
+            self.check_hap(h)?;
+            cells.push(((i / width) as u32, h));
+        }
+        let regions = starts.iter().copied().zip(ends.iter().copied()).collect();
+        self.run(py, cells, regions, missing, fields, overlap, sort_cells)
     }
 
     /// `region_ilen_batch` over `(region i, sample i)` pairs, as
