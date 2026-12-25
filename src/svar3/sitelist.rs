@@ -58,6 +58,7 @@
 //! as key 0, so corrupt rows give wrong answers, not a crash (as the raw
 //! columns they replace did).
 
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use rayon::prelude::*;
@@ -127,60 +128,217 @@ fn bit_width(v: u32) -> u32 {
 
 // --------------------------------------------------------------------- writer
 
+/// Rows encoded in parallel between two writes (a multiple of
+/// [`ROWS_PER_BLOCK`]).
+const BATCH_ROWS: usize = 8192 * ROWS_PER_BLOCK;
+/// Rows of one parallel task.
+const TASK_ROWS: usize = 256 * ROWS_PER_BLOCK;
+
+/// One task's blocks: each block's head (without `word_off`) and word count,
+/// and the blocks' words as file bytes.
+struct Blocks {
+    heads: Vec<([u8; HEAD - 4], u32)>,
+    bytes: Vec<u8>,
+}
+
+fn encode_blocks(pos: &[u32], key: &[u32], dict: &[u32]) -> Blocks {
+    let mut out = Blocks {
+        heads: Vec::with_capacity(pos.len().div_ceil(ROWS_PER_BLOCK)),
+        bytes: Vec::new(),
+    };
+    for (bp, bk) in pos.chunks(ROWS_PER_BLOCK).zip(key.chunks(ROWS_PER_BLOCK)) {
+        let (head, words) = encode_block(bp, bk, dict);
+        out.heads
+            .push((head.try_into().unwrap(), words.len() as u32));
+        for w in words {
+            out.bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+/// Streams one list to `out`: the header and dictionary, a gap for the block
+/// heads, then the block data; [`Self::finish`] fills in the heads and the
+/// word count.
+struct ListWriter<'a, W> {
+    out: &'a mut W,
+    dict: &'a [u32],
+    n_rows: u32,
+    /// Where the list and its heads start in `out`.
+    start: u64,
+    heads_at: u64,
+    heads: Vec<u8>,
+    n_words: u64,
+    rows: u64,
+    last: Option<(u32, u32)>,
+}
+
+impl<'a, W: Write + Seek> ListWriter<'a, W> {
+    fn new(n_rows: u32, dict: &'a [u32], out: &'a mut W) -> io::Result<Self> {
+        let n_dict = u32::try_from(dict.len()).map_err(|_| invalid("site list dictionary"))?;
+        if n_dict > n_rows || (n_rows > 0) != (n_dict > 0) {
+            return Err(invalid("site list row and dictionary counts disagree"));
+        }
+        let n_blocks = (n_rows as usize).div_ceil(ROWS_PER_BLOCK);
+        let start = out.stream_position()?;
+        let mut head = Vec::with_capacity(HEADER + (4 * dict.len()).next_multiple_of(8));
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&VERSION.to_le_bytes());
+        head.extend_from_slice(&0u16.to_le_bytes()); // flags
+        head.extend_from_slice(&n_rows.to_le_bytes());
+        head.extend_from_slice(&n_dict.to_le_bytes());
+        head.extend_from_slice(&(n_blocks as u32).to_le_bytes());
+        head.extend_from_slice(&0u64.to_le_bytes()); // n_words, patched
+        for d in dict {
+            head.extend_from_slice(&d.to_le_bytes());
+        }
+        head.resize(head.len().next_multiple_of(8), 0);
+        out.write_all(&head)?;
+        let heads_at = start + head.len() as u64;
+        io::copy(&mut io::repeat(0).take((HEAD * n_blocks) as u64), out)?;
+        Ok(Self {
+            out,
+            dict,
+            n_rows,
+            start,
+            heads_at,
+            heads: Vec::with_capacity(HEAD * n_blocks),
+            n_words: 0,
+            rows: 0,
+            last: None,
+        })
+    }
+
+    /// Append rows, sorted by `(pos, key)` after those before. Every call but
+    /// the last takes whole blocks.
+    fn push(&mut self, pos: &[u32], key: &[u32]) -> io::Result<()> {
+        assert_eq!(pos.len(), key.len(), "pos/key length mismatch");
+        if pos.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(self.rows.is_multiple_of(ROWS_PER_BLOCK as u64));
+        if self.rows + pos.len() as u64 > self.n_rows as u64 {
+            return Err(invalid("site list has more rows than declared"));
+        }
+        debug_assert!(
+            self.last
+                .into_iter()
+                .chain(pos.iter().copied().zip(key.iter().copied()))
+                .is_sorted(),
+            "site list not sorted by (pos, key)"
+        );
+        self.last = Some((pos[pos.len() - 1], key[key.len() - 1]));
+        self.rows += pos.len() as u64;
+        let dict = self.dict;
+        for (pos, key) in pos.chunks(BATCH_ROWS).zip(key.chunks(BATCH_ROWS)) {
+            // Blocks are independent and word-aligned: encode them in
+            // parallel and write them in order; each block's `word_off` is
+            // the words before it.
+            let parts: Vec<Blocks> = pos
+                .par_chunks(TASK_ROWS)
+                .zip(key.par_chunks(TASK_ROWS))
+                .map(|(p, k)| encode_blocks(p, k, dict))
+                .collect();
+            for part in parts {
+                for (head, n_words) in part.heads {
+                    let word_off = u32::try_from(self.n_words)
+                        .map_err(|_| invalid("site list exceeds u32 words"))?;
+                    self.heads.extend_from_slice(&head[..4]);
+                    self.heads.extend_from_slice(&word_off.to_le_bytes());
+                    self.heads.extend_from_slice(&head[4..]);
+                    self.n_words += n_words as u64;
+                }
+                self.out.write_all(&part.bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill in the heads and the word count; `out` is left at the list's end.
+    fn finish(self) -> io::Result<()> {
+        if self.rows != self.n_rows as u64 {
+            return Err(invalid("site list has fewer rows than declared"));
+        }
+        let end = self.out.stream_position()?;
+        self.out.seek(SeekFrom::Start(self.heads_at))?;
+        self.out.write_all(&self.heads)?;
+        self.out.seek(SeekFrom::Start(self.start + 24))?;
+        self.out.write_all(&self.n_words.to_le_bytes())?;
+        self.out.seek(SeekFrom::Start(end))?;
+        Ok(())
+    }
+}
+
+/// Write the site list of `n_rows` rows to `out`, from its current position,
+/// taking the rows in batches: `next` fills the (empty) `pos` / `key` vectors
+/// with the next rows, of any number, and returns `false` on the call after
+/// which none remain (rows filled by that call are still taken). Rows are
+/// sorted by `(pos, key)` across batches and `dict` is their distinct keys,
+/// ascending. `out` is left at the list's end; it is not flushed.
+///
+/// A row count other than `n_rows`, or block data over `u32::MAX` words, is
+/// [`io::ErrorKind::InvalidInput`]. Panics if a key is not in `dict`.
+///
+/// Peak memory, besides `dict` and the caller's batch: the block heads (16 B
+/// per 128 rows), a copy of the current batch plus under 128 carried rows
+/// (8 B per row), and the encoded words of at most 2^20 rows.
+pub fn encode_to<W: Write + Seek>(
+    n_rows: u32,
+    dict: &[u32],
+    mut next: impl FnMut(&mut Vec<u32>, &mut Vec<u32>) -> io::Result<bool>,
+    out: &mut W,
+) -> io::Result<()> {
+    let mut list = ListWriter::new(n_rows, dict, out)?;
+    // Rows not yet written, and the batch being filled.
+    let (mut pos, mut key) = (Vec::new(), Vec::new());
+    let (mut more_pos, mut more_key) = (Vec::new(), Vec::new());
+    loop {
+        let more = next(&mut more_pos, &mut more_key)?;
+        if more_pos.len() != more_key.len() {
+            return Err(invalid("pos/key length mismatch"));
+        }
+        if pos.is_empty() {
+            std::mem::swap(&mut pos, &mut more_pos);
+            std::mem::swap(&mut key, &mut more_key);
+        } else {
+            pos.append(&mut more_pos);
+            key.append(&mut more_key);
+        }
+        let n = if more {
+            pos.len() / ROWS_PER_BLOCK * ROWS_PER_BLOCK
+        } else {
+            pos.len()
+        };
+        list.push(&pos[..n], &key[..n])?;
+        pos.drain(..n);
+        key.drain(..n);
+        if !more {
+            return list.finish();
+        }
+    }
+}
+
 /// Serialize one class's site list. `pos` / `key` are parallel and sorted
 /// by `(pos, key)`.
 pub fn encode(pos: &[u32], key: &[u32]) -> Vec<u8> {
     assert_eq!(pos.len(), key.len(), "pos/key length mismatch");
     let n = u32::try_from(pos.len()).expect("site list exceeds u32 rows");
-    debug_assert!(
-        pos.iter()
-            .zip(key)
-            .zip(pos.iter().zip(key).skip(1))
-            .all(|(a, b)| a <= b),
-        "site list not sorted by (pos, key)"
-    );
     let mut dict: Vec<u32> = key.to_vec();
     dict.sort_unstable();
     dict.dedup();
-    let n_blocks = pos.len().div_ceil(ROWS_PER_BLOCK);
-    // Blocks are independent and word-aligned, so encode them in parallel (a
-    // site list is millions of rows on a biobank contig; `compress` and the
-    // writers build it once) and concatenate: each block's `word_off` is the
-    // words before it.
-    let blocks: Vec<(Vec<u8>, Vec<u64>)> = pos
-        .par_chunks(ROWS_PER_BLOCK)
-        .zip(key.par_chunks(ROWS_PER_BLOCK))
-        .map(|(bp, bk)| encode_block(bp, bk, &dict))
-        .collect();
-    let mut heads = Vec::with_capacity(n_blocks * HEAD);
-    let mut data = BitWriter::default();
-    for (head, words) in &blocks {
-        let word_off = u32::try_from(data.words.len()).expect("site list exceeds u32 words");
-        heads.extend_from_slice(&head[..4]);
-        heads.extend_from_slice(&word_off.to_le_bytes());
-        heads.extend_from_slice(&head[4..]);
-        data.words.extend_from_slice(words);
-    }
-    data.n_bits = 64 * data.words.len();
-    let mut out = Vec::with_capacity(
-        HEADER + (4 * dict.len()).next_multiple_of(8) + heads.len() + 8 * data.words.len(),
-    );
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&n.to_le_bytes());
-    out.extend_from_slice(&(dict.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(n_blocks as u32).to_le_bytes());
-    out.extend_from_slice(&(data.words.len() as u64).to_le_bytes());
-    for d in &dict {
-        out.extend_from_slice(&d.to_le_bytes());
-    }
-    out.resize(out.len().next_multiple_of(8), 0);
-    out.extend_from_slice(&heads);
-    for w in &data.words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
+    let mut out = io::Cursor::new(Vec::new());
+    ListWriter::new(n, &dict, &mut out)
+        .and_then(|mut list| {
+            list.push(pos, key)?;
+            list.finish()
+        })
+        // Writes to a `Vec` cannot fail: only the u32 word limit can.
+        .expect("site list exceeds u32 words");
+    out.into_inner()
 }
 
 /// One block's head (`first`, then `imin`, `l`, `iw`, `n_high`, 0, with the
@@ -997,6 +1155,189 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `encode_to` of `rows`, fed `batch` rows a call.
+    fn stream(rows: &[(u32, u32)], batch: usize, lead: usize) -> Vec<u8> {
+        let mut dict: Vec<u32> = rows.iter().map(|r| r.1).collect();
+        dict.sort_unstable();
+        dict.dedup();
+        let mut out = std::io::Cursor::new(vec![0xEE; lead]);
+        out.set_position(lead as u64);
+        let mut parts = rows.chunks(batch);
+        encode_to(
+            rows.len() as u32,
+            &dict,
+            |p, k| {
+                assert!(p.is_empty() && k.is_empty());
+                let Some(part) = parts.next() else {
+                    return Ok(false);
+                };
+                p.extend(part.iter().map(|r| r.0));
+                k.extend(part.iter().map(|r| r.1));
+                Ok(true)
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.position(), out.get_ref().len() as u64);
+        out.into_inner().split_off(lead)
+    }
+
+    #[test]
+    fn encode_to_equals_encode() {
+        for n in [0usize, 1, 127, 128, 129, (1 << 20) + 1] {
+            let rows: Vec<(u32, u32)> = (0..n as u32)
+                .map(|i| {
+                    (
+                        i * 3 + i / 1000 * 70_000,
+                        (i.wrapping_mul(2654435761) >> 20) % 700,
+                    )
+                })
+                .map(|(p, k)| (p / 4, k))
+                .collect();
+            let mut rows = rows;
+            rows.sort_unstable();
+            let (pos, key): (Vec<u32>, Vec<u32>) = rows.iter().copied().unzip();
+            let want = encode(&pos, &key);
+            assert_eq!(SiteListLayout::parse(&want).unwrap().n_rows(), n);
+            for batch in [1usize, 100, 128, 300, 65_537, usize::MAX] {
+                if n > 1000 && batch < 100 {
+                    continue;
+                }
+                assert!(stream(&rows, batch, 0) == want, "n {n} batch {batch}");
+            }
+            assert!(
+                stream(&rows, 77.max(n / 50), 24) == want,
+                "n {n} at an offset"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_to_rejects_a_wrong_row_count() {
+        for (claimed, given) in [(5u32, 4u32), (4, 5), (0, 1), (200, 128)] {
+            let mut done = false;
+            let err = encode_to(
+                claimed,
+                if claimed == 0 { &[] } else { &[0] },
+                |p, k| {
+                    if done {
+                        return Ok(false);
+                    }
+                    done = true;
+                    p.extend(0..given);
+                    k.resize(given as usize, 0);
+                    Ok(true)
+                },
+                &mut std::io::Cursor::new(Vec::new()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{claimed} {given}"
+            );
+        }
+    }
+
+    /// Peak resident set of this process, in MiB.
+    fn peak_rss_mib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .map(|v| v.split_whitespace().next().unwrap().parse::<u64>().unwrap() / 1024)
+            .unwrap()
+    }
+
+    const BENCH_ROWS: u32 = 100_000_000;
+
+    /// SNP-like rows: a gap of 0..5 bases and a 2-bit key.
+    fn bench_row(i: u32, pos: &mut u32) -> (u32, u32) {
+        let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        *pos += (h % 5) as u32;
+        (*pos, (h >> 16) as u32 & 3)
+    }
+
+    /// Run alone: `cargo test --release -- --ignored --exact <name> --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_encode_100m() {
+        let mut p = 0;
+        let (mut pos, mut key): (Vec<u32>, Vec<u32>) =
+            (0..BENCH_ROWS).map(|i| bench_row(i, &mut p)).unzip();
+        // `(pos, key)` order within a position.
+        let mut a = 0;
+        while a < pos.len() {
+            let b = a + pos[a..].iter().take_while(|&&x| x == pos[a]).count();
+            key[a..b].sort_unstable();
+            a = b;
+        }
+        pos.shrink_to_fit();
+        let t = std::time::Instant::now();
+        let out = encode(&pos, &key);
+        let enc = t.elapsed();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sites.bin"), &out).unwrap();
+        eprintln!(
+            "encode: {enc:?}, with write {:?}, {} bytes, peak RSS {} MiB",
+            t.elapsed(),
+            out.len(),
+            peak_rss_mib()
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_encode_to_100m() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("sites.bin")).unwrap();
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        let (mut i, mut p, mut group) = (0u32, 0u32, Vec::<(u32, u32)>::new());
+        let mut source = std::time::Duration::ZERO;
+        let t = std::time::Instant::now();
+        encode_to(
+            BENCH_ROWS,
+            &[0, 1, 2, 3],
+            |pos, key| {
+                let t = std::time::Instant::now();
+                // About 1M rows, whole positions, keys sorted within each.
+                while i < BENCH_ROWS && pos.len() < 1 << 20 {
+                    let row = bench_row(i, &mut p);
+                    i += 1;
+                    if group.first().is_some_and(|g| g.0 != row.0) {
+                        group.sort_unstable();
+                        for &(q, k) in &group {
+                            pos.push(q);
+                            key.push(k);
+                        }
+                        group.clear();
+                    }
+                    group.push(row);
+                }
+                if i == BENCH_ROWS {
+                    group.sort_unstable();
+                    for (q, k) in group.drain(..) {
+                        pos.push(q);
+                        key.push(k);
+                    }
+                }
+                source += t.elapsed();
+                Ok(i < BENCH_ROWS)
+            },
+            &mut out,
+        )
+        .unwrap();
+        out.flush().unwrap();
+        let total = t.elapsed();
+        eprintln!(
+            "encode_to: {total:?} total, {source:?} making rows, {:?} encode+write, \
+             peak RSS {} MiB",
+            total - source,
+            peak_rss_mib()
+        );
     }
 
     #[test]
