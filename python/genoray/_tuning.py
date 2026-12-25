@@ -11,7 +11,7 @@ import operator
 from dataclasses import dataclass, fields
 from typing import Literal
 
-Backend = Literal["vcf", "pgen", "vcf_list", "svar1"]
+Backend = Literal["vcf", "pgen", "vcf_list", "svar1", "svar2"]
 
 # Which knobs each conversion backend can actually use. A field set on a backend
 # that cannot use it raises rather than being silently ignored -- silent
@@ -30,6 +30,8 @@ _APPLICABLE: dict[Backend, frozenset[str]] = {
     "pgen": _ALWAYS | {"concurrent_chroms", "reader_workers", "overshard"},
     "vcf_list": _ALWAYS,
     "svar1": _ALWAYS | {"concurrent_chroms"},
+    # `SparseVar3.from_svar2`; one reader per contig.
+    "svar2": _ALWAYS | {"concurrent_chroms"},
 }
 
 # Smallest meaningful value per field. `sample_interval` is the one field where
@@ -46,7 +48,7 @@ _MINIMUM: dict[str, int] = {
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class Tuning:
-    """Scheduling knobs for a `SparseVar2` write.
+    """Scheduling knobs for a `SparseVar2` or `SparseVar3` write.
 
     Every field defaults to `None`, which means the planner derives it. A value
     you do set is honoured or refused -- never silently shrunk -- and is
@@ -63,6 +65,8 @@ class Tuning:
     | `dense_cap` | yes | yes | yes | yes |
     | `merge_threads` | yes | yes | yes | yes |
     | `sample_interval` | yes | yes | yes | yes |
+
+    `SparseVar3.from_svar2` takes the same knobs as `from_svar1`.
 
     Attributes:
         concurrent_chroms: contigs converted concurrently. Honoured, or refused

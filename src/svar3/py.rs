@@ -751,9 +751,20 @@ pub fn run_svar3_pgen_conversion(
     Ok(result? as usize)
 }
 
+/// How [`convert_unknown`] picks its threads.
+enum UnknownPlan {
+    /// By core count only, like SVAR2's `from_svar1`.
+    Svar1,
+    /// [`crate::budget::plan_svar2`]. `strict_mem`: the caller set `max_mem`,
+    /// so refuse when not even one contig fits it.
+    Svar2 {
+        tuning: crate::tuning::TuningIn,
+        strict_mem: bool,
+    },
+}
+
 /// Write a new `missingness = "unknown"` store from per-contig sources that
-/// carry no no-calls (SVAR1/SVAR2). Planned by core count only, like
-/// SVAR2's `from_svar1`.
+/// carry no no-calls (SVAR1/SVAR2), with threads planned per `how`.
 #[allow(clippy::too_many_arguments)]
 fn convert_unknown(
     py: Python,
@@ -770,7 +781,7 @@ fn convert_unknown(
     check_ref: crate::normalize::CheckRef,
     log_level: String,
     receiver: Option<Py<crate::PyEventReceiver>>,
-    label: &'static str,
+    how: UnknownPlan,
     ilen_prefix: bool,
 ) -> PyResult<usize> {
     check_shape(ploidy, tile_size, block_size)?;
@@ -780,13 +791,52 @@ fn convert_unknown(
     let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
             let (available_cores, usable_cores) = cores(plan.max_threads);
-            let tp = crate::budget::plan_thread_budget(available_cores, sources.len());
-            let resolved = crate::tuning::TuningIn::default()
-                .resolve(tp.concurrent_chroms, 1)
-                .with_merge_threads(tp.processing_threads);
+            let (label, requested, concurrent, processing, encode_threads) = match how {
+                UnknownPlan::Svar1 => {
+                    let tp = crate::budget::plan_thread_budget(available_cores, sources.len());
+                    (
+                        "SVAR1",
+                        crate::tuning::TuningIn::default(),
+                        tp.concurrent_chroms,
+                        tp.processing_threads,
+                        usable_cores,
+                    )
+                }
+                UnknownPlan::Svar2 { tuning, strict_mem } => {
+                    let n_format = fields
+                        .iter()
+                        .filter(|f| f.category == crate::field::FieldCategory::Format)
+                        .count();
+                    let inp = crate::budget::PlanInputs {
+                        usable_cores: available_cores,
+                        n_contigs: sources.len(),
+                        n_samples: samples.len(),
+                        chunk_bytes: per_variant_bytes(samples.len(), ploidy, n_format)
+                            * plan.chunk_size as u64,
+                        max_mem_bytes: plan.max_mem_bytes,
+                        concurrent_chroms: tuning.concurrent_chroms,
+                        reader_workers: None,
+                        ram: crate::budget::RamLaw::VCF,
+                        units: None,
+                    };
+                    let p = crate::budget::plan_svar2(&inp, strict_mem)?;
+                    (
+                        "SVAR2",
+                        tuning,
+                        p.concurrent_chroms,
+                        p.processing_threads,
+                        p.encode_threads,
+                    )
+                }
+            };
+            let resolved = requested
+                .resolve(concurrent, 1)
+                .with_merge_threads(processing);
             tracing::info!(
-                concurrent_chroms = tp.concurrent_chroms,
-                processing_threads = tp.processing_threads,
+                concurrent_chroms = concurrent,
+                concurrent_chroms_src = src_tag(requested.concurrent_chroms),
+                processing_threads = resolved.merge_threads,
+                encode_threads,
                 tile_size,
                 block_size,
                 "svar3 pipeline config ({label})"
@@ -803,11 +853,11 @@ fn convert_unknown(
                     chunk_size: plan.chunk_size,
                     skip_out_of_scope: false,
                     check_ref,
-                    processing_threads: tp.processing_threads,
+                    processing_threads: resolved.merge_threads,
                     dense_cap: resolved.dense_cap,
                     long_allele_capacity: plan.long_allele_capacity,
-                    concurrent_contigs: tp.concurrent_chroms,
-                    encode_threads: usable_cores,
+                    concurrent_contigs: concurrent,
+                    encode_threads,
                     fields,
                 },
                 &sink,
@@ -824,10 +874,13 @@ fn convert_unknown(
 /// of output sample `regions.samples[s]`; `n_src_samples` is the SVAR2
 /// store's sample count. `fields` are SVAR2 fields with the store's resolved
 /// dtypes. A record is kept iff its position lies in one of its contig's
-/// `regions.region_ranges` (none: the whole contig). Returns 0.
+/// `regions.region_ranges` (none: the whole contig). Contigs convert
+/// concurrently ([`crate::budget::plan_svar2`]) within `plan.max_threads` and
+/// `plan.max_mem_bytes`; `strict_mem` refuses a budget too small for one
+/// contig instead of running one anyway. Returns 0.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None, ilen_prefix=false))]
+#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None, ilen_prefix=false, tuning=None, strict_mem=false))]
 pub fn run_svar3_svar2_conversion(
     py: Python,
     svar2_dir: String,
@@ -843,6 +896,8 @@ pub fn run_svar3_svar2_conversion(
     log_level: String,
     receiver: Option<Py<crate::PyEventReceiver>>,
     ilen_prefix: bool,
+    tuning: Option<crate::tuning::TuningIn>,
+    strict_mem: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -896,7 +951,10 @@ pub fn run_svar3_svar2_conversion(
         crate::normalize::CheckRef::Error,
         log_level,
         receiver,
-        "SVAR2",
+        UnknownPlan::Svar2 {
+            tuning: tuning.unwrap_or_default(),
+            strict_mem,
+        },
         ilen_prefix,
     )
 }
@@ -1008,7 +1066,7 @@ pub fn run_svar3_svar1_conversion(
         check_ref,
         log_level,
         receiver,
-        "SVAR1",
+        UnknownPlan::Svar1,
         ilen_prefix,
     )
 }

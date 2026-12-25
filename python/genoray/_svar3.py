@@ -1360,6 +1360,8 @@ class SparseVar3:
         overwrite: bool = False,
         progress: bool = False,
         log_level: str | int = "info",
+        max_mem: int | str | None = None,
+        tuning: Tuning | None = None,
     ) -> int:
         """Convert a finished SVAR2 store to SVAR3.
 
@@ -1390,14 +1392,27 @@ class SparseVar3:
             block_size: Haplotypes per block; a positive multiple of ploidy.
             ilen_prefix: Also write the indel-length prefix sidecar, as in
                 `from_vcf`.
-            threads: Thread cap; `None` uses every available core.
+            threads: Thread cap; `None` uses every available core. Contigs
+                convert concurrently, one per two threads, within `max_mem`.
+                Output is byte-identical for every value.
             overwrite: Replace an existing `out` (deleted only after every
                 input check passed).
             progress: Render live progress.
             log_level: Minimum severity for write-time log lines.
+            max_mem: Whole-process byte budget (int or e.g. `"64GiB"`) that
+                caps how many contigs convert at once. A value too small for
+                one contig is refused with an `InsufficientMemory` error.
+                `None` detects a budget, and then always runs at least one
+                contig.
+            tuning: Explicit scheduling knobs (see `Tuning`):
+                `concurrent_chroms`, `dense_cap`, `merge_threads` and
+                `sample_interval` apply. An explicit `concurrent_chroms` is
+                honoured, or refused with an `InsufficientMemory` error if it
+                does not fit `max_mem`.
         """
         from genoray._sample_select import _normalize_samples
 
+        tuning = resolve_tuning(tuning, "svar2")
         source = Path(source)
         meta_path = source / "meta.json"
         if not meta_path.exists():
@@ -1439,6 +1454,7 @@ class SparseVar3:
             contigs = [c for c in contigs if c in wanted]
         n_format = sum(t[1] == "format" for t in field_tuples)
         chunk_size = _auto_chunk_size(len(selected), ploidy, n_format_fields=n_format)
+        max_mem_bytes = _max_mem_bytes(max_mem)
         _clear_out(out)
         from ._logging import write_reporting
 
@@ -1456,7 +1472,7 @@ class SparseVar3:
                     chunk_size=chunk_size,
                     max_threads=threads,
                     long_allele_capacity=_LONG_ALLELE_CAPACITY,
-                    max_mem_bytes=None,
+                    max_mem_bytes=max_mem_bytes,
                 ),
                 sample_idx=sample_idx,
                 n_src_samples=len(all_samples),
@@ -1467,6 +1483,8 @@ class SparseVar3:
                 log_level=level,
                 receiver=rx,
                 ilen_prefix=bool(ilen_prefix),
+                tuning=tuning,
+                strict_mem=max_mem is not None,
             )
 
     @classmethod
