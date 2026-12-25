@@ -7,15 +7,7 @@ use crate::error::ConversionError;
 use crate::field::FieldSpec;
 use crate::query::ContigReader;
 use crate::svar2_record_source::{Field, open_fields};
-
-/// Variant class. The order (SNP before indel) is the record order within a
-/// position, and `class as u8` is the class code `svar2_record_source::sub_idx`
-/// takes.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) enum Class {
-    Snp = 0,
-    Indel = 1,
-}
+pub(crate) use crate::svar3::chunk::Class;
 
 /// One SVAR2 contig with the selection to convert.
 pub(crate) struct DirectSrc {
