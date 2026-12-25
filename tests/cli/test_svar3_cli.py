@@ -131,7 +131,21 @@ def test_write_svar3_from_svar2_and_svar1(tmp_path, vcf, tiny_svar):
     s2 = tmp_path / "x.svar2"
     SparseVar2.from_vcf(s2, vcf, no_reference=True, format_fields=["DP"])
     out = tmp_path / "from2.svar3"
-    r = _run(["write", "svar3", "svar2", s2, out, "-s", "B", "--tile-size", "64"])
+    r = _run(
+        [
+            "write",
+            "svar3",
+            "svar2",
+            s2,
+            out,
+            "-s",
+            "B",
+            "--tile-size",
+            "64",
+            "--max-mem",
+            "8g",
+        ]
+    )
     assert r.returncode == 0, r.stderr
     sv = SparseVar3(out)
     assert sv.missingness == "unknown"

@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
 from pathlib import Path
 
 import numpy as np
 import pytest
-from genoray import MissingnessUnknownError, SparseVar2, SparseVar3
+from genoray import MissingnessUnknownError, SparseVar2, SparseVar3, Tuning
 from vcfixture import Number, Seq, Type, VcfBuilder
 
 from tests.test_svar2_from_svar1 import _build_svar1, _build_svar1_with_dosages
@@ -266,3 +267,55 @@ def test_from_svar1_plain(tmp_path: Path):
         assert _cells(sv3.decode(contig, [(0, 1000)])) == _cells(
             sv2.decode(contig, [(0, 1000)])
         )
+
+
+def _files(store: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(store)): p.read_bytes()
+        for p in sorted(store.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _svar2_config(err: str) -> dict[str, str]:
+    """The `key=value` pairs of the config line, which the console wraps."""
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", err)
+    line = plain[plain.index("svar3 pipeline config (SVAR2)") :]
+    return {k: v.strip('"') for k, v in re.findall(r"(\w+)=(\S+)", line)}
+
+
+def test_from_svar2_threads_run_contigs_concurrently(
+    tmp_path: Path, cohort_svar2: Path, capfd: pytest.CaptureFixture[str]
+):
+    """`threads=8` over two contigs converts both at once (#266), and neither
+    `threads` nor `concurrent_chroms` changes a byte of the store."""
+    stores, configs = {}, {}
+    runs = {
+        "t1": dict(threads=1),
+        "t8": dict(threads=8),
+        "t8_cc1": dict(threads=8, tuning=Tuning(concurrent_chroms=1)),
+        "t1_cc2": dict(threads=1, tuning=Tuning(concurrent_chroms=2)),
+    }
+    for name, kw in runs.items():
+        out = tmp_path / f"{name}.svar3"
+        SparseVar3.from_svar2(out, cohort_svar2, tile_size=32, block_size=2, **kw)
+        stores[name] = _files(out)
+        cap = capfd.readouterr()
+        c = _svar2_config(cap.out + cap.err)
+        configs[name] = (c["concurrent_chroms"], c["concurrent_chroms_src"])
+    assert configs == {
+        "t1": ("1", "planned"),
+        "t8": ("2", "planned"),
+        "t8_cc1": ("1", "requested"),
+        "t1_cc2": ("2", "requested"),
+    }
+    for name, files in stores.items():
+        assert files == stores["t1"], name
+
+
+def test_from_svar2_budget_and_tuning_are_checked(tmp_path: Path, cohort_svar2: Path):
+    out = tmp_path / "x.svar3"
+    with pytest.raises(Exception, match="max_mem"):
+        SparseVar3.from_svar2(out, cohort_svar2, max_mem=1_000_000)
+    with pytest.raises(ValueError, match="reader_workers"):
+        SparseVar3.from_svar2(out, cohort_svar2, tuning=Tuning(reader_workers=2))

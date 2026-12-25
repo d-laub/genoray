@@ -359,6 +359,7 @@ def write_svar3_svar2(
     block_size: BlockSize = 1024,
     ilen_prefix: IlenPrefix = False,
     threads: Threads = None,
+    max_mem: MaxMem = None,
     overwrite: bool = False,
     progress: Progress = False,
     log_level: LogLevel = "info",
@@ -382,6 +383,7 @@ def write_svar3_svar2(
         block_size: As ``write svar3 vcf``.
         ilen_prefix: As ``write svar3 vcf``.
         threads: As ``write svar3 vcf``.
+        max_mem: As ``write svar3 vcf``.
         overwrite: As ``write svar3 vcf``.
         progress: As ``write svar3 vcf``.
         log_level: As ``write svar3 vcf``.
@@ -402,6 +404,7 @@ def write_svar3_svar2(
         block_size=block_size,
         ilen_prefix=ilen_prefix,
         threads=threads,
+        max_mem=max_mem,
         overwrite=overwrite,
         progress=progress,
         log_level=log_level,
