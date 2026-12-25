@@ -343,6 +343,16 @@ def test_from_svar2_overwrite_keeps_the_old_store_on_failure(
     assert _files(out) == before
 
 
+def test_from_svar2_never_deletes_its_source(tmp_path: Path, cohort_svar2: Path):
+    source = tmp_path / "dir" / "s.svar2"
+    shutil.copytree(cohort_svar2, source)
+    before = _files(source)
+    for out in (source, source.parent):
+        with pytest.raises(ValueError, match="delete its source"):
+            SparseVar3.from_svar2(out, source, overwrite=True)
+    assert _files(source) == before
+
+
 def test_from_svar2_refusal_leaves_no_directory(tmp_path: Path, cohort_svar2: Path):
     out = tmp_path / "new.svar3"
     with pytest.raises(ValueError, match="max_mem"):

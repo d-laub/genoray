@@ -1432,6 +1432,10 @@ class SparseVar3:
         contigs = [str(c) for c in meta["contigs"]]
         _check_layout(ploidy, tile_size, block_size, ilen_prefix, "e")
         out = _check_out(out, overwrite)
+        # `out` is deleted while `source` is being read.
+        old, src = out.resolve(), source.resolve()
+        if not out.is_symlink() and (old == src or old in src.parents):
+            raise ValueError(f"writing {out} would delete its source {source}")
         if not all_samples:
             raise ValueError(f"No samples found in {source}.")
         if samples is None:
