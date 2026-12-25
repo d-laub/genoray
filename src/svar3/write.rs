@@ -82,7 +82,7 @@ use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
 use crate::record_source::{PhaseFlags, PhaseTally};
 
 use super::chunk::{
-    ChunkIn, Class, FormatIn, HapCoding, SiteIn, choose_coding, chunk_uses_hap_dict,
+    ChunkIn, Class, FormatIn, HapCoding, SiteIn, chunk_uses_hap_dict, encode_chunk,
     encode_chunk_with,
 };
 use super::ilen_prefix;
@@ -121,7 +121,7 @@ pub struct WriteParams {
     /// order is the `meta.fields` order.
     pub fields: Vec<FieldSpec>,
     /// Force every chunk's haplotype coding (tests and benchmarks). `None`:
-    /// the cheapest by exact cost ([`choose_coding`]). Forcing a dictionary
+    /// the cheapest by exact cost ([`encode_chunk`]). Forcing a dictionary
     /// on a store with FORMAT fields panics.
     pub hap_coding: Option<HapCoding>,
 }
@@ -436,10 +436,10 @@ fn encode_block(
         indel,
         format,
     };
-    Some(encode_chunk_with(
-        &c,
-        fmt.coding.unwrap_or_else(|| choose_coding(&c)),
-    ))
+    Some(match fmt.coding {
+        None => encode_chunk(&c),
+        Some(coding) => encode_chunk_with(&c, coding),
+    })
 }
 
 /// Appends one contig's chunks in (tile, block) order and accumulates the
