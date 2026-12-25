@@ -313,6 +313,67 @@ pub fn plan_thread_budget(available_cores: usize, n_chroms: usize) -> ThreadPlan
     }
 }
 
+/// Cores one contig of an SVAR2 -> SVAR3 conversion keeps busy: its reader
+/// thread (the k-way merge of `Svar2RecordSource`, always saturated) plus
+/// about one core of tile encoding on the shared pool. There is no HTSlib
+/// decode, so [`plan_thread_budget`]'s [`MIN_THREADS_PER_CHROM`] over-billed
+/// each contig threefold (#266). Measured on 1kGP chr1 (3,202 samples): 151.7
+/// CPU-seconds over 79.7 s of wall time = 1.9 cores.
+pub const SVAR2_CORES_PER_CONTIG: usize = 2;
+
+/// Threads of an SVAR2 -> SVAR3 conversion ([`plan_svar2`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Svar2Plan {
+    pub concurrent_chroms: usize,
+    /// Threads of the encode pool all contigs share.
+    pub encode_threads: usize,
+    /// Reader-side processing threads per contig.
+    pub processing_threads: usize,
+}
+
+/// Plan an SVAR2 -> SVAR3 conversion over `inp.usable_cores` threads (the
+/// caller's whole `threads=`; no core is held back, as the main thread only
+/// waits).
+///
+/// A derived contig count is [`SVAR2_CORES_PER_CONTIG`]-bound, then lowered
+/// until it fits `inp.max_mem_bytes`. An explicit `inp.concurrent_chroms` is
+/// honoured or refused, as in [`plan_sharded`]. If not even one contig fits,
+/// `strict` (the caller set the budget) refuses; otherwise the budget was only
+/// detected and one contig runs, the least this conversion can use.
+/// `inp.reader_workers` is ignored: a contig has one reader.
+pub fn plan_svar2(inp: &PlanInputs, strict: bool) -> Result<Svar2Plan, PlanError> {
+    let threads = inp.usable_cores.max(1);
+    let cc = match inp.concurrent_chroms {
+        Some(cc) => {
+            let cc = cc.max(1);
+            memory_fits(inp, cc, 1)?;
+            cc
+        }
+        None => {
+            let by_cores = (threads / SVAR2_CORES_PER_CONTIG).clamp(1, inp.n_contigs.max(1));
+            match (1..=by_cores)
+                .rev()
+                .find(|&cc| memory_fits(inp, cc, 1).is_ok())
+            {
+                Some(cc) => cc,
+                None if strict => {
+                    return Err(memory_fits(inp, 1, 1).expect_err("cc=1 failed above"));
+                }
+                None => 1,
+            }
+        }
+    };
+    Ok(Svar2Plan {
+        concurrent_chroms: cc,
+        encode_threads: threads.saturating_sub(cc).max(1),
+        processing_threads: threads
+            .saturating_sub(SVAR2_CORES_PER_CONTIG * cc)
+            .checked_div(cc)
+            .unwrap_or(1)
+            .max(1),
+    })
+}
+
 /// HTSlib decode threads for the MONOLITHIC reader when the SHARDED planner
 /// chose the concurrency.
 ///
@@ -1186,6 +1247,69 @@ mod tests {
         let chunk = derive_chunk_size(&inp, per_variant, 25_000, false);
         inp.chunk_bytes = chunk as u64 * per_variant;
         (chunk, plan_sharded(inp))
+    }
+
+    fn svar2_inputs(threads: usize, n_contigs: usize, max_mem_bytes: Option<u64>) -> PlanInputs {
+        PlanInputs {
+            usable_cores: threads,
+            n_contigs,
+            n_samples: 3_202,
+            chunk_bytes: 40_000_000,
+            max_mem_bytes,
+            concurrent_chroms: None,
+            reader_workers: None,
+            ram: RamLaw::VCF,
+            units: None,
+        }
+    }
+
+    #[test]
+    fn svar2_plan_converts_contigs_concurrently() {
+        let cc = |t, n| {
+            plan_svar2(&svar2_inputs(t, n, None), false)
+                .unwrap()
+                .concurrent_chroms
+        };
+        // Issue #266: 8 threads over 22 contigs ran one contig at a time.
+        assert_eq!(cc(8, 22), 4);
+        assert_eq!((cc(1, 22), cc(2, 22), cc(3, 22), cc(4, 22)), (1, 1, 1, 2));
+        assert_eq!(cc(64, 22), 22);
+        assert_eq!(cc(64, 0), 1);
+    }
+
+    #[test]
+    fn svar2_plan_stays_within_threads() {
+        for t in 2..80 {
+            for n in [1, 2, 5, 22] {
+                let p = plan_svar2(&svar2_inputs(t, n, None), false).unwrap();
+                assert!(p.concurrent_chroms + p.encode_threads <= t, "{t} {n} {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn svar2_plan_lowers_concurrency_to_fit_memory() {
+        let free = plan_svar2(&svar2_inputs(16, 22, None), true).unwrap();
+        let tight = plan_svar2(&svar2_inputs(16, 22, Some(3_000_000_000)), true).unwrap();
+        assert_eq!(free.concurrent_chroms, 8);
+        assert!((1..8).contains(&tight.concurrent_chroms), "{tight:?}");
+    }
+
+    #[test]
+    fn svar2_plan_refuses_only_a_requested_budget_or_concurrency() {
+        let tiny = svar2_inputs(16, 22, Some(1_000_000));
+        assert!(plan_svar2(&tiny, true).is_err());
+        assert_eq!(plan_svar2(&tiny, false).unwrap().concurrent_chroms, 1);
+        let asked = PlanInputs {
+            concurrent_chroms: Some(6),
+            ..tiny
+        };
+        assert!(plan_svar2(&asked, false).is_err());
+        let asked = PlanInputs {
+            max_mem_bytes: None,
+            ..asked
+        };
+        assert_eq!(plan_svar2(&asked, false).unwrap().concurrent_chroms, 6);
     }
 
     #[test]
