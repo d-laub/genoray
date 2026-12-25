@@ -284,7 +284,8 @@ const SEC_HI: usize = 2;
 const SEC_HR: usize = 3;
 const SEC_FIELDS: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// SNP before indel: the record order within a position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
     Snp,
     Indel,
