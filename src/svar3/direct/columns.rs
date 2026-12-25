@@ -224,6 +224,17 @@ fn gather(
     out.special.sort_unstable();
     out.special.dedup();
     out.next_pos = next;
+    // The band keeps every block's calls, and is budgeted by their length:
+    // give back what doubling over-allocated.
+    for v in [
+        &mut out.snp,
+        &mut out.snp_idx,
+        &mut out.indel_pos,
+        &mut out.indel_key2,
+        &mut out.indel_idx,
+    ] {
+        v.shrink_to_fit();
+    }
     Some(out)
 }
 
