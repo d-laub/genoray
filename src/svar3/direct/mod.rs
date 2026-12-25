@@ -279,31 +279,36 @@ pub(super) fn open_source(
     })
 }
 
-/// Convert every SVAR2 contig with the direct engine and return the results in
-/// input order. Large contigs go one at a time, the rest several at once
-/// sharing the pool and the budget, unless `concurrent_contigs` asks for a
-/// number.
-pub(super) fn convert_contigs(
-    sources: Vec<(String, SourceSpec)>,
+/// How [`convert_contigs`] runs the contigs of one callset.
+pub(super) struct ContigsPlan {
+    strict: bool,
+    /// (contig indices, how many at once, each one's band budget).
+    groups: [(Vec<usize>, usize, u64); 2],
+}
+
+/// Open every source and fit the conversion to `budget`. Writes nothing.
+/// Large contigs go one at a time, the rest several at once sharing the pool
+/// and the budget, unless `concurrent_contigs` asks for a number.
+pub(super) fn plan_contigs(
+    sources: &[(String, SourceSpec)],
     budget: Option<u64>,
     strict: bool,
     cx: &ContigCtx,
-) -> Result<Vec<Result<ContigOut, ConversionError>>, ConversionError> {
+) -> Result<ContigsPlan, ConversionError> {
     let baseline = resident_bytes();
     // Calls and least memory of each contig.
     let mut calls = Vec::with_capacity(sources.len());
     let mut floors = Vec::with_capacity(sources.len());
-    for (contig, source) in &sources {
+    for (contig, source) in sources {
         let src = open_source(source, contig, cx)?;
         calls.push(
             (src.reader.vk_snp.positions().len() + src.reader.vk_indel.positions().len()) as u64,
         );
         let shape = Shape::new(&src, cx);
-        floors.push(cx.encode_pool.install(|| {
-            let floor = Density::new(&src, cx.tile_size).floor(&shape);
-            release_blocks(&src, cx.blocks);
-            floor
-        }));
+        floors.push(
+            cx.encode_pool
+                .install(|| Density::new(&src, cx.tile_size).floor(&shape)),
+        );
     }
     let asked = Some(cx.params.concurrent_contigs).filter(|&n| n > 0);
     let (big, small) = match asked {
@@ -323,8 +328,7 @@ pub(super) fn convert_contigs(
         };
         plan_svar2_direct(&inp, strict)
     };
-    // Both plans are made before anything is written, so a budget under the
-    // floor writes no contig.
+    // Both plans are made here, so a budget under either floor writes nothing.
     let together = plan(&small, asked)?;
     let alone = plan(&big, Some(1))?;
     tracing::debug!(
@@ -333,6 +337,22 @@ pub(super) fn convert_contigs(
         one_at_a_time = big.len(),
         "svar3 direct plan"
     );
+    Ok(ContigsPlan {
+        strict,
+        groups: [
+            (big, 1, alone.band_budget),
+            (small, together.concurrent_small, together.band_budget),
+        ],
+    })
+}
+
+/// Convert every SVAR2 contig with the direct engine and return the results in
+/// input order.
+pub(super) fn convert_contigs(
+    sources: Vec<(String, SourceSpec)>,
+    plan: ContigsPlan,
+    cx: &ContigCtx,
+) -> Result<Vec<Result<ContigOut, ConversionError>>, ConversionError> {
     #[cfg(test)]
     let band_tiles = BAND_TILES.with(|b| b.get());
     #[cfg(not(test))]
@@ -342,17 +362,14 @@ pub(super) fn convert_contigs(
     let mut slots: Vec<Option<(String, SourceSpec)>> = sources.into_iter().map(Some).collect();
     let mut results: Vec<Option<Result<ContigOut, ConversionError>>> =
         (0..n).map(|_| None).collect();
-    for (group, concurrent, band_budget) in [
-        (big, 1, alone.band_budget),
-        (small, together.concurrent_small, together.band_budget),
-    ] {
+    for (group, concurrent, band_budget) in plan.groups {
         if group.is_empty() {
             continue;
         }
         let mut cx = *cx;
         cx.direct = Some(DirectCx {
             band_budget,
-            strict,
+            strict: plan.strict,
             band_tiles,
         });
         let batch = group
@@ -1135,6 +1152,7 @@ mod tests {
             &mut meta,
             params,
             engine,
+            None,
             &EventSink::disabled(),
         );
         BAND_TILES.with(|b| b.set(None));

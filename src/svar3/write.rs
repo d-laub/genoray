@@ -85,7 +85,7 @@ use super::chunk::{
     ChunkIn, Class, FormatIn, HapCoding, SiteIn, chunk_uses_hap_dict, encode_chunk,
     encode_chunk_with,
 };
-use super::direct::{convert_contigs, open_source, write_contig_direct};
+use super::direct::{convert_contigs, open_source, plan_contigs, write_contig_direct};
 use super::ilen_prefix;
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
@@ -2160,7 +2160,15 @@ pub fn write_callset(
     params: WriteParams,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
-    write_callset_with(sources, store, meta, params, Svar2Engine::Merge, sink)
+    write_callset_with(
+        sources,
+        store,
+        meta,
+        params,
+        Svar2Engine::Merge,
+        sink,
+        &mut || Ok(()),
+    )
 }
 
 fn write_callset_with(
@@ -2170,6 +2178,9 @@ fn write_callset_with(
     mut params: WriteParams,
     engine: Svar2Engine,
     sink: &EventSink,
+    // Called once, after every check and the direct engine's planning and
+    // before the first write. Takes or clears the output.
+    begin: &mut dyn FnMut() -> Result<(), ConversionError>,
 ) -> Result<u64, ConversionError> {
     check_append(meta, &mut params, &mut sources)?;
     let appending = !meta.callsets.is_empty();
@@ -2203,11 +2214,6 @@ fn write_callset_with(
         .map(|lo| (lo, (lo + block_size).min(n_haps)))
         .collect();
     let callset = meta.callsets.len();
-    create_dir(store)?;
-    if let Some(parent) = store.parent().filter(|p| !p.as_os_str().is_empty()) {
-        sync_dir(parent).map_err(io_err(format!("fsync dir {}", parent.display())))?;
-    }
-
     let encode_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(params.encode_threads.max(1))
         .thread_name(|i| format!("svar3-enc-{i}"))
@@ -2253,8 +2259,17 @@ fn write_callset_with(
         }
         _ => None,
     };
-    let results = match direct {
-        Some((budget, strict)) => convert_contigs(sources, budget, strict, &cx)?,
+    let planned = match direct {
+        Some((budget, strict)) => Some(plan_contigs(&sources, budget, strict, &cx)?),
+        None => None,
+    };
+    begin()?;
+    create_dir(store)?;
+    if let Some(parent) = store.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(parent).map_err(io_err(format!("fsync dir {}", parent.display())))?;
+    }
+    let results = match planned {
+        Some(plan) => convert_contigs(sources, plan, &cx)?,
         None => run_contigs(sources, params.concurrent_contigs, &cx),
     };
 
@@ -2475,43 +2490,60 @@ pub fn convert(
     params: WriteParams,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
-    convert_svar2(sources, store, meta, params, Svar2Engine::Merge, sink)
+    convert_svar2(sources, store, meta, params, Svar2Engine::Merge, None, sink)
 }
 
-/// [`convert`] of a finished SVAR2 store's contigs with `engine`. A refusal
-/// made before anything was written (a `max_mem` under the direct engine's
-/// floor) leaves no store directory behind.
+/// [`convert`] of a finished SVAR2 store's contigs with `engine`.
+///
+/// `replace` says what to do about an output already at `store`: `None` writes
+/// into it (as [`convert`] does), `Some(true)` removes it under its writer lock
+/// and `Some(false)` refuses a store already committed there. Nothing at
+/// `store` is created, removed or changed before the sources are open and, for
+/// the direct engine, the conversion is planned: an error raised until then
+/// leaves the old output as it was.
 pub fn convert_svar2(
     sources: Vec<(String, SourceSpec)>,
     store: &Path,
     meta: &mut Meta3,
     params: WriteParams,
     engine: Svar2Engine,
+    replace: Option<bool>,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
-    let existed = store.exists();
-    let result = convert_with_commit(sources, store, meta, params, engine, sink, Meta3::commit);
-    if result.is_err() && !existed {
-        remove_if_only_lock(store);
-    }
-    result
+    // Held from `begin` through the commit. Only its holder writes or removes
+    // anything, so a writer that is refused it changes nothing.
+    let mut lock = None;
+    let dropped = write_callset_with(sources, store, meta, params, engine, sink, &mut || {
+        if replace == Some(true) && (store.exists() || store.is_symlink()) {
+            remove_store(store)?;
+        }
+        create_dir(store)?;
+        lock = Some(StoreLock::acquire(store)?);
+        if replace == Some(false) && super::layout::meta_json(store).exists() {
+            return Err(ConversionError::Input(format!(
+                "{} already holds a store (written while this conversion was starting)",
+                store.display()
+            )));
+        }
+        Ok(())
+    })?;
+    commit_locked(meta, store, Meta3::commit)?;
+    Ok(dropped)
 }
 
-/// Remove `store` if it holds nothing but its lock file. Best effort: this
-/// runs on a path that already has an error to report.
-fn remove_if_only_lock(store: &Path) {
-    let lock = super::layout::lock_file(store);
-    let only_lock = fs::read_dir(store).is_ok_and(|entries| {
-        entries
-            .into_iter()
-            .all(|e| e.is_ok_and(|e| e.path() == lock))
-    });
-    if only_lock && fs::remove_file(&lock).is_ok() {
-        let _ = fs::remove_dir(store);
-    }
+fn commit_locked(
+    meta: &Meta3,
+    store: &Path,
+    commit: impl FnOnce(&Meta3, &Path) -> io::Result<()>,
+) -> Result<(), ConversionError> {
+    commit(meta, store).map_err(io_err(format!(
+        "commit {}",
+        super::layout::meta_json(store).display()
+    )))
 }
 
 /// [`convert`] with the commit step injectable (tests inject a failure).
+#[cfg(test)]
 fn convert_with_commit(
     sources: Vec<(String, SourceSpec)>,
     store: &Path,
@@ -2523,11 +2555,8 @@ fn convert_with_commit(
 ) -> Result<u64, ConversionError> {
     create_dir(store)?;
     let _lock = StoreLock::acquire(store)?;
-    let dropped = write_callset_with(sources, store, meta, params, engine, sink)?;
-    commit(meta, store).map_err(io_err(format!(
-        "commit {}",
-        super::layout::meta_json(store).display()
-    )))?;
+    let dropped = write_callset_with(sources, store, meta, params, engine, sink, &mut || Ok(()))?;
+    commit_locked(meta, store, commit)?;
     Ok(dropped)
 }
 

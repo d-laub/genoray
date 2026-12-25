@@ -764,6 +764,8 @@ enum UnknownPlan {
     Svar2 {
         tuning: crate::tuning::TuningIn,
         strict_mem: bool,
+        /// Replace an output that exists.
+        overwrite: bool,
     },
 }
 
@@ -795,6 +797,10 @@ fn convert_unknown(
     let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
             let (available_cores, usable_cores) = cores(plan.max_threads);
+            let replace = match &how {
+                UnknownPlan::Svar1 => None,
+                UnknownPlan::Svar2 { overwrite, .. } => Some(*overwrite),
+            };
             // Only SVAR2 sources look at it.
             let mut engine = Svar2Engine::Merge;
             let (label, requested, concurrent, processing, encode_threads) = match how {
@@ -808,7 +814,9 @@ fn convert_unknown(
                         usable_cores,
                     )
                 }
-                UnknownPlan::Svar2 { tuning, strict_mem } if tile_size <= DIRECT_MAX_TILE => {
+                UnknownPlan::Svar2 {
+                    tuning, strict_mem, ..
+                } if tile_size <= DIRECT_MAX_TILE => {
                     engine = Svar2Engine::Direct {
                         budget: plan.max_mem_bytes,
                         strict: strict_mem,
@@ -820,7 +828,9 @@ fn convert_unknown(
                         .unwrap_or_else(|| available_cores.min(8).min(sources.len()).max(1));
                     ("SVAR2", tuning, concurrent, 1, available_cores)
                 }
-                UnknownPlan::Svar2 { tuning, strict_mem } => {
+                UnknownPlan::Svar2 {
+                    tuning, strict_mem, ..
+                } => {
                     let n_format = fields
                         .iter()
                         .filter(|f| f.category == crate::field::FieldCategory::Format)
@@ -883,6 +893,7 @@ fn convert_unknown(
                     fields,
                 },
                 engine,
+                replace,
                 &sink,
             )
         })
@@ -903,7 +914,7 @@ fn convert_unknown(
 /// running anyway. Returns 0.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None, ilen_prefix=false, tuning=None, strict_mem=false))]
+#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None, ilen_prefix=false, tuning=None, strict_mem=false, overwrite=false))]
 pub fn run_svar3_svar2_conversion(
     py: Python,
     svar2_dir: String,
@@ -921,6 +932,7 @@ pub fn run_svar3_svar2_conversion(
     ilen_prefix: bool,
     tuning: Option<crate::tuning::TuningIn>,
     strict_mem: bool,
+    overwrite: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -977,6 +989,7 @@ pub fn run_svar3_svar2_conversion(
         UnknownPlan::Svar2 {
             tuning: tuning.unwrap_or_default(),
             strict_mem,
+            overwrite,
         },
         ilen_prefix,
     )

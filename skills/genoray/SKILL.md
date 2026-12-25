@@ -1523,7 +1523,11 @@ SparseVar3("out.svar3", verify_checksums=True)                 # check each chun
   (`None` = at most 16 GiB and a quarter of the available memory, never
   refused). It sets how many tiles are converted per pass; a value under what
   one tile needs raises `ValueError` (`InsufficientMemory`) before anything is
-  written. Memory-mapped pages of SVAR2 field files are not counted.
+  written. With `overwrite=True` the old `out` is removed only after the source
+  is open and the conversion planned, so this and any earlier error leave it as
+  it was. Memory-mapped pages of SVAR2
+  field files are not counted or released: with `fields`, peak RSS can exceed
+  `max_mem` by up to the size of those files.
   `tuning=Tuning(concurrent_chroms=...)` sets the contig count explicitly
   (honoured or refused); `reader_workers`/`overshard` raise `ValueError`;
   `dense_cap`/`merge_threads` have no effect unless `tile_size > 2**30`.

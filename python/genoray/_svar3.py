@@ -1398,15 +1398,18 @@ class SparseVar3:
                 scales too. Contigs with at least 64M `var_key` calls convert
                 one at a time and the rest up to 8 at once. Output is
                 byte-identical for every value.
-            overwrite: Replace an existing `out` (deleted only after every
-                input check passed).
+            overwrite: Replace an existing `out`. It is deleted only once the
+                source is open and the conversion planned, so an error raised
+                before then (a `max_mem` too small included) leaves it as it was.
             progress: Render live progress.
             log_level: Minimum severity for write-time log lines.
             max_mem: Whole-process peak-memory budget (int or e.g. `"64GiB"`).
                 It sets how many tiles are converted in one pass (and, if
                 needed, how many contigs run at once). A value under what one
                 tile needs is refused with an `InsufficientMemory` error.
-                Memory-mapped pages of SVAR2 field files are not counted.
+                Memory-mapped pages of SVAR2 field files are not counted or
+                released: with `fields`, peak RSS can exceed `max_mem` by up to the
+                size of those files.
                 `None` uses at most 16 GiB and a quarter of the available
                 memory, and is never refused.
             tuning: Explicit scheduling knobs (see `Tuning`):
@@ -1461,7 +1464,8 @@ class SparseVar3:
         n_format = sum(t[1] == "format" for t in field_tuples)
         chunk_size = _auto_chunk_size(len(selected), ploidy, n_format_fields=n_format)
         max_mem_bytes = _max_mem_bytes(max_mem)
-        _clear_out(out)
+        # An old `out` is removed by the conversion itself, once planned.
+        out.parent.mkdir(parents=True, exist_ok=True)
         from ._logging import write_reporting
 
         with write_reporting(progress, log_level) as (rx, level):
@@ -1491,6 +1495,7 @@ class SparseVar3:
                 ilen_prefix=bool(ilen_prefix),
                 tuning=tuning,
                 strict_mem=max_mem is not None,
+                overwrite=overwrite,
             )
 
     @classmethod
