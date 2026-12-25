@@ -73,6 +73,10 @@ struct DenseBits {
     any: Vec<u64>,
     /// Site id per bit of `any`.
     id: Vec<u32>,
+    /// Columns out of site order, set by [`Self::find_odd`].
+    odd: Vec<u64>,
+    /// The non-zero words of `odd`.
+    odd_words: Vec<u32>,
 }
 
 impl DenseBits {
@@ -130,6 +134,109 @@ impl DenseBits {
             }
         }
     }
+
+    /// Find the carried columns whose site id does not exceed every earlier
+    /// one's: rows that repeat a site or list the sites of a position out of
+    /// order. The other columns of a hap then list its sites in order.
+    fn find_odd(&mut self) {
+        self.odd.clear();
+        self.odd_words.clear();
+        let mut next = 0;
+        for (w, &word) in self.any.iter().enumerate() {
+            let (mut x, mut odd) = (word, 0);
+            while x != 0 {
+                let bit = x.trailing_zeros();
+                x &= x - 1;
+                let id = self.id[64 * w + bit as usize];
+                if id < next {
+                    odd |= 1 << bit;
+                } else {
+                    next = id + 1;
+                }
+            }
+            self.odd.push(odd);
+            if odd != 0 {
+                self.odd_words.push(w as u32);
+            }
+        }
+    }
+
+    /// Add the sites of hap `h`'s odd columns to `out`.
+    #[inline]
+    fn push_odd(&self, h: usize, out: &mut Vec<u32>) {
+        for &w in &self.odd_words {
+            let w = w as usize;
+            let mut x = self.rows[h * self.nw + w] & self.odd[w];
+            while x != 0 {
+                out.push(self.id[64 * w + x.trailing_zeros() as usize]);
+                x &= x - 1;
+            }
+        }
+    }
+
+    /// Write the union of hap `h`'s columns that are not odd and `calls` to
+    /// `out[at..]` in ascending order and count each site; returns the end.
+    /// `calls` must be sorted and may repeat.
+    fn merge(
+        &self,
+        h: usize,
+        calls: &[u32],
+        out: &mut Vec<u32>,
+        mut at: usize,
+        counts: &mut [[u32; 2]],
+    ) -> usize {
+        let room = at + 64 * (self.nw + 1) + calls.len();
+        if out.len() < room {
+            out.resize(room.max(out.len() * 2), 0);
+        }
+        let mut next = calls.first().copied().unwrap_or(u32::MAX);
+        let mut calls = calls.iter().copied().peekable();
+        // Put the calls below `end` first.
+        let mut below = |end: u32, at: &mut usize, out: &mut [u32], counts: &mut [[u32; 2]]| {
+            while let Some(c) = calls.next_if(|&c| c < end) {
+                // Skip the repeats, here and at `end`.
+                while calls.next_if_eq(&c).is_some() {}
+                out[*at] = c;
+                *at += 1;
+                counts[c as usize][0] += 1;
+            }
+            while calls.next_if_eq(&end).is_some() {}
+            calls.peek().copied().unwrap_or(u32::MAX)
+        };
+        let rows = &self.rows[h * self.nw..(h + 1) * self.nw];
+        let words = rows.iter().zip(&self.odd).map(|(&x, &odd)| x & !odd);
+        for (word, ids) in words.zip(self.id.as_chunks::<64>().0) {
+            if word == 0 {
+                continue;
+            }
+            let mut x = word;
+            if next > ids[63 - word.leading_zeros() as usize] {
+                let run = out[at..].first_chunk_mut::<64>().expect("reserved above");
+                let mut n = 0;
+                while x != 0 {
+                    let id = ids[x.trailing_zeros() as usize];
+                    x &= x - 1;
+                    run[n % 64] = id;
+                    n += 1;
+                    counts[id as usize][0] += 1;
+                }
+                at += n;
+                continue;
+            }
+            while x != 0 {
+                let id = ids[x.trailing_zeros() as usize];
+                x &= x - 1;
+                if next <= id {
+                    next = below(id, &mut at, out, counts);
+                }
+                out[at] = id;
+                at += 1;
+                counts[id as usize][0] += 1;
+            }
+        }
+        below(u32::MAX, &mut at, out, counts);
+        at
+    }
 }
 
 /// The 64 bits from `bit` (LSB first), zero past the end of `bytes`.
@@ -156,14 +263,17 @@ fn read64(bytes: &[u8], bit: usize) -> u64 {
 }
 
 /// The SNP site numbering of one tile. `bits` is zero between tiles.
+///
+/// Ids come from a rank per word, not a table per code: at 1 Mb tiles that is
+/// 0.8 MB instead of 16 MB, so the lookups stay in cache.
 #[derive(Default)]
 struct SnpSites {
     /// One bit per `pos_off << 2 | code` with a `dup` 0 site.
     bits: Vec<u64>,
     /// One bit per non-zero word of `bits`.
     summary: Vec<u64>,
-    /// The id of each set bit of `bits`; stale elsewhere.
-    code_id: Vec<u32>,
+    /// Set bits before each non-zero word of `bits`; stale elsewhere.
+    rank: Vec<u32>,
     /// `(code, dup)` of the sites with `dup > 0`, sorted.
     extra: Vec<(u32, u32)>,
     extra_id: Vec<u32>,
@@ -171,11 +281,12 @@ struct SnpSites {
 
 impl SnpSites {
     fn reset(&mut self, n_codes: usize) {
-        if self.code_id.len() != n_codes {
-            self.code_id.clear();
-            self.code_id.resize(n_codes, 0);
+        let n_words = n_codes.div_ceil(64);
+        if self.bits.len() != n_words {
+            self.rank.clear();
+            self.rank.resize(n_words, 0);
             self.bits.clear();
-            self.bits.resize(n_codes.div_ceil(64), 0);
+            self.bits.resize(n_words, 0);
             self.summary.clear();
             self.summary.resize(n_codes.div_ceil(64 * 64), 0);
         }
@@ -194,18 +305,30 @@ impl SnpSites {
         }
     }
 
+    /// Zero `bits` for the next tile.
+    fn clear(&mut self) {
+        for (s, summary) in self.summary.iter_mut().enumerate() {
+            let mut words = std::mem::take(summary);
+            while words != 0 {
+                self.bits[s * 64 + words.trailing_zeros() as usize] = 0;
+                words &= words - 1;
+            }
+        }
+    }
+
     /// Number the sites, calling `f(code, dup)` for each in order; returns
-    /// their count and leaves `bits` zero.
+    /// their count.
     fn number(&mut self, mut f: impl FnMut(u32, u32)) -> u32 {
         self.extra.sort_unstable();
         self.extra.dedup();
         let (mut n, mut next) = (0u32, 0);
-        for (s, summary) in self.summary.iter_mut().enumerate() {
-            let mut words = std::mem::take(summary);
+        for (s, &summary) in self.summary.iter().enumerate() {
+            let mut words = summary;
             while words != 0 {
                 let w = s * 64 + words.trailing_zeros() as usize;
                 words &= words - 1;
-                let mut x = std::mem::take(&mut self.bits[w]);
+                let mut x = self.bits[w];
+                self.rank[w] = n - next as u32;
                 while x != 0 {
                     let code = w as u32 * 64 + x.trailing_zeros();
                     x &= x - 1;
@@ -216,7 +339,6 @@ impl SnpSites {
                     }
                     // Extras of `code` itself follow its `dup` 0 site.
                     f(code, 0);
-                    self.code_id[code as usize] = n;
                     n += 1;
                 }
             }
@@ -233,7 +355,14 @@ impl SnpSites {
     #[inline]
     fn id(&self, code: u32, dup: u32) -> u32 {
         if dup == 0 {
-            self.code_id[code as usize]
+            let w = code as usize / 64;
+            let below = self.bits[w] & ((1 << (code % 64)) - 1);
+            let id = self.rank[w] + below.count_ones();
+            if self.extra.is_empty() {
+                id
+            } else {
+                id + self.extra.partition_point(|e| e.0 < code) as u32
+            }
         } else {
             let at = self.extra.binary_search(&(code, dup));
             self.extra_id[at.expect("the site was inserted")]
@@ -269,6 +398,8 @@ pub(crate) struct AsmScratch {
     hap_bits: Vec<u64>,
     /// The current hap's [`Prov`] per site it carries.
     hap_prov: Vec<u32>,
+    /// Site ids of the current hap's calls of one class.
+    hap_ids: Vec<u32>,
     car: HapCalls,
     mis: HapCalls,
     snp_sites: Vec<SiteIn>,
@@ -496,6 +627,7 @@ fn encode_tile(
         site_ilen,
         hap_bits,
         hap_prov,
+        hap_ids,
         car,
         mis,
         snp_sites,
@@ -740,7 +872,8 @@ fn encode_tile(
     // Per hap: merge the sources, drop repeats, and read what the calls need.
     car.start.clear();
     car.start.push(0);
-    car.site.clear();
+    // Not cleared: `merge` overwrites it, and it is cut to size below.
+    let mut n_car = 0;
     counts.clear();
     counts.resize(n, [0, 0]);
     vals.resize_with(n_format, Vec::new);
@@ -759,7 +892,53 @@ fn encode_tile(
     hap_prov.resize(if need_prov { n } else { 0 }, 0);
     let per_call = need_prov || opt.ilen_prefix;
     let mut next_special = 0;
+    // Only FORMAT fields need each call's provenance, and so the bitmap.
+    let direct = !need_prov;
+    if direct {
+        snp_bits.find_odd();
+        indel_bits.find_odd();
+    }
     for h in 0..nh {
+        if direct {
+            let end = calls.snp_start[h + 1] as usize;
+            let mut i = snp_at[h] as usize;
+            hap_ids.clear();
+            while i < end && u64::from(calls.snp[i]) < bound {
+                let code = calls.snp[i] - base;
+                if !(has_special[0] && is_special(&special_bits[0], code >> 2)) {
+                    hap_ids.push(snp.id(code, 0));
+                }
+                i += 1;
+            }
+            snp_at[h] = i as u32;
+            while let Some(&(_, code, dup, _)) = special_calls
+                .get(next_special)
+                .filter(|c| c.0 as usize == h)
+            {
+                next_special += 1;
+                hap_ids.push(snp.id(code, dup));
+            }
+            snp_bits.push_odd(h, hap_ids);
+            hap_ids.sort_unstable();
+            n_car = snp_bits.merge(h, hap_ids, &mut car.site, n_car, counts);
+            let from = n_car;
+            hap_ids.clear();
+            hap_ids.extend(&event_id[event_start[h] as usize..event_start[h + 1] as usize]);
+            indel_bits.push_odd(h, hap_ids);
+            hap_ids.sort_unstable();
+            n_car = indel_bits.merge(h, hap_ids, &mut car.site, n_car, counts);
+            car.start.push(n_car as u32);
+            if opt.ilen_prefix {
+                ilen[h] = car.site[from..n_car]
+                    .iter()
+                    .map(|&id| site_ilen[(id - n_snp) as usize])
+                    .sum();
+            }
+            continue;
+        }
+        if h == 0 {
+            car.site.clear();
+        }
         // Dense rows first, so a var_key call's provenance replaces theirs.
         // Two rows of one record can both be a hap's: the lower one counts.
         for bits in [&*snp_bits, &*indel_bits] {
@@ -851,7 +1030,11 @@ fn encode_tile(
             }
         }
     }
+    if direct {
+        car.site.truncate(n_car);
+    }
     clear(special_bits);
+    snp.clear();
 
     mis.start.clear();
     mis.start.resize(nh + 1, 0);
