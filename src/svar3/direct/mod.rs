@@ -17,6 +17,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -24,7 +25,7 @@ use rayon::prelude::*;
 
 use self::assemble::{AsmOpts, AsmScratch, TileOut, carry_out, encode_run};
 use self::atoms::{LutState, resolve_band};
-use self::columns::{Cursors, gather_band, release_block, sample_density};
+use self::columns::{Cursors, TooBig, gather_band, release_block, sample_density};
 use self::types::{Band, BlockCalls, CarryDel, DirectSrc, TileAtoms};
 use super::write::{
     ChunkWriter, ContigCtx, ContigOut, ContigStart, DirectCx, IlenPrefix, SiteSpool, begin_contig,
@@ -46,6 +47,8 @@ const BIG_CONTIG_CALLS: u64 = 64 << 20;
 const SAMPLE_HAPS: usize = 4096;
 /// Writer buffers and other bookkeeping of one contig.
 const CONTIG_SLACK: u64 = 32 << 20;
+/// Blocks gathered per pool thread before their mapped pages are released.
+const GATHER_BLOCKS_PER_THREAD: usize = 2;
 /// Encode tasks per pool thread, at least, when the tiles allow it.
 const TASKS_PER_THREAD: usize = 8;
 
@@ -82,14 +85,36 @@ struct Shape {
     info: bool,
     fields: bool,
     ilen: bool,
+    /// Mapped var_key and dense pages held while a few blocks per thread are
+    /// being gathered or encoded.
+    pages: u64,
 }
 
 impl Shape {
     fn new(src: &DirectSrc, cx: &ContigCtx) -> Self {
+        let orig = (src.reader.n_samples * src.ploidy) as u64;
+        let haps = src.orig_haps.len() as u64;
+        let blocks = cx.blocks.len() as u64;
+        // A band's slice of a hap's column or dense row is often under a page,
+        // so a group can map all of its haps' data, but no more than two pages
+        // per hap and file.
+        let rows: usize = [&src.reader.dense_snp, &src.reader.dense_indel]
+            .into_iter()
+            .flatten()
+            .map(|d| d.n_dense_variants)
+            .sum();
+        let columns = 5 * src.reader.vk_snp.positions().len() as u64
+            + 8 * src.reader.vk_indel.positions().len() as u64
+            + orig * rows as u64 / 8;
+        let group = (GATHER_BLOCKS_PER_THREAD * cx.encode_pool.current_num_threads()) as u64;
+        let group = group.min(blocks);
+        let pages = (columns * group / orig.max(1) * haps / blocks.max(1))
+            .min(group * haps.div_ceil(blocks.max(1)) * 6 * 4096);
         Self {
-            orig: (src.reader.n_samples * src.ploidy) as u64,
-            haps: src.orig_haps.len() as u64,
-            blocks: cx.blocks.len() as u64,
+            orig,
+            haps,
+            blocks,
+            pages,
             tile_size: cx.tile_size as u64,
             threads: cx.encode_pool.current_num_threads() as u64,
             format: src.format.len() as u64,
@@ -138,7 +163,7 @@ impl Shape {
         // Each thread's `AsmScratch` (with its `EncodeScratch`): position
         // bitmaps per base of a tile and arrays per call of a block-tile.
         let scratch = self.threads * (self.tile_size + 32 * most / self.blocks.max(1));
-        offsets + ilen + scratch + CONTIG_SLACK
+        offsets + ilen + scratch + self.pages + CONTIG_SLACK
     }
 }
 
@@ -274,10 +299,11 @@ pub(super) fn convert_contigs(
             (src.reader.vk_snp.positions().len() + src.reader.vk_indel.positions().len()) as u64,
         );
         let shape = Shape::new(&src, cx);
-        floors.push(
-            cx.encode_pool
-                .install(|| Density::new(&src, cx.tile_size).floor(&shape)),
-        );
+        floors.push(cx.encode_pool.install(|| {
+            let floor = Density::new(&src, cx.tile_size).floor(&shape);
+            release_blocks(&src, cx.blocks);
+            floor
+        }));
     }
     let asked = Some(cx.params.concurrent_contigs).filter(|&n| n > 0);
     let (big, small) = match asked {
@@ -342,6 +368,50 @@ pub(super) fn convert_contigs(
         .into_iter()
         .map(|r| r.expect("every contig was in a group"))
         .collect())
+}
+
+/// Drop the mapped var_key and dense pages of `blocks` from RSS.
+fn release_blocks(src: &DirectSrc, blocks: &[(u32, u32)]) {
+    blocks
+        .par_iter()
+        .for_each(|&(lo, hi)| release_block(src, lo, hi));
+}
+
+/// [`gather_band`] a few blocks at a time, releasing each group's mapped pages
+/// once its calls are copied, so RSS never holds the whole band's pages.
+/// `Err(TooBig)` if the calls take more than `cap` bytes, with the cursors as
+/// they were.
+fn gather_released(
+    src: &DirectSrc,
+    band: Band,
+    blocks: &[(u32, u32)],
+    cur: &mut Cursors,
+    want_idx: bool,
+    cap: u64,
+) -> Result<Vec<BlockCalls>, TooBig> {
+    let group = GATHER_BLOCKS_PER_THREAD * rayon::current_num_threads();
+    let idx = 4 * u64::from(want_idx);
+    let saved = (cap < u64::MAX).then(|| (cur.snp.clone(), cur.indel.clone()));
+    let mut calls: Vec<BlockCalls> = Vec::with_capacity(blocks.len());
+    let mut used = 0u64;
+    for group in blocks.chunks(group) {
+        let got = gather_band(src, band, group, cur, want_idx, cap - used.min(cap));
+        release_blocks(src, group);
+        match got {
+            Ok(got) => {
+                for b in &got {
+                    used += (4 + idx) * b.snp.len() as u64 + (8 + idx) * b.indel_pos.len() as u64;
+                }
+                calls.extend(got);
+            }
+            Err(e) => {
+                let (snp, indel) = saved.expect("an unbounded gather fits");
+                (cur.snp, cur.indel) = (snp, indel);
+                return Err(e);
+            }
+        }
+    }
+    Ok(calls)
 }
 
 /// Exact counts of each tile of a gathered band.
@@ -482,7 +552,11 @@ impl Output<'_> {
                         .map(move |t| (b, t..end.min(t + run_len)))
                 })
                 .collect();
-            let opt = &self.opt;
+            // The last task of a block releases its mapped pages.
+            let left: Vec<AtomicUsize> = (lo..hi)
+                .map(|_| AtomicUsize::new(tiles.len().div_ceil(run_len as usize)))
+                .collect();
+            let (opt, blocks) = (&self.opt, self.cx.blocks);
             let done: Vec<(usize, Vec<TileOut>)> = pool.install(|| {
                 tasks
                     .into_par_iter()
@@ -491,6 +565,9 @@ impl Output<'_> {
                         let mut s = SCRATCH.take().unwrap_or_default();
                         let out = encode_run(src, atoms, &calls[b], &carry[b], run, opt, &mut s);
                         SCRATCH.set(Some(s));
+                        if left[b - lo].fetch_sub(1, Relaxed) == 1 {
+                            release_block(src, blocks[b].0, blocks[b].1);
+                        }
                         (b, out)
                     })
                     .collect()
@@ -634,7 +711,7 @@ pub(super) fn write_contig_direct(
                 let first = density.tile(u64::from(first));
                 room.saturating_sub(shape.group_min(shape.encoded(first, ratio)))
             };
-            match pool.install(|| gather_band(&src, band, cx.blocks, &mut cur, want_idx, cap)) {
+            match pool.install(|| gather_released(&src, band, cx.blocks, &mut cur, want_idx, cap)) {
                 Ok(calls) => break (band, calls),
                 Err(_) => n_tiles /= 2,
             }
@@ -696,9 +773,7 @@ pub(super) fn write_contig_direct(
                 .zip(&carry)
                 .map(|(calls, carry)| carry_out(&src, &atoms, calls, carry))
                 .collect();
-            cx.blocks
-                .par_iter()
-                .for_each(|&(lo, hi)| release_block(&src, lo, hi));
+            release_blocks(&src, cx.blocks);
         });
         records += band_records;
         cx.sink.tick(contig, band_records);
