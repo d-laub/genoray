@@ -1619,14 +1619,9 @@ mod tests {
             )
     }
 
-    /// Cases of the committed run; `PROPTEST_CASES` overrides.
     fn config() -> Config {
-        let cases = std::env::var("PROPTEST_CASES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(384);
         Config {
-            cases,
+            cases: 384,
             source_file: Some(file!()),
             ..Config::default()
         }
