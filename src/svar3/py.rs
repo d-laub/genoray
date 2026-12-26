@@ -27,7 +27,9 @@ use crate::svar3::reader::{
     BatchIds, BatchOut3, CallsCsr, ContigReader3, IdsQuery, IoMode, OpenOptions3, Overlap,
     ReadError, SiteTable, SlabLayout,
 };
-use crate::svar3::write::{WriteParams, append_callset, convert};
+use crate::svar3::write::{
+    DIRECT_MAX_TILE, Svar2Engine, WriteParams, append_callset, convert, convert_svar2,
+};
 
 /// INFO then FORMAT (the `meta.json` field order, as SVAR2), parsed; plus
 /// the number of FORMAT fields.
@@ -755,11 +757,15 @@ pub fn run_svar3_pgen_conversion(
 enum UnknownPlan {
     /// By core count only, like SVAR2's `from_svar1`.
     Svar1,
-    /// [`crate::budget::plan_svar2`]. `strict_mem`: the caller set `max_mem`,
-    /// so refuse when not even one contig fits it.
+    /// The direct engine, which plans its own contig concurrency and memory
+    /// ([`crate::budget::plan_svar2_direct`]); [`crate::budget::plan_svar2`]
+    /// for tiles it does not take. `strict_mem`: the caller set `max_mem`, so
+    /// refuse a budget too small for the conversion.
     Svar2 {
         tuning: crate::tuning::TuningIn,
         strict_mem: bool,
+        /// Replace an output that exists.
+        overwrite: bool,
     },
 }
 
@@ -791,6 +797,12 @@ fn convert_unknown(
     let result: Result<u64, crate::error::ConversionError> = py.detach(|| {
         crate::logging::with_channel_subscriber(sink.clone(), &log_level, None, || {
             let (available_cores, usable_cores) = cores(plan.max_threads);
+            let replace = match &how {
+                UnknownPlan::Svar1 => None,
+                UnknownPlan::Svar2 { overwrite, .. } => Some(*overwrite),
+            };
+            // Only SVAR2 sources look at it.
+            let mut engine = Svar2Engine::Merge;
             let (label, requested, concurrent, processing, encode_threads) = match how {
                 UnknownPlan::Svar1 => {
                     let tp = crate::budget::plan_thread_budget(available_cores, sources.len());
@@ -802,7 +814,23 @@ fn convert_unknown(
                         usable_cores,
                     )
                 }
-                UnknownPlan::Svar2 { tuning, strict_mem } => {
+                UnknownPlan::Svar2 {
+                    tuning, strict_mem, ..
+                } if tile_size <= DIRECT_MAX_TILE => {
+                    engine = Svar2Engine::Direct {
+                        budget: plan.max_mem_bytes,
+                        strict: strict_mem,
+                    };
+                    // 0 lets the engine choose; this is what it chooses when
+                    // memory does not bind.
+                    let concurrent = tuning
+                        .concurrent_chroms
+                        .unwrap_or_else(|| available_cores.min(8).min(sources.len()).max(1));
+                    ("SVAR2", tuning, concurrent, 1, available_cores)
+                }
+                UnknownPlan::Svar2 {
+                    tuning, strict_mem, ..
+                } => {
                     let n_format = fields
                         .iter()
                         .filter(|f| f.category == crate::field::FieldCategory::Format)
@@ -841,7 +869,11 @@ fn convert_unknown(
                 block_size,
                 "svar3 pipeline config ({label})"
             );
-            convert(
+            let params_concurrent = match engine {
+                Svar2Engine::Direct { .. } => requested.concurrent_chroms.unwrap_or(0),
+                Svar2Engine::Merge => concurrent,
+            };
+            convert_svar2(
                 sources,
                 Path::new(output_dir),
                 &mut meta,
@@ -856,10 +888,12 @@ fn convert_unknown(
                     processing_threads: resolved.merge_threads,
                     dense_cap: resolved.dense_cap,
                     long_allele_capacity: plan.long_allele_capacity,
-                    concurrent_contigs: concurrent,
+                    concurrent_contigs: params_concurrent,
                     encode_threads,
                     fields,
                 },
+                engine,
+                replace,
                 &sink,
             )
         })
@@ -874,13 +908,13 @@ fn convert_unknown(
 /// of output sample `regions.samples[s]`; `n_src_samples` is the SVAR2
 /// store's sample count. `fields` are SVAR2 fields with the store's resolved
 /// dtypes. A record is kept iff its position lies in one of its contig's
-/// `regions.region_ranges` (none: the whole contig). Contigs convert
-/// concurrently ([`crate::budget::plan_svar2`]) within `plan.max_threads` and
-/// `plan.max_mem_bytes`; `strict_mem` refuses a budget too small for one
-/// contig instead of running one anyway. Returns 0.
+/// `regions.region_ranges` (none: the whole contig). Converts with the direct
+/// engine ([`Svar2Engine::Direct`]) on `plan.max_threads` threads within
+/// `plan.max_mem_bytes`; `strict_mem` refuses a budget too small instead of
+/// running anyway. Returns 0.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None, ilen_prefix=false, tuning=None, strict_mem=false))]
+#[pyo3(signature = (*, svar2_dir, output_dir, regions, plan, sample_idx, n_src_samples, ploidy, fields, tile_size=1_000_000, block_size=1024, log_level="info".to_string(), receiver=None, ilen_prefix=false, tuning=None, strict_mem=false, overwrite=false))]
 pub fn run_svar3_svar2_conversion(
     py: Python,
     svar2_dir: String,
@@ -898,6 +932,7 @@ pub fn run_svar3_svar2_conversion(
     ilen_prefix: bool,
     tuning: Option<crate::tuning::TuningIn>,
     strict_mem: bool,
+    overwrite: bool,
 ) -> PyResult<usize> {
     let RegionSpec {
         chroms,
@@ -954,6 +989,7 @@ pub fn run_svar3_svar2_conversion(
         UnknownPlan::Svar2 {
             tuning: tuning.unwrap_or_default(),
             strict_mem,
+            overwrite,
         },
         ilen_prefix,
     )

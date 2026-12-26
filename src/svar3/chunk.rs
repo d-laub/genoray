@@ -248,8 +248,7 @@ use std::fmt;
 use std::ops::Range;
 
 use super::hapdict::{
-    DICT_LOG2_S, DICT_MARGIN_PERMILLE, DictHead, DictView, FLAG_HAP_DICT, MAX_LOG2_S, MIN_LOG2_S,
-    dict_cost_bits, try_encode_dict,
+    Calls, DICT_LOG2_S, DictHead, DictPlanner, DictView, FLAG_HAP_DICT, MAX_LOG2_S, MIN_LOG2_S,
 };
 use super::pack::{BitWriter, PackedView, pack_for, write_packed};
 use super::route::{route_dense, site_index_width};
@@ -285,7 +284,8 @@ const SEC_HI: usize = 2;
 const SEC_HR: usize = 3;
 const SEC_FIELDS: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// SNP before indel: the record order within a position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
     Snp,
     Indel,
@@ -456,56 +456,62 @@ fn validate_class(sites: &[SiteIn], n_haps: u32, what: &str) {
 /// [`ChunkIn`] (unsorted, out-of-range or overlapping carrier/missing calls).
 ///
 /// Validates, transposes the per-site calls to hap-major, then hands off to
-/// [`encode_hap_major`]'s encoder (`reference_encode_chunk` in the tests pins
-/// the legacy bytes). The haplotype coding is [`choose_coding`]'s pick: the
-/// smallest exact bit cost.
+/// [`encode_calls`] (`reference_encode_chunk` in the tests pins the legacy
+/// bytes). The haplotype coding is [`choose_coding`]'s pick: the smallest
+/// exact bit cost.
 pub fn encode_chunk(c: &ChunkIn) -> Vec<u8> {
-    encode_chunk_with(c, choose_coding(c))
-}
-
-/// Whether a dictionary of `dict_bits` beats a legacy layout of `legacy_bits`
-/// by the [`DICT_MARGIN_PERMILLE`] margin.
-fn dict_wins(dict_bits: u64, legacy_bits: u64) -> bool {
-    dict_bits as u128 * 1000 <= legacy_bits as u128 * (1000 - DICT_MARGIN_PERMILLE) as u128
+    encode_site_major(c, None)
 }
 
 /// Pick the haplotype coding of `c` by exact bit cost: the cheapest of the
 /// legacy layout and each dictionary window size, a dictionary only when it
-/// beats legacy by [`DICT_MARGIN_PERMILLE`]. Ties go to legacy, then to the
-/// smaller window. A chunk with FORMAT fields is always legacy, and so is
-/// one whose dictionary would not fit the 32-bit offsets.
+/// beats legacy by [`DICT_MARGIN_PERMILLE`](super::hapdict::DICT_MARGIN_PERMILLE).
+/// Ties go to legacy, then to the smaller window. A chunk with FORMAT fields
+/// is always legacy, and so is one whose dictionary would not fit the 32-bit
+/// offsets.
 pub fn choose_coding(c: &ChunkIn) -> HapCoding {
     if !c.format.is_empty() {
         return HapCoding::Legacy;
     }
-    let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
-    let legacy = legacy_cost_bits(c);
-    let mut best = (legacy, HapCoding::Legacy);
-    for log2_s in DICT_LOG2_S {
-        let cost = dict_cost_bits(&sites, c.n_haps, log2_s);
-        // `try_encode_dict` refuses dictionary data over `MAX_HOT` bytes
-        // (the cold decode cap); the total bounds the data, so a chunk
-        // routed here always encodes.
-        if cost < best.0 && dict_wins(cost, legacy) && cost <= 8 * super::cold::MAX_HOT {
-            best = (cost, HapCoding::Dict { log2_s });
-        }
-    }
-    best.1
+    let calls = Calls::Sites {
+        snp: &c.snp,
+        indel: &c.indel,
+    };
+    let n = c.snp.len() + c.indel.len();
+    // Only calls that are both carrier and missing fail, which no encoder
+    // accepts.
+    DictPlanner::default()
+        .choose(calls, n, c.n_haps as usize, legacy_cost_bits(c))
+        .ok()
+        .flatten()
+        .map_or(HapCoding::Legacy, |l| HapCoding::Dict {
+            log2_s: DICT_LOG2_S[l],
+        })
 }
 
 /// Exact bits of the legacy coding's haplotype-dependent sections:
 /// `hap_index`, `hap_runs`, and the dense flag and rank columns of
 /// `site_subidx`. Ignores FORMAT fields (which only legacy chunks carry).
 pub fn legacy_cost_bits(c: &ChunkIn) -> u64 {
-    let n = c.snp.len() + c.indel.len();
+    let counts: Vec<[u32; 2]> = c
+        .snp
+        .iter()
+        .chain(&c.indel)
+        .map(|s| [s.carriers.len() as u32, s.missing.len() as u32])
+        .collect();
+    legacy_cost(&c.snp, &c.indel, c.n_haps, &counts)
+}
+
+/// [`legacy_cost_bits`] from the sites' call counts.
+fn legacy_cost(snp: &[SiteIn], indel: &[SiteIn], n_haps: u32, counts: &[[u32; 2]]) -> u64 {
+    let n = counts.len();
     let b = site_index_width(n as u32) as u64;
-    let n_haps = c.n_haps as u64;
     let mut flags = [vec![0u64; n.div_ceil(64)], vec![0u64; n.div_ceil(64)]];
     let mut n_dense = [0u32; 2];
     let mut sparse = [0u64; 2];
-    for (i, s) in c.snp.iter().chain(&c.indel).enumerate() {
-        for (k, x) in [s.carriers.len(), s.missing.len()].into_iter().enumerate() {
-            if route_dense(x as u32, n as u32, c.n_haps) {
+    for (i, cnt) in counts.iter().enumerate() {
+        for (k, &x) in cnt.iter().enumerate() {
+            if route_dense(x, n as u32, n_haps) {
                 flags[k][i >> 6] |= 1 << (i & 63);
                 n_dense[k] += 1;
             } else {
@@ -515,13 +521,14 @@ pub fn legacy_cost_bits(c: &ChunkIn) -> u64 {
     }
     let words = |bits: u64| bits.div_ceil(64) * 64;
     let width = sparse.map(|t| 64 - t.leading_zeros() as u64);
+    let n_haps = n_haps as u64;
     let hap_index = 8 * 16 + words(n_haps * (width[0] + width[1]));
     let runs = words((sparse[0] + sparse[1]) * b + n_haps * (n_dense[0] + n_dense[1]) as u64);
-    let n_sb = n_subblocks(&c.snp, &c.indel);
+    let n_sb = n_subblocks(snp, indel);
     let (mut with, mut without) = (Vec::new(), Vec::new());
-    write_subidx(&mut with, &c.snp, &c.indel, &flags, n_dense, n_sb);
+    write_subidx(&mut with, snp, indel, &flags, n_dense, n_sb);
     let none = [Vec::new(), Vec::new()];
-    write_subidx(&mut without, &c.snp, &c.indel, &none, [0, 0], n_sb);
+    write_subidx(&mut without, snp, indel, &none, [0, 0], n_sb);
     hap_index + runs + 8 * (with.len() - without.len()) as u64
 }
 
@@ -546,7 +553,12 @@ pub enum HapCoding {
 /// [`encode_chunk`] does, on invalid input, and if `coding` is
 /// [`HapCoding::Dict`] and `c` has FORMAT fields.
 pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
-    let dict = matches!(coding, HapCoding::Dict { .. });
+    encode_site_major(c, Some(coding))
+}
+
+/// [`encode_chunk_with`], or [`encode_chunk`] for `coding: None`.
+fn encode_site_major(c: &ChunkIn, coding: Option<HapCoding>) -> Vec<u8> {
+    let dict = matches!(coding, Some(HapCoding::Dict { .. }));
     assert!(
         !dict || c.format.is_empty(),
         "dictionary chunks carry no FORMAT fields"
@@ -567,11 +579,13 @@ pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
             "ploidy {ploidy} must divide n_haps {n_haps}"
         );
     }
-    let sites = || c.snp.iter().chain(&c.indel);
-    if let HapCoding::Dict { log2_s } = coding {
-        return try_encode_dict_chunk(&c.snp, &c.indel, c.n_haps, log2_s)
-            .unwrap_or_else(|e| panic!("encode_chunk: dictionary overflow: {e:?}"));
+    if let Some(HapCoding::Dict { log2_s }) = coding {
+        assert!(
+            (MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s),
+            "unsupported window size"
+        );
     }
+    let sites = || c.snp.iter().chain(&c.indel);
 
     for (f, fi) in c.format.iter().enumerate() {
         assert_eq!(
@@ -588,40 +602,46 @@ pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
         }
     }
 
-    // Transpose to hap-major CSR (count, prefix-sum, fill in site order, so
-    // each hap's sites come out ascending); carrier values follow their call.
-    let csr = |set: fn(&SiteIn) -> &[u32]| -> HapCalls {
-        let mut start = vec![0u32; n_haps + 1];
-        for s in sites() {
-            for &h in set(s) {
-                start[h as usize + 1] += 1;
-            }
-        }
-        for h in 0..n_haps {
-            start[h + 1] = start[h].checked_add(start[h + 1]).expect("too many calls");
-        }
-        HapCalls {
-            site: vec![0; start[n_haps] as usize],
-            start,
-        }
+    let counts: Vec<[u32; 2]> = sites()
+        .map(|s| [s.carriers.len() as u32, s.missing.len() as u32])
+        .collect();
+    // A dictionary is planned and encoded from the site rows as they are;
+    // only the legacy layout needs them hap-major.
+    let calls = Calls::Sites {
+        snp: &c.snp,
+        indel: &c.indel,
     };
-    let mut car = csr(|s| &s.carriers);
-    let mut mis = csr(|s| &s.missing);
+    let dict_parts = plan_dict(
+        &c.snp,
+        &c.indel,
+        calls,
+        c.n_haps,
+        &counts,
+        !c.format.is_empty(),
+        coding,
+        &mut EncodeScratch::default(),
+    )
+    .unwrap_or_else(|e| match dict {
+        true => panic!("encode_chunk: dictionary overflow: {e:?}"),
+        false => panic!("encode_chunk: validated input rejected: {e:?}"),
+    });
+    if let Some((head, table, data)) = dict_parts {
+        return seal_dict(&c.snp, &c.indel, c.n_haps, &counts, head, &table, &data);
+    }
+    // Carrier values follow their call.
+    let car = HapCalls::transpose(n_haps, sites().map(|s| s.carriers.as_slice()));
+    let mis = HapCalls::transpose(n_haps, sites().map(|s| s.missing.as_slice()));
     let mut values = vec![vec![0u32; car.site.len()]; c.format.len()];
-    let mut fill = [car.start.clone(), mis.start.clone()];
-    for (i, s) in sites().enumerate() {
-        for (j, &h) in s.carriers.iter().enumerate() {
-            let at = &mut fill[0][h as usize];
-            car.site[*at as usize] = i as u32;
-            for (f, fi) in c.format.iter().enumerate() {
-                values[f][*at as usize] = fi.values[i][j];
+    if !c.format.is_empty() {
+        let mut fill = car.start.clone();
+        for (i, s) in sites().enumerate() {
+            for (j, &h) in s.carriers.iter().enumerate() {
+                let at = &mut fill[h as usize];
+                for (f, fi) in c.format.iter().enumerate() {
+                    values[f][*at as usize] = fi.values[i][j];
+                }
+                *at += 1;
             }
-            *at += 1;
-        }
-        for &h in &s.missing {
-            let at = &mut fill[1][h as usize];
-            mis.site[*at as usize] = i as u32;
-            *at += 1;
         }
     }
     let fields: Vec<(bool, &[u32])> = c
@@ -630,30 +650,130 @@ pub fn encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
         .zip(&values)
         .map(|(fi, v)| (fi.is_float, v.as_slice()))
         .collect();
-    let counts: Vec<[u32; 2]> = sites()
-        .map(|s| [s.carriers.len() as u32, s.missing.len() as u32])
-        .collect();
     encode_csr(
         &c.snp, &c.indel, c.n_haps, c.ploidy, &car, &mis, &fields, &counts,
     )
     .unwrap_or_else(|e| panic!("encode_chunk: validated input rejected: {e:?}"))
 }
 
-/// A hap-dictionary chunk of the site-major `snp` / `indel` rows (their
-/// `carriers` / `missing` hold the calls). Panics if `log2_s` is not a
-/// supported window size.
-fn try_encode_dict_chunk(
+/// A dictionary's scalars, offset table and data.
+type DictParts = (DictHead, Vec<u8>, Vec<u8>);
+
+/// The dictionary sections of a chunk under `coding` (`None`: whichever
+/// layout wins), or `None` for the legacy layout.
+#[allow(clippy::too_many_arguments)]
+fn plan_dict(
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    calls: Calls<'_>,
+    n_haps: u32,
+    counts: &[[u32; 2]],
+    has_format: bool,
+    coding: Option<HapCoding>,
+    s: &mut EncodeScratch,
+) -> Result<Option<DictParts>, ChunkError> {
+    let (n, nh) = (counts.len(), n_haps as usize);
+    match coding {
+        Some(HapCoding::Legacy) => Ok(None),
+        Some(HapCoding::Dict { log2_s }) => {
+            if has_format {
+                return Err(ChunkError::Corrupt(
+                    "dictionary chunks carry no FORMAT fields",
+                ));
+            }
+            if !(MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s) {
+                return Err(ChunkError::Corrupt("unsupported window size"));
+            }
+            let cap = 8 * super::cold::MAX_HOT;
+            s.dict.encode_forced(calls, n, nh, log2_s, cap).map(Some)
+        }
+        None if has_format => Ok(None),
+        None => {
+            let legacy = legacy_cost(snp, indel, n_haps, counts);
+            s.dict
+                .choose(calls, n, nh, legacy)?
+                .map(|l| s.dict.encode_chosen(l))
+                .transpose()
+        }
+    }
+}
+
+/// Buffers [`encode_calls`] reuses from chunk to chunk.
+#[derive(Default)]
+pub(crate) struct EncodeScratch {
+    dict: DictPlanner,
+}
+
+/// Encode one chunk given hap-major, picking the haplotype coding as
+/// [`choose_coding`] does when `coding` is `None`. `snp` / `indel` give the
+/// site metadata (their `carriers` / `missing` are not read), `car` / `mis`
+/// the calls, `fields[f].1` field `f`'s staged value per carrier call in
+/// `car.site` order, and `counts[i]` the (carrier, missing) calls of site `i`
+/// (SNPs, then indels), continuation rows included. Returns the bytes and
+/// whether they use the hap dictionary.
+///
+/// The caller guarantees what [`encode_hap_major`] checks: sites sorted by
+/// `pos_off` with continuation rows leading, each hap's calls strictly
+/// ascending and below the site count, and `counts` matching them. Lengths,
+/// and carrier/missing overlap, are checked here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_calls(
     snp: &[SiteIn],
     indel: &[SiteIn],
     n_haps: u32,
-    log2_s: u8,
-) -> Result<Vec<u8>, ChunkError> {
-    assert!(
-        (MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s),
-        "unsupported window size"
-    );
-    let all: Vec<&SiteIn> = snp.iter().chain(indel).collect();
-    let (head, dir, data) = try_encode_dict(&all, n_haps, log2_s)?;
+    ploidy: u32,
+    car: &HapCalls,
+    mis: &HapCalls,
+    fields: &[(bool, &[u32])],
+    counts: &[[u32; 2]],
+    coding: Option<HapCoding>,
+    s: &mut EncodeScratch,
+) -> Result<(Vec<u8>, bool), ChunkError> {
+    let bad = ChunkError::Corrupt;
+    let n = counts.len();
+    let nh = n_haps as usize;
+    if n != snp.len() + indel.len() || u32::try_from(n).is_err() {
+        return Err(bad("hap-major calls: wrong site count"));
+    }
+    for hc in [car, mis] {
+        if hc.start.len() != nh + 1 || hc.start[nh] as usize != hc.site.len() {
+            return Err(bad("hap-major calls: bad CSR starts"));
+        }
+    }
+    if fields.iter().any(|&(_, v)| v.len() != car.site.len()) {
+        return Err(bad("hap-major calls: field length != carrier calls"));
+    }
+    let calls = Calls::Hap { car, mis };
+    let dict = plan_dict(
+        snp,
+        indel,
+        calls,
+        n_haps,
+        counts,
+        !fields.is_empty(),
+        coding,
+        s,
+    )?;
+    match dict {
+        Some((head, table, data)) => Ok((
+            seal_dict(snp, indel, n_haps, counts, head, &table, &data),
+            true,
+        )),
+        None => encode_csr(snp, indel, n_haps, ploidy, car, mis, fields, counts)
+            .map(|bytes| (bytes, false)),
+    }
+}
+
+/// A hap-dictionary chunk around an encoded dictionary.
+fn seal_dict(
+    snp: &[SiteIn],
+    indel: &[SiteIn],
+    n_haps: u32,
+    counts: &[[u32; 2]],
+    head: DictHead,
+    table: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
     let mut buf = vec![0u8; HEADER_LEN];
     let mut sec = [(0usize, 0usize); 5];
     let n_sb = n_subblocks(snp, indel);
@@ -666,11 +786,11 @@ fn try_encode_dict_chunk(
     section(SEC_SUB, &|b| {
         write_subidx(b, snp, indel, &no_flags, [0, 0], n_sb)
     });
-    section(SEC_ST, &|b| write_site_table(b, snp, indel, None));
-    section(SEC_HI, &|b| b.extend_from_slice(&dir));
-    section(SEC_HR, &|b| b.extend_from_slice(&data));
+    section(SEC_ST, &|b| write_site_table(b, snp, indel, Some(counts)));
+    section(SEC_HI, &|b| b.extend_from_slice(table));
+    section(SEC_HR, &|b| b.extend_from_slice(data));
     section(SEC_FIELDS, &|_| {});
-    Ok(seal(
+    seal(
         buf,
         sec,
         n_haps,
@@ -679,7 +799,7 @@ fn try_encode_dict_chunk(
         FLAG_HAP_DICT,
         n_sb,
         [head.c, head.m],
-    ))
+    )
 }
 
 /// Fill in the header of a chunk whose sections are in `buf`.
@@ -737,6 +857,32 @@ pub(crate) struct HapCalls {
 }
 
 impl HapCalls {
+    /// Hap-major form of per-site hap lists (count, prefix-sum, fill in site
+    /// order, so each hap's sites come out ascending).
+    pub(super) fn transpose<'a>(
+        n_haps: usize,
+        sites: impl Iterator<Item = &'a [u32]> + Clone,
+    ) -> Self {
+        let mut start = vec![0u32; n_haps + 1];
+        for set in sites.clone() {
+            for &h in set {
+                start[h as usize + 1] += 1;
+            }
+        }
+        for h in 0..n_haps {
+            start[h + 1] = start[h].checked_add(start[h + 1]).expect("too many calls");
+        }
+        let mut site = vec![0; start[n_haps] as usize];
+        let mut at = start.clone();
+        for (i, set) in sites.enumerate() {
+            for &h in set {
+                site[at[h as usize] as usize] = i as u32;
+                at[h as usize] += 1;
+            }
+        }
+        HapCalls { start, site }
+    }
+
     #[inline]
     fn of(&self, h: usize) -> &[u32] {
         &self.site[self.start[h] as usize..self.start[h + 1] as usize]
@@ -814,55 +960,22 @@ pub(crate) fn encode_hap_major(
             }
         }
     }
-    if let HapCoding::Dict { log2_s } = coding {
-        if !fields.is_empty() {
-            return Err(bad("dictionary chunks carry no FORMAT fields"));
-        }
-        if !(MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s) {
-            return Err(bad("unsupported window size"));
-        }
-        return encode_dict_hap_major(snp, indel, n_haps, log2_s, car, mis);
-    }
-    encode_csr(snp, indel, n_haps, ploidy, car, mis, fields, &counts)
+    encode_calls(
+        snp,
+        indel,
+        n_haps,
+        ploidy,
+        car,
+        mis,
+        fields,
+        &counts,
+        Some(coding),
+        &mut EncodeScratch::default(),
+    )
+    .map(|(bytes, _)| bytes)
 }
 
-/// [`encode_hap_major`] for a dictionary chunk, whose encoder reads the
-/// site-major calls: transpose the (validated) hap-major calls back.
-fn encode_dict_hap_major(
-    snp: &[SiteIn],
-    indel: &[SiteIn],
-    n_haps: u32,
-    log2_s: u8,
-    car: &HapCalls,
-    mis: &HapCalls,
-) -> Result<Vec<u8>, ChunkError> {
-    let n_snp = snp.len();
-    let mut rows: Vec<SiteIn> = snp.iter().chain(indel).cloned().collect();
-    for h in 0..n_haps as usize {
-        let (c, m) = (car.of(h), mis.of(h));
-        let (mut x, mut y) = (0, 0);
-        while x < c.len() && y < m.len() {
-            match c[x].cmp(&m[y]) {
-                std::cmp::Ordering::Equal => {
-                    return Err(ChunkError::Corrupt("carrier and missing call coincide"));
-                }
-                std::cmp::Ordering::Less => x += 1,
-                std::cmp::Ordering::Greater => y += 1,
-            }
-        }
-        for &i in c {
-            rows[i as usize].carriers.push(h as u32);
-        }
-        for &i in m {
-            rows[i as usize].missing.push(h as u32);
-        }
-    }
-    let indel = rows.split_off(n_snp);
-    try_encode_dict_chunk(&rows, &indel, n_haps, log2_s)
-}
-
-/// The encoder behind [`encode_hap_major`] and [`encode_chunk`], for input
-/// they have checked; `counts[i]` is site `i`'s (carrier, missing) call
+/// The legacy layout behind [`encode_calls`], for checked input; `counts[i]` is site `i`'s (carrier, missing) call
 /// count. Still returns Err (never panics) on overlapping calls or a call
 /// total past `u32`.
 #[allow(clippy::too_many_arguments)]
@@ -4503,7 +4616,7 @@ pub(crate) mod tests {
         // dictionary costs tie; with shared haplotypes they beat legacy.
         let c = founder_chunk(1024, 10);
         let sites: Vec<&SiteIn> = c.snp.iter().collect();
-        let costs = DICT_LOG2_S.map(|s| dict_cost_bits(&sites, c.n_haps, s));
+        let costs = DICT_LOG2_S.map(|s| oracle::dict_cost_bits(&sites, c.n_haps, s));
         assert!(costs.iter().all(|&x| x == costs[0]));
         assert!(dict_wins(costs[0], legacy_cost_bits(&c)));
         assert_eq!(
@@ -4520,7 +4633,7 @@ pub(crate) mod tests {
             let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
             let mut want = (legacy_cost_bits(&c), HapCoding::Legacy);
             for s in DICT_LOG2_S {
-                let x = dict_cost_bits(&sites, c.n_haps, s);
+                let x = oracle::dict_cost_bits(&sites, c.n_haps, s);
                 if x < want.0 && dict_wins(x, legacy_cost_bits(&c)) {
                     want = (x, HapCoding::Dict { log2_s: s });
                 }
@@ -4612,6 +4725,478 @@ pub(crate) mod tests {
                 }
                 assert_eq!(v.run_span(hap).is_some(), v.dict_view().is_none());
             }
+        }
+    }
+
+    // ------------------------------------------- hap-major planner (T1 tests)
+
+    use super::super::hapdict::{DictPlanner, dict_wins, oracle};
+
+    /// The planning and encoding this module did before the hierarchical
+    /// planner: the oracle for [`encode_calls`].
+    fn old_choose_coding(c: &ChunkIn) -> HapCoding {
+        if !c.format.is_empty() {
+            return HapCoding::Legacy;
+        }
+        let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
+        let legacy = legacy_cost_bits(c);
+        let mut best = (legacy, HapCoding::Legacy);
+        for log2_s in DICT_LOG2_S {
+            let cost = oracle::dict_cost_bits(&sites, c.n_haps, log2_s);
+            if cost < best.0 && dict_wins(cost, legacy) && cost <= 8 * super::super::cold::MAX_HOT {
+                best = (cost, HapCoding::Dict { log2_s });
+            }
+        }
+        best.1
+    }
+
+    fn old_encode_chunk_with(c: &ChunkIn, coding: HapCoding) -> Vec<u8> {
+        let HapCoding::Dict { log2_s } = coding else {
+            return reference_encode_chunk(c);
+        };
+        let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
+        let (head, dir, data) = oracle::try_encode_dict(&sites, c.n_haps, log2_s).unwrap();
+        let mut buf = vec![0u8; HEADER_LEN];
+        let mut sec = [(0usize, 0usize); 5];
+        let n_sb = n_subblocks(&c.snp, &c.indel);
+        let off = buf.len();
+        let no_flags = [Vec::new(), Vec::new()];
+        write_subidx(&mut buf, &c.snp, &c.indel, &no_flags, [0, 0], n_sb);
+        sec[SEC_SUB] = (off, buf.len() - off);
+        let off = buf.len();
+        write_site_table(&mut buf, &c.snp, &c.indel, None);
+        sec[SEC_ST] = (off, buf.len() - off);
+        sec[SEC_HI] = (buf.len(), dir.len());
+        buf.extend_from_slice(&dir);
+        sec[SEC_HR] = (buf.len(), data.len());
+        buf.extend_from_slice(&data);
+        sec[SEC_FIELDS] = (buf.len(), 0);
+        seal(
+            buf,
+            sec,
+            c.n_haps,
+            &c.snp,
+            &c.indel,
+            FLAG_HAP_DICT,
+            n_sb,
+            [head.c, head.m],
+        )
+    }
+
+    /// Shape of a generated chunk's haplotypes.
+    #[derive(Debug, Clone, Copy)]
+    struct Shape {
+        /// 0: unlinked (every call independent); else haps copy founders.
+        founders: u64,
+        /// A hap changes founder every `block` sites.
+        block: usize,
+        /// Per (hap, site) chance, in permille, of leaving the founder.
+        noise: u64,
+        /// Carrier chance per (founder or hap, site), in permille.
+        density: u64,
+        /// Missing chance, in permille (0: no missing call anywhere).
+        missing: u64,
+    }
+
+    fn gen_shaped(seed: u64, n_haps: u32, n_snp: usize, n_indel: usize, sh: Shape) -> ChunkIn {
+        let mut r = Rng(seed);
+        let n = n_snp + n_indel;
+        let n_cont = if n_indel > 0 {
+            r.below(3.min(n_indel as u64 + 1)) as usize
+        } else {
+            0
+        };
+        // Founder of each hap, per recombination block.
+        let n_blocks = n.div_ceil(sh.block.max(1));
+        let path: Vec<u64> = (0..n_haps as usize * n_blocks)
+            .map(|_| {
+                if sh.founders == 0 {
+                    0
+                } else {
+                    r.below(sh.founders)
+                }
+            })
+            .collect();
+        let draw = |r: &mut Rng| {
+            let x = r.below(1000);
+            if x < sh.missing {
+                2u8
+            } else if x < sh.missing + sh.density {
+                1
+            } else {
+                0
+            }
+        };
+        let mut sites = Vec::with_capacity(n);
+        let mut pos = 0u32;
+        for i in 0..n {
+            let founder: Vec<u8> = (0..sh.founders).map(|_| draw(&mut r)).collect();
+            let (mut carriers, mut missing) = (vec![], vec![]);
+            for h in 0..n_haps {
+                let own = sh.founders == 0 || r.below(1000) < sh.noise;
+                let state = if own {
+                    draw(&mut r)
+                } else {
+                    founder[path[h as usize * n_blocks + i / sh.block.max(1)] as usize]
+                };
+                match state {
+                    1 => carriers.push(h),
+                    2 => missing.push(h),
+                    _ => {}
+                }
+            }
+            let indel = i >= n_snp;
+            let cont = indel && i - n_snp < n_cont;
+            if i == n_snp {
+                pos = 0;
+            }
+            if !cont && r.below(8) != 0 {
+                pos += r.below(3000) as u32;
+            }
+            let (cont_start, del_len) = if cont {
+                let cs = 1 + r.below(5000) as i32;
+                (Some(-cs), cs as u32 + r.below(1000) as u32)
+            } else if indel && r.below(3) == 0 {
+                (None, r.below(60_000) as u32)
+            } else {
+                (None, 0)
+            };
+            sites.push(SiteIn {
+                pos_off: if cont { 0 } else { pos },
+                key: if indel {
+                    r.next() as u32
+                } else {
+                    r.below(4) as u32
+                },
+                cont_start,
+                del_len,
+                carriers,
+                missing,
+                dup: r.below(3) as u32 * (r.below(4) == 0) as u32,
+            });
+        }
+        let indel = sites.split_off(n_snp);
+        ChunkIn {
+            n_haps,
+            ploidy: if n_haps.is_multiple_of(2) { 2 } else { 1 },
+            snp: sites,
+            indel,
+            format: vec![],
+        }
+    }
+
+    fn shapes() -> impl Strategy<Value = Shape> {
+        (
+            prop_oneof![Just(0u64), 1u64..12],
+            prop_oneof![Just(32usize), Just(64), Just(128), Just(256), Just(10_000)],
+            prop_oneof![Just(0u64), 0u64..5, 0u64..40, 0u64..300],
+            prop_oneof![0u64..20, 0u64..300, 300u64..900],
+            prop_oneof![Just(0u64), 1u64..50],
+        )
+            .prop_map(|(founders, block, noise, density, missing)| Shape {
+                founders,
+                block,
+                noise,
+                density,
+                missing,
+            })
+    }
+
+    fn counts_of(c: &ChunkIn) -> Vec<[u32; 2]> {
+        c.snp
+            .iter()
+            .chain(&c.indel)
+            .map(|s| [s.carriers.len() as u32, s.missing.len() as u32])
+            .collect()
+    }
+
+    /// `encode_calls` on `c`'s hap-major form.
+    fn run_encode_calls(
+        c: &ChunkIn,
+        coding: Option<HapCoding>,
+        s: &mut EncodeScratch,
+    ) -> Result<(Vec<u8>, bool), ChunkError> {
+        let (snp, indel, car, mis, vals) = hap_major(c);
+        let fields: Vec<(bool, &[u32])> = c
+            .format
+            .iter()
+            .zip(&vals)
+            .map(|(f, v)| (f.is_float, v.as_slice()))
+            .collect();
+        encode_calls(
+            &snp,
+            &indel,
+            c.n_haps,
+            c.ploidy,
+            &car,
+            &mis,
+            &fields,
+            &counts_of(c),
+            coding,
+            s,
+        )
+    }
+
+    /// Every level of the planner, built from `c`.
+    fn all_levels(c: &ChunkIn, p: &mut DictPlanner) {
+        let (_, _, car, mis, _) = hap_major(c);
+        let n = c.snp.len() + c.indel.len();
+        let calls = Calls::Hap {
+            car: &car,
+            mis: &mis,
+        };
+        p.begin(calls, n, c.n_haps as usize, 6);
+        p.fill(calls, 0, n.div_ceil(64)).unwrap();
+        p.merge(1);
+        p.merge(2);
+    }
+
+    /// Test 1: the planner's cost equals the old exact cost at each level.
+    fn check_costs(c: &ChunkIn, p: &mut DictPlanner) {
+        all_levels(c, p);
+        let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
+        for (l, log2_s) in DICT_LOG2_S.into_iter().enumerate() {
+            assert_eq!(
+                p.cost_bits(l),
+                oracle::dict_cost_bits(&sites, c.n_haps, log2_s),
+                "log2_s {log2_s}"
+            );
+        }
+    }
+
+    /// Test 2: the lower bound holds, so no skipped level could have won.
+    /// Returns (levels built, old pick, best dictionary / legacy in permille).
+    fn check_skip(c: &ChunkIn, p: &mut DictPlanner) -> (usize, HapCoding, u64) {
+        all_levels(c, p);
+        let sites: Vec<&SiteIn> = c.snp.iter().chain(&c.indel).collect();
+        let costs = DICT_LOG2_S.map(|s| oracle::dict_cost_bits(&sites, c.n_haps, s));
+        for (l, u) in [(0, 1), (0, 2), (1, 2)] {
+            let bound = p.bound_bits(l, u);
+            assert!(bound <= costs[u], "bound {l}->{u}: {bound} > {}", costs[u]);
+        }
+        let want = old_choose_coding(c);
+        assert_eq!(choose_coding(c), want);
+        let (_, _, car, mis, _) = hap_major(c);
+        let n = sites.len();
+        let legacy = legacy_cost_bits(c);
+        let calls = Calls::Hap {
+            car: &car,
+            mis: &mis,
+        };
+        let pick = p.choose(calls, n, c.n_haps as usize, legacy).unwrap();
+        let got = pick.map_or(HapCoding::Legacy, |l| HapCoding::Dict {
+            log2_s: DICT_LOG2_S[l],
+        });
+        assert_eq!(got, want);
+        let best = costs.into_iter().min().unwrap();
+        (p.n_levels(), want, best * 1000 / legacy.max(1))
+    }
+
+    /// Test 3: `encode_calls` equals the old encoder, picked and forced,
+    /// without and with FORMAT.
+    fn check_encode(c: &mut ChunkIn, seed: u64, s: &mut EncodeScratch) {
+        let coding = old_choose_coding(c);
+        let (got, dict) = run_encode_calls(c, None, s).unwrap();
+        assert_eq!(got, old_encode_chunk_with(c, coding), "picked {coding:?}");
+        assert_eq!(dict, coding != HapCoding::Legacy);
+        assert_eq!(encode_chunk(c), got);
+        let forced = std::iter::once(HapCoding::Legacy)
+            .chain((MIN_LOG2_S..=MAX_LOG2_S).map(|log2_s| HapCoding::Dict { log2_s }));
+        for coding in forced {
+            let want = old_encode_chunk_with(c, coding);
+            let (got, dict) = run_encode_calls(c, Some(coding), s).unwrap();
+            assert_eq!(got, want, "forced {coding:?}");
+            assert_eq!(dict, coding != HapCoding::Legacy);
+            assert_eq!(encode_chunk_with(c, coding), want, "site-major {coding:?}");
+        }
+        c.format = gen_format(&mut Rng(seed), &c.snp, &c.indel, c.ploidy, 3);
+        let want = reference_encode_chunk(c);
+        for coding in [None, Some(HapCoding::Legacy)] {
+            assert_eq!(
+                run_encode_calls(c, coding, s).unwrap(),
+                (want.clone(), false)
+            );
+        }
+        assert!(run_encode_calls(c, Some(HapCoding::Dict { log2_s: 6 }), s).is_err());
+        assert_eq!(encode_chunk(c), want);
+        c.format.clear();
+    }
+
+    /// A forced window size is encoded a bounded run of windows at a time;
+    /// enough haps and sites make every size take several runs.
+    #[test]
+    fn forced_windows_across_slabs_equal_old_encoder() {
+        let sh = Shape {
+            founders: 4,
+            block: 256,
+            noise: 5,
+            density: 40,
+            missing: 3,
+        };
+        // 2048 haps: 64 base windows a slab, against 147 of 64 sites.
+        let c = gen_shaped(11, 2048, 9000, 400, sh);
+        let mut s = EncodeScratch::default();
+        for log2_s in MIN_LOG2_S..=MAX_LOG2_S {
+            let coding = HapCoding::Dict { log2_s };
+            let want = old_encode_chunk_with(&c, coding);
+            assert_eq!(encode_chunk_with(&c, coding), want, "site-major {log2_s}");
+            let (got, _) = run_encode_calls(&c, Some(coding), &mut s).unwrap();
+            assert_eq!(got, want, "hap-major {log2_s}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(192))]
+
+        #[test]
+        fn planner_cost_equals_old_cost(
+            seed in any::<u64>(),
+            n_haps in 2u32..=300,
+            n_snp in 0usize..=500,
+            n_indel in 0usize..=200,
+            sh in shapes(),
+        ) {
+            let c = gen_shaped(seed, n_haps, n_snp, n_indel, sh);
+            check_costs(&c, &mut DictPlanner::default());
+        }
+
+        #[test]
+        fn skip_rule_never_skips_a_winner(
+            seed in any::<u64>(),
+            n_haps in 2u32..=300,
+            n_snp in 0usize..=500,
+            n_indel in 0usize..=200,
+            sh in shapes(),
+        ) {
+            let c = gen_shaped(seed, n_haps, n_snp, n_indel, sh);
+            check_skip(&c, &mut DictPlanner::default());
+        }
+
+        #[test]
+        fn encode_calls_equals_old_encoder(
+            seed in any::<u64>(),
+            n_haps in 2u32..=300,
+            n_snp in 0usize..=500,
+            n_indel in 0usize..=200,
+            sh in shapes(),
+        ) {
+            let mut c = gen_shaped(seed, n_haps, n_snp, n_indel, sh);
+            check_encode(&mut c, seed, &mut EncodeScratch::default());
+        }
+
+        /// Test 4: the window edges of every level.
+        #[test]
+        fn window_edges_equal_old_encoder(
+            seed in any::<u64>(),
+            n_haps in 2u32..=300,
+            n in prop::sample::select(vec![0usize, 1, 64, 65, 128, 129, 256, 257, 512]),
+            indel_share in 0usize..=4,
+            sh in shapes(),
+        ) {
+            let n_indel = n * indel_share / 4;
+            let mut c = gen_shaped(seed, n_haps, n - n_indel, n_indel, sh);
+            let mut s = EncodeScratch::default();
+            check_costs(&c, &mut s.dict);
+            check_skip(&c, &mut s.dict);
+            check_encode(&mut c, seed, &mut s);
+        }
+    }
+
+    #[test]
+    fn every_window_edge_with_and_without_missing() {
+        let mut s = EncodeScratch::default();
+        for n in [0usize, 1, 64, 65, 128, 129, 256, 257, 512] {
+            for (founders, missing) in [(0, 0), (0, 30), (4, 0), (4, 30)] {
+                let sh = Shape {
+                    founders,
+                    block: 128,
+                    noise: 2,
+                    density: 200,
+                    missing,
+                };
+                let mut c = gen_shaped(n as u64, 130, n - n / 3, n / 3, sh);
+                check_costs(&c, &mut s.dict);
+                check_skip(&c, &mut s.dict);
+                check_encode(&mut c, n as u64, &mut s);
+            }
+        }
+    }
+
+    /// The skip rule near the margin: a sweep from shared to private
+    /// haplotypes must hit skipped levels, coarser winners and best costs
+    /// close to 950 permille of legacy.
+    #[test]
+    fn skip_rule_sweep_near_threshold() {
+        let mut p = DictPlanner::default();
+        let (mut skipped, mut coarse, mut near, mut won_near) = (0, 0, 0, 0);
+        for step in 0..120u64 {
+            for (founders, block, n_haps, n) in [
+                (2, 10_000, 64, 600),
+                (4, 256, 200, 700),
+                (8, 64, 120, 300),
+                (3, 10_000, 300, 513),
+            ] {
+                // Noise rises quadratically: fine steps where haplotypes are
+                // shared (coarse windows win), coarse ones up to private.
+                let sh = Shape {
+                    founders,
+                    block,
+                    noise: step * step / 40,
+                    density: 80 + 5 * step,
+                    missing: (step % 5 == 4) as u64 * 8,
+                };
+                let c = gen_shaped(step, n_haps, n, n / 10, sh);
+                let (levels, pick, ratio) = check_skip(&c, &mut p);
+                skipped += (levels < 3) as u32;
+                coarse += matches!(pick, HapCoding::Dict { log2_s: 7 | 8 }) as u32;
+                near += (900..=1000).contains(&ratio) as u32;
+                won_near += ((900..=950).contains(&ratio) && pick != HapCoding::Legacy) as u32;
+            }
+        }
+        assert!(
+            skipped > 20 && coarse > 20 && near > 10 && won_near > 0,
+            "skipped {skipped} coarse {coarse} near {near} won_near {won_near}"
+        );
+    }
+
+    #[test]
+    fn encode_calls_rejects_overlap_and_bad_shapes() {
+        let c = founder_chunk(64, 100);
+        let (snp, indel, car, _, _) = hap_major(&c);
+        let counts = counts_of(&c);
+        let mut s = EncodeScratch::default();
+        for coding in [
+            None,
+            Some(HapCoding::Legacy),
+            Some(HapCoding::Dict { log2_s: 6 }),
+        ] {
+            // The same calls as carriers and as missing.
+            let e = encode_calls(
+                &snp,
+                &indel,
+                64,
+                2,
+                &car,
+                &car,
+                &[],
+                &counts,
+                coding,
+                &mut s,
+            );
+            assert!(e.is_err(), "{coding:?}");
+            let e = encode_calls(
+                &snp,
+                &indel,
+                64,
+                2,
+                &car,
+                &car,
+                &[],
+                &counts[1..],
+                coding,
+                &mut s,
+            );
+            assert!(e.is_err(), "{coding:?}");
         }
     }
 }

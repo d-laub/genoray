@@ -1392,23 +1392,32 @@ class SparseVar3:
             block_size: Haplotypes per block; a positive multiple of ploidy.
             ilen_prefix: Also write the indel-length prefix sidecar, as in
                 `from_vcf`.
-            threads: Thread cap; `None` uses every available core. Contigs
-                convert concurrently, one per two threads, within `max_mem`.
-                Output is byte-identical for every value.
-            overwrite: Replace an existing `out` (deleted only after every
-                input check passed).
+            threads: Thread cap; `None` uses every available core. Threads are
+                shared within and across contigs: the haplotype blocks of a
+                contig are encoded in parallel, so a single large contig
+                scales too. Contigs with at least 64M `var_key` calls convert
+                one at a time and the rest up to 8 at once. Output is
+                byte-identical for every value.
+            overwrite: Replace an existing `out`. It is deleted only once the
+                source is open and the conversion planned, so an error raised
+                before then (a `max_mem` too small included) leaves it as it was.
             progress: Render live progress.
             log_level: Minimum severity for write-time log lines.
-            max_mem: Whole-process byte budget (int or e.g. `"64GiB"`) that
-                caps how many contigs convert at once. A value too small for
-                one contig is refused with an `InsufficientMemory` error.
-                `None` detects a budget, and then always runs at least one
-                contig.
+            max_mem: Whole-process peak-memory budget (int or e.g. `"64GiB"`).
+                It sets how many tiles are converted in one pass (and, if
+                needed, how many contigs run at once). A value under what one
+                tile needs is refused with an `InsufficientMemory` error.
+                Memory-mapped pages of SVAR2 field files are not counted or
+                released: with `fields`, peak RSS can exceed `max_mem` by up to the
+                size of those files.
+                `None` uses at most 16 GiB and a quarter of the available
+                memory, and is never refused.
             tuning: Explicit scheduling knobs (see `Tuning`):
-                `concurrent_chroms`, `dense_cap`, `merge_threads` and
-                `sample_interval` apply. An explicit `concurrent_chroms` is
-                honoured, or refused with an `InsufficientMemory` error if it
-                does not fit `max_mem`.
+                `concurrent_chroms` and `sample_interval` apply. An explicit
+                `concurrent_chroms` forces that many contigs at once, or is
+                refused with an `InsufficientMemory` error if they do not fit
+                `max_mem`. `dense_cap` and `merge_threads` have no effect here
+                (they apply only when `tile_size > 2**30`).
         """
         from genoray._sample_select import _normalize_samples
 
@@ -1423,6 +1432,10 @@ class SparseVar3:
         contigs = [str(c) for c in meta["contigs"]]
         _check_layout(ploidy, tile_size, block_size, ilen_prefix, "e")
         out = _check_out(out, overwrite)
+        # `out` is deleted while `source` is being read.
+        old, src = out.resolve(), source.resolve()
+        if not out.is_symlink() and (old == src or old in src.parents):
+            raise ValueError(f"writing {out} would delete its source {source}")
         if not all_samples:
             raise ValueError(f"No samples found in {source}.")
         if samples is None:
@@ -1455,7 +1468,8 @@ class SparseVar3:
         n_format = sum(t[1] == "format" for t in field_tuples)
         chunk_size = _auto_chunk_size(len(selected), ploidy, n_format_fields=n_format)
         max_mem_bytes = _max_mem_bytes(max_mem)
-        _clear_out(out)
+        # An old `out` is removed by the conversion itself, once planned.
+        out.parent.mkdir(parents=True, exist_ok=True)
         from ._logging import write_reporting
 
         with write_reporting(progress, log_level) as (rx, level):
@@ -1485,6 +1499,7 @@ class SparseVar3:
                 ilen_prefix=bool(ilen_prefix),
                 tuning=tuning,
                 strict_mem=max_mem is not None,
+                overwrite=overwrite,
             )
 
     @classmethod

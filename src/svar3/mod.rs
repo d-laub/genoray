@@ -3,6 +3,8 @@ pub mod cold;
 pub mod cold_h;
 #[cfg(feature = "conversion")]
 pub mod compress;
+#[cfg(feature = "conversion")]
+pub(crate) mod direct;
 pub mod hapdict;
 pub mod ilen_prefix;
 pub mod layout;

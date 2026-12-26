@@ -13,10 +13,9 @@
 //! offset entries and, per window, one block. The dictionary's scalars live in
 //! the SV3C header's `n_dense_c` / `n_dense_m` words; see [`DictHead`].
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::chunk::{CallKind, ChunkError, SiteIn};
+use super::chunk::{CallKind, ChunkError, HapCalls, SiteIn};
 use super::pack::BitWriter;
 use super::route::site_index_width;
 use super::site_table::{rd_u32, word_at};
@@ -81,163 +80,600 @@ fn bits_at(bytes: &[u8], bit: usize, width: usize) -> u64 {
     v & low_mask(width)
 }
 
-fn set_bits(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
-    words.iter().enumerate().flat_map(|(w, &x)| {
-        let mut x = x;
-        std::iter::from_fn(move || {
-            (x != 0).then(|| {
-                let i = x.trailing_zeros();
-                x &= x - 1;
-                w as u32 * 64 + i
-            })
-        })
-    })
-}
-
 // ------------------------------------------------------------------- planning
 
-/// One distinct non-empty pattern: bit rows over the window's local sites.
-struct Pat<'a> {
-    carriers: &'a [u64],
-    missing: &'a [u64],
-    c_dense: bool,
-    m_dense: bool,
-    bits: usize,
+/// `true` iff a dictionary of `dict_bits` beats a legacy layout of
+/// `legacy_bits` by the [`DICT_MARGIN_PERMILLE`] margin.
+pub(super) fn dict_wins(dict_bits: u64, legacy_bits: u64) -> bool {
+    dict_bits as u128 * 1000 <= legacy_bits as u128 * (1000 - DICT_MARGIN_PERMILLE) as u128
 }
 
-struct Window<'a> {
-    n_k: u32,
-    /// Pattern id per haplotype.
-    ids: Vec<u32>,
-    pats: Vec<Pat<'a>>,
-}
-
-impl Window<'_> {
-    fn w_k(&self) -> usize {
-        if self.pats.is_empty() {
-            0
-        } else {
-            bit_len(self.pats.len() as u64)
-        }
-    }
-
-    fn pat_bits(&self) -> usize {
-        self.pats.iter().map(|p| p.bits).sum()
-    }
-
-    /// Width of the pattern-index entries (each pattern's end offset, the
-    /// largest being the patterns' total).
-    fn w_ix(&self) -> usize {
-        if self.pats.is_empty() {
-            0
-        } else {
-            bit_len(self.pat_bits() as u64).max(1)
-        }
-    }
-
-    /// Bits of the block, before byte alignment; 0 for a window with no
-    /// patterns (an empty block).
-    fn block_bits(&self, n_haps: u32) -> usize {
-        if self.pats.is_empty() {
-            return 0;
-        }
-        let w_k = self.w_k();
-        HEAD_FIXED_BITS
-            + w_k
-            + n_haps as usize * w_k
-            + self.pats.len() * self.w_ix()
-            + self.pat_bits()
-    }
-}
-
-fn pat_cost(carriers: &[u64], missing: &[u64], n_k: u32) -> (bool, bool, usize) {
-    let b = bw(n_k);
-    let c = set_bits(carriers).count();
-    let m = set_bits(missing).count();
-    let c_sparse = bw(n_k + 1) + c * b;
-    let m_sparse = m * b;
-    let c_dense = (n_k as usize) < c_sparse;
-    let m_dense = (n_k as usize) < m_sparse;
-    let c_bits = if c_dense { n_k as usize } else { c_sparse };
-    let m_bits = if m_dense { n_k as usize } else { m_sparse };
+/// A pattern of `c` carriers and `m` missing over `n_k` sites: (carriers
+/// dense, missing dense, bits). Non-decreasing in `c` and `m`.
+#[inline]
+fn pat_cost(c: u32, m: u32, n_k: u32) -> (bool, bool, u64) {
+    let b = bw(n_k) as u64;
+    let c_sparse = bw(n_k + 1) as u64 + c as u64 * b;
+    let m_sparse = m as u64 * b;
+    let c_dense = (n_k as u64) < c_sparse;
+    let m_dense = (n_k as u64) < m_sparse;
+    let c_bits = if c_dense { n_k as u64 } else { c_sparse };
+    let m_bits = if m_dense { n_k as u64 } else { m_sparse };
     (c_dense, m_dense, 2 + c_bits + m_bits)
 }
 
-/// Build window `k`'s pattern table. `rows` is scratch of
-/// `n_haps * 2 * nw` words (zeroed on entry, zeroed again on exit).
-fn plan_window<'a>(
-    sites: &[&SiteIn],
-    n_haps: u32,
-    k: usize,
-    s: usize,
-    rows: &'a mut [u64],
-) -> Window<'a> {
-    let lo = k * s;
-    let hi = (lo + s).min(sites.len());
-    let n_k = (hi - lo) as u32;
-    let nw = (n_k as usize).div_ceil(64);
-    for (i, site) in sites[lo..hi].iter().enumerate() {
-        for &h in &site.carriers {
-            rows[h as usize * 2 * nw + i / 64] |= 1 << (i % 64);
-        }
-        for &h in &site.missing {
-            rows[(h as usize * 2 + 1) * nw + i / 64] |= 1 << (i % 64);
-        }
+/// Bytes of a block with `u` patterns of `pat_bits` bits in total; 0 for a
+/// window with no patterns (an empty block). Non-decreasing in both.
+#[inline]
+fn block_bytes(u: u64, pat_bits: u64, n_haps: usize) -> u64 {
+    if u == 0 {
+        return 0;
     }
-    let rows: &'a [u64] = rows;
-    let mut seen: HashMap<(&[u64], &[u64]), u32> = HashMap::new();
-    let mut pats = Vec::new();
-    let mut ids = Vec::with_capacity(n_haps as usize);
-    for h in 0..n_haps as usize {
-        let (c, m) = rows[h * 2 * nw..(h * 2 + 2) * nw].split_at(nw);
-        if c.iter().chain(m).all(|&x| x == 0) {
-            ids.push(0);
-            continue;
-        }
-        let id = *seen.entry((c, m)).or_insert_with(|| {
-            let (c_dense, m_dense, bits) = pat_cost(c, m, n_k);
-            pats.push(Pat {
-                carriers: c,
-                missing: m,
-                c_dense,
-                m_dense,
-                bits,
-            });
-            pats.len() as u32
-        });
-        ids.push(id);
-    }
-    Window { n_k, ids, pats }
-}
-
-/// Run `f` over every window's plan, in order. Scratch is reused; the plan
-/// borrows it, so windows are visited one at a time.
-fn for_each_window(sites: &[&SiteIn], n_haps: u32, log2_s: u8, mut f: impl FnMut(&Window<'_>)) {
-    let s = 1usize << log2_s;
-    let n_win = sites.len().div_ceil(s);
-    let mut scratch = vec![0u64; n_haps as usize * 2 * (s / 64).max(1)];
-    for k in 0..n_win {
-        let n_k = (sites.len() - k * s).min(s);
-        let used = n_haps as usize * 2 * n_k.div_ceil(64);
-        let rows = &mut scratch[..used];
-        f(&plan_window(sites, n_haps, k, s, rows));
-        rows.fill(0);
-    }
+    let w_k = bit_len(u) as u64;
+    let w_ix = bit_len(pat_bits).max(1) as u64;
+    (HEAD_FIXED_BITS as u64 + w_k + n_haps as u64 * w_k + u * w_ix + pat_bits).div_ceil(8)
 }
 
 fn table_bytes(n_win: usize) -> usize {
     (TABLE_ENTRY * n_win).next_multiple_of(8)
 }
 
+/// Bits of the offset table and of `data_bytes` of blocks, padded.
+fn dict_bits(n_win: usize, data_bytes: u64) -> u64 {
+    8 * (table_bytes(n_win) as u64 + data_bytes.next_multiple_of(8))
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Slot {
+    key: [u64; 2],
+    generation: u32,
+    id: u32,
+}
+
+/// Open-addressing map from a pattern's key to its id, cleared in O(1) by
+/// bumping the generation.
+#[derive(Debug, Default)]
+struct IdTable {
+    slots: Vec<Slot>,
+    generation: u32,
+}
+
+impl IdTable {
+    /// Make room for `n_keys` keys between two [`Self::clear`]s.
+    fn reserve(&mut self, n_keys: usize) {
+        let cap = (2 * n_keys).next_power_of_two().max(2);
+        if self.slots.len() < cap {
+            self.slots = vec![Slot::default(); cap];
+            self.generation = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.generation == u32::MAX {
+            self.slots.fill(Slot::default());
+            self.generation = 0;
+        }
+        self.generation += 1;
+    }
+
+    /// The id of `key`, inserting it as `next` if absent.
+    #[inline]
+    fn get(&mut self, key: [u64; 2], next: u32) -> u32 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mask = self.slots.len() - 1;
+        let mix = (key[0].wrapping_mul(K) ^ key[1]).wrapping_mul(K);
+        let mut i = (mix >> (64 - self.slots.len().trailing_zeros())) as usize;
+        loop {
+            let s = &mut self.slots[i];
+            if s.generation != self.generation {
+                *s = Slot {
+                    key,
+                    generation: self.generation,
+                    id: next,
+                };
+                return next;
+            }
+            if s.key == key {
+                return s.id;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+}
+
+/// Where a planner reads a chunk's calls: hap-major, or the site rows' own
+/// lists (SNPs, then indels). Both give the same masks.
+#[derive(Clone, Copy)]
+pub(super) enum Calls<'a> {
+    Hap {
+        car: &'a HapCalls,
+        mis: &'a HapCalls,
+    },
+    Sites {
+        snp: &'a [SiteIn],
+        indel: &'a [SiteIn],
+    },
+}
+
+/// Levels a [`DictPlanner`] can hold: windows of 64 to 512 sites.
+const N_LEVELS: usize = (MAX_LOG2_S - 6) as usize + 1;
+
+/// The patterns of every window of one size.
+#[derive(Debug, Default)]
+struct Level {
+    /// Pattern id per (window, hap), window-major.
+    ids: Vec<u32>,
+    /// Window `k`'s patterns are `first[k]..first[k + 1]` of `rep` / `cnt`,
+    /// in id order.
+    first: Vec<usize>,
+    /// First hap with the pattern.
+    rep: Vec<u32>,
+    /// (carrier, missing) calls of the pattern.
+    cnt: Vec<[u32; 2]>,
+}
+
+impl Level {
+    fn n_win(&self) -> usize {
+        self.first.len() - 1
+    }
+
+    fn pats(&self, k: usize) -> &[[u32; 2]] {
+        &self.cnt[self.first[k]..self.first[k + 1]]
+    }
+}
+
+/// Hierarchical dictionary planner over hap-major calls, reusable across
+/// chunks. Level 0 hashes each haplotype's mask of one base window (at most
+/// 64 sites); level `l` hashes the pair of level `l - 1` ids. Equal pairs are
+/// equal patterns and first appearance in hap order is kept, so every level
+/// has the ids a direct plan of its window size would assign.
+///
+/// The planner holds a *slab* of consecutive base windows: the whole chunk
+/// when a window size has to be picked, a bounded run when it is given.
+#[derive(Debug, Default)]
+pub(super) struct DictPlanner {
+    n_sites: usize,
+    n_haps: usize,
+    /// log2 of the base window's sites.
+    base: u8,
+    /// Chunk-wide index of the slab's first base window.
+    first_win: usize,
+    /// One mask per (base window, hap), window-major; `mis_mask` is empty
+    /// when the chunk has no missing call.
+    car_mask: Vec<u64>,
+    mis_mask: Vec<u64>,
+    /// Per hap, the next call of each kind not yet in a mask.
+    car_at: Vec<u32>,
+    mis_at: Vec<u32>,
+    levels: [Level; N_LEVELS],
+    n_levels: usize,
+    table: IdTable,
+    /// Scratch of [`Self::emit`].
+    costs: Vec<(bool, bool, u64)>,
+}
+
+/// Bits of the hap-major calls of one kind into `mask`, for the base windows
+/// `first_win..` it holds.
+fn fill_masks(
+    mask: &mut Vec<u64>,
+    at: &mut [u32],
+    calls: &HapCalls,
+    base: u8,
+    first_win: usize,
+    n_win: usize,
+) {
+    let nh = at.len();
+    mask.clear();
+    mask.resize(n_win * nh, 0);
+    let end = ((first_win + n_win) as u64) << base;
+    let low = (1u32 << base) - 1;
+    for (h, at) in at.iter_mut().enumerate() {
+        let (mut i, stop) = (*at as usize, calls.start[h + 1] as usize);
+        while i < stop && (calls.site[i] as u64) < end {
+            let win = calls.site[i] >> base;
+            let mut bits = 0u64;
+            while i < stop && calls.site[i] >> base == win {
+                bits |= 1 << (calls.site[i] & low);
+                i += 1;
+            }
+            mask[(win as usize - first_win) * nh + h] |= bits;
+        }
+        *at = i as u32;
+    }
+}
+
+/// [`fill_masks`] from the slab's site rows: `set` is a row's hap list.
+fn fill_masks_sites(
+    mask: &mut Vec<u64>,
+    n_haps: usize,
+    sites: (&[SiteIn], &[SiteIn]),
+    set: fn(&SiteIn) -> &[u32],
+    base: u8,
+    first_win: usize,
+    n_win: usize,
+) {
+    mask.clear();
+    mask.resize(n_win * n_haps, 0);
+    let lo = first_win << base;
+    let low = (1usize << base) - 1;
+    let rows = sites.0.iter().chain(sites.1).skip(lo).take(n_win << base);
+    for (i, site) in rows.enumerate() {
+        let row = &mut mask[(i >> base) * n_haps..][..n_haps];
+        for &h in set(site) {
+            row[h as usize] |= 1 << (i & low);
+        }
+    }
+}
+
+impl DictPlanner {
+    /// Start a chunk of `n_sites` sites and `n_haps` haps with base windows
+    /// of `1 << base <= 64` sites. Hap-major calls must be valid CSR:
+    /// `n_haps + 1` starts, each hap's sites ascending and below `n_sites`.
+    /// Site rows must number `n_sites`, their haps below `n_haps`.
+    pub(super) fn begin(&mut self, calls: Calls<'_>, n_sites: usize, n_haps: usize, base: u8) {
+        debug_assert!(base <= 6);
+        (self.n_sites, self.n_haps, self.base) = (n_sites, n_haps, base);
+        if let Calls::Hap { car, mis } = calls {
+            self.car_at.clear();
+            self.car_at.extend_from_slice(&car.start[..n_haps]);
+            self.mis_at.clear();
+            self.mis_at.extend_from_slice(&mis.start[..n_haps]);
+        }
+        self.table.reserve(n_haps);
+    }
+
+    /// Load the slab of base windows `first_win..first_win + n_win` (slabs
+    /// must be given in order, without gaps) and build level 0.
+    pub(super) fn fill(
+        &mut self,
+        calls: Calls<'_>,
+        first_win: usize,
+        n_win: usize,
+    ) -> Result<(), ChunkError> {
+        self.first_win = first_win;
+        let (base, nh) = (self.base, self.n_haps);
+        self.mis_mask.clear();
+        match calls {
+            Calls::Hap { car, mis } => {
+                let (mask, at) = (&mut self.car_mask, &mut self.car_at);
+                fill_masks(mask, at, car, base, first_win, n_win);
+                if !mis.site.is_empty() {
+                    let (mask, at) = (&mut self.mis_mask, &mut self.mis_at);
+                    fill_masks(mask, at, mis, base, first_win, n_win);
+                }
+            }
+            Calls::Sites { snp, indel } => {
+                let (mask, sites) = (&mut self.car_mask, (snp, indel));
+                fill_masks_sites(mask, nh, sites, |s| &s.carriers, base, first_win, n_win);
+                if snp.iter().chain(indel).any(|s| !s.missing.is_empty()) {
+                    let mask = &mut self.mis_mask;
+                    fill_masks_sites(mask, nh, sites, |s| &s.missing, base, first_win, n_win);
+                }
+            }
+        }
+        if self
+            .car_mask
+            .iter()
+            .zip(&self.mis_mask)
+            .any(|(&c, &m)| c & m != 0)
+        {
+            return Err(ChunkError::Corrupt("carrier and missing call coincide"));
+        }
+
+        let nh = self.n_haps;
+        let lv = &mut self.levels[0];
+        lv.ids.clear();
+        lv.ids.resize(n_win * nh, 0);
+        lv.first.clear();
+        lv.first.push(0);
+        lv.rep.clear();
+        lv.cnt.clear();
+        for k in 0..n_win {
+            self.table.clear();
+            let row = k * nh..(k + 1) * nh;
+            let car = &self.car_mask[row.clone()];
+            let mis = self.mis_mask.get(row.clone()).unwrap_or(&[]);
+            let ids = &mut lv.ids[row];
+            let start = lv.rep.len();
+            for (h, id) in ids.iter_mut().enumerate() {
+                let c = car[h];
+                let m = mis.get(h).copied().unwrap_or(0);
+                if c | m == 0 {
+                    continue;
+                }
+                let next = (lv.rep.len() - start) as u32 + 1;
+                *id = self.table.get([c, m], next);
+                if *id == next {
+                    lv.rep.push(h as u32);
+                    lv.cnt.push([c.count_ones(), m.count_ones()]);
+                }
+            }
+            lv.first.push(lv.rep.len());
+        }
+        self.n_levels = 1;
+        Ok(())
+    }
+
+    /// Build level `l` from level `l - 1` (the last one built).
+    pub(super) fn merge(&mut self, l: usize) {
+        debug_assert_eq!(l, self.n_levels);
+        let nh = self.n_haps;
+        let (lower, upper) = self.levels.split_at_mut(l);
+        let (sub, lv) = (&lower[l - 1], &mut upper[0]);
+        let n_win = sub.n_win().div_ceil(2);
+        lv.ids.clear();
+        lv.ids.resize(n_win * nh, 0);
+        lv.first.clear();
+        lv.first.push(0);
+        lv.rep.clear();
+        lv.cnt.clear();
+        for k in 0..n_win {
+            self.table.clear();
+            let a = &sub.ids[2 * k * nh..(2 * k + 1) * nh];
+            let pa = sub.pats(2 * k);
+            let (b, pb) = if 2 * k + 1 < sub.n_win() {
+                (
+                    &sub.ids[(2 * k + 1) * nh..(2 * k + 2) * nh],
+                    sub.pats(2 * k + 1),
+                )
+            } else {
+                (&[][..], &[][..])
+            };
+            let start = lv.rep.len();
+            for (h, id) in lv.ids[k * nh..(k + 1) * nh].iter_mut().enumerate() {
+                let x = a[h];
+                let y = b.get(h).copied().unwrap_or(0);
+                if x | y == 0 {
+                    continue;
+                }
+                let next = (lv.rep.len() - start) as u32 + 1;
+                *id = self.table.get([(x as u64) << 32 | y as u64, 0], next);
+                if *id == next {
+                    let of =
+                        |p: &[[u32; 2]], i: u32| if i == 0 { [0, 0] } else { p[i as usize - 1] };
+                    let (cx, cy) = (of(pa, x), of(pb, y));
+                    lv.rep.push(h as u32);
+                    lv.cnt.push([cx[0] + cy[0], cx[1] + cy[1]]);
+                }
+            }
+            lv.first.push(lv.rep.len());
+        }
+        self.n_levels = l + 1;
+    }
+
+    /// Sites of the slab's window `k` at level `l`.
+    fn n_k(&self, l: usize, k: usize) -> u32 {
+        let s = 1usize << (self.base as usize + l);
+        let lo = (self.first_win << self.base) + k * s;
+        (self.n_sites - lo).min(s) as u32
+    }
+
+    /// Exact cost of level `l`, as `dict_cost_bits`, for a slab that is the
+    /// whole chunk.
+    pub(super) fn cost_bits(&self, l: usize) -> u64 {
+        let lv = &self.levels[l];
+        let data: u64 = (0..lv.n_win())
+            .map(|k| {
+                let n_k = self.n_k(l, k);
+                let pats = lv.pats(k);
+                let bits = pats.iter().map(|&[c, m]| pat_cost(c, m, n_k).2).sum();
+                block_bytes(pats.len() as u64, bits, self.n_haps)
+            })
+            .sum();
+        dict_bits(lv.n_win(), data)
+    }
+
+    /// A lower bound of the cost of level `u` from level `l < u`. A window of
+    /// level `u` has at least as many patterns as each of its sub-windows,
+    /// and for each of a sub-window's patterns a distinct one of its own with
+    /// at least those calls; [`pat_cost`] and [`block_bytes`] are monotone, so
+    /// its block is at least the largest sub-window's recomputed at its width.
+    pub(super) fn bound_bits(&self, l: usize, u: usize) -> u64 {
+        let lv = &self.levels[l];
+        let group = 1usize << (u - l);
+        let n_win = lv.n_win().div_ceil(group);
+        let data: u64 = (0..n_win)
+            .map(|big| {
+                let n_k = self.n_k(u, big);
+                (big * group..((big + 1) * group).min(lv.n_win()))
+                    .map(|k| {
+                        let pats = lv.pats(k);
+                        let bits = pats.iter().map(|&[c, m]| pat_cost(c, m, n_k).2).sum();
+                        block_bytes(pats.len() as u64, bits, self.n_haps)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .sum();
+        dict_bits(n_win, data)
+    }
+
+    #[cfg(test)]
+    pub(super) fn n_levels(&self) -> usize {
+        self.n_levels
+    }
+
+    /// The level (index into [`DICT_LOG2_S`]) whose dictionary wins over a
+    /// legacy layout of `legacy` bits, `None` for legacy: the first minimum,
+    /// among legacy and the levels that beat it by the margin and fit
+    /// `MAX_HOT` (the cap [`try_encode_dict`] refuses data past). Coarser
+    /// levels are built only while one of them could still be picked.
+    pub(super) fn choose(
+        &mut self,
+        calls: Calls<'_>,
+        n_sites: usize,
+        n_haps: usize,
+        legacy: u64,
+    ) -> Result<Option<usize>, ChunkError> {
+        const BASE: u8 = DICT_LOG2_S[0];
+        self.begin(calls, n_sites, n_haps, BASE);
+        self.fill(calls, 0, n_sites.div_ceil(1 << BASE))?;
+        let (mut best, mut pick) = (legacy, None);
+        // Downward closed: a cost above an ineligible one is ineligible.
+        let eligible = |cost: u64, best: u64| {
+            cost < best && dict_wins(cost, legacy) && cost <= 8 * super::cold::MAX_HOT
+        };
+        for l in 0..DICT_LOG2_S.len() {
+            if l > 0 {
+                if !(l..DICT_LOG2_S.len()).any(|u| eligible(self.bound_bits(l - 1, u), best)) {
+                    break;
+                }
+                self.merge(l);
+            }
+            let cost = self.cost_bits(l);
+            if eligible(cost, best) {
+                (best, pick) = (cost, Some(l));
+            }
+        }
+        Ok(pick)
+    }
+
+    /// Append the slab's level-`l` blocks to `data` and their offsets to
+    /// `table`. Stops at a window starting past `cap_bits`.
+    fn emit(
+        &mut self,
+        l: usize,
+        table: &mut Vec<u8>,
+        data: &mut BitWriter,
+        cap_bits: u64,
+    ) -> Result<(), ChunkError> {
+        let nh = self.n_haps;
+        let base_sites = 1usize << self.base;
+        for k in 0..self.levels[l].n_win() {
+            let n_k = self.n_k(l, k);
+            let lv = &self.levels[l];
+            debug_assert_eq!(data.n_bits % 8, 0);
+            if data.n_bits as u64 > cap_bits {
+                return Err(ChunkError::Corrupt("dictionary data too large"));
+            }
+            let at = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
+            table.extend_from_slice(&at.to_le_bytes());
+            let pats = lv.pats(k);
+            if pats.is_empty() {
+                continue;
+            }
+            self.costs.clear();
+            self.costs
+                .extend(pats.iter().map(|&[c, m]| pat_cost(c, m, n_k)));
+            let pat_bits: u64 = self.costs.iter().map(|c| c.2).sum();
+            let w_k = bit_len(pats.len() as u64);
+            let w_ix = bit_len(pat_bits).max(1);
+            data.push(w_ix as u64, 6);
+            data.push(w_k as u64, 6);
+            data.push(pats.len() as u64, w_k);
+            // The id column, several ids per push.
+            for ids in lv.ids[k * nh..(k + 1) * nh].chunks(64 / w_k) {
+                let v = ids
+                    .iter()
+                    .rev()
+                    .fold(0u64, |v, &id| v << (w_k % 64) | id as u64);
+                data.push(v, ids.len() * w_k);
+            }
+            let mut end = 0u64;
+            for c in &self.costs {
+                end += c.2;
+                data.push(end, w_ix);
+            }
+            // The base windows of window `k`, and the sites in each.
+            let words = (n_k as usize).div_ceil(base_sites);
+            let width = |j: usize| (n_k as usize - j * base_sites).min(base_sites);
+            let b = bw(n_k);
+            let reps = &lv.rep[lv.first[k]..lv.first[k + 1]];
+            for ((&h, &[nc, _]), &(c_dense, m_dense, _)) in reps.iter().zip(pats).zip(&self.costs) {
+                let at = |j: usize| ((k << l) + j) * nh + h as usize;
+                data.push(c_dense as u64 | (m_dense as u64) << 1, 2);
+                let car = |j: usize| self.car_mask[at(j)];
+                let mis = |j: usize| self.mis_mask.get(at(j)).copied().unwrap_or(0);
+                let sparse = |data: &mut BitWriter, word: &dyn Fn(usize) -> u64| {
+                    for j in 0..words {
+                        let mut x = word(j);
+                        while x != 0 {
+                            let i = j * base_sites + x.trailing_zeros() as usize;
+                            data.push(i as u64, b);
+                            x &= x - 1;
+                        }
+                    }
+                };
+                if c_dense {
+                    (0..words).for_each(|j| data.push(car(j), width(j)));
+                } else {
+                    data.push(nc as u64, bw(n_k + 1));
+                    sparse(data, &car);
+                }
+                if m_dense {
+                    (0..words).for_each(|j| data.push(mis(j), width(j)));
+                } else {
+                    sparse(data, &mis);
+                }
+            }
+            data.push(0, data.n_bits.next_multiple_of(8) - data.n_bits);
+        }
+        Ok(())
+    }
+
+    /// Pad the sections of a dictionary of `1 << log2_s`-site windows and
+    /// make its head.
+    fn finish(
+        log2_s: u8,
+        n_sites: usize,
+        mut table: Vec<u8>,
+        data: BitWriter,
+        cap_bits: u64,
+    ) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
+        if data.n_bits as u64 > cap_bits {
+            return Err(ChunkError::Corrupt("dictionary data too large"));
+        }
+        table.resize(table_bytes(n_sites.div_ceil(1usize << log2_s)), 0);
+        let data_bytes = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
+        let data = data.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        Ok((DictHead::new(log2_s, data_bytes), table, data))
+    }
+
+    /// Encode level `l`, which [`Self::choose`] picked.
+    pub(super) fn encode_chosen(
+        &mut self,
+        l: usize,
+    ) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
+        let cap = 8 * super::cold::MAX_HOT;
+        let (mut table, mut data) = (Vec::new(), BitWriter::default());
+        self.emit(l, &mut table, &mut data, cap)?;
+        Self::finish(self.base + l as u8, self.n_sites, table, data, cap)
+    }
+
+    /// Encode with windows of `1 << log2_s` sites (`MIN_LOG2_S..=MAX_LOG2_S`),
+    /// a slab at a time so that scratch stays small whatever the chunk's
+    /// header claims. Errs when the data outgrows `cap_bits`.
+    pub(super) fn encode_forced(
+        &mut self,
+        calls: Calls<'_>,
+        n_sites: usize,
+        n_haps: usize,
+        log2_s: u8,
+        cap_bits: u64,
+    ) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
+        /// Masks of one slab, when a window size allows.
+        const SLAB: usize = 1 << 17;
+        let base = log2_s.min(6);
+        let l = (log2_s - base) as usize;
+        let n_base = n_sites.div_ceil(1 << base);
+        let slab = (SLAB / n_haps.max(1)).next_multiple_of(1 << l).max(1 << l);
+        let (mut table, mut data) = (Vec::new(), BitWriter::default());
+        self.begin(calls, n_sites, n_haps, base);
+        for first in (0..n_base).step_by(slab) {
+            self.fill(calls, first, slab.min(n_base - first))?;
+            (1..=l).for_each(|j| self.merge(j));
+            self.emit(l, &mut table, &mut data, cap_bits)?;
+        }
+        Self::finish(log2_s, n_sites, table, data, cap_bits)
+    }
+}
+
 /// Exact bytes of the offset table and data (blocks byte-aligned, the data
 /// padded to 8 bytes), in bits.
 pub fn dict_cost_bits(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> u64 {
-    let n_win = sites.len().div_ceil(1usize << log2_s);
-    let mut data_bytes = 0u64;
-    for_each_window(sites, n_haps, log2_s, |w| {
-        data_bytes += w.block_bits(n_haps).div_ceil(8) as u64;
-    });
-    8 * (table_bytes(n_win) as u64 + data_bytes.next_multiple_of(8))
+    let (_, table, data) = try_encode_dict_capped(sites, n_haps, log2_s, u64::MAX)
+        .expect("dictionary data fits u32 offsets");
+    8 * (table.len() + data.len()) as u64
 }
 
 /// The dictionary's scalars, stored in the chunk header's `n_dense_c` and
@@ -297,59 +733,12 @@ fn try_encode_dict_capped(
     cap_bits: u64,
 ) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
     assert!((MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s));
-    let mut overflow = false;
-    let n_win = sites.len().div_ceil(1usize << log2_s);
-    let mut table = Vec::with_capacity(table_bytes(n_win));
-    let mut data = BitWriter::default();
-    for_each_window(sites, n_haps, log2_s, |w| {
-        debug_assert_eq!(data.n_bits % 8, 0);
-        if overflow || data.n_bits as u64 > cap_bits {
-            overflow = true;
-            return;
-        }
-        let at = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
-        table.extend_from_slice(&at.to_le_bytes());
-        if w.pats.is_empty() {
-            return;
-        }
-        let (w_k, w_ix) = (w.w_k(), w.w_ix());
-        data.push(w_ix as u64, 6);
-        data.push(w_k as u64, 6);
-        data.push(w.pats.len() as u64, w_k);
-        for &id in &w.ids {
-            data.push(id as u64, w_k);
-        }
-        let mut end = 0u64;
-        for p in &w.pats {
-            end += p.bits as u64;
-            data.push(end, w_ix);
-        }
-        let b = bw(w.n_k);
-        for p in &w.pats {
-            data.push(p.c_dense as u64, 1);
-            data.push(p.m_dense as u64, 1);
-            if p.c_dense {
-                data.push_bits(p.carriers, w.n_k as usize);
-            } else {
-                data.push(set_bits(p.carriers).count() as u64, bw(w.n_k + 1));
-                set_bits(p.carriers).for_each(|i| data.push(i as u64, b));
-            }
-            if p.m_dense {
-                data.push_bits(p.missing, w.n_k as usize);
-            } else {
-                set_bits(p.missing).for_each(|i| data.push(i as u64, b));
-            }
-        }
-        data.push(0, data.n_bits.next_multiple_of(8) - data.n_bits);
-    });
-    table.resize(table_bytes(n_win), 0);
-    if overflow || data.n_bits as u64 > cap_bits {
-        return Err(ChunkError::Corrupt("dictionary data too large"));
-    }
-    let data_bytes = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
-    let head = DictHead::new(log2_s, data_bytes);
-    let data = data.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    Ok((head, table, data))
+    let owned: Vec<SiteIn> = sites.iter().map(|&s| s.clone()).collect();
+    let calls = Calls::Sites {
+        snp: &owned,
+        indel: &[],
+    };
+    DictPlanner::default().encode_forced(calls, owned.len(), n_haps as usize, log2_s, cap_bits)
 }
 
 // --------------------------------------------------------------------- reader
@@ -912,6 +1301,241 @@ impl<'a> DictView<'a> {
             return Ok(0);
         }
         Ok(w.locate(pid)?.count(kind))
+    }
+}
+
+/// The planner this module used before [`DictPlanner`], unchanged: the
+/// oracle the new one must match byte for byte.
+#[cfg(test)]
+pub(super) mod oracle {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn set_bits(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
+        words.iter().enumerate().flat_map(|(w, &x)| {
+            let mut x = x;
+            std::iter::from_fn(move || {
+                (x != 0).then(|| {
+                    let i = x.trailing_zeros();
+                    x &= x - 1;
+                    w as u32 * 64 + i
+                })
+            })
+        })
+    }
+
+    /// One distinct non-empty pattern: bit rows over the window's local sites.
+    struct Pat<'a> {
+        carriers: &'a [u64],
+        missing: &'a [u64],
+        c_dense: bool,
+        m_dense: bool,
+        bits: usize,
+    }
+
+    struct Window<'a> {
+        n_k: u32,
+        /// Pattern id per haplotype.
+        ids: Vec<u32>,
+        pats: Vec<Pat<'a>>,
+    }
+
+    impl Window<'_> {
+        fn w_k(&self) -> usize {
+            if self.pats.is_empty() {
+                0
+            } else {
+                bit_len(self.pats.len() as u64)
+            }
+        }
+
+        fn pat_bits(&self) -> usize {
+            self.pats.iter().map(|p| p.bits).sum()
+        }
+
+        /// Width of the pattern-index entries (each pattern's end offset, the
+        /// largest being the patterns' total).
+        fn w_ix(&self) -> usize {
+            if self.pats.is_empty() {
+                0
+            } else {
+                bit_len(self.pat_bits() as u64).max(1)
+            }
+        }
+
+        /// Bits of the block, before byte alignment; 0 for a window with no
+        /// patterns (an empty block).
+        fn block_bits(&self, n_haps: u32) -> usize {
+            if self.pats.is_empty() {
+                return 0;
+            }
+            let w_k = self.w_k();
+            HEAD_FIXED_BITS
+                + w_k
+                + n_haps as usize * w_k
+                + self.pats.len() * self.w_ix()
+                + self.pat_bits()
+        }
+    }
+
+    fn pat_cost(carriers: &[u64], missing: &[u64], n_k: u32) -> (bool, bool, usize) {
+        let b = bw(n_k);
+        let c = set_bits(carriers).count();
+        let m = set_bits(missing).count();
+        let c_sparse = bw(n_k + 1) + c * b;
+        let m_sparse = m * b;
+        let c_dense = (n_k as usize) < c_sparse;
+        let m_dense = (n_k as usize) < m_sparse;
+        let c_bits = if c_dense { n_k as usize } else { c_sparse };
+        let m_bits = if m_dense { n_k as usize } else { m_sparse };
+        (c_dense, m_dense, 2 + c_bits + m_bits)
+    }
+
+    /// Build window `k`'s pattern table. `rows` is scratch of
+    /// `n_haps * 2 * nw` words (zeroed on entry, zeroed again on exit).
+    fn plan_window<'a>(
+        sites: &[&SiteIn],
+        n_haps: u32,
+        k: usize,
+        s: usize,
+        rows: &'a mut [u64],
+    ) -> Window<'a> {
+        let lo = k * s;
+        let hi = (lo + s).min(sites.len());
+        let n_k = (hi - lo) as u32;
+        let nw = (n_k as usize).div_ceil(64);
+        for (i, site) in sites[lo..hi].iter().enumerate() {
+            for &h in &site.carriers {
+                rows[h as usize * 2 * nw + i / 64] |= 1 << (i % 64);
+            }
+            for &h in &site.missing {
+                rows[(h as usize * 2 + 1) * nw + i / 64] |= 1 << (i % 64);
+            }
+        }
+        let rows: &'a [u64] = rows;
+        let mut seen: HashMap<(&[u64], &[u64]), u32> = HashMap::new();
+        let mut pats = Vec::new();
+        let mut ids = Vec::with_capacity(n_haps as usize);
+        for h in 0..n_haps as usize {
+            let (c, m) = rows[h * 2 * nw..(h * 2 + 2) * nw].split_at(nw);
+            if c.iter().chain(m).all(|&x| x == 0) {
+                ids.push(0);
+                continue;
+            }
+            let id = *seen.entry((c, m)).or_insert_with(|| {
+                let (c_dense, m_dense, bits) = pat_cost(c, m, n_k);
+                pats.push(Pat {
+                    carriers: c,
+                    missing: m,
+                    c_dense,
+                    m_dense,
+                    bits,
+                });
+                pats.len() as u32
+            });
+            ids.push(id);
+        }
+        Window { n_k, ids, pats }
+    }
+
+    /// Run `f` over every window's plan, in order. Scratch is reused; the plan
+    /// borrows it, so windows are visited one at a time.
+    fn for_each_window(sites: &[&SiteIn], n_haps: u32, log2_s: u8, mut f: impl FnMut(&Window<'_>)) {
+        let s = 1usize << log2_s;
+        let n_win = sites.len().div_ceil(s);
+        let mut scratch = vec![0u64; n_haps as usize * 2 * (s / 64).max(1)];
+        for k in 0..n_win {
+            let n_k = (sites.len() - k * s).min(s);
+            let used = n_haps as usize * 2 * n_k.div_ceil(64);
+            let rows = &mut scratch[..used];
+            f(&plan_window(sites, n_haps, k, s, rows));
+            rows.fill(0);
+        }
+    }
+
+    /// Exact bytes of the offset table and data (blocks byte-aligned, the data
+    /// padded to 8 bytes), in bits.
+    pub(in crate::svar3) fn dict_cost_bits(sites: &[&SiteIn], n_haps: u32, log2_s: u8) -> u64 {
+        let n_win = sites.len().div_ceil(1usize << log2_s);
+        let mut data_bytes = 0u64;
+        for_each_window(sites, n_haps, log2_s, |w| {
+            data_bytes += w.block_bits(n_haps).div_ceil(8) as u64;
+        });
+        8 * (table_bytes(n_win) as u64 + data_bytes.next_multiple_of(8))
+    }
+
+    pub(in crate::svar3) fn try_encode_dict(
+        sites: &[&SiteIn],
+        n_haps: u32,
+        log2_s: u8,
+    ) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
+        try_encode_dict_capped(sites, n_haps, log2_s, 8 * super::super::cold::MAX_HOT)
+    }
+
+    /// [`try_encode_dict`] with the data cap (in bits) as a parameter; stops
+    /// writing once a window starts past it, so the output stays within one
+    /// window of `cap_bits`.
+    pub(in crate::svar3) fn try_encode_dict_capped(
+        sites: &[&SiteIn],
+        n_haps: u32,
+        log2_s: u8,
+        cap_bits: u64,
+    ) -> Result<(DictHead, Vec<u8>, Vec<u8>), ChunkError> {
+        assert!((MIN_LOG2_S..=MAX_LOG2_S).contains(&log2_s));
+        let mut overflow = false;
+        let n_win = sites.len().div_ceil(1usize << log2_s);
+        let mut table = Vec::with_capacity(table_bytes(n_win));
+        let mut data = BitWriter::default();
+        for_each_window(sites, n_haps, log2_s, |w| {
+            debug_assert_eq!(data.n_bits % 8, 0);
+            if overflow || data.n_bits as u64 > cap_bits {
+                overflow = true;
+                return;
+            }
+            let at = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
+            table.extend_from_slice(&at.to_le_bytes());
+            if w.pats.is_empty() {
+                return;
+            }
+            let (w_k, w_ix) = (w.w_k(), w.w_ix());
+            data.push(w_ix as u64, 6);
+            data.push(w_k as u64, 6);
+            data.push(w.pats.len() as u64, w_k);
+            for &id in &w.ids {
+                data.push(id as u64, w_k);
+            }
+            let mut end = 0u64;
+            for p in &w.pats {
+                end += p.bits as u64;
+                data.push(end, w_ix);
+            }
+            let b = bw(w.n_k);
+            for p in &w.pats {
+                data.push(p.c_dense as u64, 1);
+                data.push(p.m_dense as u64, 1);
+                if p.c_dense {
+                    data.push_bits(p.carriers, w.n_k as usize);
+                } else {
+                    data.push(set_bits(p.carriers).count() as u64, bw(w.n_k + 1));
+                    set_bits(p.carriers).for_each(|i| data.push(i as u64, b));
+                }
+                if p.m_dense {
+                    data.push_bits(p.missing, w.n_k as usize);
+                } else {
+                    set_bits(p.missing).for_each(|i| data.push(i as u64, b));
+                }
+            }
+            data.push(0, data.n_bits.next_multiple_of(8) - data.n_bits);
+        });
+        table.resize(table_bytes(n_win), 0);
+        if overflow || data.n_bits as u64 > cap_bits {
+            return Err(ChunkError::Corrupt("dictionary data too large"));
+        }
+        let data_bytes = u32::try_from(data.n_bits / 8).expect("cap keeps offsets in u32");
+        let head = DictHead::new(log2_s, data_bytes);
+        let data = data.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        Ok((head, table, data))
     }
 }
 

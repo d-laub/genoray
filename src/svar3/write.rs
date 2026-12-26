@@ -64,8 +64,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -81,9 +82,10 @@ use crate::orchestrator::{ReaderCtx, SourceSpec, spawn_reader};
 use crate::record_source::{PhaseFlags, PhaseTally};
 
 use super::chunk::{
-    ChunkIn, Class, FormatIn, HapCoding, SiteIn, choose_coding, chunk_uses_hap_dict,
+    ChunkIn, Class, FormatIn, HapCoding, SiteIn, chunk_uses_hap_dict, encode_chunk,
     encode_chunk_with,
 };
+use super::direct::{convert_contigs, open_source, plan_contigs, write_contig_direct};
 use super::ilen_prefix;
 use super::layout::Paths3;
 use super::meta::{BlockMeta, CallsetMeta, CommittedLens, Meta3, Missingness, Phasing, sync_dir};
@@ -120,21 +122,48 @@ pub struct WriteParams {
     /// order is the `meta.fields` order.
     pub fields: Vec<FieldSpec>,
     /// Force every chunk's haplotype coding (tests and benchmarks). `None`:
-    /// the cheapest by exact cost ([`choose_coding`]). Forcing a dictionary
+    /// the cheapest by exact cost ([`encode_chunk`]). Forcing a dictionary
     /// on a store with FORMAT fields panics.
     pub hap_coding: Option<HapCoding>,
 }
 
 /// What one contig's write produced.
-struct ContigOut {
-    committed: CommittedLens,
-    dropped: u64,
+pub(super) struct ContigOut {
+    pub(super) committed: CommittedLens,
+    pub(super) dropped: u64,
     /// Per `WriteParams::fields` entry: stats over the stored values.
-    stats: Vec<ScanStats>,
+    pub(super) stats: Vec<ScanStats>,
     /// Phase states of the het calls the contig's reader served.
-    phase: PhaseFlags,
+    pub(super) phase: PhaseFlags,
     /// Some chunk written is a hap-dictionary chunk.
-    hap_dict: bool,
+    pub(super) hap_dict: bool,
+}
+
+/// How [`convert_svar2`] turns SVAR2 contigs into SVAR3 ones. Both write the
+/// same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Svar2Engine {
+    /// Block by block from the SVAR2 columns ([`super::direct`]). `budget`:
+    /// peak RSS bytes, the caller's own if `strict`, else a detected one.
+    /// `WriteParams::concurrent_contigs` 0 lets it choose.
+    Direct { budget: Option<u64>, strict: bool },
+    /// Through the record reader and the `Tiler`, as for every other source.
+    /// Also used for appends and for `tile_size > 2^30`.
+    Merge,
+}
+
+/// The largest tile the direct engine takes.
+pub(crate) const DIRECT_MAX_TILE: u32 = 1 << 30;
+
+/// Settings of the direct engine for the contigs sharing a [`ContigCtx`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DirectCx {
+    /// Bytes one contig may use.
+    pub(super) band_budget: u64,
+    /// The caller set the budget.
+    pub(super) strict: bool,
+    /// Test override of the band length in tiles.
+    pub(super) band_tiles: Option<u32>,
 }
 
 /// FORMAT layout every chunk of a callset shares.
@@ -162,7 +191,7 @@ impl FormatSpec {
 }
 
 /// Indices into `fields` of the given category, in order.
-fn field_idx(fields: &[FieldSpec], cat: FieldCategory) -> Vec<usize> {
+pub(super) fn field_idx(fields: &[FieldSpec], cat: FieldCategory) -> Vec<usize> {
     (0..fields.len())
         .filter(|&i| fields[i].category == cat)
         .collect()
@@ -333,7 +362,7 @@ pub(super) fn file_len(path: &Path) -> Result<u64, ConversionError> {
 
 /// Open `path` (created if absent) for writing at byte `base`: anything past
 /// `base` (an uncommitted write) is dropped, earlier bytes are kept.
-fn open_at(path: &Path, base: u64) -> Result<File, ConversionError> {
+pub(super) fn open_at(path: &Path, base: u64) -> Result<File, ConversionError> {
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
@@ -435,18 +464,18 @@ fn encode_block(
         indel,
         format,
     };
-    Some(encode_chunk_with(
-        &c,
-        fmt.coding.unwrap_or_else(|| choose_coding(&c)),
-    ))
+    Some(match fmt.coding {
+        None => encode_chunk(&c),
+        Some(coding) => encode_chunk_with(&c, coding),
+    })
 }
 
 /// Appends one contig's chunks in (tile, block) order and accumulates the
 /// block-major chunk index in memory (it is written once the contig ends,
 /// since a block's rows must be contiguous).
 pub(super) struct ChunkWriter {
-    out: BufWriter<File>,
-    /// Bytes written to `chunks.bin` so far.
+    out: File,
+    /// Length of `chunks.bin` so far.
     end: u64,
     /// Per block, per tile: offset into `chunks.bin` and length (0 = empty).
     offsets: Vec<Vec<u64>>,
@@ -456,8 +485,27 @@ pub(super) struct ChunkWriter {
     crcs: Option<Vec<Vec<u32>>>,
     /// Tiles recorded so far for every block (`0..next_tile`).
     next_tile: u32,
+    /// Blocks of tile `next_tile` recorded so far.
+    next_block: usize,
     /// Some chunk written is a hap-dictionary chunk.
     wrote_dict: bool,
+}
+
+/// Adjacent chunks are joined into one write of at most this many bytes.
+const WRITE_RUN: usize = 1 << 20;
+
+/// Write `chunks`, which lie back to back in `file` from `at`, in one call.
+fn write_run(file: &File, at: u64, chunks: &[(u64, Vec<u8>)]) -> io::Result<()> {
+    match chunks {
+        [(_, bytes)] => file.write_all_at(bytes, at),
+        _ => {
+            let mut joined = Vec::with_capacity(chunks.iter().map(|c| c.1.len()).sum());
+            for (_, bytes) in chunks {
+                joined.extend_from_slice(bytes);
+            }
+            file.write_all_at(&joined, at)
+        }
+    }
 }
 
 impl ChunkWriter {
@@ -469,24 +517,119 @@ impl ChunkWriter {
         base: u64,
         checksum: bool,
     ) -> Result<Self, ConversionError> {
-        let f = open_at(path, base)?;
         Ok(Self {
-            out: BufWriter::with_capacity(1 << 20, f),
+            out: open_at(path, base)?,
             end: base,
             offsets: vec![Vec::new(); n_blocks],
             lens: vec![Vec::new(); n_blocks],
             crcs: checksum.then(|| vec![Vec::new(); n_blocks]),
             next_tile: 0,
+            next_block: 0,
             wrote_dict: false,
         })
     }
 
-    fn push_empty(&mut self, b: usize) {
+    /// Record the next block's chunk of tile `next_tile`, at `end`.
+    fn push_row(&mut self, len: u32, crc: u32) {
+        let b = self.next_block;
         self.offsets[b].push(self.end);
-        self.lens[b].push(0);
+        self.lens[b].push(len);
         if let Some(c) = &mut self.crcs {
-            c[b].push(0);
+            c[b].push(crc);
         }
+        self.end += len as u64;
+        self.next_block += 1;
+        if self.next_block == self.offsets.len() {
+            self.next_block = 0;
+            self.next_tile += 1;
+        }
+    }
+
+    /// Record empty rows for every tile before `tile` not yet recorded. A
+    /// tile begun by [`Self::append`] must have all its blocks first.
+    pub(super) fn skip_to(&mut self, tile: u32) {
+        while self.next_tile < tile {
+            assert_eq!(self.next_block, 0, "tile {} is incomplete", self.next_tile);
+            if self.offsets.is_empty() {
+                self.next_tile = tile;
+            }
+            for _ in 0..self.offsets.len() {
+                self.push_row(0, 0);
+            }
+        }
+    }
+
+    /// Append `chunks`, the chunks from `(tile, block)` on in (tile, block)
+    /// order (they may run into later tiles); `None` is an empty chunk. Each
+    /// is `(bytes, CRC-32)`; the CRC is ignored without checksums. The first
+    /// call for a tile may skip tiles (empty rows are recorded for them);
+    /// otherwise `(tile, block)` must continue the last call. `any_dict`:
+    /// some chunk here is a hap-dictionary chunk. The chunks are written on
+    /// `pool` at offsets fixed by their order.
+    pub(super) fn append(
+        &mut self,
+        tile: u32,
+        block: u32,
+        chunks: Vec<Option<(Vec<u8>, u32)>>,
+        any_dict: bool,
+        pool: &rayon::ThreadPool,
+    ) -> Result<(), ConversionError> {
+        if block == 0 && self.next_block == 0 {
+            self.skip_to(tile);
+        }
+        assert!(
+            (tile, block as usize) == (self.next_tile, self.next_block),
+            "chunks out of order: ({tile}, {block}) after ({}, {})",
+            self.next_tile,
+            self.next_block
+        );
+        if self.offsets.is_empty() {
+            self.next_tile += 1;
+            return Ok(());
+        }
+        let checksum = self.crcs.is_some();
+        // The non-empty chunks and their offsets.
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let Some((bytes, crc)) = chunk else {
+                self.push_row(0, 0);
+                continue;
+            };
+            debug_assert_eq!(bytes.len() % 8, 0);
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                ConversionError::Input(format!(
+                    "SVAR3 chunk for tile {} block {} is {} bytes, over the u32 \
+                     chunk_len limit; use a smaller tile_size or block_size",
+                    self.next_tile,
+                    self.next_block,
+                    bytes.len()
+                ))
+            })?;
+            self.wrote_dict |= any_dict && chunk_uses_hap_dict(&bytes);
+            writes.push((self.end, bytes));
+            self.push_row(len, if checksum { crc } else { 0 });
+        }
+        // Split into runs of adjacent chunks.
+        let mut runs = Vec::new();
+        let (mut from, mut size) = (0, 0);
+        for (i, (_, bytes)) in writes.iter().enumerate() {
+            if i > from && size + bytes.len() > WRITE_RUN {
+                runs.push(&writes[from..i]);
+                (from, size) = (i, 0);
+            }
+            size += bytes.len();
+        }
+        if from < writes.len() {
+            runs.push(&writes[from..]);
+        }
+        let file = &self.out;
+        let write = |run: &&[(u64, Vec<u8>)]| write_run(file, run[0].0, run);
+        match runs.as_slice() {
+            [] => Ok(()),
+            [run] => write(run),
+            _ => pool.install(|| runs.par_iter().try_for_each(write)),
+        }
+        .map_err(io_err("write chunks.bin"))
     }
 
     /// Record `tile` (and empty rows for every skipped tile before it).
@@ -504,12 +647,7 @@ impl ChunkWriter {
             tile.index,
             self.next_tile
         );
-        while self.next_tile < tile.index {
-            for b in 0..blocks.len() {
-                self.push_empty(b);
-            }
-            self.next_tile += 1;
-        }
+        self.skip_to(tile.index);
         let tile_start = u32::try_from(tile.index as u64 * tile_size as u64)
             .expect("tile start exceeds u32 positions");
         let checksum = self.crcs.is_some();
@@ -524,34 +662,7 @@ impl ChunkWriter {
                 })
                 .collect()
         });
-        for (b, chunk) in encoded.into_iter().enumerate() {
-            match chunk {
-                None => self.push_empty(b),
-                Some((bytes, crc)) => {
-                    debug_assert_eq!(bytes.len() % 8, 0);
-                    let len = u32::try_from(bytes.len()).map_err(|_| {
-                        ConversionError::Input(format!(
-                            "SVAR3 chunk for tile {} block {b} is {} bytes, over the u32 \
-                             chunk_len limit; use a smaller tile_size or block_size",
-                            tile.index,
-                            bytes.len()
-                        ))
-                    })?;
-                    self.out
-                        .write_all(&bytes)
-                        .map_err(io_err("write chunks.bin"))?;
-                    self.wrote_dict |= chunk_uses_hap_dict(&bytes);
-                    self.offsets[b].push(self.end);
-                    self.lens[b].push(len);
-                    if let Some(c) = &mut self.crcs {
-                        c[b].push(crc);
-                    }
-                    self.end += len as u64;
-                }
-            }
-        }
-        self.next_tile += 1;
-        Ok(())
+        self.append(tile.index, 0, encoded, true, pool)
     }
 
     /// Flush + fsync `chunks.bin`, then append this callset's rows to the
@@ -571,13 +682,18 @@ impl ChunkWriter {
             lens,
             crcs,
             next_tile,
+            next_block,
             wrote_dict,
-            ..
+            end,
         } = self;
-        let f = out
-            .into_inner()
-            .map_err(|e| io_err("flush chunks.bin")(e.into_error()))?;
-        f.sync_all().map_err(io_err("fsync chunks.bin"))?;
+        assert_eq!(next_block, 0, "tile {next_tile} is incomplete");
+        let len = out.metadata().map_err(io_err("stat chunks.bin"))?.len();
+        if len != end {
+            return Err(io_err("write chunks.bin")(io::Error::other(format!(
+                "chunks.bin is {len} bytes, expected {end}"
+            ))));
+        }
+        out.sync_all().map_err(io_err("fsync chunks.bin"))?;
         // One entry per block, even when the contig produced no tile (all
         // zeros then): every block of this callset covers the same tiles.
         let mut ntiles = vec![0; old_blocks];
@@ -670,15 +786,41 @@ impl IlenPrefix {
             .map_err(io_err(format!("write {}", self.spool_path.display())))
     }
 
+    /// Spool the rows of every tile up to `tile` not yet spooled.
+    fn emit_through(&mut self, tile: u32) -> Result<(), ConversionError> {
+        while self.next_tile <= tile {
+            self.emit()?;
+            self.next_tile += 1;
+        }
+        Ok(())
+    }
+
+    /// As [`Self::push`], from the sum of `ilen` over `tile`'s original
+    /// indel rows per hap, given per block as `(first hap, sums)`; an absent
+    /// block adds nothing. Call it for every emitted tile, even with no
+    /// sums; a tile may be split over several calls.
+    pub(super) fn push_sums(
+        &mut self,
+        tile: u32,
+        sums: &[(u32, Vec<i64>)],
+    ) -> Result<(), ConversionError> {
+        debug_assert!(tile + 1 >= self.next_tile, "tiles out of order");
+        self.emit_through(tile)?;
+        for (lo, block) in sums {
+            let lo = *lo as usize;
+            for (a, &s) in self.acc[lo..lo + block.len()].iter_mut().zip(block) {
+                *a += s;
+            }
+        }
+        Ok(())
+    }
+
     /// Spool the rows of every tile up to `tile.index` (skipped tiles repeat
     /// the running sum), then add `tile`'s indels. Continuation rows are
     /// skipped: a deletion counts once, in its start tile.
     pub(super) fn push(&mut self, tile: &Tile) -> Result<(), ConversionError> {
         debug_assert!(tile.index >= self.next_tile, "tiles out of order");
-        while self.next_tile <= tile.index {
-            self.emit()?;
-            self.next_tile += 1;
-        }
+        self.emit_through(tile.index)?;
         for s in &tile.sites {
             if s.cont_start.is_some() || s.ilen == 0 {
                 continue;
@@ -759,22 +901,258 @@ impl IlenPrefix {
     }
 }
 
+/// Rows of one read from a site spool (8 B each).
+const SPOOL_ROWS: u64 = 1 << 20;
+
+/// A class's distinct site keys, in at most 8 B per key (at least 512 KiB).
+#[derive(Default)]
+struct KeySet {
+    /// Keys seen, repeats included, up to `limit` of them.
+    keys: Vec<u32>,
+    limit: usize,
+}
+
+impl KeySet {
+    fn insert(&mut self, key: u32) {
+        if self.keys.last() == Some(&key) {
+            return;
+        }
+        if self.keys.len() >= self.limit {
+            self.compact();
+        }
+        self.keys.push(key);
+    }
+
+    fn compact(&mut self) {
+        self.keys.sort_unstable();
+        self.keys.dedup();
+        self.limit = (2 * self.keys.len()).max(1 << 16);
+        self.keys.reserve_exact(self.limit - self.keys.len());
+    }
+
+    fn into_sorted(mut self) -> Vec<u32> {
+        self.compact();
+        self.keys
+    }
+}
+
+/// A file being spooled and its path.
+struct Spool {
+    out: BufWriter<File>,
+    path: PathBuf,
+}
+
+impl Spool {
+    fn create(path: PathBuf, capacity: usize) -> Result<Self, ConversionError> {
+        let f = File::create(&path).map_err(io_err(format!("create {}", path.display())))?;
+        Ok(Self {
+            out: BufWriter::with_capacity(capacity, f),
+            path,
+        })
+    }
+
+    fn write_u32(&mut self, v: u32) -> Result<(), ConversionError> {
+        self.out
+            .write_all(&v.to_le_bytes())
+            .map_err(io_err(format!("write {}", self.path.display())))
+    }
+
+    /// Flush and close; returns the path.
+    fn close(self) -> Result<PathBuf, ConversionError> {
+        let Spool { out, path } = self;
+        out.into_inner()
+            .map_err(|e| io_err(format!("flush {}", path.display()))(e.into_error()))?;
+        Ok(path)
+    }
+}
+
+/// One class's spooled site list: `(pos, key)` rows, and one column per INFO
+/// field.
+struct ClassSpool {
+    rows: Spool,
+    n_rows: u64,
+    keys: KeySet,
+    info: Vec<Spool>,
+}
+
+/// Spools one contig's callset site list and staged INFO, tile by tile, so
+/// no step holds all rows. The spools lie in the callset's class
+/// directories, so they go with an uncommitted callset
+/// (`recover_uncommitted`); [`Self::create`] truncates any a crash left.
+pub(super) struct SiteSpool {
+    /// SNP, indel.
+    classes: [ClassSpool; 2],
+}
+
+impl SiteSpool {
+    pub(super) fn create(
+        paths: &Paths3,
+        callset: usize,
+        n_info: usize,
+    ) -> Result<Self, ConversionError> {
+        let class = |class| -> Result<ClassSpool, ConversionError> {
+            let dir = paths.callset_class_dir(callset, class);
+            create_dir(&dir)?;
+            Ok(ClassSpool {
+                rows: Spool::create(dir.join("sites.spool"), 1 << 20)?,
+                n_rows: 0,
+                keys: KeySet::default(),
+                info: (0..n_info)
+                    .map(|f| Spool::create(dir.join(format!("info{f}.spool")), 1 << 16))
+                    .collect::<Result<_, _>>()?,
+            })
+        };
+        Ok(Self {
+            classes: [class(Class::Snp)?, class(Class::Indel)?],
+        })
+    }
+
+    /// Spool one tile's sites, tiles in order. `snp` is sorted
+    /// `(pos - tile_start) << 2 | code`; `indel` is sorted
+    /// `(pos, key, dup)` with absolute `pos`; `info` is per field, staged
+    /// bits for the SNP rows then the indel rows.
+    pub(super) fn push_tile(
+        &mut self,
+        tile_start: u32,
+        snp: &[u32],
+        indel: &[(u32, u32, u32)],
+        info: &[Vec<u32>],
+    ) -> Result<(), ConversionError> {
+        let [s, i] = &mut self.classes;
+        assert_eq!(info.len(), s.info.len(), "INFO field count");
+        for (c, n) in [(&mut *s, snp.len()), (&mut *i, indel.len())] {
+            c.n_rows += n as u64;
+            if c.n_rows > u32::MAX as u64 {
+                return Err(ConversionError::Input(
+                    "callset site list exceeds u32 rows".into(),
+                ));
+            }
+        }
+        for &v in snp {
+            let key = v & 3;
+            s.keys.insert(key);
+            s.rows.write_u32(tile_start + (v >> 2))?;
+            s.rows.write_u32(key)?;
+        }
+        for &(pos, key, _) in indel {
+            debug_assert!(pos >= tile_start, "indel position before its tile");
+            i.keys.insert(key);
+            i.rows.write_u32(pos)?;
+            i.rows.write_u32(key)?;
+        }
+        for (f, col) in info.iter().enumerate() {
+            assert_eq!(col.len(), snp.len() + indel.len(), "INFO row count");
+            let (a, b) = col.split_at(snp.len());
+            for &x in a {
+                s.info[f].write_u32(x)?;
+            }
+            for &x in b {
+                i.info[f].write_u32(x)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the staged INFO files (4 B per row, SNP rows then indel rows;
+    /// `info_names` in `push_tile`'s field order) and both `sites.bin`, fsync
+    /// them and the INFO directory, then delete the spools. The caller fsyncs
+    /// the class and callset directories and those above.
+    ///
+    /// Peak memory: each class's key dictionary (up to 8 B per distinct key),
+    /// the block heads of the list being written (16 B per 128 rows), and
+    /// under 64 MiB of buffers for one batch of 2^20 rows.
+    pub(super) fn finish(
+        self,
+        paths: &Paths3,
+        callset: usize,
+        info_names: &[&str],
+    ) -> Result<(), ConversionError> {
+        let [mut snp, mut indel] = self.classes;
+        assert_eq!(info_names.len(), snp.info.len(), "INFO field count");
+        if !info_names.is_empty() {
+            let dir = paths.callset_dir(callset).join("info");
+            create_dir(&dir)?;
+            let cols = std::mem::take(&mut snp.info)
+                .into_iter()
+                .zip(std::mem::take(&mut indel.info));
+            for (name, (s, i)) in info_names.iter().zip(cols) {
+                let path = paths.callset_info_bin(callset, name);
+                let (s, i) = (s.close()?, i.close()?);
+                // The SNP column becomes the file; the indel one follows it.
+                fs::rename(&s, &path).map_err(io_err(format!("rename {}", s.display())))?;
+                let mut out = OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .map_err(io_err(format!("open {}", path.display())))?;
+                File::open(&i)
+                    .and_then(|mut tail| io::copy(&mut tail, &mut out))
+                    .and_then(|_| out.sync_all())
+                    .map_err(io_err(format!("write {}", path.display())))?;
+                fs::remove_file(&i).map_err(io_err(format!("remove {}", i.display())))?;
+            }
+            sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
+        }
+        for (class, c) in [(Class::Snp, snp), (Class::Indel, indel)] {
+            let spool = c.rows.close()?;
+            let path = paths.callset_sites_bin(callset, class);
+            write_spooled_sites(&spool, c.n_rows, &c.keys.into_sorted(), &path)?;
+            remove_if_exists(&paths.callset_sites_zst(callset, class))?;
+            fs::remove_file(&spool).map_err(io_err(format!("remove {}", spool.display())))?;
+        }
+        Ok(())
+    }
+}
+
+/// Encode the `(pos, key)` rows spooled in `spool` as the site list `path`
+/// and fsync it.
+fn write_spooled_sites(
+    spool: &Path,
+    n_rows: u64,
+    dict: &[u32],
+    path: &Path,
+) -> Result<(), ConversionError> {
+    let n_rows = u32::try_from(n_rows).expect("bounded by push_tile");
+    let mut rows = File::open(spool).map_err(io_err(format!("open {}", spool.display())))?;
+    let f = File::create(path).map_err(io_err(format!("create {}", path.display())))?;
+    let mut out = BufWriter::with_capacity(1 << 20, f);
+    let mut buf = Vec::new();
+    sitelist::encode_to(
+        n_rows,
+        dict,
+        |pos, key| {
+            buf.clear();
+            (&mut rows).take(8 * SPOOL_ROWS).read_to_end(&mut buf)?;
+            for r in buf.as_chunks::<8>().0 {
+                let r = u64::from_le_bytes(*r);
+                pos.push(r as u32);
+                key.push((r >> 32) as u32);
+            }
+            Ok(!buf.is_empty())
+        },
+        &mut out,
+    )
+    .and_then(|()| out.into_inner().map_err(|e| e.into_error()))
+    .and_then(|f| f.sync_all())
+    .map_err(io_err(format!("write {}", path.display())))
+}
+
 /// Everything a contig's write needs besides its source.
-struct ContigCtx<'a> {
-    store: &'a Path,
-    callset: usize,
-    tile_size: u32,
-    ploidy: usize,
-    blocks: &'a [(u32, u32)],
+#[derive(Clone, Copy)]
+pub(super) struct ContigCtx<'a> {
+    pub(super) store: &'a Path,
+    pub(super) callset: usize,
+    pub(super) tile_size: u32,
+    pub(super) ploidy: usize,
+    pub(super) blocks: &'a [(u32, u32)],
     /// Blocks the store had before this callset.
     old_blocks: usize,
     /// Write `ilen_prefix.bin` rows (`meta.ilen_prefix`).
-    ilen_prefix: bool,
+    pub(super) ilen_prefix: bool,
     /// Write `chunk_crc32.bin` rows (feature `chunk_checksum`).
-    checksum: bool,
+    pub(super) checksum: bool,
     /// Committed lengths before this callset (absent: a new contig).
     committed: &'a BTreeMap<String, CommittedLens>,
-    params: &'a WriteParams,
+    pub(super) params: &'a WriteParams,
     /// The store's `missingness` is `recorded`: the reader tracks no-calls
     /// and the Tiler requires them. `unknown` (SVAR1/SVAR2 sources) runs
     /// without missing tracking.
@@ -782,8 +1160,10 @@ struct ContigCtx<'a> {
     /// How the readers carry presence (`Sparse` in production; tests force
     /// `Grid` to prove the stores byte-identical).
     presence: crate::types::Presence,
-    encode_pool: &'a rayon::ThreadPool,
-    sink: &'a EventSink,
+    pub(super) encode_pool: &'a rayon::ThreadPool,
+    pub(super) sink: &'a EventSink,
+    /// Set to convert the SVAR2 contigs with the direct engine.
+    pub(super) direct: Option<DirectCx>,
     /// Test probe counting live contigs.
     #[cfg(test)]
     live: Option<&'a LiveGauge>,
@@ -843,31 +1223,22 @@ fn write_contig(
     let _live = cx.live.map(LiveGauge::enter);
     let started = std::time::Instant::now();
     cx.sink.contig_start(contig, None);
-    let paths = Paths3::new(cx.store, contig);
-    create_dir(paths.contig_dir())?;
-    create_dir(&paths.indel_dir())?;
-    for class in [Class::Snp, Class::Indel] {
-        create_dir(&paths.callset_class_dir(cx.callset, class))?;
+    if cx.direct.is_some() {
+        let src = open_source(&source, contig, cx)?;
+        return write_contig_direct(contig, src, cx);
     }
-    let n_haps = (cx.params.samples.len() * cx.ploidy) as u32;
-    let old = cx.committed.get(contig);
-    let base = old.cloned().unwrap_or_default();
-    // A contig new to the store: every earlier callset lists no site here,
-    // and every earlier block has no tile (its `block_ntiles` zeros are
-    // written by `ChunkWriter::finish`).
-    let old_blocks = if old.is_none() {
-        for j in 0..cx.callset {
-            write_empty_site_list(&paths, j, &cx.params.fields)?;
-        }
-        cx.old_blocks
-    } else {
-        0
-    };
+    let ContigStart {
+        paths,
+        n_haps,
+        base,
+        old,
+        old_blocks,
+    } = begin_contig(contig, cx)?;
     // Long insertions continue the committed LUT; ones already in it are
     // reused (one key per site across callsets).
     let lut_rows = u32::try_from((base.long_allele_offsets / 8).saturating_sub(1))
         .map_err(|_| ConversionError::Input("long-allele LUT exceeds u32 rows".into()))?;
-    let lut_known = match old {
+    let lut_known = match &old {
         Some(b) => lut_known(&paths, cx.callset, b)?,
         None => HashMap::new(),
     };
@@ -990,10 +1361,6 @@ fn write_contig(
             });
         }
     }
-    let lut = paths.long_alleles_bin();
-    File::open(&lut)
-        .and_then(|f| f.sync_all())
-        .map_err(io_err(format!("fsync {}", lut.display())))?;
     // `lut_offsets` starts with the committed end; an existing contig's file
     // already holds it.
     let new_offsets = if old.is_some() {
@@ -1001,54 +1368,137 @@ fn write_contig(
     } else {
         &lut_offsets[..]
     };
+    let records = (atoms, dropped + ref_excluded);
+    let committed = finish_contig(
+        contig,
+        cx,
+        &paths,
+        &base,
+        new_offsets,
+        records,
+        started,
+        || {
+            // Callset site list (decision 12). Written once per callset, so not
+            // in `committed`.
+            let CallsetSites {
+                snp_pos,
+                snp_key,
+                indel_pos,
+                indel_key,
+                snp_info,
+                indel_info,
+            } = sites;
+            // INFO, staged (4 bytes per row); narrowed in `write_callset` once
+            // every contig's stats are in.
+            let info_dir = paths.callset_dir(cx.callset).join("info");
+            if !info_idx.is_empty() {
+                create_dir(&info_dir)?;
+            }
+            for ((&fi, s), i) in info_idx.iter().zip(&snp_info).zip(&indel_info) {
+                let f = &fields[fi];
+                for &x in s.iter().chain(i) {
+                    stats[fi].observe_staged(f, x);
+                }
+                let rows: Vec<u32> = s.iter().chain(i).copied().collect();
+                write_synced(
+                    &paths.callset_info_bin(cx.callset, &f.name),
+                    &u32s_le(&rows),
+                )?;
+            }
+            if !info_idx.is_empty() {
+                sync_dir(&info_dir).map_err(io_err(format!("fsync dir {}", info_dir.display())))?;
+            }
+            write_sites_bin(
+                &paths,
+                cx.callset,
+                Class::Snp,
+                &sitelist::encode(&snp_pos, &snp_key),
+            )?;
+            write_sites_bin(
+                &paths,
+                cx.callset,
+                Class::Indel,
+                &sitelist::encode(&indel_pos, &indel_key),
+            )
+        },
+    )?;
+    Ok(ContigOut {
+        committed,
+        dropped: dropped + ref_excluded,
+        stats,
+        phase: phase.flags(),
+        hap_dict,
+    })
+}
+
+/// What [`begin_contig`] found and prepared.
+pub(super) struct ContigStart {
+    pub(super) paths: Paths3,
+    pub(super) n_haps: u32,
+    /// Committed lengths before this callset (zero for a new contig).
+    pub(super) base: CommittedLens,
+    /// `base`, if the store already had the contig.
+    old: Option<CommittedLens>,
+    /// `block_ntiles` zeros to write before this callset's rows.
+    pub(super) old_blocks: usize,
+}
+
+/// Create `contig`'s directories for this callset.
+pub(super) fn begin_contig(contig: &str, cx: &ContigCtx) -> Result<ContigStart, ConversionError> {
+    let paths = Paths3::new(cx.store, contig);
+    create_dir(paths.contig_dir())?;
+    create_dir(&paths.indel_dir())?;
+    for class in [Class::Snp, Class::Indel] {
+        create_dir(&paths.callset_class_dir(cx.callset, class))?;
+    }
+    let n_haps = (cx.params.samples.len() * cx.ploidy) as u32;
+    let old = cx.committed.get(contig).cloned();
+    let base = old.clone().unwrap_or_default();
+    // A contig new to the store: every earlier callset lists no site here,
+    // and every earlier block has no tile (its `block_ntiles` zeros are
+    // written by `ChunkWriter::finish`).
+    let old_blocks = if old.is_none() {
+        for j in 0..cx.callset {
+            write_empty_site_list(&paths, j, &cx.params.fields)?;
+        }
+        cx.old_blocks
+    } else {
+        0
+    };
+    Ok(ContigStart {
+        paths,
+        n_haps,
+        base,
+        old,
+        old_blocks,
+    })
+}
+
+/// Make a contig's files durable, after its chunk index, `ilen_prefix` rows
+/// and long-allele bytes are written: fsync the long alleles and append
+/// `new_offsets`, write the site lists and INFO with `write_sites`, fsync the
+/// directories and report the contig done. `records` is `(kept, dropped)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_contig(
+    contig: &str,
+    cx: &ContigCtx,
+    paths: &Paths3,
+    base: &CommittedLens,
+    new_offsets: &[u64],
+    records: (u64, u64),
+    started: std::time::Instant,
+    write_sites: impl FnOnce() -> Result<(), ConversionError>,
+) -> Result<CommittedLens, ConversionError> {
+    let lut = paths.long_alleles_bin();
+    File::open(&lut)
+        .and_then(|f| f.sync_all())
+        .map_err(io_err(format!("fsync {}", lut.display())))?;
     append_synced(
         &paths.long_allele_offsets_bin(),
         base.long_allele_offsets,
         &u64s_le(new_offsets),
     )?;
-
-    // Callset site list (decision 12). Written once per callset, so not in
-    // `committed`.
-    let CallsetSites {
-        snp_pos,
-        snp_key,
-        indel_pos,
-        indel_key,
-        snp_info,
-        indel_info,
-    } = sites;
-    // INFO, staged (4 bytes per row); narrowed in `write_callset` once every
-    // contig's stats are in.
-    let info_dir = paths.callset_dir(cx.callset).join("info");
-    if !info_idx.is_empty() {
-        create_dir(&info_dir)?;
-    }
-    for ((&fi, s), i) in info_idx.iter().zip(&snp_info).zip(&indel_info) {
-        let f = &fields[fi];
-        for &x in s.iter().chain(i) {
-            stats[fi].observe_staged(f, x);
-        }
-        let rows: Vec<u32> = s.iter().chain(i).copied().collect();
-        write_synced(
-            &paths.callset_info_bin(cx.callset, &f.name),
-            &u32s_le(&rows),
-        )?;
-    }
-    if !info_idx.is_empty() {
-        sync_dir(&info_dir).map_err(io_err(format!("fsync dir {}", info_dir.display())))?;
-    }
-    write_sites_bin(
-        &paths,
-        cx.callset,
-        Class::Snp,
-        &sitelist::encode(&snp_pos, &snp_key),
-    )?;
-    write_sites_bin(
-        &paths,
-        cx.callset,
-        Class::Indel,
-        &sitelist::encode(&indel_pos, &indel_key),
-    )?;
+    write_sites()?;
     for dir in [
         paths.callset_class_dir(cx.callset, Class::Snp),
         paths.callset_class_dir(cx.callset, Class::Indel),
@@ -1060,21 +1510,15 @@ fn write_contig(
         sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
     }
 
-    let committed = committed_lens(&paths, cx.ilen_prefix, cx.checksum)?;
+    let committed = committed_lens(paths, cx.ilen_prefix, cx.checksum)?;
     cx.sink.flush(contig);
     cx.sink.contig_done(
         contig,
-        atoms,
-        dropped + ref_excluded,
+        records.0,
+        records.1,
         started.elapsed().as_millis() as u64,
     );
-    Ok(ContigOut {
-        committed,
-        dropped,
-        stats,
-        phase: phase.flags(),
-        hap_dict,
-    })
+    Ok(committed)
 }
 
 /// Current lengths of a contig's append-only files (`ilen_prefix.bin` iff
@@ -1616,6 +2060,38 @@ fn observe_format(tile: &Tile, fields: &[FieldSpec], fmt_idx: &[usize], stats: &
     }
 }
 
+/// Bytes of staged INFO narrowed at a time (a multiple of 4).
+const NARROW_PIECE: u64 = 1 << 20;
+
+/// Replace the staged INFO file `path` (4 B per row) with its values in
+/// `field`'s dtype, 1 MiB at a time, through a temporary file beside it that
+/// is fsynced and renamed over it. The caller fsyncs the directory.
+fn narrow_info(path: &Path, field: &ResolvedField, is_float: bool) -> Result<(), ConversionError> {
+    let tmp = path.with_extension("bin.tmp");
+    let read_err = || io_err(format!("read {}", path.display()));
+    let write_err = || io_err(format!("write {}", tmp.display()));
+    let mut staged = File::open(path).map_err(read_err())?;
+    let mut out = File::create(&tmp).map_err(io_err(format!("create {}", tmp.display())))?;
+    let (mut buf, mut narrow) = (Vec::new(), Vec::new());
+    loop {
+        buf.clear();
+        (&mut staged)
+            .take(NARROW_PIECE)
+            .read_to_end(&mut buf)
+            .map_err(read_err())?;
+        if buf.is_empty() {
+            break;
+        }
+        narrow.clear();
+        for &b in buf.as_chunks::<4>().0 {
+            encode_staged(&mut narrow, field, is_float, u32::from_le_bytes(b));
+        }
+        out.write_all(&narrow).map_err(write_err())?;
+    }
+    out.sync_all().map_err(write_err())?;
+    fs::rename(&tmp, path).map_err(io_err(format!("rename {}", tmp.display())))
+}
+
 /// Resolve every field's dtype from the merged per-contig `stats` (or, on
 /// an append, check the values fit the store's `existing` dtypes and keep
 /// them), then rewrite callset `callset`'s staged INFO files to it.
@@ -1654,14 +2130,15 @@ fn finalize_fields3(
             if f.category != FieldCategory::Info {
                 continue;
             }
-            let path = paths.callset_info_bin(callset, &f.name);
-            let staged = fs::read(&path).map_err(io_err(format!("read {}", path.display())))?;
-            let mut out = Vec::with_capacity(staged.len());
-            for &b in staged.as_chunks::<4>().0 {
-                let bits = u32::from_le_bytes(b);
-                encode_staged(&mut out, r, f.stage_is_float(), bits);
-            }
-            write_synced(&path, &out)?;
+            narrow_info(
+                &paths.callset_info_bin(callset, &f.name),
+                r,
+                f.stage_is_float(),
+            )?;
+        }
+        if fields.iter().any(|f| f.category == FieldCategory::Info) {
+            let dir = paths.callset_dir(callset).join("info");
+            sync_dir(&dir).map_err(io_err(format!("fsync dir {}", dir.display())))?;
         }
     }
     Ok(resolved)
@@ -1677,11 +2154,33 @@ fn finalize_fields3(
 /// [`check_append`] runs first, and the store's append-only files must
 /// already be at their committed lengths ([`append_callset`] ensures it).
 pub fn write_callset(
+    sources: Vec<(String, SourceSpec)>,
+    store: &Path,
+    meta: &mut Meta3,
+    params: WriteParams,
+    sink: &EventSink,
+) -> Result<u64, ConversionError> {
+    write_callset_with(
+        sources,
+        store,
+        meta,
+        params,
+        Svar2Engine::Merge,
+        sink,
+        &mut || Ok(()),
+    )
+}
+
+fn write_callset_with(
     mut sources: Vec<(String, SourceSpec)>,
     store: &Path,
     meta: &mut Meta3,
     mut params: WriteParams,
+    engine: Svar2Engine,
     sink: &EventSink,
+    // Called once, after every check and the direct engine's planning and
+    // before the first write. Takes or clears the output.
+    begin: &mut dyn FnMut() -> Result<(), ConversionError>,
 ) -> Result<u64, ConversionError> {
     check_append(meta, &mut params, &mut sources)?;
     let appending = !meta.callsets.is_empty();
@@ -1715,11 +2214,6 @@ pub fn write_callset(
         .map(|lo| (lo, (lo + block_size).min(n_haps)))
         .collect();
     let callset = meta.callsets.len();
-    create_dir(store)?;
-    if let Some(parent) = store.parent().filter(|p| !p.as_os_str().is_empty()) {
-        sync_dir(parent).map_err(io_err(format!("fsync dir {}", parent.display())))?;
-    }
-
     let encode_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(params.encode_threads.max(1))
         .thread_name(|i| format!("svar3-enc-{i}"))
@@ -1747,10 +2241,37 @@ pub fn write_callset(
         presence: crate::types::Presence::Sparse,
         encode_pool: &encode_pool,
         sink,
+        direct: None,
         #[cfg(test)]
         live: probe.as_deref(),
     };
-    let results = run_contigs(sources, params.concurrent_contigs, &cx);
+    // The direct engine writes new stores only: it has no committed long
+    // alleles to reuse.
+    let direct = match engine {
+        Svar2Engine::Direct { budget, strict }
+            if callset == 0
+                && meta.tile_size <= DIRECT_MAX_TILE
+                && sources
+                    .iter()
+                    .all(|(_, s)| matches!(s, SourceSpec::Svar2 { .. })) =>
+        {
+            Some((budget, strict))
+        }
+        _ => None,
+    };
+    let planned = match direct {
+        Some((budget, strict)) => Some(plan_contigs(&sources, budget, strict, &cx)?),
+        None => None,
+    };
+    begin()?;
+    create_dir(store)?;
+    if let Some(parent) = store.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(parent).map_err(io_err(format!("fsync dir {}", parent.display())))?;
+    }
+    let results = match planned {
+        Some(plan) => convert_contigs(sources, plan, &cx)?,
+        None => run_contigs(sources, params.concurrent_contigs, &cx),
+    };
 
     let mut dropped = 0u64;
     let mut outs = Vec::with_capacity(results.len());
@@ -1908,7 +2429,7 @@ pub fn append_callset(
 /// rayon pool: a rayon worker blocked in `encode_pool.install` steals from
 /// its own pool, so a contig pool would start extra contigs mid-tile and
 /// break both the `concurrent_contigs` and the memory bound.
-fn run_contigs(
+pub(super) fn run_contigs(
     sources: Vec<(String, SourceSpec)>,
     concurrent: usize,
     cx: &ContigCtx,
@@ -1969,25 +2490,73 @@ pub fn convert(
     params: WriteParams,
     sink: &EventSink,
 ) -> Result<u64, ConversionError> {
-    convert_with_commit(sources, store, meta, params, sink, Meta3::commit)
+    convert_svar2(sources, store, meta, params, Svar2Engine::Merge, None, sink)
+}
+
+/// [`convert`] of a finished SVAR2 store's contigs with `engine`.
+///
+/// `replace` says what to do about an output already at `store`: `None` writes
+/// into it (as [`convert`] does), `Some(true)` removes it under its writer lock
+/// and `Some(false)` refuses a store already committed there. Nothing at
+/// `store` is created, removed or changed before the sources are open and, for
+/// the direct engine, the conversion is planned: an error raised until then
+/// leaves the old output as it was.
+pub fn convert_svar2(
+    sources: Vec<(String, SourceSpec)>,
+    store: &Path,
+    meta: &mut Meta3,
+    params: WriteParams,
+    engine: Svar2Engine,
+    replace: Option<bool>,
+    sink: &EventSink,
+) -> Result<u64, ConversionError> {
+    // Held from `begin` through the commit. Only its holder writes or removes
+    // anything, so a writer that is refused it changes nothing.
+    let mut lock = None;
+    let dropped = write_callset_with(sources, store, meta, params, engine, sink, &mut || {
+        if replace == Some(true) && (store.exists() || store.is_symlink()) {
+            remove_store(store)?;
+        }
+        create_dir(store)?;
+        lock = Some(StoreLock::acquire(store)?);
+        if replace == Some(false) && super::layout::meta_json(store).exists() {
+            return Err(ConversionError::Input(format!(
+                "{} already holds a store (written while this conversion was starting)",
+                store.display()
+            )));
+        }
+        Ok(())
+    })?;
+    commit_locked(meta, store, Meta3::commit)?;
+    Ok(dropped)
+}
+
+fn commit_locked(
+    meta: &Meta3,
+    store: &Path,
+    commit: impl FnOnce(&Meta3, &Path) -> io::Result<()>,
+) -> Result<(), ConversionError> {
+    commit(meta, store).map_err(io_err(format!(
+        "commit {}",
+        super::layout::meta_json(store).display()
+    )))
 }
 
 /// [`convert`] with the commit step injectable (tests inject a failure).
+#[cfg(test)]
 fn convert_with_commit(
     sources: Vec<(String, SourceSpec)>,
     store: &Path,
     meta: &mut Meta3,
     params: WriteParams,
+    engine: Svar2Engine,
     sink: &EventSink,
     commit: impl FnOnce(&Meta3, &Path) -> io::Result<()>,
 ) -> Result<u64, ConversionError> {
     create_dir(store)?;
     let _lock = StoreLock::acquire(store)?;
-    let dropped = write_callset(sources, store, meta, params, sink)?;
-    commit(meta, store).map_err(io_err(format!(
-        "commit {}",
-        super::layout::meta_json(store).display()
-    )))?;
+    let dropped = write_callset_with(sources, store, meta, params, engine, sink, &mut || Ok(()))?;
+    commit_locked(meta, store, commit)?;
     Ok(dropped)
 }
 
@@ -2357,6 +2926,7 @@ pub(crate) mod tests {
             &store,
             &mut meta,
             params(&SAMPLES),
+            Svar2Engine::Merge,
             &EventSink::disabled(),
             |_, s| {
                 // Every data file is in place before the commit runs.
@@ -2914,5 +3484,405 @@ mod site_list_form_tests {
         assert!(zst.exists() && !bin.exists());
         write_sites_bin(&paths, 0, Class::Snp, b"c").unwrap();
         assert!(bin.exists() && !zst.exists());
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use crate::svar3::tile::{SiteFormat, TileSite};
+    use crate::types::HapSet;
+
+    fn pool() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+    }
+
+    /// The chunk of `(tile, block)`, or `None` for an empty one.
+    fn chunk(tile: u32, block: u32) -> Option<(Vec<u8>, u32)> {
+        let x = tile * 7 + block * 3;
+        if x % 4 == 1 || tile == 4 {
+            return None;
+        }
+        // Small ones (coalesced) and ones over the coalescing run size.
+        let len = if x.is_multiple_of(11) {
+            (3 << 19) + 8 * block as usize
+        } else {
+            8 * (1 + x as usize % 50)
+        };
+        let bytes: Vec<u8> = (0..len).map(|i| (i as u32 + x * 31) as u8).collect();
+        let crc = crc32fast::hash(&bytes);
+        Some((bytes, crc))
+    }
+
+    fn contig(dir: &Path) -> Paths3 {
+        let paths = Paths3::new(dir, "chr1");
+        create_dir(paths.contig_dir()).unwrap();
+        paths
+    }
+
+    /// `append` against a sequential model of the file and its index, over
+    /// skipped tiles, empty chunks, several splits of the chunk sequence and
+    /// an uncommitted tail past the committed length.
+    #[test]
+    fn append_equals_sequential_writes() {
+        const BLOCKS: u32 = 5;
+        // Tiles 0, 1 and 5 are never appended.
+        const TILES: [u32; 5] = [2, 3, 4, 6, 9];
+        let pool = pool();
+        let base = 16u64;
+        let mut data = vec![0xAAu8; base as usize];
+        let (mut off, mut len, mut crc) = (vec![], vec![], vec![]);
+        let mut rows = vec![vec![(0u64, 0u32, 0u32); 10]; BLOCKS as usize];
+        for t in 0..10 {
+            for b in 0..BLOCKS {
+                let at = data.len() as u64;
+                rows[b as usize][t as usize] = (at, 0, 0);
+                if let Some((bytes, c)) = TILES.contains(&t).then(|| chunk(t, b)).flatten() {
+                    rows[b as usize][t as usize] = (at, bytes.len() as u32, c);
+                    data.extend(bytes);
+                }
+            }
+        }
+        for &(o, l, c) in rows.iter().flatten() {
+            off.push(o);
+            len.push(l);
+            crc.push(c);
+        }
+        for group in [1usize, 2, 3, 5, 7, 25] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = contig(dir.path());
+            fs::write(paths.chunks_bin(), vec![0xAAu8; base as usize + 9_000_000]).unwrap();
+            let mut w =
+                ChunkWriter::create(&paths.chunks_bin(), BLOCKS as usize, base, true).unwrap();
+            // Runs of consecutive tiles are one sequence, cut every `group`.
+            for run in [&TILES[..3], &TILES[3..4], &TILES[4..]] {
+                let cells: Vec<(u32, u32)> = run
+                    .iter()
+                    .flat_map(|&t| (0..BLOCKS).map(move |b| (t, b)))
+                    .collect();
+                for part in cells.chunks(group) {
+                    let chunks = part.iter().map(|&(t, b)| chunk(t, b)).collect();
+                    w.append(part[0].0, part[0].1, chunks, false, &pool)
+                        .unwrap();
+                }
+            }
+            assert!(!w.finish(&paths, &CommittedLens::default(), 2).unwrap());
+            assert!(
+                fs::read(paths.chunks_bin()).unwrap() == data,
+                "group {group}"
+            );
+            assert_eq!(fs::read(paths.chunk_offset_bin()).unwrap(), u64s_le(&off));
+            assert_eq!(fs::read(paths.chunk_len_bin()).unwrap(), u32s_le(&len));
+            assert_eq!(fs::read(paths.chunk_crc32_bin()).unwrap(), u32s_le(&crc));
+            assert_eq!(
+                fs::read(paths.block_ntiles_bin()).unwrap(),
+                u32s_le(&[0, 0, 10, 10, 10, 10, 10])
+            );
+        }
+    }
+
+    #[test]
+    fn skip_to_adds_empty_rows_and_any_dict_is_kept() {
+        let pool = pool();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = contig(dir.path());
+        let mut w = ChunkWriter::create(&paths.chunks_bin(), 2, 0, false).unwrap();
+        w.skip_to(3);
+        w.skip_to(1);
+        w.append(3, 0, vec![None, Some((vec![1; 8], 0))], true, &pool)
+            .unwrap();
+        w.skip_to(5);
+        assert!(w.finish(&paths, &CommittedLens::default(), 0).unwrap());
+        assert_eq!(
+            fs::read(paths.chunk_offset_bin()).unwrap(),
+            u64s_le(&[0, 0, 0, 0, 8, 0, 0, 0, 0, 8])
+        );
+        assert_eq!(
+            fs::read(paths.block_ntiles_bin()).unwrap(),
+            u32s_le(&[5, 5])
+        );
+        assert!(!paths.chunk_crc32_bin().exists());
+    }
+
+    #[test]
+    #[should_panic(expected = "chunks out of order")]
+    fn append_refuses_a_gap_inside_a_tile() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = contig(dir.path());
+        let mut w = ChunkWriter::create(&paths.chunks_bin(), 3, 0, false).unwrap();
+        w.append(0, 0, vec![None], false, &pool()).unwrap();
+        let _ = w.append(0, 2, vec![None], false, &pool());
+    }
+
+    #[test]
+    fn append_reports_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = contig(dir.path());
+        for n in [1usize, 4] {
+            let mut w = ChunkWriter::create(&paths.chunks_bin(), 4, 0, false).unwrap();
+            // A read-only descriptor: every write fails.
+            w.out = File::open(paths.chunks_bin()).unwrap();
+            let chunks = (0..4)
+                .map(|b| (b < n).then(|| (vec![0u8; 2 << 20], 0)))
+                .collect();
+            let err = w.append(0, 0, chunks, false, &pool()).unwrap_err();
+            assert!(
+                matches!(&err, ConversionError::Io { context, .. } if context == "write chunks.bin"),
+                "{err}"
+            );
+        }
+    }
+
+    fn tile(index: u32, n_haps: u32) -> Tile {
+        let site = |i: u32| TileSite {
+            pos: index * 100 + i,
+            class: Class::Indel,
+            key: 0,
+            del_len: 0,
+            ilen: (index as i32 * 5 + i as i32) % 9 - 4,
+            // Continuation rows are not counted.
+            cont_start: (i == 3).then_some(-1),
+            carriers: Arc::new(HapSet::List(
+                (0..n_haps)
+                    .filter(|h| (h * 7 + index + i).is_multiple_of(3))
+                    .collect(),
+            )),
+            missing: Arc::new(HapSet::List(Vec::new())),
+            info: Vec::new(),
+            format: Arc::new(SiteFormat::default()),
+            dup: 0,
+        };
+        Tile {
+            index,
+            sites: (0..6).map(site).collect(),
+        }
+    }
+
+    #[test]
+    fn push_sums_equals_push() {
+        const N_HAPS: u32 = 10;
+        let blocks = [(0u32, 4u32), (4, 10)];
+        let tiles: Vec<Tile> = [1u32, 2, 5, 6]
+            .into_iter()
+            .map(|t| tile(t, N_HAPS))
+            .collect();
+        let run = |sums: bool, split: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = contig(dir.path());
+            let mut ip = IlenPrefix::create(&paths, N_HAPS).unwrap();
+            for t in &tiles {
+                if !sums {
+                    ip.push(t).unwrap();
+                    continue;
+                }
+                let per_block: Vec<(u32, Vec<i64>)> = blocks
+                    .iter()
+                    .map(|&(lo, hi)| {
+                        let mut v = vec![0i64; (hi - lo) as usize];
+                        for s in t.sites.iter().filter(|s| s.cont_start.is_none()) {
+                            for h in s.carriers.slice(lo, hi) {
+                                v[h as usize] += s.ilen as i64;
+                            }
+                        }
+                        (lo, v)
+                    })
+                    .collect();
+                if split {
+                    // One tile in two block groups.
+                    ip.push_sums(t.index, &per_block[..1]).unwrap();
+                    ip.push_sums(t.index, &per_block[1..]).unwrap();
+                } else {
+                    ip.push_sums(t.index, &per_block).unwrap();
+                }
+            }
+            ip.finish(&paths, (0, 0), 1, &blocks).unwrap();
+            assert!(!paths.ilen_prefix_spool().exists());
+            (
+                fs::read(paths.ilen_prefix_bin()).unwrap(),
+                fs::read(paths.ilen_prefix_dir_bin()).unwrap(),
+            )
+        };
+        let want = run(false, false);
+        assert!(!want.0.is_empty());
+        assert_eq!(run(true, false), want);
+        assert_eq!(run(true, true), want);
+    }
+
+    /// One tile's `push_tile` arguments.
+    type Sites = (u32, Vec<u32>, Vec<(u32, u32, u32)>, Vec<Vec<u32>>);
+
+    fn sites(tile: u32, n_info: usize) -> Sites {
+        const T: u32 = 1 << 16;
+        let start = tile * T;
+        let snp: Vec<u32> = (0..3000).map(|i| (i / 2 * 11) << 2 | (i % 2 * 2)).collect();
+        let indel: Vec<(u32, u32, u32)> = (0..500)
+            .map(|i| (start + i * 13, (i * 7919 + tile) % 301 * 2, 0))
+            .collect();
+        let n = snp.len() + indel.len();
+        let info = (0..n_info)
+            .map(|f| {
+                (0..n)
+                    .map(|r| tile * 100_000 + (r * 3 + f) as u32)
+                    .collect()
+            })
+            .collect();
+        (start, snp, indel, info)
+    }
+
+    /// Every file under `dir`, as (relative path, bytes).
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+                    out.push((rel, fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn site_spool_writes_the_site_lists_and_info() {
+        for (n_info, tiles) in [(0usize, vec![0u32, 2]), (2, vec![1, 2, 7]), (1, vec![])] {
+            let names = &["AF", "DP"][..n_info];
+            let callset = 1;
+            // What the in-memory path writes.
+            let want_dir = tempfile::tempdir().unwrap();
+            let want = contig(want_dir.path());
+            let mut cols: [(Vec<u32>, Vec<u32>); 2] = Default::default();
+            let mut info = vec![[Vec::new(), Vec::new()]; n_info];
+            for &t in &tiles {
+                let (start, snp, indel, x) = sites(t, n_info);
+                for &v in &snp {
+                    cols[0].0.push(start + (v >> 2));
+                    cols[0].1.push(v & 3);
+                }
+                for &(p, k, _) in &indel {
+                    cols[1].0.push(p);
+                    cols[1].1.push(k);
+                }
+                for (f, x) in x.iter().enumerate() {
+                    info[f][0].extend_from_slice(&x[..snp.len()]);
+                    info[f][1].extend_from_slice(&x[snp.len()..]);
+                }
+            }
+            for (class, (pos, key)) in [Class::Snp, Class::Indel].into_iter().zip(&cols) {
+                create_dir(&want.callset_class_dir(callset, class)).unwrap();
+                write_sites_bin(&want, callset, class, &sitelist::encode(pos, key)).unwrap();
+            }
+            for (name, [s, i]) in names.iter().zip(&info) {
+                create_dir(&want.callset_dir(callset).join("info")).unwrap();
+                let rows: Vec<u32> = s.iter().chain(i).copied().collect();
+                write_synced(&want.callset_info_bin(callset, name), &u32s_le(&rows)).unwrap();
+            }
+
+            let got_dir = tempfile::tempdir().unwrap();
+            let got = contig(got_dir.path());
+            // Leftovers of a crashed write: spools from a longer run, and a
+            // cold list the new one replaces.
+            let (start, snp, indel, x) = sites(9, n_info);
+            let mut crashed = SiteSpool::create(&got, callset, n_info).unwrap();
+            crashed.push_tile(start, &snp, &indel, &x).unwrap();
+            drop(crashed);
+            write_sites_zst(&got, callset, Class::Snp, b"stale").unwrap();
+
+            let mut spool = SiteSpool::create(&got, callset, n_info).unwrap();
+            for &t in &tiles {
+                let (start, snp, indel, x) = sites(t, n_info);
+                spool.push_tile(start, &snp, &indel, &x).unwrap();
+            }
+            spool.finish(&got, callset, names).unwrap();
+            assert!(
+                tree(got_dir.path()) == tree(want_dir.path()),
+                "n_info {n_info}, tiles {tiles:?}: {:?} vs {:?}",
+                tree(got_dir.path())
+                    .iter()
+                    .map(|f| &f.0)
+                    .collect::<Vec<_>>(),
+                tree(want_dir.path())
+                    .iter()
+                    .map(|f| &f.0)
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn site_spool_refuses_more_than_u32_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = contig(dir.path());
+        let mut spool = SiteSpool::create(&paths, 0, 0).unwrap();
+        spool.classes[0].n_rows = u32::MAX as u64 - 1;
+        spool.push_tile(0, &[0], &[], &[]).unwrap();
+        let err = spool.push_tile(0, &[4], &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("u32 rows"), "{err}");
+    }
+
+    #[test]
+    fn key_set_is_sorted_and_distinct() {
+        let mut set = KeySet::default();
+        let n = 300_000u32;
+        for i in 0..n {
+            set.insert(i.wrapping_mul(2654435761) % 100_003);
+            set.insert(7);
+        }
+        assert!(set.keys.capacity() <= 4 * 100_003);
+        assert_eq!(set.into_sorted(), (0..100_003).collect::<Vec<_>>());
+    }
+
+    /// Narrowing in pieces gives the bytes of narrowing in one go.
+    #[test]
+    fn narrow_info_equals_whole_file_encoding() {
+        use StorageDtype::*;
+        // Over two pieces, ending inside one.
+        const N: usize = (1 << 19) + 12_345;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.bin");
+        for dtype in [Bool, I8, U8, I16, U16, I32, U32, F16, F32] {
+            for is_float in [false, true] {
+                if is_float != matches!(dtype, F16 | F32) {
+                    continue;
+                }
+                for default in [None, Some(0.0)] {
+                    let rf = ResolvedField {
+                        name: "x".into(),
+                        category: FieldCategory::Info,
+                        dtype,
+                        default,
+                    };
+                    let staged: Vec<u32> = (0..N)
+                        .map(|i| match (i % 97, is_float) {
+                            (0, false) => i32::MIN as u32,
+                            (0, true) => f32::NAN.to_bits(),
+                            (_, false) => (i % 2) as u32 * (i % 100) as u32,
+                            (_, true) => (i as f32 * 0.25).to_bits(),
+                        })
+                        .collect();
+                    for n in [0, 1, N] {
+                        fs::write(&path, u32s_le(&staged[..n])).unwrap();
+                        let mut want = Vec::new();
+                        for &bits in &staged[..n] {
+                            encode_staged(&mut want, &rf, is_float, bits);
+                        }
+                        narrow_info(&path, &rf, is_float).unwrap();
+                        assert!(
+                            fs::read(&path).unwrap() == want,
+                            "{dtype:?} {default:?} n {n}"
+                        );
+                        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+                    }
+                }
+            }
+        }
     }
 }

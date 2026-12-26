@@ -66,7 +66,9 @@ class Tuning:
     | `merge_threads` | yes | yes | yes | yes |
     | `sample_interval` | yes | yes | yes | yes |
 
-    `SparseVar3.from_svar2` takes the same knobs as `from_svar1`.
+    `SparseVar3.from_svar2` accepts the same knobs as `from_svar1`, but
+    `dense_cap` and `merge_threads` have no effect there (except for a
+    `tile_size` above `2**30`).
 
     Attributes:
         concurrent_chroms: contigs converted concurrently. Honoured, or refused

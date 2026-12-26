@@ -13,6 +13,8 @@ import json
 import math
 import random
 import re
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -319,3 +321,69 @@ def test_from_svar2_budget_and_tuning_are_checked(tmp_path: Path, cohort_svar2: 
         SparseVar3.from_svar2(out, cohort_svar2, max_mem=1_000_000)
     with pytest.raises(ValueError, match="reader_workers"):
         SparseVar3.from_svar2(out, cohort_svar2, tuning=Tuning(reader_workers=2))
+
+
+@pytest.mark.parametrize("failure", ["max_mem", "corrupt_source"])
+def test_from_svar2_overwrite_keeps_the_old_store_on_failure(
+    tmp_path: Path, cohort_svar2: Path, failure: str
+):
+    """An error raised before writing starts leaves the old store as it was."""
+    out = tmp_path / "old.svar3"
+    SparseVar3.from_svar2(out, cohort_svar2)
+    before = _files(out)
+    source, kw = cohort_svar2, {}
+    if failure == "max_mem":
+        kw["max_mem"] = 1_000_000
+    else:
+        source = tmp_path / "bad.svar2"
+        shutil.copytree(cohort_svar2, source)
+        (source / "chr2" / "var_key" / "snp" / "offsets.npy").write_bytes(b"junk")
+    with pytest.raises(Exception):
+        SparseVar3.from_svar2(out, source, overwrite=True, **kw)
+    assert _files(out) == before
+
+
+def test_from_svar2_never_deletes_its_source(tmp_path: Path, cohort_svar2: Path):
+    source = tmp_path / "dir" / "s.svar2"
+    shutil.copytree(cohort_svar2, source)
+    before = _files(source)
+    for out in (source, source.parent):
+        with pytest.raises(ValueError, match="delete its source"):
+            SparseVar3.from_svar2(out, source, overwrite=True)
+    assert _files(source) == before
+
+
+def test_from_svar2_refusal_leaves_no_directory(tmp_path: Path, cohort_svar2: Path):
+    out = tmp_path / "new.svar3"
+    with pytest.raises(ValueError, match="max_mem"):
+        SparseVar3.from_svar2(out, cohort_svar2, max_mem=1_000_000)
+    assert not out.exists()
+
+
+def test_from_svar2_overwrite_replaces_a_file(tmp_path: Path, cohort_svar2: Path):
+    out = tmp_path / "x.svar3"
+    out.write_text("not a store")
+    SparseVar3.from_svar2(out, cohort_svar2, overwrite=True)
+    assert SparseVar3(out).contigs == ["chr1", "chr2"]
+
+
+def test_from_svar2_racing_writers_never_remove_the_lock(
+    tmp_path: Path, cohort_svar2: Path
+):
+    """A writer that is refused the lock of a new `out` removes nothing."""
+
+    def convert(out: Path) -> str | None:
+        try:
+            SparseVar3.from_svar2(out, cohort_svar2)
+        except Exception as e:
+            return str(e)
+        return None
+
+    with ThreadPoolExecutor(2) as pool:
+        for i in range(20):
+            out = tmp_path / f"{i}.svar3"
+            errors = [e for e in pool.map(convert, [out, out]) if e is not None]
+            for e in errors:
+                assert re.search("being written|already", e), e
+            assert len(errors) < 2
+            assert (out / ".lock").is_file()

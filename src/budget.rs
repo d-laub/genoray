@@ -374,6 +374,116 @@ pub fn plan_svar2(inp: &PlanInputs, strict: bool) -> Result<Svar2Plan, PlanError
     })
 }
 
+/// Most tiles of one band of the direct `from_svar2` path.
+pub const SVAR2_MAX_BAND_TILES: usize = 64;
+
+/// Contigs of the direct path converted at once, at most.
+const SVAR2_DIRECT_CONTIGS: usize = 8;
+
+/// Band budget when the caller set no `max_mem`.
+const SVAR2_UNSET_BUDGET: u64 = 16 << 30;
+
+/// Inputs of [`plan_svar2_direct`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Svar2DirectInputs {
+    /// The caller's `threads=`.
+    pub threads: usize,
+    /// Contigs that may run together.
+    pub n_contigs: usize,
+    /// An explicit `tuning.concurrent_chroms`.
+    pub concurrent_chroms: Option<usize>,
+    /// The caller's `max_mem`, or else the detected budget.
+    pub max_mem_bytes: Option<u64>,
+    /// `MemAvailable`, if known.
+    pub available_bytes: Option<u64>,
+    /// Resident bytes of the process before the conversion.
+    pub baseline_bytes: u64,
+    /// The least one contig needs: fixed costs, one tile's gather and one
+    /// block-tile per thread (the largest over the contigs that run together).
+    pub floor_bytes: u64,
+}
+
+/// Threads and memory of a direct SVAR2 -> SVAR3 conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Svar2DirectPlan {
+    /// Threads of the pool all contigs share.
+    pub threads: usize,
+    pub concurrent_small: usize,
+    /// Bytes each of the `concurrent_small` contigs may use. A contig that
+    /// runs alone may use all of them.
+    pub band_budget: u64,
+}
+
+/// Plan a direct SVAR2 -> SVAR3 conversion. With `strict` (the caller set
+/// `max_mem`), `max_mem_bytes` bounds the process's peak RSS and a budget
+/// under the floor is refused. Otherwise the budget is the least of 16 GiB, a
+/// quarter of the available memory and the detected budget, and is never
+/// refused.
+pub fn plan_svar2_direct(
+    inp: &Svar2DirectInputs,
+    strict: bool,
+) -> Result<Svar2DirectPlan, PlanError> {
+    let threads = inp.threads.max(1);
+    let budget = match inp.max_mem_bytes {
+        Some(max) if strict => max,
+        detected => SVAR2_UNSET_BUDGET
+            .min(inp.available_bytes.map_or(u64::MAX, |a| a / 4))
+            .min(detected.unwrap_or(u64::MAX)),
+    };
+    let headroom = budget.saturating_sub(inp.baseline_bytes);
+    let cc = match inp.concurrent_chroms {
+        Some(cc) => cc.max(1),
+        None => {
+            let mut cc = threads.min(SVAR2_DIRECT_CONTIGS).min(inp.n_contigs.max(1));
+            while cc > 1 && inp.floor_bytes.saturating_mul(cc as u64) > headroom {
+                cc -= 1;
+            }
+            cc
+        }
+    };
+    let needed = inp.floor_bytes.saturating_mul(cc as u64);
+    if strict && needed > headroom {
+        let mb = |b: u64| b as f64 / 1e6;
+        return Err(PlanError::InsufficientMemory {
+            tile_resident: false,
+            direct: true,
+            needed_mb: mb(inp.baseline_bytes.saturating_add(needed)),
+            budget_mb: mb(budget),
+            baseline_mb: mb(inp.baseline_bytes),
+        });
+    }
+    Ok(Svar2DirectPlan {
+        threads,
+        concurrent_small: cc,
+        band_budget: headroom / cc as u64,
+    })
+}
+
+/// Estimated bytes one tile adds to a band of the direct path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileCost {
+    /// Gathered calls, their mapped pages and the per-tile resolve state.
+    pub gather: u64,
+    /// Upper bound of the encoded chunks and field values.
+    pub encoded: u64,
+}
+
+/// How many of the leading `tiles` the next band takes: as many as fit
+/// `budget` beside the `fixed` costs, at most [`SVAR2_MAX_BAND_TILES`] and at
+/// least 1.
+pub fn band_len(tiles: &[TileCost], fixed: u64, budget: u64) -> usize {
+    let mut total = fixed;
+    tiles
+        .iter()
+        .take(SVAR2_MAX_BAND_TILES)
+        .take_while(|t| {
+            total = total.saturating_add(t.gather).saturating_add(t.encoded);
+            total <= budget
+        })
+        .count()
+        .max(1)
+}
+
 /// HTSlib decode threads for the MONOLITHIC reader when the SHARDED planner
 /// chose the concurrency.
 ///
@@ -873,6 +983,9 @@ pub enum PlanError {
         /// The law carries the PGEN dosage per-tile residency term, so `tile_size`
         /// (SVAR3) is a lever on `needed_mb` alongside `chunk_size`.
         tile_resident: bool,
+        /// Refused by [`plan_svar2_direct`]: `needed_mb` is the floor of a
+        /// direct SVAR2 -> SVAR3 conversion.
+        direct: bool,
     },
 }
 
@@ -883,7 +996,20 @@ impl std::fmt::Display for PlanError {
                 needed_mb,
                 budget_mb,
                 baseline_mb,
+                direct: true,
+                ..
+            } => write!(
+                f,
+                "max_mem is {budget_mb:.0} MB but this conversion needs at least \
+                 {needed_mb:.0} MB ({baseline_mb:.0} MB of it in use before it \
+                 starts); raise max_mem, or lower threads or tile_size"
+            ),
+            PlanError::InsufficientMemory {
+                needed_mb,
+                budget_mb,
+                baseline_mb,
                 tile_resident,
+                ..
             } => {
                 if budget_mb < baseline_mb {
                     write!(
@@ -1119,6 +1245,7 @@ fn memory_fits_at(
             budget_mb,
             baseline_mb,
             tile_resident: inp.ram.tile_resident,
+            direct: false,
         });
     }
     Ok(())
@@ -1261,6 +1388,97 @@ mod tests {
             ram: RamLaw::VCF,
             units: None,
         }
+    }
+
+    fn direct_inputs(threads: usize, n_contigs: usize) -> Svar2DirectInputs {
+        Svar2DirectInputs {
+            threads,
+            n_contigs,
+            concurrent_chroms: None,
+            max_mem_bytes: None,
+            available_bytes: Some(400 << 30),
+            baseline_bytes: 1 << 30,
+            floor_bytes: 1 << 30,
+        }
+    }
+
+    #[test]
+    fn band_len_takes_the_tiles_that_fit() {
+        let t = |gather, encoded| TileCost { gather, encoded };
+        let tiles = [t(10, 20), t(5, 5), t(100, 1), t(1, 1)];
+        assert_eq!(band_len(&tiles, 0, 0), 1);
+        assert_eq!(band_len(&tiles, 0, 39), 1);
+        assert_eq!(band_len(&tiles, 0, 40), 2);
+        assert_eq!(band_len(&tiles, 1, 40), 1);
+        assert_eq!(band_len(&tiles, 0, 140), 2);
+        assert_eq!(band_len(&tiles, 0, 141), 3);
+        assert_eq!(band_len(&tiles, 0, u64::MAX), 4);
+        assert_eq!(band_len(&[], 0, 100), 1);
+        assert_eq!(band_len(&[t(1, 0); 100], 0, u64::MAX), 64);
+        assert_eq!(band_len(&[t(u64::MAX, u64::MAX); 3], 5, u64::MAX - 1), 1);
+    }
+
+    #[test]
+    fn svar2_direct_plan_runs_up_to_eight_contigs() {
+        let cc = |t, n| {
+            plan_svar2_direct(&direct_inputs(t, n), false)
+                .unwrap()
+                .concurrent_small
+        };
+        assert_eq!((cc(1, 22), cc(3, 22), cc(8, 22), cc(64, 22)), (1, 3, 8, 8));
+        assert_eq!((cc(64, 2), cc(64, 0)), (2, 1));
+    }
+
+    #[test]
+    fn svar2_direct_plan_budget() {
+        // Unset: min(16 GiB, available / 4, detected), less the baseline.
+        let p = plan_svar2_direct(&direct_inputs(2, 2), false).unwrap();
+        assert_eq!(p.band_budget, (15 << 30) / 2);
+        let inp = Svar2DirectInputs {
+            available_bytes: Some(20 << 30),
+            ..direct_inputs(1, 1)
+        };
+        assert_eq!(plan_svar2_direct(&inp, false).unwrap().band_budget, 4 << 30);
+        let inp = Svar2DirectInputs {
+            max_mem_bytes: Some(3 << 30),
+            ..direct_inputs(1, 1)
+        };
+        assert_eq!(plan_svar2_direct(&inp, false).unwrap().band_budget, 2 << 30);
+        // Set: the whole of max_mem, past 16 GiB too.
+        let inp = Svar2DirectInputs {
+            max_mem_bytes: Some(101 << 30),
+            ..direct_inputs(1, 1)
+        };
+        let p = plan_svar2_direct(&inp, true).unwrap();
+        assert_eq!(p.band_budget, 100 << 30);
+    }
+
+    #[test]
+    fn svar2_direct_plan_refuses_only_under_the_floor() {
+        let at = |max| Svar2DirectInputs {
+            max_mem_bytes: Some(max),
+            ..direct_inputs(8, 22)
+        };
+        // Room for three floors: three contigs.
+        let p = plan_svar2_direct(&at(4 << 30), true).unwrap();
+        assert_eq!((p.concurrent_small, p.band_budget), (3, 1 << 30));
+        let p = plan_svar2_direct(&at(2 << 30), true).unwrap();
+        assert_eq!(p.concurrent_small, 1);
+        let e = plan_svar2_direct(&at((2 << 30) - 1), true).unwrap_err();
+        assert!(e.to_string().contains("max_mem"), "{e}");
+        assert_eq!(
+            plan_svar2_direct(&at(1), false).unwrap().concurrent_small,
+            1
+        );
+        let asked = Svar2DirectInputs {
+            concurrent_chroms: Some(4),
+            ..at(4 << 30)
+        };
+        assert!(plan_svar2_direct(&asked, true).is_err());
+        assert_eq!(
+            plan_svar2_direct(&asked, false).unwrap().concurrent_small,
+            4
+        );
     }
 
     #[test]
