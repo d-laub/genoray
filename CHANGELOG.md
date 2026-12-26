@@ -1,3 +1,34 @@
+## 6.7.0 (2026-12-26)
+
+### Feat
+
+- **svar3**: convert SVAR2 stores hap-major in from_svar2
+- **svar3**: assemble and encode block-tiles for direct from_svar2
+- **svar3**: resolve a band's records for direct from_svar2
+- **svar3**: stream site lists and append chunks by offset for direct from_svar2
+- **svar3**: gather var_key calls per block for the direct from_svar2 path
+- **svar3**: add the skeleton and shared types of the direct from_svar2 path
+- **svar3**: add decode_pairs for sparse (region, sample) queries
+- **svar3**: convert contigs concurrently in from_svar2
+
+### Fix
+
+- **svar3**: refuse a from_svar2 output that would delete its source
+- **svar3**: keep from_svar2 within max_mem and close its slow paths
+- **svar3**: keep the old store until from_svar2 is planned
+- **svar3**: keep max_mem during direct from_svar2 gather and encode
+
+### Refactor
+
+- **svar3**: reuse chunk::Class in the direct from_svar2 types
+
+### Perf
+
+- **svar3**: merge dense sites directly when assembling chunks
+- **svar3**: plan each chunk once when writing
+- **svar3**: return the slack of gathered call buffers
+- **svar3**: plan the hap dictionary hierarchically
+
 ## 6.6.0 (2026-12-21)
 
 ### Feat
