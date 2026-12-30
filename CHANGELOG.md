@@ -1,3 +1,9 @@
+## 6.7.1 (2026-12-30)
+
+### Fix
+
+- **svar3**: make concat, subset_contigs and split_by_contig work with mode="move"
+
 ## 6.7.0 (2026-12-26)
 
 ### Feat
