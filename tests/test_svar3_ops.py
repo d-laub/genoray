@@ -504,6 +504,54 @@ def test_split_concat_round_trip(tmp_path, appended):
         _same_queries(cat, appended, c)
 
 
+def _movable(src: SparseVar3, path: Path, cold: bool) -> SparseVar3:
+    """A private copy of `src` that `mode="move"` may consume."""
+    if cold:
+        src.compress(path)
+    else:
+        shutil.copytree(src.path, path)
+    return SparseVar3(path, fields=FIELDS)
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_subset_contigs_move(tmp_path, appended, cold):
+    """#271: the output's meta.json is built from the moved directories."""
+    src = _movable(appended, tmp_path / "src.svar3", cold)
+    features = src._meta["features"]
+    out = tmp_path / "sub.svar3"
+    src.subset_contigs(out, ["10", "chr1"], mode="move")
+    sub = SparseVar3(out, fields=FIELDS)
+    assert sub.contigs == ["chr1", "chr10"]
+    assert sub._meta["features"] == features
+    sub.verify()
+    for c in sub.contigs:
+        _same_queries(sub, appended, c)
+        assert not (src.path / c).exists()
+    assert (src.path / "chr2").is_dir()
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_split_concat_move_round_trip(tmp_path, appended, cold):
+    """#271: `split_by_contig` then `concat`, both by moving."""
+    src = _movable(appended, tmp_path / "src.svar3", cold)
+    src_meta = json.loads((src.path / "meta.json").read_text())
+    parts = src.split_by_contig(tmp_path / "parts", mode="move")
+    assert [p.name for p in parts] == [f"{c}.svar3" for c in appended.contigs]
+    for p, c in zip(parts, appended.contigs):
+        assert not (src.path / c).exists()
+        part = SparseVar3(p, fields=FIELDS)
+        assert part.contigs == [c]
+        _same_queries(part, appended, c)
+    out = tmp_path / "cat.svar3"
+    SparseVar3.concat(out, list(reversed(parts)), mode="move")
+    assert json.loads((out / "meta.json").read_text()) == src_meta
+    cat = SparseVar3(out, fields=FIELDS)
+    cat.verify()
+    for p, c in zip(parts, appended.contigs):
+        assert not (p / c).exists()
+        _same_queries(cat, appended, c)
+
+
 def test_concat_errors(tmp_path, single, appended, vcfs):
     parts = single.split_by_contig(tmp_path / "parts")
     with pytest.raises(ValueError, match="disjoint"):

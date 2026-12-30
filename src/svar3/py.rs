@@ -1119,7 +1119,7 @@ pub fn svar3_remove_store(py: Python, path: String) -> PyResult<()> {
 /// Validate that the stores in `parts` (`(store, contigs)`) can be combined
 /// into one store (`SparseVar3.subset_contigs` / `concat` /
 /// `split_by_contig`); with `output_dir`, commit the combined `meta.json`
-/// there (its contig directories already copied). Raises `ValueError` on
+/// there (its contig directories already copied, linked or moved). Raises `ValueError` on
 /// mismatched stores, unknown or repeated contigs.
 #[pyfunction]
 #[pyo3(signature = (parts, output_dir=None))]
@@ -1138,7 +1138,7 @@ pub fn svar3_compose_meta(
                 Some(out) => {
                     crate::svar3::view::commit_composed(&parts, Path::new(out)).map(|_| ())
                 }
-                None => crate::svar3::view::compose_meta(&parts).map(|_| ()),
+                None => crate::svar3::view::compose_meta(&parts, None).map(|_| ()),
             }
         })
     })??;

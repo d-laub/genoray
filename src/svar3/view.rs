@@ -1285,7 +1285,15 @@ fn differing_keys(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> {
 /// be committed in their store and appear once overall. The result keeps
 /// the first store's structure; each callset's `sources` is the union, in
 /// order of first appearance.
-pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionError> {
+///
+/// The contigs' files are read from `placed`, the store their directories
+/// were already copied, linked or moved to, or from each source when `None`.
+/// Only `meta.json` is read from the sources when `placed` is given: a moved
+/// contig directory is no longer there.
+pub fn compose_meta(
+    parts: &[(&Path, Vec<String>)],
+    placed: Option<&Path>,
+) -> Result<Meta3, ConversionError> {
     let mut out: Option<(Meta3, serde_json::Value, &Path)> = None;
     let mut seen = HashSet::new();
     let mut contigs = Vec::new();
@@ -1372,6 +1380,7 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
     meta.remove_cold_chunks();
     meta.remove_hap_dict();
     for ((store, c, n_callsets), (_, lens)) in kept.iter().zip(&contigs) {
+        let store = placed.unwrap_or(store);
         if !meta.has_cold_chunks() && super::compress::contig_is_cold(store, c, *n_callsets)? {
             meta.declare_cold_chunks();
         }
@@ -1385,12 +1394,12 @@ pub fn compose_meta(parts: &[(&Path, Vec<String>)]) -> Result<Meta3, ConversionE
 }
 
 /// [`compose_meta`], then commit it to `out` (holding its [`StoreLock`]),
-/// whose contig directories the caller has already copied.
+/// whose contig directories the caller has already copied, linked or moved.
 pub fn commit_composed(
     parts: &[(&Path, Vec<String>)],
     out: &Path,
 ) -> Result<Meta3, ConversionError> {
-    let meta = compose_meta(parts)?;
+    let meta = compose_meta(parts, Some(out))?;
     create_dir(out)?;
     let _lock = StoreLock::acquire(out)?;
     sync_dir(out).map_err(io_err(format!("fsync dir {}", out.display())))?;
